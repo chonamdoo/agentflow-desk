@@ -89,6 +89,12 @@ fn saving(pane: &AutomationsPane) -> bool {
     pane.saving
 }
 
+fn closed_failure(pane: &AutomationsPane) -> Option<&str> {
+    pane.error_message
+        .as_deref()
+        .filter(|text| text.starts_with("닫은 자동화"))
+}
+
 struct Screen<'a> {
     app: &'a Entity<DeskApp>,
     pane: Entity<AutomationsPane>,
@@ -244,6 +250,29 @@ impl Screen<'_> {
         let saved = self.read(&expected.id);
         expected.updated_at = saved.updated_at.clone();
         assert_eq!(saved, expected);
+    }
+
+    fn expect_uncut(&self, expected: &AutomationRecord) {
+        let saved = self.read(&expected.id);
+        let prompt = |auto: &AutomationRecord| {
+            let text = auto.action["prompt"].as_str().unwrap_or_default();
+            let end: Vec<char> = text.chars().rev().take(8).collect();
+            (text.len(), end.into_iter().rev().collect::<String>())
+        };
+        assert_eq!(
+            prompt(&saved),
+            prompt(expected),
+            "a request nobody edited was cut"
+        );
+        self.expect_saved(expected.clone());
+    }
+
+    fn still_tells_the_failed_save(&self, cx: &mut AsyncApp, after: &str) {
+        self.draw(cx);
+        assert!(
+            self.shows("닫은 자동화 'before'"),
+            "the failed save was forgotten after {after}"
+        );
     }
 
     fn check(&self, cx: &mut AsyncApp, what: &str, holds: impl Fn(&AutomationsPane) -> bool) {
@@ -654,11 +683,7 @@ async fn late_answers_leave_the_open_editor_alone(screen: &Screen<'_>, cx: &mut 
                 && notice(pane).is_some() != typed
                 && notice(pane).is_none_or(|text| text.contains("이름을 입력"))
                 && pane.status_message.is_none()
-                && pane
-                    .error_message
-                    .as_deref()
-                    .is_some_and(|text| text.contains("before"))
-                    == deleted
+                && closed_failure(pane).is_some_and(|text| text.contains("before")) == deleted
         });
         drop(opened);
         if typed {
@@ -668,7 +693,10 @@ async fn late_answers_leave_the_open_editor_alone(screen: &Screen<'_>, cx: &mut 
                 })
                 .await;
         }
-        screen.act(cx, |pane, _, _| pane.close_editor());
+        screen.act(cx, |pane, _, cx| {
+            pane.close_editor();
+            pane.press_refresh(cx);
+        });
         let left = screen
             .runtime
             .block_on(screen.client.list_all_automations(None))
@@ -679,6 +707,153 @@ async fn late_answers_leave_the_open_editor_alone(screen: &Screen<'_>, cx: &mut 
         }
         screen.show(cx, CenterMode::Automations);
     }
+}
+
+async fn a_failed_save_is_told_until_it_is_seen(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let gate = Gate::before(screen.client);
+    let seeded = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &seeded.id).await;
+    screen.act(cx, |pane, _, cx| {
+        pane.set_context(
+            Some(gate.client.clone()),
+            Some("proj-nav-1".to_string()),
+            None,
+            cx,
+        )
+    });
+    screen
+        .wait(cx, "the gated list", |pane| !pane.loading)
+        .await;
+    let closed = gate.hold(format!("GET /api/automations/{} ", seeded.id));
+    screen.retype(cx, AutoField::Name, "before", "lost");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.show(cx, CenterMode::Reports);
+    screen.remove(&seeded.id);
+    drop(closed);
+    screen
+        .wait(cx, "the closed save to fail", |pane| {
+            !pane.loading && pane.automations.is_empty() && closed_failure(pane).is_some()
+        })
+        .await;
+
+    screen.show(cx, CenterMode::Automations);
+    screen
+        .wait(cx, "the list to come back", |pane| !pane.loading)
+        .await;
+    screen.still_tells_the_failed_save(cx, "coming back to the screen");
+
+    let other = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &other.id).await;
+    screen.still_tells_the_failed_save(cx, "opening another automation");
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.save(cx).await;
+    screen
+        .wait(cx, "the saved name in the list", |pane| {
+            !pane.loading && pane.automations.iter().any(|auto| auto.name == "after")
+        })
+        .await;
+    screen.still_tells_the_failed_save(cx, "saving another automation");
+    screen.check(cx, "the other save was not confirmed", |pane| {
+        pane.status_message.as_deref() == Some("자동화를 수정했습니다.")
+    });
+    screen.remove(&other.id);
+
+    screen.act(cx, |pane, _, cx| pane.press_refresh(cx));
+    assert!(
+        !screen.shows("닫은 자동화 'before'"),
+        "a failure that was seen must go away"
+    );
+    screen
+        .wait(cx, "the refreshed list", |pane| {
+            !pane.loading && pane.automations.is_empty()
+        })
+        .await;
+}
+
+async fn text_longer_than_the_field_is_not_cut(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let long = |end: &str| format!("{}{end}", "가".repeat(100_000));
+    let mut action = session_action();
+    action["prompt"] = json!(long("mine"));
+    let seeded = screen.seed(cron_trigger(), action.clone());
+    screen.open(cx, &seeded.id).await;
+    screen.check(
+        cx,
+        "the field was expected to hold less than this",
+        |pane| pane.composer_for(AutoField::Prompt).text().len() < long("mine").len(),
+    );
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.save(cx).await;
+    let mut expected = seeded.clone();
+    expected.name = "after".to_string();
+    screen.expect_uncut(&expected);
+
+    screen.open(cx, &seeded.id).await;
+    action["prompt"] = json!(long("theirs"));
+    let mut theirs = screen.change_elsewhere(
+        &seeded.id,
+        UpdateAutomationRequest {
+            action: Some(action.clone()),
+            ..Default::default()
+        },
+    );
+    screen.retype(cx, AutoField::Name, "after", "again");
+    screen.save(cx).await;
+    theirs.name = "again".to_string();
+    screen.expect_uncut(&theirs);
+
+    screen.open(cx, &seeded.id).await;
+    action["prompt"] = json!(long("newest"));
+    let newest = screen.change_elsewhere(
+        &seeded.id,
+        UpdateAutomationRequest {
+            action: Some(action),
+            ..Default::default()
+        },
+    );
+    screen.retype(cx, AutoField::Prompt, "가", "");
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen
+        .wait(cx, "the save to be refused", |pane| !saving(pane))
+        .await;
+    screen.check(
+        cx,
+        "a change past the end of the field was hidden",
+        |pane| pane.editor_open && notice(pane).is_some_and(|text| text.contains("요청")),
+    );
+    screen.expect_uncut(&newest);
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.remove(&seeded.id);
+}
+
+async fn an_action_without_a_request_takes_no_text(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let asked = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &asked.id).await;
+    screen.act(cx, |pane, window, cx| {
+        pane.focus_field(AutoField::Prompt, window, cx)
+    });
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.remove(&asked.id);
+    let triage = screen.seed(
+        cron_trigger(),
+        json!({ "type": "triage", "instructions": "kept instructions" }),
+    );
+    screen.open(cx, &triage.id).await;
+    screen.act(cx, |pane, _, cx| pane.paste("pasted", cx));
+    screen.key(cx, "x", Some("x".to_string()));
+    assert!(
+        !screen.shows("auto-field:Prompt"),
+        "pasting brought back a request field that cannot be saved"
+    );
+    screen.check(cx, "hidden text was taken", |pane| {
+        pane.composer_for(AutoField::Prompt).text().is_empty()
+    });
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.save(cx).await;
+    let mut expected = triage.clone();
+    expected.name = "after".to_string();
+    screen.expect_saved(expected);
+    screen.remove(&triage.id);
 }
 
 async fn clash_while_loading_is_reported(screen: &Screen<'_>, cx: &mut AsyncApp) {
@@ -914,6 +1089,9 @@ pub(super) async fn verify(
     deleted_elsewhere_is_explained(&screen, cx).await;
     typing_after_save_is_kept(&screen, cx).await;
     late_answers_leave_the_open_editor_alone(&screen, cx).await;
+    a_failed_save_is_told_until_it_is_seen(&screen, cx).await;
+    text_longer_than_the_field_is_not_cut(&screen, cx).await;
+    an_action_without_a_request_takes_no_text(&screen, cx).await;
     clash_while_loading_is_reported(&screen, cx).await;
     a_request_that_lost_its_action_is_not_dropped(&screen, cx).await;
     a_warning_lives_as_long_as_its_editor(&screen, cx).await;

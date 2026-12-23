@@ -805,6 +805,10 @@ impl AutomationsPane {
         }
     }
 
+    pub(crate) fn press_refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if self.client.is_some() {
             self.error_message = None;
@@ -1537,6 +1541,16 @@ impl AutomationsPane {
         .detach();
     }
 
+    pub(crate) fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        self.composer_for_mut(field)
+            .replace_text_in_range(None, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.active_field else {
             return;
@@ -1546,10 +1560,7 @@ impl AutomationsPane {
             if ks.key.as_str() == "v"
                 && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             {
-                self.composer_for_mut(field)
-                    .replace_text_in_range(None, &text);
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                cx.notify();
+                self.paste(&text, cx);
                 cx.stop_propagation();
             }
             return;
@@ -1774,7 +1785,7 @@ impl AutomationsPane {
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.press_refresh(cx)))
                                     .child(icon_svg(
                                         IconName::Refresh,
                                         12.0,
@@ -1913,15 +1924,19 @@ impl AutomationsPane {
             .min_w_0()
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
-            .when_some(self.layout_probe.clone(), |row, probe| {
-                let text = text.clone();
-                row.on_children_prepainted(move |children, _, _| {
-                    for bounds in children {
-                        probe.borrow_mut().push((text.clone(), bounds));
-                    }
-                })
+            .map(|note| self.show_text(note, text))
+    }
+
+    fn show_text(&self, el: gpui::Div, text: String) -> gpui::Div {
+        el.when_some(self.layout_probe.clone(), |row, probe| {
+            let text = text.clone();
+            row.on_children_prepainted(move |children, _, _| {
+                for bounds in children {
+                    probe.borrow_mut().push((text.clone(), bounds));
+                }
             })
-            .child(text)
+        })
+        .child(text)
     }
 
     fn render_kept_values(
@@ -3059,19 +3074,17 @@ impl Render for AutomationsPane {
             .child(self.render_top_bar(palette, cx));
 
         for err in self.editor_notice.iter().chain(&self.error_message) {
-            root = root.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(space::S4U))
-                    .py(px(space::S2U))
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
-            );
+            let banner = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .py(px(space::S2U))
+                .bg(danger_bg)
+                .border_b_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg);
+            root = root.child(self.show_text(banner, err.clone()));
         }
         if self.editor_notice.is_none()
             && self.error_message.is_none()
