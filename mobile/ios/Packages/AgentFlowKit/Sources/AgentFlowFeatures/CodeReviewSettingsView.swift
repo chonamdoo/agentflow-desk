@@ -169,7 +169,7 @@ public final class CodeReviewSettingsViewModel {
         } catch {
             guard seq == contextSeq else { return }
             isLoadingContext = false
-            loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+            loadError = UserFacingCopy.errorMessageKo(error)
             if status != nil {
                 policyError = ReviewPolicyLogic.formatError(error)
             }
@@ -224,7 +224,7 @@ public final class CodeReviewSettingsViewModel {
             guard selectedProjectId == projectId, seq == statusSeq else { return }
             isLoadingStatus = false
             if status == nil {
-                loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+                loadError = UserFacingCopy.errorMessageKo(error)
             } else {
                 policyError = ReviewPolicyLogic.formatError(error)
             }
@@ -568,7 +568,7 @@ public struct CodeReviewSettingsView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("code-review-settings")
-        .confirmationDialog(
+        .alert(
             viewModel.pendingFloorConfirmation == .single
                 ? "독립 승인 하한을 단일(1)로 낮출까요?"
                 : "독립 승인 하한을 교차 제공자(2)로 복구할까요?",
@@ -576,7 +576,6 @@ public struct CodeReviewSettingsView: View {
                 get: { viewModel.pendingFloorConfirmation != nil },
                 set: { if !$0 { viewModel.pendingFloorConfirmation = nil } }
             ),
-            titleVisibility: .visible,
             presenting: viewModel.pendingFloorConfirmation
         ) { targetFloor in
             Button("확인", role: targetFloor == .single ? .destructive : nil) {

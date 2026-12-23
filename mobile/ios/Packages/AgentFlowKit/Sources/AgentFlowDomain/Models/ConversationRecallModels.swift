@@ -869,7 +869,7 @@ public enum ConversationRecallPolicy {
                 return .requestFailed(domainError.userFacingMessageKo)
             }
         }
-        return .requestFailed(error.localizedDescription)
+        return .requestFailed(UserFacingCopy.errorMessageKo(error))
     }
 
     public static func classifyCode(

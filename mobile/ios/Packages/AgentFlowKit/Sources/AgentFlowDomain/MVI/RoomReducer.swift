@@ -206,7 +206,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case deliveryConfirmed(RoomDeliveryContext, RoomSummary, PendingRoomDelivery)
     case deliveryDeferred(RoomDeliveryContext, PendingRoomDelivery, message: String)
     case deliveryInvalidated(RoomDeliveryContext)
-    case retryRejected(RoomDeliveryContext, PendingRoomDelivery, RoomComposerDraft, message: String)
+    case retryRejected(RoomDeliveryContext, PendingRoomDelivery, RoomComposerDraft, message: String, hadMaterial: Bool = false)
     case checkExecution(RoomDeliveryContext, String, resume: Bool)
     case executionChecked(RoomDeliveryContext, String, UUID, HeldExecutionState)
     case retryDelivery(PendingRoomDelivery)
@@ -638,6 +638,7 @@ public struct RoomDetailReducer: MviReducer {
             let targetRoomId = context.roomId
             next.sendingRoomIds.remove(targetRoomId)
             next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
+            Self.clearSentMaterial(in: &next, roomId: targetRoomId)
             next.pendingByRoomId[targetRoomId] = record
             guard next.roomId == targetRoomId else { return ReduceResult(state: next) }
             next.isSending = false
@@ -738,7 +739,7 @@ public struct RoomDetailReducer: MviReducer {
             next.pending = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: context.roomId)])
 
-        case .retryRejected(let context, let record, let draft, let message):
+        case .retryRejected(let context, let record, let draft, let message, let hadMaterial):
             guard next.draftOwners[context.roomId] == context else { return ReduceResult(state: next) }
             let targetRoomId = context.roomId
             let previousPending = next.pendingByRoomId[targetRoomId]
@@ -760,6 +761,9 @@ public struct RoomDetailReducer: MviReducer {
                 next.replyTarget = draft.replyTarget
                 next.draftsByRoomId[targetRoomId] = draft
                 explanation += " 원문을 초안으로 복원했어요. 기존 요청을 지우면 수정할 수 있어요."
+                if hadMaterial, next.attachedMaterial == nil {
+                    explanation += " 붙였던 자료는 다시 골라 주세요."
+                }
             }
             let deferred = reduce(state: next, intent: .deliveryDeferred(context, record, message: explanation))
             return ReduceResult(state: deferred.state, effects: [.fetchRoom(roomId: targetRoomId)])
@@ -864,15 +868,7 @@ public struct RoomDetailReducer: MviReducer {
             let targetRoomId = explicitRoomId ?? updatedRoom.id
             next.sendingRoomIds.remove(targetRoomId)
             next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
-            if let sentMaterialRef = next.inFlightMaterialRefByRoomId.removeValue(forKey: targetRoomId) {
-                if next.attachedMaterialByRoomId[targetRoomId]?.ref == sentMaterialRef {
-                    next.attachedMaterialByRoomId.removeValue(forKey: targetRoomId)
-                }
-                if next.roomId == targetRoomId && next.attachedMaterial?.ref == sentMaterialRef {
-                    next.attachedMaterial = nil
-                    next.materialSendRefusal = nil
-                }
-            }
+            Self.clearSentMaterial(in: &next, roomId: targetRoomId)
             next.pendingByRoomId.removeValue(forKey: targetRoomId)
             guard next.roomId == targetRoomId else {
                 return ReduceResult(state: next)
@@ -1384,6 +1380,17 @@ public struct RoomDetailReducer: MviReducer {
             drafts.removeValue(forKey: roomId)
         } else {
             drafts[roomId] = draft
+        }
+    }
+
+    private static func clearSentMaterial(in state: inout RoomDetailState, roomId: String) {
+        guard let sentRef = state.inFlightMaterialRefByRoomId.removeValue(forKey: roomId) else { return }
+        if state.attachedMaterialByRoomId[roomId]?.ref == sentRef {
+            state.attachedMaterialByRoomId.removeValue(forKey: roomId)
+        }
+        if state.roomId == roomId && state.attachedMaterial?.ref == sentRef {
+            state.attachedMaterial = nil
+            state.materialSendRefusal = nil
         }
     }
 

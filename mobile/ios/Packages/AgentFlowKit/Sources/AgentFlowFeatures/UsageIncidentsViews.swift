@@ -275,7 +275,7 @@ public struct IncidentsView: View {
                                 .foregroundStyle(palette.fg)
                         }
                         HStack {
-                            Text("환경 오류(env_only)")
+                            Text("환경 오류")
                                 .font(AgentFlowFont.ui)
                                 .foregroundStyle(palette.fg2)
                             Spacer(minLength: 0)

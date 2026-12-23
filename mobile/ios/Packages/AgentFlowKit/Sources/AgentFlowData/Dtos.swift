@@ -2022,7 +2022,8 @@ extension DtoMapper {
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
-            observedSubagents: observedSubagents
+            observedSubagents: observedSubagents,
+            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
         )
     }
 

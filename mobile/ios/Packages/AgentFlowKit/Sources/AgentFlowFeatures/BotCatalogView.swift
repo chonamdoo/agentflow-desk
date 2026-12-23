@@ -178,7 +178,7 @@ public struct BotCatalogView: View {
                 pendingDeleteBot = nil
             }
         } message: { bot in
-            Text("\(bot.displayName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+            Text(UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName))
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botCatalogTitle)
