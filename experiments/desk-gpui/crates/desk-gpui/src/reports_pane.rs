@@ -495,7 +495,7 @@ pub struct ReportsPane {
     quota_accounts: Vec<ReportQuotaAccount>,
     budgets: Option<UsageBudgetsResponse>,
     budgets_error: Option<String>,
-    settings_resp: Option<UsageSettingsResponse>,
+    pub(crate) settings_resp: Option<UsageSettingsResponse>,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
@@ -505,16 +505,16 @@ pub struct ReportsPane {
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
     draft_budget_period: String,
-    limit_input: ComposerBuffer,
+    pub(crate) limit_input: ComposerBuffer,
     warn_input: ComposerBuffer,
-    rate_warn_input: ComposerBuffer,
+    pub(crate) rate_warn_input: ComposerBuffer,
     active_input: BudgetInputField,
     input_bounds: [Option<Bounds<Pixels>>; 3],
     caret_xs: [Option<Pixels>; 3],
-    saving_settings: bool,
+    pub(crate) saving_settings: bool,
     show_prices_panel: bool,
     exporting_csv: bool,
-    notice: Option<(String, bool)>,
+    pub(crate) notice: Option<(String, bool)>,
     callbacks: ReportsPaneCallbacks,
 }
 
@@ -984,7 +984,7 @@ impl ReportsPane {
         }
     }
 
-    fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_new_budget(&mut self, cx: &mut Context<Self>) {
         let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
         if !limit.is_finite() || limit <= 0.0 {
             self.notice = Some((
@@ -1034,7 +1034,7 @@ impl ReportsPane {
         cx.notify();
     }
 
-    fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
         let mut next = self
             .settings_resp
             .as_ref()
@@ -1046,7 +1046,7 @@ impl ReportsPane {
         cx.notify();
     }
 
-    fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
         let mut next = self
             .settings_resp
             .as_ref()
@@ -1071,7 +1071,7 @@ impl ReportsPane {
         cx.notify();
     }
 
-    fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
         let rate_warn: i64 = self
             .rate_warn_input
             .text()

@@ -855,32 +855,32 @@ pub struct AgentConfigPane {
     projects: Vec<AgentConfigProjectRef>,
     sessions: Vec<AgentConfigSessionRef>,
     selected_project_id: Option<String>,
-    files: Vec<AgentConfigFileDescriptor>,
+    pub(crate) files: Vec<AgentConfigFileDescriptor>,
     auto_memory_dir: Option<String>,
     pub(crate) selected_file: Option<(String, String)>,
-    loaded_file: Option<AgentConfigFileContent>,
-    file_draft: ComposerBuffer,
+    pub(crate) loaded_file: Option<AgentConfigFileContent>,
+    pub(crate) file_draft: ComposerBuffer,
     file_diff: Option<AgentConfigDiffResponse>,
     new_file_open: bool,
     new_file_root_idx: usize,
     new_file_path: ComposerBuffer,
     confirm_delete_file: bool,
-    mcp_servers: Vec<AgentMcpServerItem>,
+    pub(crate) mcp_servers: Vec<AgentMcpServerItem>,
     mcp_map: BTreeMap<String, Value>,
     mcp_form_open: bool,
     mcp_transport_http: bool,
     mcp_enabled: bool,
-    mcp_name: ComposerBuffer,
-    mcp_target: ComposerBuffer,
-    mcp_args: ComposerBuffer,
+    pub(crate) mcp_name: ComposerBuffer,
+    pub(crate) mcp_target: ComposerBuffer,
+    pub(crate) mcp_args: ComposerBuffer,
     loaded_session_id: ComposerBuffer,
     loaded_session_config: Option<LoadedSessionAgentConfig>,
     hooks: Vec<AgentHookItem>,
     skills: Vec<AgentSkillItem>,
-    loading: bool,
-    busy: bool,
+    pub(crate) loading: bool,
+    pub(crate) busy: bool,
     pub(crate) pending_cli_sync_confirm: bool,
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
     status_banner: Option<String>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) editor_scroll: ScrollHandle,
@@ -1200,6 +1200,10 @@ impl AgentConfigPane {
             .is_some_and(|(root, path)| is_legacy_file_selection(root, path, &self.files))
     }
 
+    pub(crate) fn choose_file(&mut self, root: String, path: String, cx: &mut Context<Self>) {
+        self.open_file(root, path, cx);
+    }
+
     pub fn open_file(&mut self, root: String, path: String, cx: &mut Context<Self>) {
         let client = match self.current_client() {
             Ok(c) => c,
@@ -1496,7 +1500,21 @@ impl AgentConfigPane {
         );
     }
 
-    fn save_mcp_server(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn edit_mcp_server(&mut self, item: &AgentMcpServerItem, cx: &mut Context<Self>) {
+        self.mcp_form_open = true;
+        self.mcp_name = seeded_buf(&item.name);
+        self.mcp_transport_http = item.transport == "http";
+        self.mcp_target = seeded_buf(if self.mcp_transport_http {
+            &item.url
+        } else {
+            &item.command
+        });
+        self.mcp_args = seeded_buf(&item.args.join(" "));
+        self.mcp_enabled = item.enabled;
+        cx.notify();
+    }
+
+    pub(crate) fn save_mcp_server(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -1562,7 +1580,7 @@ impl AgentConfigPane {
         );
     }
 
-    fn delete_mcp_server(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn delete_mcp_server(&mut self, name: String, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -3029,7 +3047,7 @@ impl AgentConfigPane {
                     .w_full()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(r.clone(), p.clone(), cx);
+                        this.choose_file(r.clone(), p.clone(), cx);
                     }))
                     .flex()
                     .flex_col()
@@ -3158,7 +3176,7 @@ impl AgentConfigPane {
                     .w_full()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(r_open.clone(), p_open.clone(), cx);
+                        this.choose_file(r_open.clone(), p_open.clone(), cx);
                     }))
                     .child(
                         self.probe_children(
@@ -3543,21 +3561,7 @@ impl AgentConfigPane {
                                                     !self.busy,
                                                     palette,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        this.mcp_form_open = true;
-                                                        this.mcp_name = seeded_buf(&srv_edit.name);
-                                                        this.mcp_transport_http =
-                                                            srv_edit.transport == "http";
-                                                        this.mcp_target = seeded_buf(
-                                                            if this.mcp_transport_http {
-                                                                &srv_edit.url
-                                                            } else {
-                                                                &srv_edit.command
-                                                            },
-                                                        );
-                                                        this.mcp_args =
-                                                            seeded_buf(&srv_edit.args.join(" "));
-                                                        this.mcp_enabled = srv_edit.enabled;
-                                                        cx.notify();
+                                                        this.edit_mcp_server(&srv_edit, cx);
                                                     }),
                                                 ))
                                                 .child(

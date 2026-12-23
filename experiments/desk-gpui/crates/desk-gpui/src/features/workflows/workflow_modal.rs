@@ -492,7 +492,7 @@ impl WorkflowModal {
         cx.notify();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
             return;
         }

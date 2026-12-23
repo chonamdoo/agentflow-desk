@@ -177,9 +177,7 @@ use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
 use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
-use crate::features::workflows::workflow_modal::{
-    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
-};
+use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowModalPaste};
 use crate::features::workflows::workflow_progress;
 use crate::global_search_modal::{
     DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste,
@@ -5063,17 +5061,8 @@ impl DeskApp {
         let workflow_modal = cx.new(|cx| {
             WorkflowModal::new(
                 cx,
-                Arc::new(move |payload| match payload {
-                    WorkflowSavePayload::Create { bot_id, request } => {
-                        backend_for_workflow_save.create_bot_workflow(bot_id, request);
-                    }
-                    WorkflowSavePayload::Patch {
-                        bot_id,
-                        workflow_id,
-                        patch,
-                    } => {
-                        backend_for_workflow_save.patch_bot_workflow(bot_id, workflow_id, patch);
-                    }
+                Arc::new(move |payload| {
+                    backend_for_workflow_save.save_bot_workflow(payload);
                 }),
                 Arc::new(move || {
                     let _ = workflow_close_tx.try_send(BackendMsg::CloseWorkflowModal);
