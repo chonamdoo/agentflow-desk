@@ -1969,6 +1969,7 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(readOptionalTrimmedString(obj.state)
       ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
       : {}),
+    turnOwner: readOptionalTrimmedString(obj.turnOwner) ?? undefined,
     ...(obj.mode === "coordinator" && readOptionalTrimmedString(obj.coordinatorBotId)
       ? { coordinatorBotId: readOptionalTrimmedString(obj.coordinatorBotId) ?? undefined }
       : {}),

@@ -29,7 +29,8 @@ const HOP_CHOICES = [2, 4, 6];
 
 const REFUSALS: Record<string, MessageKey> = {
   room_member_not_eligible: "bots.group.notEligible",
-  room_turn_active: "bots.group.busy",
+  room_turn_active: "bots.group.answering",
+  scope_paused: "bots.group.firstPaused",
   turn_seq_conflict: "bots.group.changed",
   room_not_active: "bots.group.ended",
 };
@@ -68,7 +69,7 @@ export function RoomSettings({
   const [error, setError] = useState<string | null>(null);
   const members = room.members ?? [];
   const lead = room.coordinatorBotId ?? members[0];
-  const locked = room.activeChainStatus === "running";
+  const answering = room.state === "TURN_ACTIVE" ? room.turnOwner : undefined;
   const addable = bots.filter((bot) => !members.includes(bot.botId));
   const hops = room.pipelineMaxHops;
 
@@ -116,29 +117,30 @@ export function RoomSettings({
                 <BotRow key={botId} bot={bot}>
                   {botId === lead ? (
                     <Badge plain>{t("bots.group.first")}</Badge>
+                  ) : botId === answering ? (
+                    <Badge plain>{t("bots.group.answeringNow")}</Badge>
                   ) : (
-                    !locked && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={saving}
-                        aria-label={t("bots.group.removeNamed", { name: bot.name })}
-                        onClick={() =>
-                          void save({ memberBotIds: members.filter((id) => id !== botId) })
-                        }
-                      >
-                        {t("bots.group.remove")}
-                      </Button>
-                    )
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={saving}
+                      aria-label={t("bots.group.removeNamed", { name: bot.name })}
+                      onClick={() =>
+                        void save({ memberBotIds: members.filter((id) => id !== botId) })
+                      }
+                    >
+                      {t("bots.group.remove")}
+                    </Button>
                   )}
                 </BotRow>
               );
             })}
           </ul>
         </section>
-        {locked ? (
-          <p className="text-muted-foreground text-sm">{t("bots.group.busy")}</p>
-        ) : addable.length === 0 ? (
+        {answering && answering !== lead && members.includes(answering) && (
+          <p className="text-muted-foreground text-sm">{t("bots.group.answering")}</p>
+        )}
+        {addable.length === 0 ? (
           <p className="text-muted-foreground text-sm">{t("bots.group.allIn")}</p>
         ) : adding ? (
           <section aria-label={t("bots.group.add")}>
@@ -170,7 +172,7 @@ export function RoomSettings({
             {t("bots.group.add")}
           </Button>
         )}
-        {hops !== undefined && !locked && (
+        {hops !== undefined && (
           <section className="flex items-center gap-3 border-line border-t pt-4">
             <span className="flex min-w-0 flex-1 flex-col">
               <span className="font-medium text-foreground text-sm">{t("bots.group.hops")}</span>

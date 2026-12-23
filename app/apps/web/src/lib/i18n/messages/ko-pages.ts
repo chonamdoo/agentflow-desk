@@ -14,8 +14,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.group.put": "넣기",
   "bots.group.putNamed": "{name} 넣기",
   "bots.group.allIn": "넣을 수 있는 봇이 모두 들어 있어요.",
-  "bots.group.busy":
-    "봇이 답하거나 내 확인을 기다리는 동안에는 바꿀 수 없어요. 대화가 끝나거나 멈춘 뒤에 바꿔 주세요.",
+  "bots.group.answeringNow": "답하는 중",
+  "bots.group.answering":
+    "답하고 있는 봇은 내보낼 수 없어요. 답이 끝나거나 멈춘 뒤에 내보내 주세요.",
+  "bots.group.firstPaused": "먼저 답하는 봇이 멈춰 있어요. 그 봇을 다시 켠 뒤에 바꿔 주세요.",
   "bots.group.hops": "봇끼리 이어서 답하기",
   "bots.group.hopsNote": "횟수를 다 쓰면 멈추고 나를 기다려요.",
   "bots.group.times": "{count}번",
@@ -224,6 +226,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.resolved": "{ago}에 해결됨",
   "inbox.group.approval": "승인 요청",
   "inbox.group.question": "질문",
+  "factory.spec.viewOnly": "보기 전용 연결이에요. 컴퓨터의 앱에서 결정해 주세요.",
+  "factory.spec.loadFailed": "계획을 불러오지 못했어요.",
+  "factory.spec.notWaiting": "승인을 기다리는 계획이 없어요.",
+  "factory.spec.asksAgain": "차례가 되면 다시 승인을 물어요.",
+  "factory.spec.changesPlaceholder": "무엇을 바꿔야 하나요?",
+  "factory.spec.changesSaved":
+    "요청은 저장됐어요. 아직 에이전트에게 자동으로 전달되지 않아요. 작업 상세에서 Retry를 누르면 다시 승인을 물어요.",
   "inbox.group.spec_approval": "스펙 승인",
   "inbox.group.setup_change": "설정 변경",
   "inbox.group.pr_review": "리뷰 대기 PR",
@@ -688,6 +697,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.sideChatStartError": "사이드 채팅을 시작할 수 없습니다",
   "composer.sideChatNoAttachments": "사이드 채팅은 아직 첨부 파일을 지원하지 않습니다",
   "composer.sideChatPlaceholder": "이 사이드 채팅에서 이어서 질문하세요…",
+  "childThread.talkElsewhere":
+    "도우미에게는 직접 말할 수 없어요. 바꿀 점은 작업 대화의 입력창에서 말하세요.",
   "sideChat.title": "사이드 채팅",
   "sideChat.plural": "사이드 채팅",
   "sideChat.readOnly": "읽기 전용 사이드 채팅",

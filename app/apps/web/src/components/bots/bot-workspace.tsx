@@ -138,6 +138,7 @@ import {
   type BotBrowserPendingApproval,
   createEmptyBotBrowserState,
 } from "./bot-browser-card";
+import type { BotBrowserWallError } from "./bot-browser-wall-card";
 import { BotC10PersonaPanel } from "./bot-c10-persona-panel";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
@@ -429,6 +430,7 @@ export interface BotRoomSummary {
   memberCount: number;
   members?: readonly string[];
   coordinatorBotId?: string;
+  turnOwner?: string;
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
   haltReason?: string;
@@ -594,6 +596,13 @@ const ROOM_STATE_ORDER: readonly RoomState[] = [
   "HALTED_BUDGET",
   "ESTOPPED",
 ];
+
+const ENDED_RUN_STATES: ReadonlySet<string> = new Set([
+  "DONE",
+  "FAILED",
+  "CANCELLED",
+  "ESTOPPED",
+]);
 
 function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
   if (state === "bot_control") return "AUTONOMOUS";
@@ -2062,28 +2071,45 @@ export function BotWorkspace({
     [onDispatchTicket],
   );
 
+  const [resolvedWallRunIds, setResolvedWallRunIds] = useState<readonly string[]>([]);
+  const [wallErrorByBotId, setWallErrorByBotId] = useState<
+    Record<string, BotBrowserWallError | null>
+  >({});
+  const shownBrowserState = botRuns.some(
+    (run) =>
+      run.runId === activeBotBrowserState.activeWall?.runId && ENDED_RUN_STATES.has(run.state),
+  )
+    ? { ...activeBotBrowserState, activeWall: null }
+    : activeBotBrowserState;
+  const waitingWallRunId =
+    botRuns.find(
+      (run) => run.state === "WAITING_HUMAN_WALL" && !resolvedWallRunIds.includes(run.runId),
+    )?.runId ?? null;
+
   const handleResolveBrowserWall = useCallback(
-    async (botId: string, action: "finish" | "abort", runId?: string | null) => {
+    async (botId: string, action: "finish" | "abort", runId: string | null) => {
       if (browserWallBusyByBotId[botId]) return;
       setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: true }));
+      setWallErrorByBotId((prev) => ({ ...prev, [botId]: null }));
       try {
         if (onResolveBrowserWall) {
           await onResolveBrowserWall(botId, action, runId);
         } else {
           const result = await postResolveBotBrowserWall(botId, { action, runId });
-          if (!result.ok) {
-            setBrowserCapError(result.error);
-            return;
-          }
+          if (!result.ok) throw new Error(result.error);
         }
+        if (runId) setResolvedWallRunIds((prev) => [...prev, runId]);
         setBrowserStateByBotId((prev) => {
           const current = prev[botId];
           if (!current) return prev;
           return { ...prev, [botId]: { ...current, activeWall: null } };
         });
-        onRefreshWorkspace?.();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setWallErrorByBotId((prev) => ({ ...prev, [botId]: { runId, message } }));
       } finally {
         setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: false }));
+        onRefreshWorkspace?.();
       }
     },
     [browserWallBusyByBotId, onRefreshWorkspace, onResolveBrowserWall],
@@ -4141,12 +4167,14 @@ export function BotWorkspace({
             <BotBrowserCard
               botId={activeBot.botId}
               botName={activeBot.name}
-              state={activeBotBrowserState}
+              state={shownBrowserState}
+              waitingWallRunId={waitingWallRunId}
               gateBlocked={estopActive || bootHold}
               busy={Boolean(browserWallBusyByBotId[activeBot.botId])}
               onApproveStep={(approval) => handleBrowserApprovalAction(approval, "approve")}
               onRejectStep={(approval) => handleBrowserApprovalAction(approval, "deny")}
               onLaterStep={(approval) => handleBrowserApprovalAction(approval, "later")}
+              wallError={wallErrorByBotId[activeBot.botId] ?? null}
               onResolveWall={(action, runId) => {
                 void handleResolveBrowserWall(activeBot.botId, action, runId);
               }}

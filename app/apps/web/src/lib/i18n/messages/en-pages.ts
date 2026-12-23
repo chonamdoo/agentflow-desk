@@ -13,8 +13,11 @@ export const enPages = {
   "bots.group.put": "Add",
   "bots.group.putNamed": "Add {name}",
   "bots.group.allIn": "Every bot you can add is already here.",
-  "bots.group.busy":
-    "You can't change this while a bot is answering or waiting for your decision. Try again once the conversation finishes or stops.",
+  "bots.group.answeringNow": "Answering",
+  "bots.group.answering":
+    "You can't remove a bot while it is answering. Remove it once the answer finishes or stops.",
+  "bots.group.firstPaused":
+    "The bot that answers first is paused. Resume it, then change the group.",
   "bots.group.hops": "Bots answering in a row",
   "bots.group.hopsNote": "When they run out of turns, they stop and wait for you.",
   "bots.group.times": "{count} times",
@@ -225,6 +228,13 @@ export const enPages = {
   "inbox.resolved": "Resolved {ago}",
   "inbox.group.approval": "Approvals",
   "inbox.group.question": "Questions",
+  "factory.spec.viewOnly": "This connection is view only. Decide in the app on the computer.",
+  "factory.spec.loadFailed": "Couldn't read the spec.",
+  "factory.spec.notWaiting": "This item has no spec waiting for approval.",
+  "factory.spec.asksAgain": "It asks for your approval again when its turn comes.",
+  "factory.spec.changesPlaceholder": "What should change?",
+  "factory.spec.changesSaved":
+    "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again.",
   "inbox.group.spec_approval": "Specs to approve",
   "inbox.group.setup_change": "Setup changes",
   "inbox.group.pr_review": "Pull requests ready",
@@ -691,6 +701,8 @@ export const enPages = {
   "composer.sideChatStartError": "Couldn't start side chat",
   "composer.sideChatNoAttachments": "Side chats don't support attachments yet",
   "composer.sideChatPlaceholder": "Ask a follow-up in this side chat…",
+  "childThread.talkElsewhere":
+    "You can't message a helper directly. Say what to change in the main chat.",
   "sideChat.title": "Side chat",
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",

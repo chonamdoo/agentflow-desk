@@ -54,11 +54,42 @@ it("offers no way to remove the bot that answers first", () => {
   expect(screen.getByRole("button", { name: "정리 봇 내보내기" })).toBeTruthy();
 });
 
-it("shows why nothing can change while a bot is answering", () => {
-  open(room({ activeChainStatus: "running" }));
-  expect(screen.getByText(/답하거나 내 확인을 기다리는 동안/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /내보내기|멤버 추가/ })).toBeNull();
-  expect(screen.queryByRole("combobox")).toBeNull();
+it("keeps only the answering bot in while everything else can still change", async () => {
+  const onChange = open(
+    room({
+      activeChainStatus: "running",
+      state: "TURN_ACTIVE",
+      turnOwner: "b",
+      members: ["a", "b", "d"],
+    }),
+  );
+  expect(screen.getByText(/답하고 있는 봇은 내보낼 수 없어요/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "검토 봇 내보내기" })).toBeNull();
+  expect(screen.getByRole("combobox")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "d 내보내기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenLastCalledWith("r1", { memberBotIds: ["a", "b"], turnSeq: 7 }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "멤버 추가" }));
+  fireEvent.click(screen.getByRole("button", { name: "일정 봇 넣기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenLastCalledWith("r1", {
+      memberBotIds: ["a", "b", "d", "c"],
+      turnSeq: 7,
+    }),
+  );
+});
+
+it("lets every member but the first go while the group waits for a decision", () => {
+  open(room({ activeChainStatus: "running", state: "AWAITING_OWNER", turnOwner: "b" }));
+  expect(screen.getByRole("button", { name: "검토 봇 내보내기" })).toBeTruthy();
+  expect(screen.queryByText(/답하고 있는 봇은/)).toBeNull();
+});
+
+it("says in plain words when the server keeps the answering bot in", async () => {
+  open(room(), { ok: false, error: "Stop the active turn", code: "room_turn_active" });
+  fireEvent.click(screen.getByRole("button", { name: "검토 봇 내보내기" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("답하고 있는 봇은");
 });
 
 it("says when every bot is already in, and hides turns when the group has none", () => {
@@ -85,6 +116,12 @@ it("ends the group only after the second press and keeps the note open on failur
   fireEvent.click(screen.getByRole("button", { name: "그룹 끝내기" }));
   expect((await screen.findByRole("alert")).textContent).toBe("서버 오류");
   expect(onEnd).toHaveBeenCalledExactlyOnceWith("r1");
+});
+
+it("reads who is answering", () => {
+  const raw = { roomId: "r1", members: ["a", "b"], state: "TURN_ACTIVE" };
+  expect(normalizeRoomSummary({ ...raw, turnOwner: "b" }).turnOwner).toBe("b");
+  expect(normalizeRoomSummary({ ...raw, turnOwner: null }).turnOwner).toBeUndefined();
 });
 
 it("reads the lead bot only from a group that has one", () => {

@@ -1,5 +1,4 @@
-import { isBotEnvelope } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   ChevronDown,
@@ -25,11 +24,10 @@ import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
-import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -37,58 +35,11 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
+import { LIVE_BOTS, SIDEBAR_BOTS_QUERY_KEY, useConfirmCount, useSidebarBots } from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
-
-const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
-const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
-
-interface SidebarBotRoom {
-  readonly roomId: string;
-  readonly name: string;
-  readonly memberCount: number;
-  readonly activeChainStatus:
-    | "idle"
-    | "running"
-    | "completed"
-    | "halted"
-    | "archived"
-    | "halted_loop";
-}
-
-interface SidebarBotsData {
-  readonly bots: readonly BotApiSummaryRow[];
-  readonly rooms: readonly SidebarBotRoom[];
-  readonly pendingApprovals: number;
-}
-
-async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
-  try {
-    const [botsRes, roomsRes, approvalsRes] = await Promise.all([
-      fetch(`${serverOrigin}/api/bots`, { credentials: "include" }),
-      fetch(`${serverOrigin}/api/bots/rooms`, { credentials: "include" }),
-      fetch(`${serverOrigin}/api/bots/approvals`, { credentials: "include" }),
-    ]);
-    const botsJson = botsRes.ok
-      ? ((await botsRes.json().catch(() => null)) as { bots?: BotApiSummaryRow[] } | null)
-      : null;
-    const roomsJson = roomsRes.ok
-      ? ((await roomsRes.json().catch(() => null)) as { rooms?: SidebarBotRoom[] } | null)
-      : null;
-    const approvalsJson = approvalsRes.ok
-      ? ((await approvalsRes.json().catch(() => null)) as { cards?: unknown[] } | null)
-      : null;
-    return {
-      bots: Array.isArray(botsJson?.bots) ? botsJson.bots : [],
-      rooms: Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [],
-      pendingApprovals: Array.isArray(approvalsJson?.cards) ? approvalsJson.cards.length : 0,
-    };
-  } catch {
-    return { bots: [], rooms: [], pendingApprovals: 0 };
-  }
-}
 
 function sidebarBotCharacterState(state: string): BotCharacterState {
   const normalized = state.toLowerCase();
@@ -202,7 +153,7 @@ function SectionCollapseButton({
 export function Sidebar({
   width,
   onClose,
-  enableLiveBots = !isMockMode && import.meta.env.MODE !== "test",
+  enableLiveBots = LIVE_BOTS,
 }: {
   width: number | string;
   onClose?: () => void;
@@ -265,39 +216,9 @@ export function Sidebar({
     }
   };
 
-  const botsQuery = useQuery({
-    queryKey: SIDEBAR_BOTS_QUERY_KEY,
-    queryFn: fetchSidebarBotsData,
-    enabled: enableLiveBots,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const botsQuery = useSidebarBots(enableLiveBots);
+  const totalConfirmCount = useConfirmCount(enableLiveBots);
 
-  useEffect(() => {
-    if (!enableLiveBots) return;
-    const refresh = () => {
-      void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
-    };
-    const offBot = onBotEvent(refresh);
-    const offLive = onLiveEvent((env) => {
-      if (
-        isBotEnvelope(env) ||
-        env.type === "room.updated" ||
-        env.type === "room.completed" ||
-        env.type === "room.chain_completed"
-      ) {
-        refresh();
-      }
-    });
-    return () => {
-      offBot();
-      offLive();
-    };
-  }, [enableLiveBots, queryClient]);
-
-  const actionableInbox =
-    data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind)) ?? [];
-  const totalConfirmCount = actionableInbox.length + (botsQuery.data?.pendingApprovals ?? 0);
   const fixedOrder = Boolean(data?.af?.projects.length);
   const term = filter.trim().toLowerCase();
   const allProjects = data?.projects ?? [];
