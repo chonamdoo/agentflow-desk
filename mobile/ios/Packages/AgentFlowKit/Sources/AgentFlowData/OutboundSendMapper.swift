@@ -8,7 +8,7 @@ enum OutboundSendMapper {
             acc[card.approvalId] = card
         }
         let listed = Set(dto.approvals.map(\.approvalId))
-        let pending = dto.approvals.map { item in
+        let pending = DtoMapper.approvalsWithStoppedRuns(dto) { item in
             DtoMapper.mapApproval(item, card: cards[item.approvalId], previewWire: previews[item.approvalId])
         }
         let unsent = (dto.cards ?? [])

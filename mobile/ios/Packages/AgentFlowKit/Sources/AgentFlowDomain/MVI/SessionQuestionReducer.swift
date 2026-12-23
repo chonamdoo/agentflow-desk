@@ -9,7 +9,7 @@ extension ProjectSessionState {
 
     mutating func replaceQuestions(with questions: [SessionUserQuestion]) {
         userQuestions = questions
-        let pendingRequestIds = Set(questions.filter { $0.status == .pending }.map(\.requestId))
+        let pendingRequestIds = Set(openQuestions.filter { $0.status == .pending }.map(\.requestId))
         questionDrafts = questionDrafts.filter { pendingRequestIds.contains($0.key) }
         questionPhases = questionPhases.filter { pendingRequestIds.contains($0.key) }
     }
@@ -37,7 +37,7 @@ extension ProjectSessionReducer {
             return ReduceResult(state: next)
 
         case .answerQuestion(let requestId):
-            guard let item = next.userQuestions.first(where: { $0.requestId == requestId }),
+            guard let item = next.openQuestions.first(where: { $0.requestId == requestId }),
                   next.acceptsQuestionInput(item),
                   let answers = next.questionDrafts[requestId]?.answers(for: item.questions) else {
                 return ReduceResult(state: next)
@@ -78,7 +78,7 @@ extension ProjectSessionReducer {
         requestId: String,
         questionId: String
     ) -> SessionQuestion? {
-        guard let item = state.userQuestions.first(where: { $0.requestId == requestId }),
+        guard let item = state.openQuestions.first(where: { $0.requestId == requestId }),
               state.acceptsQuestionInput(item) else {
             return nil
         }

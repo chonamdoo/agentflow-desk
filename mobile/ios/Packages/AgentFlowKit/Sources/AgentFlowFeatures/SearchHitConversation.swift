@@ -34,7 +34,7 @@ extension SearchHitHost {
                     modelRepository: stores.composerModelRepository,
                     realtimeClient: stores.roomRealtimeClient,
                     cachedSession: stores.projects.state.projects
-                        .first { $0.id == target.projectId }?.sessions.first { $0.id == target.sessionId },
+                        .first { $0.id == target.projectId }?.openableSessions.first { $0.id == target.sessionId },
                     sessionScope: connection.activeProfile?.scope,
                     estopActive: stores.halt.state.estop.active,
                     hostMode: stores.hostMode.state.status?.mode,

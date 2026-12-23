@@ -11,7 +11,7 @@ extension AppRouter {
     func knownConversation(_ sessionId: String, projectId: String, projects: [ProjectSummary]) -> ProjectSessionSummary? {
         projects.lazy
             .filter { projectId.isEmpty || $0.id == projectId }
-            .flatMap(\.sessions)
+            .flatMap(\.openableSessions)
             .first { $0.id == sessionId } ?? openedFromArchive[sessionId]
     }
 }
