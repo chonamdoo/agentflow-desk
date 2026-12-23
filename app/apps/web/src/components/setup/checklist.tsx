@@ -67,7 +67,7 @@ function StateIcon({ state }: { state: RowState }) {
       ) : state === "unknown" ? (
         <DsIcon name="info" size={14} />
       ) : state === "ok" ? (
-        <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+        <Check className="size-4" strokeWidth={2.75} aria-hidden="true" />
       ) : state === "warning" ? (
         <TriangleAlert className="size-3.5" aria-hidden="true" />
       ) : (

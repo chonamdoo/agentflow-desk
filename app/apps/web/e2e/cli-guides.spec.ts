@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { E2E_CLAUDE_MD, startE2eServer } from "./support/server";
@@ -54,6 +54,20 @@ test("the tools' global instructions go from different to same, and the original
     expect(kept).toHaveLength(1);
     expect(readFileSync(join(userHome, ".claude", kept[0] ?? ""), "utf8")).toBe(E2E_CLAUDE_MD);
     await expect(page.getByTestId("agent-config-sync-cli-outcomes")).toContainText(kept[0] ?? "");
+
+    writeFileSync(claude, E2E_CLAUDE_MD);
+    await page.route("**/api/agent-config/diff", (route) => route.abort());
+    await page.reload();
+    await expect(guides).toContainText("도구의 지침을 확인하지 못했어요.", { timeout: 20_000 });
+    await guides.getByRole("button", { name: "지침 맞추기" }).click();
+    await expect(dialog).toContainText("바뀔 내용을 확인하지 못했어요.");
+    await dialog.getByRole("button", { name: "취소" }).click();
+    expect(readFileSync(claude, "utf8")).toBe(E2E_CLAUDE_MD);
+    await guides.getByRole("button", { name: "지침 맞추기" }).click();
+    await dialog.getByRole("button", { name: "바꾸기" }).click();
+    await expect(page.getByTestId("agent-config-sync-cli-outcomes")).toContainText("맞췄어요");
+    expect(readFileSync(claude, "utf8")).toBe(readFileSync(codex, "utf8"));
+    await page.unroute("**/api/agent-config/diff");
 
     await api("PATCH", "/settings", { responseStyle: { preset: "none" } });
     await page.reload();

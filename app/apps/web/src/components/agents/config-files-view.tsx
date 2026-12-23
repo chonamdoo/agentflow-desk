@@ -152,9 +152,10 @@ export function ConfigFilesView({
             </Button>
           </div>
         )}
-        {!phone && kinds.includes("memory") && files.data && (
+        {!phone && kinds.includes("memory") && (
           <CliGuides
             commonEmpty={
+              files.data !== undefined &&
               !files.data.files.some((f) => f.root === "agentflow" && f.exists && f.sizeBytes > 0)
             }
             onSynced={() => {

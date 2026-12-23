@@ -89,6 +89,16 @@ describe("each tool's global instructions", () => {
     expect(screen.getByTestId("cli-guide-agy").textContent).toContain("Not checked");
   });
 
+  it("shows and matches a tool it has never heard of", async () => {
+    const { syncCli } = await setup({ items: [item("acme")] });
+    const row = await screen.findByTestId("cli-guide-acme");
+    expect(row.textContent).toContain("acme");
+    expect(row.textContent).toContain("Different");
+    fireEvent.click(screen.getByTestId("agent-config-sync-cli-btn"));
+    fireEvent.click(await screen.findByTestId("agent-config-sync-cli-confirm-btn"));
+    await waitFor(() => expect(syncCli.mock.calls).toEqual([[{ targets: ["acme"] }]]));
+  });
+
   it("shows what changes before writing, writes only those tools, then checks again", async () => {
     const { syncCli, cliDiff, become } = await setup({
       items: [item("claude"), item("codex", same)],
@@ -132,6 +142,45 @@ describe("each tool's global instructions", () => {
       "disk full",
     );
     expect(screen.getByTestId("agent-config-sync-cli-btn")).toBeTruthy();
+  });
+
+  it("still matches every tool when what changes cannot be read", async () => {
+    const { syncCli, cliDiff } = await setup({ items: [item("claude")] });
+    cliDiff.mockRejectedValue(new ApiRequestError(500, "io", "cannot read"));
+    fireEvent.click(await screen.findByTestId("agent-config-sync-cli-btn"));
+    fireEvent.click(await screen.findByTestId("agent-config-sync-cli-confirm-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cli-guides").textContent).toContain("cannot read"),
+    );
+    syncCli.mockClear();
+    const button = screen.getByTestId("agent-config-sync-cli-btn");
+    expect(button.textContent).toBe("Match instructions");
+    fireEvent.click(button);
+    const dialog = await screen.findByTestId("cli-guides-dialog");
+    expect(dialog.textContent).toContain("What changes could not be checked.");
+    expect(dialog.textContent).not.toContain("-old claude");
+    expect(syncCli).not.toHaveBeenCalled();
+    syncCli.mockResolvedValueOnce({
+      ok: true,
+      outcomes: [{ root: "acme", path: "ACME.md", status: "synced" }],
+    });
+    fireEvent.click(within(dialog).getByTestId("agent-config-sync-cli-confirm-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-config-sync-cli-outcomes").textContent).toBe(
+        "acme: Matched",
+      ),
+    );
+    expect(syncCli.mock.calls).toEqual([[{}]]);
+  });
+
+  it("says there is nothing to give when the server refuses for that reason", async () => {
+    const { syncCli } = await setup({ items: [item("claude")] });
+    syncCli.mockRejectedValueOnce(new ApiRequestError(400, "instructions_not_found", "Empty"));
+    fireEvent.click(await screen.findByTestId("agent-config-sync-cli-btn"));
+    fireEvent.click(await screen.findByTestId("agent-config-sync-cli-confirm-btn"));
+    expect((await screen.findByTestId("agent-config-sync-cli-error")).textContent).toBe(
+      "There are no instructions to give. Write the common instructions first.",
+    );
   });
 
   it("does not call the tools the same when there is nothing to give them", async () => {

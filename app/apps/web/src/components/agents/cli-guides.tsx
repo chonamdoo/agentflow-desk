@@ -17,7 +17,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { PROVIDER_LABELS } from "./agent-config-labels";
@@ -67,30 +67,33 @@ export function CliGuides({
   const items = diff.data?.items ?? [];
   const changed = items.filter((item) => item.changed);
   const empty = commonEmpty && addsNothing(style);
+  const unread = diff.isError;
   const sync = useMutation({
-    mutationFn: () => client.agentConfig.syncCli({ targets: changed.map((item) => item.root) }),
+    mutationFn: () =>
+      client.agentConfig.syncCli(unread ? {} : { targets: changed.map((item) => item.root) }),
     onSettled: () => {
       setAsking(false);
       void queryClient.invalidateQueries({ queryKey: CLI_GUIDES_KEY });
     },
     onSuccess: onSynced,
   });
-  const action = t(empty ? "agents.guides.clean" : "agents.guides.run");
-  const idle = !diff.data
-    ? null
-    : items.length === 0
-      ? "none"
-      : changed.length > 0
-        ? null
-        : empty
-          ? "empty"
-          : "allSame";
+  const action = t(empty && !unread ? "agents.guides.clean" : "agents.guides.run");
+  const idle =
+    !diff.data || unread
+      ? null
+      : items.length === 0
+        ? "none"
+        : changed.length > 0
+          ? null
+          : empty
+            ? "empty"
+            : "allSame";
 
   return (
     <div data-testid="cli-guides" className="space-y-2 border-b border-line px-3.5 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-2xs font-semibold text-fg3">{t("agents.guides.title")}</span>
-        {changed.length > 0 && (
+        {(unread || changed.length > 0) && (
           <Button
             type="button"
             size="sm"
@@ -116,28 +119,34 @@ export function CliGuides({
           </Button>
         </div>
       )}
-      {diff.data && idle !== "none" && idle !== "empty" && (
+      {diff.data && !unread && idle !== "none" && idle !== "empty" && (
         <ul className="space-y-1.5">
-          {AgentConfigProvider.options.map((root) => {
-            const item = items.find((candidate) => candidate.root === root);
-            const state = stateOf(item, empty);
-            return (
-              <li key={root} data-testid={`cli-guide-${root}`} className="flex items-center gap-2">
-                <ProviderMark provider={root} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs text-fg">{labelOf(root)}</span>
-                  <span className="block text-2xs text-fg4">
-                    {!item
-                      ? t("agents.guides.unknownWhy")
-                      : item.changed
-                        ? t("agents.guides.lines", { add: item.additions, del: item.deletions })
-                        : item.path}
+          {[...new Set([...AgentConfigProvider.options, ...items.map((i) => i.root)])].map(
+            (root) => {
+              const item = items.find((candidate) => candidate.root === root);
+              const state = stateOf(item, empty);
+              return (
+                <li
+                  key={root}
+                  data-testid={`cli-guide-${root}`}
+                  className="flex items-center gap-2"
+                >
+                  <ProviderMark provider={root} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs text-fg">{labelOf(root)}</span>
+                    <span className="block text-2xs text-fg4">
+                      {!item
+                        ? t("agents.guides.unknownWhy")
+                        : item.changed
+                          ? t("agents.guides.lines", { add: item.additions, del: item.deletions })
+                          : item.path}
+                    </span>
                   </span>
-                </span>
-                <Chip tone={TONES[state]}>{t(`agents.guides.${state}`)}</Chip>
-              </li>
-            );
-          })}
+                  <Chip tone={TONES[state]}>{t(`agents.guides.${state}`)}</Chip>
+                </li>
+              );
+            },
+          )}
         </ul>
       )}
       {idle && (
@@ -151,7 +160,9 @@ export function CliGuides({
           data-testid="agent-config-sync-cli-error"
           className="text-2xs text-[var(--failed)]"
         >
-          {t("agents.guides.error")}: {sync.error.message}
+          {sync.error instanceof ApiRequestError && sync.error.code === "instructions_not_found"
+            ? t("agents.guides.empty")
+            : `${t("agents.guides.error")}: ${sync.error.message}`}
         </p>
       )}
       {sync.data && (
@@ -184,14 +195,16 @@ export function CliGuides({
           <DialogHeader>
             <DialogTitle>{action}</DialogTitle>
             <DialogDescription>
-              {t(empty ? "agents.guides.confirmClean" : "agents.guides.confirm", {
-                count: changed.length,
-              })}{" "}
+              {unread
+                ? t("agents.guides.confirmUnread")
+                : t(empty ? "agents.guides.confirmClean" : "agents.guides.confirm", {
+                    count: changed.length,
+                  })}{" "}
               {t("agents.guides.backup")}
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[55dvh] space-y-3 overflow-y-auto scroll-thin">
-            {changed.map((item) => (
+            {(unread ? [] : changed).map((item) => (
               <section key={item.root} className="space-y-1.5">
                 <h3 className="flex flex-wrap items-center gap-2 text-xs text-fg">
                   <ProviderMark provider={item.root} /> {labelOf(item.root)}
@@ -217,7 +230,7 @@ export function CliGuides({
             <Button
               type="button"
               data-testid="agent-config-sync-cli-confirm-btn"
-              disabled={sync.isPending || changed.length === 0}
+              disabled={sync.isPending || (!unread && changed.length === 0)}
               onClick={() => sync.mutate()}
             >
               {t(sync.isPending ? "agents.guides.applying" : "agents.guides.apply")}
