@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 
 data class ChatFocus(val key: String, val itemsBelow: Int)
@@ -20,15 +21,19 @@ internal fun ChatFocusEffect(
     follow: ChatFollowState,
 ) {
     var shown by rememberSaveable(conversationKey, focus?.key) { mutableStateOf(false) }
+    var followed by rememberSaveable(conversationKey, focus?.key) { mutableStateOf(false) }
     val latest by rememberUpdatedState(focus)
     LaunchedEffect(conversationKey, focus?.key) {
-        if (latest == null || shown) return@LaunchedEffect
-        follow.onUserScroll()
-        withFrameNanos { }
-        val target = latest ?: return@LaunchedEffect
-        val index = state.layoutInfo.totalItemsCount - 1 - target.itemsBelow
-        if (index < 0) return@LaunchedEffect
-        state.scrollToItem(index)
-        shown = true
+        if (latest == null) return@LaunchedEffect
+        if (!followed) follow.onUserScroll()
+        if (!shown) {
+            withFrameNanos { }
+            val target = latest ?: return@LaunchedEffect
+            val index = state.layoutInfo.totalItemsCount - 1 - target.itemsBelow
+            if (index < 0) return@LaunchedEffect
+            state.scrollToItem(index)
+            shown = true
+        }
+        snapshotFlow { follow.followLatest }.collect { followed = it }
     }
 }

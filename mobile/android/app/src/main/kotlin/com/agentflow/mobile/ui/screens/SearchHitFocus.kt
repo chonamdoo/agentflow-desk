@@ -14,5 +14,6 @@ internal fun searchHitFocus(state: ProjectSessionUiState, itemId: String?, indic
 internal fun searchHitMissing(state: ProjectSessionUiState, itemId: String?): Boolean =
     itemId != null &&
         !state.isLoading &&
+        !state.awaitingRefresh &&
         state.errorMessage == null &&
         state.messages.none { it.messageId == itemId }

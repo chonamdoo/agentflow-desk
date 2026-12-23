@@ -1,16 +1,21 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.ui.components.ChatFocus
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.searchHitFocus
@@ -42,25 +47,35 @@ class SearchHitFocusScreenTest {
 
     private var shown by mutableStateOf(conversation())
 
-    private fun show(itemId: String?) {
-        compose.setContent {
-            AgentFlowTheme(darkTheme = false) {
-                ProjectSessionScreen(
-                    state = shown,
-                    scope = MobileScope.MOBILE_READONLY.wire,
-                    estopActive = false,
-                    hostMode = HostMode.NORMAL,
-                    onEditInput = {},
-                    onSendMessage = {},
-                    onLoadModels = { Result.success(emptyList()) },
-                    onSelectModel = {},
-                    onRetry = {},
-                    onBack = {},
-                    focusItemId = itemId,
-                )
-            }
+    @Composable
+    private fun Screen(itemId: String?) {
+        AgentFlowTheme(darkTheme = false) {
+            ProjectSessionScreen(
+                state = shown,
+                scope = MobileScope.MOBILE_READONLY.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+                onEditInput = {},
+                onSendMessage = {},
+                onLoadModels = { Result.success(emptyList()) },
+                onSelectModel = {},
+                onRetry = {},
+                onBack = {},
+                focusItemId = itemId,
+            )
         }
+    }
+
+    private fun show(itemId: String?) {
+        compose.setContent { Screen(itemId) }
         compose.waitForIdle()
+    }
+
+    private fun showRestorable(itemId: String?): StateRestorationTester {
+        val restorer = StateRestorationTester(compose)
+        restorer.setContent { Screen(itemId) }
+        compose.waitForIdle()
+        return restorer
     }
 
     @Test
@@ -93,6 +108,48 @@ class SearchHitFocusScreenTest {
         show("gone")
         compose.onNodeWithText(notice).assertIsDisplayed()
         compose.onNodeWithText("알림 39 끝").assertExists()
+    }
+
+    @Test
+    fun theRestoredScreenStaysOnTheHit() {
+        val restorer = showRestorable("m2")
+        compose.onNodeWithText("알림 2 끝").assertIsDisplayed()
+        restorer.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        compose.onNodeWithText("알림 2 끝").assertIsDisplayed()
+        compose.onNodeWithText("알림 39 끝").assertDoesNotExist()
+    }
+
+    @Test
+    fun aRestoredScreenThatWentBackToTheEndKeepsFollowing() {
+        val restorer = showRestorable("m2")
+        compose.onNodeWithContentDescription("맨 아래로 이동").performClick()
+        compose.waitForIdle()
+        restorer.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        compose.runOnIdle { shown = conversation(41) }
+        compose.waitForIdle()
+        compose.onNodeWithText("알림 40 끝").assertIsDisplayed()
+    }
+
+    @Test
+    fun anOldListIsNotEnoughToCallTheHitMissing() {
+        shown = conversation().copy(awaitingRefresh = true)
+        show("gone")
+        compose.onNodeWithText(notice).assertDoesNotExist()
+        compose.runOnIdle { shown = conversation() }
+        compose.waitForIdle()
+        compose.onNodeWithText(notice).assertIsDisplayed()
+    }
+
+    @Test
+    fun aProviderSeenForTheFirstTimeShowsItsHit() {
+        shown = conversation().copy(
+            session = ProjectSessionSummary("s1", "p1", "처음 보는 실행기", "idle", provider = "zz-local-llm"),
+        )
+        show("m2")
+        compose.onNodeWithText("알림 2 끝").assertIsDisplayed()
+        compose.onNodeWithText(notice).assertDoesNotExist()
     }
 
     @Test

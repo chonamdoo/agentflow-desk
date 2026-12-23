@@ -171,6 +171,7 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val awaitingRefresh: Boolean = false,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -562,6 +563,7 @@ class ProjectSessionViewModel internal constructor(
                     subagents = clearedSubagents,
                 )
             }
+            mutableState.value = mutableState.value.copy(awaitingRefresh = true)
         }
     }
 
@@ -594,6 +596,9 @@ class ProjectSessionViewModel internal constructor(
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
+                if (mutableState.value.sessionId == sessionId) {
+                    mutableState.value = mutableState.value.copy(awaitingRefresh = true)
+                }
                 val current = mutableState.value
                 if (current.sessionId == sessionId && (
                         current.subagents != clearedSubagents ||
@@ -3068,6 +3073,7 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
+            awaitingRefresh = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
