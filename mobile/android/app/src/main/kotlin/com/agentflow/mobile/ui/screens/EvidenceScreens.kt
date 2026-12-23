@@ -248,6 +248,7 @@ fun EvidenceListScreen(
                         target.headSha?.let { MonoTag(it.take(7)) }
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
                     }
+                    target.stopReason?.let { AttachStopReasonText(it) }
                     target.parallelReview?.let { review ->
                         Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                         if (review.isSingleIndependence) MonoTag("단일 리뷰")
@@ -267,6 +268,7 @@ fun EvidenceListScreen(
                         target.headSha?.let { MonoTag(it.take(7)) }
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
                     }
+                    target.stopReason?.let { AttachStopReasonText(it) }
                     target.parallelReview?.let { review ->
                         Text(review.quorumSummaryLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                         if (review.isSingleIndependence) MonoTag("단일 리뷰")
@@ -307,6 +309,7 @@ fun EvidenceDetailScreen(
                 }
             }
         }
+        target.stopReason?.let { item(key = "stop-reason") { AttachStopReasonText(it) } }
         target.parallelReview?.let { review ->
             item(key = "parallel-review-${review.runId}") {
                 ParallelReviewProgressCard(review)

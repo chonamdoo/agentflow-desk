@@ -961,6 +961,7 @@ object DeskMappers {
                         dto = run.review,
                         parallelReviewAvailable = parallelReviewAvailable,
                     ),
+                    stopReason = AttachStopReasonMapper.find(af, project.id, run.run),
                 )
             }
         }

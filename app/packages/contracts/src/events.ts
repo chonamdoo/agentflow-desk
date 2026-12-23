@@ -691,7 +691,7 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
   }
 
   if (env.type === "bot.approval.created") {
-    const { actor: _actor, ...rest } = body;
+    const { actor: _actor, actionId: _actionId, ...rest } = body;
     return { ...env, type: "bot.approval_created", payload: rest };
   }
 
@@ -709,19 +709,21 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     const {
       actionId: _actionId,
       callId: _callId,
+      reason: _reason,
+      actor,
       approvedBy,
       deniedBy,
-      resolvedBy,
+      resolvedBy: answeredBy,
       ...rest
     } = body;
-    const actor = resolvedBy ?? approvedBy ?? deniedBy;
+    const resolvedBy = answeredBy ?? approvedBy ?? deniedBy ?? actor;
     return {
       ...env,
       type: "bot.approval_resolved",
       payload: {
         ...rest,
         status: rest.status ?? status,
-        ...(actor !== undefined ? { resolvedBy: actor } : {}),
+        ...(resolvedBy !== undefined ? { resolvedBy } : {}),
       },
     };
   }

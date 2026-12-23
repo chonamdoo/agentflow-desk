@@ -302,6 +302,7 @@ data class EvidenceTarget(
     val headSha: String?,
     val actions: List<AfActionRef>,
     val parallelReview: ParallelReviewProgress? = null,
+    val stopReason: AttachStopReason? = null,
 )
 
 data class VisualEvidence(
