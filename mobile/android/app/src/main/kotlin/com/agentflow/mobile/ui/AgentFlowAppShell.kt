@@ -1414,6 +1414,7 @@ fun AgentFlowAppShell(
                                     onClosePage = botParityViewModel::closePageBundle,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onConfirmDecision = botParityViewModel::confirmDecision,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,
                                     onApproveMemory = botParityViewModel::approveMemoryProposal,
