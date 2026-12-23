@@ -180,6 +180,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
   "claude_session_isolation"
+  "login_dirs_read_deny_e2e"
   "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
