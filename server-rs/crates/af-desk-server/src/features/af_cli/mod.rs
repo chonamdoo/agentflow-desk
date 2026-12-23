@@ -16,3 +16,5 @@ pub mod review;
 pub mod review_policy_bridge;
 pub mod start_model;
 pub mod tamper_verdict_gate;
+
+pub(crate) use gc::refuse_unconfirmed_core;

@@ -678,7 +678,7 @@ export function AfCardRow({
               <Trash2 className="mr-1 size-3" />
               워크트리 정리
             </Button>
-            <span className="text-xs text-[var(--fg3)]">빌드 캐시도 함께 지워져요.</span>
+            <span className="text-xs text-[var(--fg3)]">{t("project.gcCacheNote")}</span>
           </span>
         )}
 

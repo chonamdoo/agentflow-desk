@@ -834,11 +834,21 @@ fn inspect_identity_replacement(path: &str, recorded: &str) -> Option<bool> {
 }
 
 impl DeskDb {
-    pub fn has_open_session_in_run_workspace(&self, run: &str) -> Result<bool, DbError> {
+    pub fn has_open_session_in_run_workspace(
+        &self,
+        run: &str,
+        folder: &str,
+    ) -> Result<bool, DbError> {
         let name = format!("int-{run}");
+        let folder = Path::new(folder);
+        let real_folder = fs::canonicalize(folder).ok();
         let named = |path: &Path| {
             path.components()
                 .any(|part| part.as_os_str() == name.as_str())
+                || path.starts_with(folder)
+                || real_folder
+                    .as_deref()
+                    .is_some_and(|folder| path.starts_with(folder))
         };
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(

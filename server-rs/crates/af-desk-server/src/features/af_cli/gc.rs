@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::StatusCode;
@@ -12,12 +13,13 @@ use super::cli::{
     ctx_publish_credential, invoke_af_with_options, is_uuidv7, non_empty_body_str,
     resolve_af_launch_for_probe,
 };
+use super::cli_capabilities::AfCliCapabilityProbe;
 use super::review::{kit_has_capability, resolve_start_project};
 use crate::capability::{Capability, FeatureSupport, Reason, unavailable_response};
 use crate::factory::af_port::parse_board_snapshot;
 use crate::factory::github_gh::GhCli;
 use crate::factory::loop_task::parse_github_remote_url;
-use crate::factory::ports::{BoardSnapshot, PortError, RepoRef, RunId};
+use crate::factory::ports::{BoardSnapshot, GithubPort, PortError, PrState, RepoRef, RunId};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::json_error_opts;
@@ -45,6 +47,35 @@ fn unknown(what: &str, why: impl std::fmt::Display) -> Refusal {
     )
 }
 
+pub(crate) async fn refuse_unconfirmed_core(
+    probe: &Arc<AfCliCapabilityProbe>,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Option<Response<Full<Bytes>>> {
+    probe.refresh().await;
+    probe
+        .cached_capabilities()
+        .is_some_and(|caps| caps.gc_run == FeatureSupport::ProbeFailed)
+        .then(|| refuse(unconfirmed_core(), csp_host, skip_csp))
+}
+
+fn unconfirmed_core() -> Refusal {
+    conflict(
+        "workspace_unverified",
+        "AgentFlow가 워크트리 정리를 지원하는지 확인하지 못해 지우지 않았습니다. 잠시 뒤 다시 눌러 주세요.",
+    )
+}
+
+fn refuse(refusal: Refusal, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+    json_error_opts(
+        refusal.status,
+        refusal.code,
+        &refusal.message,
+        csp_host,
+        skip_csp,
+    )
+}
+
 pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
     let invalid = |message: &str| {
         json_error_opts(
@@ -65,22 +96,37 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
         Ok((_, root)) => root,
         Err(resp) => return resp,
     };
-    if !kit_has_capability(&root, GC_RUN_KIT_CAPABILITY) || !cli_supports(ctx, &root).await {
-        return unavailable_response(
-            Capability::AfGcRun,
-            Reason::MissingDependency,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+    let git_dir = match common_git_dir(&root) {
+        Ok(git_dir) => git_dir,
+        Err(err) => {
+            return refuse(
+                unknown("저장소의 git 폴더를", err),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let supported = if kit_has_capability(&git_dir, GC_RUN_KIT_CAPABILITY) {
+        core_support(ctx, &root).await
+    } else {
+        FeatureSupport::Unsupported
+    };
+    match supported {
+        FeatureSupport::Supported => {}
+        FeatureSupport::ProbeFailed => {
+            return refuse(unconfirmed_core(), ctx.csp_host, ctx.skip_csp);
+        }
+        FeatureSupport::Unsupported | FeatureSupport::MissingDependency => {
+            return unavailable_response(
+                Capability::AfGcRun,
+                Reason::MissingDependency,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
     }
-    if let Err(refusal) = check(ctx, &root, run).await {
-        return json_error_opts(
-            refusal.status,
-            refusal.code,
-            &refusal.message,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+    if let Err(refusal) = check(ctx, &root, &git_dir, run).await {
+        return refuse(refusal, ctx.csp_host, ctx.skip_csp);
     }
     let argv = ["gc", "--run", run].map(str::to_string);
     let out = invoke(ctx, &root, &argv, AfCallKind::Write).await;
@@ -117,23 +163,52 @@ async fn invoke(
     .await
 }
 
-async fn cli_supports(ctx: &Batch2Context<'_>, root: &Path) -> bool {
+async fn core_support(ctx: &Batch2Context<'_>, root: &Path) -> FeatureSupport {
     let isolation = ctx_publish_credential(ctx).is_some();
     let (Some(state), Ok((exe, state_root))) = (
         ctx.server_state.as_deref(),
         resolve_af_launch_for_probe(ctx.data_dir, root, None, isolation).await,
     ) else {
-        return false;
+        return FeatureSupport::ProbeFailed;
     };
     let caps = state
         .af_cli_probe
         .probe_or_cached_with_launch(ctx.data_dir, root, &exe, state_root.as_deref(), isolation)
         .await;
-    caps.executable_path == exe && caps.gc_run == FeatureSupport::Supported
+    if caps.executable_path == exe {
+        caps.gc_run
+    } else {
+        FeatureSupport::ProbeFailed
+    }
 }
 
-async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Refusal> {
-    let board = read_board(ctx, root).await?;
+fn common_git_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let entry = root.join(".git");
+    if std::fs::metadata(&entry)?.is_dir() {
+        return Ok(entry);
+    }
+    let link = std::fs::read_to_string(&entry)?;
+    let target = link.trim().strip_prefix("gitdir:").ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".git 파일을 읽을 수 없습니다",
+        )
+    })?;
+    let admin = root.join(target.trim());
+    match std::fs::read_to_string(admin.join("commondir")) {
+        Ok(common) => Ok(admin.join(common.trim())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(admin),
+        Err(err) => Err(err),
+    }
+}
+
+async fn check(
+    ctx: &Batch2Context<'_>,
+    root: &Path,
+    git_dir: &Path,
+    run: &str,
+) -> Result<(), Refusal> {
+    let (board, folders) = read_board(ctx, root).await?;
     let Some(entry) = board.find_run(Some(&RunId::new(run)), None, None) else {
         return Err(Refusal {
             status: StatusCode::NOT_FOUND,
@@ -147,9 +222,26 @@ async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Re
             "작업이 아직 끝나지 않아 워크트리를 지우지 않았습니다.",
         ));
     }
+    let Some(folder) = folders.get(run).cloned() else {
+        return Err(unknown(
+            "지울 폴더의 경로를",
+            "af status --board에 이 run의 worktree가 없습니다",
+        ));
+    };
+    if board.runs.iter().any(|other| {
+        other.run.as_str() != run
+            && folders
+                .get(other.run.as_str())
+                .is_some_and(|path| uses_folder(path, run, &folder))
+    }) {
+        return Err(conflict(
+            "worktree_active_session",
+            "다른 작업도 이 폴더를 써서 워크트리를 지우지 않았습니다.",
+        ));
+    }
     let target = run.to_string();
     if run_db(ctx.db, move |db| {
-        db.has_open_session_in_run_workspace(&target)
+        db.has_open_session_in_run_workspace(&target, &folder)
     })
     .await
     .map_err(|err| unknown("이 폴더를 쓰는 세션이 있는지", err))?
@@ -159,7 +251,7 @@ async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Re
             "이 폴더를 쓰는 세션이 있어 지우지 않았습니다. 세션을 보관한 뒤 다시 시도해 주세요.",
         ));
     }
-    match open_pull_request(root, &board, run).await {
+    match open_pull_request(git_dir, &board, run).await {
         Ok(None) => Ok(()),
         Ok(Some(number)) => Err(conflict(
             "pull_request_open",
@@ -169,7 +261,10 @@ async fn check(ctx: &Batch2Context<'_>, root: &Path, run: &str) -> Result<(), Re
     }
 }
 
-async fn read_board(ctx: &Batch2Context<'_>, root: &Path) -> Result<BoardSnapshot, Refusal> {
+async fn read_board(
+    ctx: &Batch2Context<'_>,
+    root: &Path,
+) -> Result<(BoardSnapshot, BTreeMap<String, String>), Refusal> {
     let argv = ["status", "--board"].map(str::to_string);
     let out = invoke(ctx, root, &argv, AfCallKind::Read)
         .await
@@ -180,25 +275,51 @@ async fn read_board(ctx: &Batch2Context<'_>, root: &Path) -> Result<BoardSnapsho
             format!("af status --board (code {:?})", out.code),
         ));
     }
-    parse_board_snapshot(&out.stdout).map_err(|err| unknown("작업이 끝났는지", err))
+    let board = parse_board_snapshot(&out.stdout).map_err(|err| unknown("작업이 끝났는지", err))?;
+    Ok((board, run_folders(&out.stdout)))
+}
+
+fn run_folders(stdout: &str) -> BTreeMap<String, String> {
+    let board: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    board["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let run = row["run"].as_str()?;
+            let folder = row["worktree"].as_str().filter(|path| !path.is_empty())?;
+            Some((run.to_string(), folder.to_string()))
+        })
+        .collect()
+}
+
+fn uses_folder(other: &str, run: &str, folder: &str) -> bool {
+    let name = format!("int-{run}");
+    let resolved = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let other = resolved(other);
+    other
+        .components()
+        .any(|part| part.as_os_str() == name.as_str())
+        || other.starts_with(resolved(folder))
 }
 
 async fn open_pull_request(
-    root: &Path,
+    git_dir: &Path,
     board: &BoardSnapshot,
     run: &str,
 ) -> Result<Option<u64>, PortError> {
-    let remotes = github_remotes(root)?;
-    if remotes.is_empty()
-        && board
-            .pr_for_run(&RunId::new(run))
-            .is_some_and(|pr| !pr.merged)
-    {
-        return Err(PortError::InvalidInput(
-            "PR을 확인할 원격 저장소가 없습니다".to_string(),
-        ));
-    }
+    let remotes = github_remotes(git_dir)?;
     let gh = GhCli::new();
+    for pr in board.prs.iter().filter(|pr| pr.run.as_str() == run) {
+        let repo = pr
+            .url
+            .rsplit_once("/pull/")
+            .and_then(|(repo, _)| parse_github_remote_url(repo))
+            .ok_or_else(|| PortError::InvalidInput("PR 주소를 읽지 못했습니다".to_string()))?;
+        if gh.pr_status(&repo, pr.number).await?.state == PrState::Open {
+            return Ok(Some(pr.number));
+        }
+    }
     for repo in &remotes {
         for branch in [format!("af/{run}"), format!("int-{run}")] {
             if let Some(number) = gh.open_pr_from_branch(repo, &branch).await? {
@@ -209,8 +330,8 @@ async fn open_pull_request(
     Ok(None)
 }
 
-fn github_remotes(root: &Path) -> Result<Vec<RepoRef>, PortError> {
-    let config = std::fs::read_to_string(root.join(".git").join("config"))
+fn github_remotes(git_dir: &Path) -> Result<Vec<RepoRef>, PortError> {
+    let config = std::fs::read_to_string(git_dir.join("config"))
         .map_err(|err| PortError::Io(format!(".git/config: {err}")))?;
     let mut urls = BTreeSet::new();
     let mut in_remote = false;

@@ -59,6 +59,9 @@ echo '{{}}'
 d='{home}'
 echo "$*" >> "$d/gh-calls"
 [ -e "$d/gh-fail" ] && exit 1
+if [ "$1 $2" = "pr view" ]; then
+  exec cat "$d/pr-view"
+fi
 [ "$1 $2" = "pr list" ] || exit 1
 head=""
 while [ $# -gt 0 ]; do
@@ -123,19 +126,38 @@ fi
     }
 
     fn board(&self, desired: &str, prs: Value) {
+        let own = self.folder(&format!("int-{RUN}"));
+        self.board_rows(json!([run_row(RUN, desired, Some(&own))]), prs);
+    }
+
+    fn board_rows(&self, runs: Value, prs: Value) {
         self.put("board-code", "0");
         self.put(
             "board",
             &json!({
                 "schema": "af-board/1",
-                "runs": [{
-                    "run": RUN,
-                    "desired": desired,
-                    "waiting": { "kind": "none" },
-                    "card_state": "DONE"
-                }],
+                "runs": runs,
                 "requests": [],
                 "prs": prs
+            })
+            .to_string(),
+        );
+    }
+
+    fn folder(&self, name: &str) -> String {
+        let path = self.root.join("worktrees").join(name);
+        fs::create_dir_all(&path).expect("folder");
+        path.to_str().expect("utf8").to_string()
+    }
+
+    fn pull_request_state(&self, state: &str) {
+        self.put(
+            "pr-view",
+            &json!({
+                "number": 9,
+                "url": "https://github.com/acme/demo/pull/9",
+                "state": state,
+                "headRefOid": "1".repeat(40)
             })
             .to_string(),
         );
@@ -173,8 +195,12 @@ fi
     }
 
     fn session_in_run_workspace(&self) -> String {
+        self.session_in(&format!("int-{RUN}"))
+    }
+
+    fn session_in(&self, folder: &str) -> String {
         let holder = self.root.join("holder");
-        let cwd = self.root.join(format!("worktrees/int-{RUN}/app"));
+        let cwd = self.root.join("worktrees").join(folder).join("app");
         fs::create_dir_all(&holder).expect("holder");
         fs::create_dir_all(&cwd).expect("run workspace");
         let db = DeskDb::open(&self.data_dir.join("agentflow.db"), None).expect("open db");
@@ -233,6 +259,26 @@ fi
             self.removals()
         );
     }
+}
+
+fn run_row(run: &str, desired: &str, worktree: Option<&str>) -> Value {
+    json!({
+        "run": run,
+        "desired": desired,
+        "waiting": { "kind": "none" },
+        "card_state": "DONE",
+        "worktree": worktree
+    })
+}
+
+fn pull_request(merged: bool) -> Value {
+    json!([{
+        "run": RUN,
+        "sha": "abc123",
+        "url": "https://github.com/acme/demo/pull/9",
+        "number": 9,
+        "merged": merged
+    }])
 }
 
 fn assert_unavailable(body: &Value) {
@@ -338,16 +384,150 @@ async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
     )
     .await;
     rig.remote(None);
-    rig.board(
-        "done",
-        json!([{ "run": RUN, "sha": "abc123", "url": "https://github.com/acme/demo/pull/9" }]),
+    rig.board("done", pull_request(false));
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, conflict, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("열린 PR이 있는지")),
+        "{body}"
     );
+    assert!(rig.removals().is_empty(), "{:?}", rig.removals());
+    rig.board("done", pull_request(true));
+    rig.pull_request_state("MERGED");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+}
+
+#[tokio::test]
+async fn gc_run_keeps_a_folder_that_a_session_or_another_run_uses_under_any_name() {
+    let rig = Rig::start("gc-reused", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let conflict = StatusCode::CONFLICT;
+    let other = "019a1b2c-3d4e-7f80-9123-0123456789ab";
+    let shared = rig.folder("feat-login");
+    let elsewhere = rig.folder("feat-other");
+    let default = rig.folder(&format!("int-{RUN}"));
+
+    rig.board_rows(json!([run_row(RUN, "done", None)]), json!([]));
     rig.refused(
-        "unmerged PR and no remote",
+        "the board has no folder for the run",
         conflict,
         "workspace_unverified",
     )
     .await;
+
+    rig.board_rows(json!([run_row(RUN, "done", Some(&shared))]), json!([]));
+    let session = rig.session_in("feat-login");
+    rig.refused(
+        "session in a reused folder",
+        conflict,
+        "worktree_active_session",
+    )
+    .await;
+    rig.raw_db()
+        .execute(
+            "UPDATE sessions SET archived_at = '2026-12-02T00:00:00Z' WHERE id = ?1",
+            params![session],
+        )
+        .expect("archive the session");
+
+    let cases = [
+        ("a live run in the same folder", "live", &shared),
+        ("a finished run in the same folder", "done", &shared),
+        ("a run that reused the default folder", "live", &default),
+    ];
+    for (case, desired, theirs) in cases {
+        rig.board_rows(
+            json!([
+                run_row(RUN, "done", Some(&shared)),
+                run_row(other, desired, Some(theirs))
+            ]),
+            json!([]),
+        );
+        rig.refused(case, conflict, "worktree_active_session").await;
+    }
+
+    rig.board_rows(
+        json!([
+            run_row(RUN, "done", Some(&shared)),
+            run_row(other, "live", Some(&elsewhere))
+        ]),
+        json!([]),
+    );
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+}
+
+#[tokio::test]
+async fn gc_run_reads_the_shared_git_folder_of_a_linked_worktree_project() {
+    let rig = Rig::start("gc-linked", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    let common = rig.root.join("main.git");
+    fs::rename(rig.project.join(".git"), &common).expect("move the git folder");
+    let admin = common.join("worktrees/repo");
+    fs::create_dir_all(&admin).expect("admin folder");
+    fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+    fs::write(
+        rig.project.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .expect("git file");
+    rig.put("open-pr", &format!("int-{RUN}"));
+    rig.refused("open PR", StatusCode::CONFLICT, "pull_request_open")
+        .await;
+    rig.drop_file("open-pr");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+}
+
+#[tokio::test]
+async fn gc_run_asks_the_core_again_when_clicked_after_it_was_upgraded() {
+    let rig = Rig::start("gc-upgraded", HELP_WITHOUT_RUN);
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_unavailable(&body);
+    rig.put("help", HELP_WITH_RUN);
+    let core = rig.root.join("fake-af");
+    let mut script = fs::read_to_string(&core).expect("fake af");
+    script.push_str("\n\n");
+    fs::write(&core, script).expect("upgrade the fake af");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+}
+
+#[tokio::test]
+async fn gc_run_says_it_could_not_check_the_core_instead_of_calling_it_unsupported() {
+    let flood = "x".repeat(2_000_000);
+    let rig = Rig::start("gc-unreadable-core", &flood);
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert!(rig.removals().is_empty(), "{:?}", rig.removals());
+}
+
+#[tokio::test]
+async fn gc_run_asks_github_about_the_recorded_pull_request_of_any_branch() {
+    let rig = Rig::start("gc-recorded-pr", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
+    rig.board("done", pull_request(false));
+    rig.pull_request_state("OPEN");
+    rig.refused(
+        "open recorded PR",
+        StatusCode::CONFLICT,
+        "pull_request_open",
+    )
+    .await;
+    rig.pull_request_state("CLOSED");
+    let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
 }
 
 #[tokio::test]

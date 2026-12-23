@@ -382,30 +382,36 @@ impl AfCliCapabilityProbe {
         let probe = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = guard;
-            let isolation_active = probe.publish_isolation;
-            if let Ok((exe_path, state_root)) = super::cli::resolve_af_launch_for_probe(
-                &data_dir,
-                &data_dir,
-                None,
-                isolation_active,
-            )
-            .await
-            {
-                let _ = probe
-                    .probe_or_cached_with_launch(
-                        &data_dir,
-                        &data_dir,
-                        &exe_path,
-                        state_root.as_deref(),
-                        isolation_active,
-                    )
-                    .await;
-            } else {
-                let _ = probe
-                    .probe_or_cached(&data_dir, &data_dir, isolation_active)
-                    .await;
-            }
+            probe.refresh_from(&data_dir).await;
         });
+    }
+
+    pub(crate) async fn refresh(&self) {
+        if let Some(data_dir) = self.data_dir.clone() {
+            self.refresh_from(&data_dir).await;
+        }
+    }
+
+    async fn refresh_from(&self, data_dir: &Path) {
+        let isolation_active = self.publish_isolation;
+        if let Ok((exe_path, state_root)) =
+            super::cli::resolve_af_launch_for_probe(data_dir, data_dir, None, isolation_active)
+                .await
+        {
+            let _ = self
+                .probe_or_cached_with_launch(
+                    data_dir,
+                    data_dir,
+                    &exe_path,
+                    state_root.as_deref(),
+                    isolation_active,
+                )
+                .await;
+        } else {
+            let _ = self
+                .probe_or_cached(data_dir, data_dir, isolation_active)
+                .await;
+        }
     }
 
     pub(crate) async fn probe_or_cached(
@@ -1741,5 +1747,21 @@ mod tests {
         }
         assert_eq!(caps_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_run_is_supported_only_when_the_usage_lists_the_run_flag() {
+        let listed = ok_out("usage: af gc [--apply] | af gc --run <uuidv7> | af doctor");
+        assert_eq!(parse_gc_run_from_help(&listed), FeatureSupport::Supported);
+        let unlisted = ok_out("usage: af gc [--apply] | af start --run <uuidv7> | af doctor");
+        assert_eq!(
+            parse_gc_run_from_help(&unlisted),
+            FeatureSupport::Unsupported
+        );
+        let cut = AfProbeOutput {
+            truncated: true,
+            ..ok_out("usage: af gc [--apply]")
+        };
+        assert_eq!(parse_gc_run_from_help(&cut), FeatureSupport::ProbeFailed);
     }
 }
