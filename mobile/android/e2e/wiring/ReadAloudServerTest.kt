@@ -6,7 +6,7 @@ import androidx.compose.runtime.getValue
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.ReadFinishedAnswers
-import com.agentflow.mobile.ui.projectAnswer
+import com.agentflow.mobile.ui.projectAnswers
 import com.agentflow.mobile.ui.rememberSpeaker
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.File
@@ -60,9 +60,8 @@ class ReadAloudServerTest : WiringServerCase() {
                 conversation = sessionId,
                 loaded = state.sessionId == sessionId && !state.isLoading,
                 loadEpoch = state.historyEpoch,
-                active = state.session?.isActiveTurn == true || state.turnStartedAtEpochMs != null,
                 stopped = state.isInterrupting,
-                answer = projectAnswer(state.messages),
+                answers = projectAnswers(state.messages),
                 prefs = DevicePrefsState(readAloud = true),
                 speaker = rememberSpeaker(),
             )
