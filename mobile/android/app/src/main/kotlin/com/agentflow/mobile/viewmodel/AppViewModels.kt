@@ -8,7 +8,7 @@ import com.agentflow.mobile.NoOpPendingPairingDraftStore
 import com.agentflow.mobile.PendingPairingDraftStore
 import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.AccountFailoverProjection
-import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
@@ -3445,7 +3445,7 @@ class SettingsViewModel @Inject constructor(
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
-    private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
+    private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
     private var loadJob: Job? = null
     private var loadGeneration = 0L

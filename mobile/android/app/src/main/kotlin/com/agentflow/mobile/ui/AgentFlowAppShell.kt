@@ -38,6 +38,7 @@ import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
@@ -558,6 +559,7 @@ fun AgentFlowAppShell(
                     }
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
+                com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
             ) {
             NavDisplay(
                 backStack = backStack,
@@ -1631,6 +1633,7 @@ fun AgentFlowAppShell(
             activeFailoverToast?.let { toastEvent ->
                 FailoverToastBanner(
                     event = toastEvent,
+                    providers = snapshot?.providers ?: ProviderDirectory(),
                     onOpenSettings = {
                         settingsViewModel.dismissFailoverToast()
                         push(AppDestination.Settings())
@@ -1647,6 +1650,7 @@ fun AgentFlowAppShell(
     activeLimitNotice?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
+            providers = snapshot?.providers ?: ProviderDirectory(),
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings())
