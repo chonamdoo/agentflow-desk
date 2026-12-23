@@ -2735,7 +2735,10 @@ async fn a_dash_leading_task_keeps_its_approval_hash_and_reaches_af_as_text() {
         };
         assert_eq!(request_id, expected_request_id("run-dash", "step-dash"));
         assert_eq!(rig.approval_status(&approval.0), "consumed");
-        assert_eq!(rig.only_delegation().task, task);
+        assert_eq!(
+            rig.only_delegation().task_sha256,
+            format!("{:x}", Sha256::digest(task.as_bytes()))
+        );
         assert_eq!(
             fs::read_to_string(rig.flag("task.log")).expect("task log"),
             format!("{sent}\n")
@@ -2750,7 +2753,10 @@ async fn a_dash_leading_task_keeps_its_approval_hash_and_reaches_af_as_text() {
         let mut params = restarted.bot_params();
         params.task = task.to_string();
         assert_request_id_is_stable_across_crash_and_resubmit(&restarted, params).await;
-        assert_eq!(restarted.only_delegation().task, task);
+        assert_eq!(
+            restarted.only_delegation().task_sha256,
+            format!("{:x}", Sha256::digest(task.as_bytes()))
+        );
         assert_eq!(
             fs::read_to_string(restarted.flag("task.log")).expect("task log"),
             format!("{sent}\n{sent}\n")
