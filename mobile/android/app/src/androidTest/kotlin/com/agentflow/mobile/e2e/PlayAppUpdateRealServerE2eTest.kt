@@ -263,6 +263,7 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
 
         val context = targetContext()
         DevicePrefs(context).setAppUpdateAlerts(true)
+        DevicePrefs(context).setHiddenUpdateVersion(null)
         val installed = AppReleaseInstalledBuild.current()
         val nextCode = installed.versionCode.toInt() + 1
         val play = FakeAppUpdateManager(context)

@@ -637,7 +637,7 @@ fun AppReleaseUpdateCard(
 
         if (isAvailable && state.isDeferredForAvailable) {
             Text(
-                text = "이번에 앱을 사용하는 동안 알림을 숨겼어요.",
+                text = "이 버전의 알림을 숨겼어요. 더 새로운 버전이 나오면 다시 알려요.",
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, lineHeight = AgentFlowLegacyTypeScale.lh22),
                 color = tokens.fg3,
                 modifier = Modifier.testTag("app-update-deferred-copy"),
