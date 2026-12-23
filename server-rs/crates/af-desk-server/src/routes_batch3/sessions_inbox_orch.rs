@@ -5258,7 +5258,7 @@ async fn handle_orchestration(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
-            let (mut orch, mut pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             let mut notices =
@@ -5273,7 +5273,6 @@ async fn handle_orchestration(
                 conflicts::public_record(&registry, row);
             }
             if scope.is_restricted() {
-                orch = None;
                 pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({
@@ -5292,11 +5291,10 @@ async fn handle_orchestration(
     if sub == "/roles" && *method == Method::GET {
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            let (mut orch, mut pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             if scope.is_restricted() {
-                orch = None;
                 pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({ "orchestrator": orch, "pms": pms }))

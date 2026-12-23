@@ -85,6 +85,24 @@ impl RecallProjectScope {
         }
     }
 
+    pub(crate) fn allows_projectless(&self) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Projects(allowed) => !allowed.is_empty(),
+        }
+    }
+
+    pub(crate) fn allows_or_projectless(
+        &self,
+        project_id: Option<&str>,
+        aliases: &Registry,
+    ) -> bool {
+        match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => self.allows(Some(id), aliases),
+            None => self.allows_projectless(),
+        }
+    }
+
     pub(crate) fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
         if a == b {
             return true;
@@ -105,13 +123,25 @@ impl RecallProjectScope {
         if !self.is_restricted() {
             return requested.is_none_or(|wanted| project_id == Some(wanted));
         }
-        self.allows(project_id, aliases)
+        self.allows_or_projectless(project_id, aliases)
             && requested.is_none_or(|wanted| {
                 project_id.is_some_and(|id| Self::same_project_id(wanted, id, aliases))
             })
     }
 
     pub(crate) fn allowed_ids(
+        &self,
+        requested: Option<&str>,
+        aliases: &Registry,
+    ) -> Option<Vec<String>> {
+        let mut ids = self.owned_ids(requested, aliases)?;
+        if requested.is_none() && self.allows_projectless() {
+            ids.push(String::new());
+        }
+        Some(ids)
+    }
+
+    pub(crate) fn owned_ids(
         &self,
         requested: Option<&str>,
         aliases: &Registry,
@@ -140,6 +170,13 @@ impl RecallProjectScope {
             return Ok(None);
         }
         Ok(self.allowed_ids(None, &Registry::aliases(db)?))
+    }
+
+    pub(crate) fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
+        if !self.is_restricted() {
+            return Ok(None);
+        }
+        Ok(self.owned_ids(None, &Registry::aliases(db)?))
     }
 
     pub(crate) fn project_filter(

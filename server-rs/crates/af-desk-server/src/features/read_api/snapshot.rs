@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::capability::snapshot_capabilities;
 use crate::providers::all_provider_dtos;
-use crate::routes_batch1::{AfAttachReadView, Batch1Context, db_error_response, run_db};
+use crate::routes_batch1::{
+    AF_INBOX_ID_PREFIX, AfAttachReadView, Batch1Context, db_error_response, run_db,
+};
 use crate::routes_wave0::json_response_opts;
 
 pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachReadView>) {
@@ -83,14 +85,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         db,
                         &records,
                         None,
-                        |project_id| scope.allows(project_id, &aliases),
+                        |project_id| scope.allows_or_projectless(project_id, &aliases),
                         20,
                     )?;
-                    if scope.is_restricted() {
-                        records.retain(|record| {
-                            scope.allows(record.target["projectId"].as_str(), &aliases)
-                        });
-                    }
+                    crate::mobile_project_scope::retain_automations(
+                        db,
+                        &aliases,
+                        &scope,
+                        &mut records,
+                    )?;
                     let automations = records
                         .iter()
                         .map(crate::automation_engine::automation_to_contract)
@@ -165,19 +168,22 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     registry.public_rows(rows);
                 }
                 let mut af_state = af_state;
-                let mut orchestrator = orchestrator;
                 if scope.is_restricted() {
                     let mut filtered_projects = std::mem::take(&mut registry.projects);
                     filtered_projects.retain(|project| scope.allows(Some(&project.id), &registry));
                     registry.projects = filtered_projects;
-                    inbox.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
+                    inbox.retain(|item| {
+                        !item.id.starts_with(AF_INBOX_ID_PREFIX)
+                            || scope.allows(item.project_id.as_deref(), &registry)
+                    });
                     archived_counts.retain(|pid, _| scope.allows(Some(pid), &registry));
                     pms.retain(|pid, _| scope.allows(Some(pid), &registry));
-                    orchestrator = None;
                     let visible_sessions: std::collections::HashSet<&str> =
                         sessions.iter().map(|session| session.id.as_str()).collect();
                     runners.retain(|runner| match (&runner.project_id, &runner.session_id) {
-                        (Some(project_id), _) => scope.allows(Some(project_id), &registry),
+                        (Some(project_id), _) => {
+                            scope.allows_or_projectless(Some(project_id), &registry)
+                        }
                         (None, Some(session_id)) => visible_sessions.contains(session_id.as_str()),
                         (None, None) => true,
                     });
@@ -247,7 +253,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let res = run_db(ctx.db, move |db| {
                 if scope.is_restricted() {
                     let aliases = super::registry::Registry::aliases(db)?;
-                    db.activity_summary_scoped(|pid| scope.allows(pid, &aliases))
+                    db.activity_summary_scoped(|pid| scope.allows_or_projectless(pid, &aliases))
                 } else {
                     db.activity_summary()
                 }

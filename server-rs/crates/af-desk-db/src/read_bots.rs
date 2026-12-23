@@ -1556,28 +1556,42 @@ impl DeskDb {
         })
     }
 
-    pub fn get_bot_run_bot_id(&self, run_id: &str) -> Result<Option<String>, DbError> {
+    pub fn owning_bot_id(&self, kind: BotOwned, id: &str) -> Result<Option<String>, DbError> {
+        let (table, key) = kind.table_and_key();
         self.with_conn(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
-                    [run_id],
+                    &format!("SELECT bot_id FROM {table} WHERE {key} = ?1 LIMIT 1"),
+                    [id],
                     |r| r.get(0),
                 )
                 .optional()?)
         })
     }
+}
 
-    pub fn get_bot_tool_call_bot_id(&self, call_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT bot_id FROM bot_tool_intents WHERE call_id = ?1 LIMIT 1",
-                    [call_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotOwned {
+    Approval,
+    PersonalAction,
+    Run,
+    ToolCall,
+    WebhookWake,
+    Workflow,
+    WorkflowRun,
+}
+
+impl BotOwned {
+    fn table_and_key(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Approval => ("bot_approvals", "approval_id"),
+            Self::PersonalAction => ("personal_action_approvals", "action_id"),
+            Self::Run => ("bot_runs", "run_id"),
+            Self::ToolCall => ("bot_tool_intents", "call_id"),
+            Self::WebhookWake => ("webhook_bot_wake_jobs", "delivery_key"),
+            Self::Workflow => ("workflow_definitions", "workflow_id"),
+            Self::WorkflowRun => ("workflow_runs", "workflow_run_id"),
+        }
     }
 }
 

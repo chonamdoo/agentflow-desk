@@ -18,7 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::{Host, Url};
 
-use crate::approved_recall::RecallProjectScope;
+use crate::approved_recall::{RecallProjectScope, recall_scope_unverified};
 use crate::artifact_security::{
     content_disposition_header, validate_artifact_upload, with_sandboxed_artifact_headers,
 };
@@ -505,6 +505,7 @@ fn write_qa_artifact_atomic_durable(
 
 pub(crate) struct QaContext<'a> {
     pub manager: &'a Arc<QaBrowserManager>,
+    pub db: Option<&'a Arc<DeskDb>>,
     pub raw_query: Option<&'a str>,
     pub body: &'a [u8],
     pub csp_host: Option<&'a str>,
@@ -516,7 +517,23 @@ pub(crate) async fn handle_local_qa(
     path: &str,
     ctx: QaContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let reply = qa_routes::handle(method, path, ctx.raw_query, ctx.manager, ctx.body).await?;
+    let scope = crate::mobile_project_guard::read_scope(&recall_scope_unverified());
+    let allowed = match ctx.db {
+        _ if !scope.is_restricted() => None,
+        Some(db) => run_db(db, move |db| scope.allowed_in(db))
+            .await
+            .unwrap_or_else(|_| Some(Vec::new())),
+        None => Some(Vec::new()),
+    };
+    let reply = qa_routes::handle(
+        method,
+        path,
+        ctx.raw_query,
+        ctx.manager,
+        allowed.as_deref(),
+        ctx.body,
+    )
+    .await?;
     Some(match reply {
         Ok(qa_routes::Reply::Json(status, payload)) => {
             json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
@@ -1078,6 +1095,20 @@ fn automation_matches_bot(auto: &af_desk_db::AutomationRecord, bot_id: &str) -> 
         .is_some_and(|c| c == bot_id || c == bot_prefix)
 }
 
+fn automation_for_phone(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    id: &str,
+) -> Result<af_desk_db::AutomationRecord, DbError> {
+    let mut found = vec![db.get_automation(id)?];
+    crate::mobile_project_scope::retain_automations(db, aliases, scope, &mut found)?;
+    found.pop().ok_or_else(|| DbError::NotFound {
+        code: "automation_not_found",
+        message: format!("No automation {id}"),
+    })
+}
+
 fn storage_filter(aliases: &Registry, mut id: Option<String>) -> Option<String> {
     if let Some(id) = &mut id {
         aliases.storage_id(id);
@@ -1179,14 +1210,9 @@ async fn handle_automations(
                     let aliases = Registry::aliases(db)?;
                     let project_filter = storage_filter(&aliases, project_filter);
                     let mut list = db.list_automations()?;
-                    if scope.is_restricted() {
-                        list.retain(|a| {
-                            a.target
-                                .get("projectId")
-                                .and_then(Value::as_str)
-                                .is_some_and(|pid| scope.allows(Some(pid), &aliases))
-                        });
-                    }
+                    crate::mobile_project_scope::retain_automations(
+                        db, &aliases, &scope, &mut list,
+                    )?;
                     if let Some(ref bid) = bot_filter {
                         list.retain(|a| automation_matches_bot(a, bid));
                     }
@@ -1620,14 +1646,7 @@ async fn handle_automations(
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let mut list = db.list_automations()?;
-            if scope.is_restricted() {
-                list.retain(|a| {
-                    a.target
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|pid| scope.allows(Some(pid), &aliases))
-                });
-            }
+            crate::mobile_project_scope::retain_automations(db, &aliases, &scope, &mut list)?;
             if let Some(pid) = storage_filter(&aliases, project_filter) {
                 if pid.trim().is_empty() {
                     return Err(crate::automation_engine::bad_db(
@@ -1673,7 +1692,7 @@ async fn handle_automations(
                 db,
                 &data_dir,
                 project_id.as_deref(),
-                |project_id| scope.allows(project_id, &aliases),
+                |project_id| scope.allows_or_projectless(project_id, &aliases),
                 limit,
             )?;
             if let Value::Array(items) = &mut upcoming {
@@ -1921,19 +1940,7 @@ async fn handle_automations(
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    let auto = db.get_automation(&id)?;
-                    if scope.is_restricted()
-                        && !auto
-                            .target
-                            .get("projectId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|pid| scope.allows(Some(pid), &aliases))
-                    {
-                        return Err(DbError::NotFound {
-                            code: "automation_not_found",
-                            message: format!("No automation {id}"),
-                        });
-                    }
+                    let auto = automation_for_phone(db, &aliases, &scope, &id)?;
                     automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
                 })
                 .await;
@@ -2311,19 +2318,7 @@ async fn handle_automations(
                 let token = ctx.install_token.to_owned();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    let auto = db.get_automation(&id)?;
-                    if scope.is_restricted()
-                        && !auto
-                            .target
-                            .get("projectId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|pid| scope.allows(Some(pid), &aliases))
-                    {
-                        return Err(DbError::NotFound {
-                            code: "automation_not_found",
-                            message: format!("No automation {id}"),
-                        });
-                    }
+                    let auto = automation_for_phone(db, &aliases, &scope, &id)?;
                     crate::automation_engine::sharing::export_one(&auto, &token)
                 })
                 .await;
@@ -3127,8 +3122,11 @@ async fn handle_qa(
                     nodes.retain_mut(|node| {
                         let Some(ids) = node.get_mut("projectIds").and_then(Value::as_array_mut)
                         else {
-                            return false;
+                            return scope.allows_projectless();
                         };
+                        if ids.is_empty() {
+                            return scope.allows_projectless();
+                        }
                         ids.retain(|id| scope.allows(id.as_str(), &aliases));
                         !ids.is_empty()
                     });

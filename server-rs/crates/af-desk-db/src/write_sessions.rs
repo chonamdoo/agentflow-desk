@@ -5320,7 +5320,7 @@ impl DeskDb {
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
              resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
-            crate::read::projectless_or_in_allowed_projects("project_id", 6)
+            crate::read::row_or_session_in_allowed_projects("inbox_items", 6)
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -5360,7 +5360,7 @@ impl DeskDb {
                     &format!(
                         "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
                          resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
-                        crate::read::projectless_or_in_allowed_projects("project_id", 3)
+                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
                     ),
                     params![iid, now, allowed],
                 )?;
@@ -5499,7 +5499,7 @@ impl DeskDb {
                 "SELECT id, type, target, project_id, session_id, notice, created_at, delivered_at, not_before \
                  FROM notices WHERE (?1 IS NULL OR project_id = ?1) AND {} \
                  ORDER BY created_at DESC LIMIT 200",
-                crate::read::in_allowed_projects("project_id", 2)
+                crate::read::row_or_session_in_allowed_projects("notices", 2)
             ))?;
             let rows = stmt
                 .query_map(params![project_id, allowed], |r| {

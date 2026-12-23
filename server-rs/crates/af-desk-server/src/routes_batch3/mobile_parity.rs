@@ -872,13 +872,7 @@ fn resolve_push_target_device_id(
 async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let caller_id = verified_mobile_session_id(ctx);
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-        if scope.is_restricted() {
-            arr.retain(|dev| {
-                caller_id.is_some() && dev.get("id").and_then(Value::as_str) == caller_id.as_deref()
-            });
-        }
         for dev in arr {
             if let Some(obj) = dev.as_object_mut() {
                 let is_curr = caller_id

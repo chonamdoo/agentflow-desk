@@ -5204,9 +5204,12 @@ pub async fn handle(
             let rid = run_id.to_string();
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                    db.get_workflow_run_bot_id(&rid)
-                })? {
+                if !crate::mobile_project_scope::owner_bot_in_scope(
+                    db,
+                    &scope,
+                    af_desk_db::BotOwned::WorkflowRun,
+                    &rid,
+                )? {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "workflow_run_not_found",
                         message: format!("Workflow run '{rid}' not found"),
@@ -5270,7 +5273,26 @@ pub async fn handle(
         && *method == Method::GET
     {
         let bid = blob_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let blob = db.get_tool_output_blob(&bid)?;
+            if scope.is_restricted() {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                let owners = crate::mobile_project_scope::ForeignOwners::new(db, &aliases, &scope);
+                let visible = match db.tool_output_owner(&bid)? {
+                    Some(owner) => !owners.named_in(&owner)?,
+                    None => false,
+                };
+                if !visible {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "blob_not_found",
+                        message: format!("No tool output blob {}", bid.trim()),
+                    });
+                }
+            }
+            Ok(blob)
+        })
+        .await;
         return Some(match res {
             Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -7207,9 +7229,12 @@ async fn handle_bot_subroute(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
-            if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                db.get_bot_tool_call_bot_id(&cid)
-            })? {
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::ToolCall,
+                &cid,
+            )? {
                 return Err(af_desk_db::DbError::NotFound {
                     code: "tool_receipt_not_found",
                     message: format!("Tool receipt not found for callId {cid}"),
@@ -7235,9 +7260,12 @@ async fn handle_bot_subroute(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
-            if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                db.get_bot_run_bot_id(&rid)
-            })? {
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::Run,
+                &rid,
+            )? {
                 return Err(af_desk_db::DbError::NotFound {
                     code: "bot_run_not_found",
                     message: format!("Bot run {rid} not found"),

@@ -3944,19 +3944,6 @@ async fn handle_http_request(
                 }
             }
         };
-        if auth_parts.decoded_path == "/ws/pty" && ws_project_scope.is_restricted() {
-            let denial = json_error_opts(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "Project-scoped mobile sessions cannot open host PTY sessions.",
-                csp_host,
-                skip_csp,
-            );
-            return Ok(ws_capability_rejected_response(
-                boxed_response(denial),
-                is_head,
-            ));
-        }
         if !auth_parts.proxy_only
             && state.db.is_some()
             && let Some(resp) = capability::gate(
@@ -4223,10 +4210,19 @@ async fn dispatch_authenticated(
         })
         .await;
     match authorized {
-        Ok(scope) => {
-            crate::mobile_project_guard::with_request_scope(
-                scope,
+        Ok(authorized) => {
+            let response = crate::mobile_project_guard::with_request_scope(
+                authorized.scope.clone(),
                 Box::pin(dispatch_in_request_scope(args, state)),
+            )
+            .await?;
+            if !authorized.strip_foreign_items {
+                return Ok(response);
+            }
+            crate::mobile_project_guard::strip_foreign_items(
+                state.db.as_ref(),
+                authorized.scope,
+                response,
             )
             .await
         }
@@ -4362,6 +4358,7 @@ async fn dispatch_in_request_scope(
             &decoded_path,
             QaContext {
                 manager,
+                db: state.db.as_ref(),
                 raw_query: parts.uri.query(),
                 body: &body_bytes,
                 csp_host: csp_host_ref,

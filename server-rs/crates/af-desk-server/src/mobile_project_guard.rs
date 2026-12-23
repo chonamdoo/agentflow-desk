@@ -4,9 +4,11 @@ use std::sync::Arc;
 use af_desk_db::conversation_recall::ERR_CROSS_SCOPE_RECALL_FORBIDDEN;
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::request::Parts;
 use http::{Method, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
+use serde_json::Value;
 
 use crate::approved_recall::{
     RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_for_request,
@@ -14,9 +16,10 @@ use crate::approved_recall::{
 };
 use crate::auth::try_decode_uri_component;
 use crate::features::read_api::registry::Registry;
+use crate::http1::{BoxBody, boxed_response};
 use crate::mobile_project_scope::{
-    Binding, MobileReadScopePolicy, bot_binding, classify_mobile_read_route, project_binding,
-    room_binding, session_binding,
+    Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
+    project_binding, room_binding, session_binding,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
@@ -54,6 +57,10 @@ pub(crate) fn mobile_session_scope(
     recall_scope_for_bearer(actor, bearer, verify)
 }
 
+pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
+    read_scope(&mobile_session_scope(actor, None, |_| None))
+}
+
 pub(crate) struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
@@ -65,9 +72,15 @@ pub(crate) struct GuardedRequest<'a> {
     pub skip_csp: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Authorized {
+    pub scope: RecallProjectScope,
+    pub strip_foreign_items: bool,
+}
+
 pub(crate) async fn authorize(
     req: GuardedRequest<'_>,
-) -> Result<RecallProjectScope, Box<Response<Full<Bytes>>>> {
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let presented = crate::auth::presented_bearer(req.parts);
     let scope = mobile_session_scope(req.actor, presented.as_deref(), |token| {
         req.b2.verify_cds_token(token)
@@ -80,8 +93,14 @@ pub(crate) async fn authorize(
         }
     })
     .map_err(|err| Box::new(err.into_response(req.csp_host, req.skip_csp)))?;
+    let pass = |scope, strip_foreign_items| {
+        Ok(Authorized {
+            scope,
+            strip_foreign_items,
+        })
+    };
     if !scope.is_restricted() || !req.path.starts_with("/api/") {
-        return Ok(scope);
+        return pass(scope, false);
     }
     let deny = |status, code, message: &str| {
         Box::new(json_error_opts(
@@ -110,11 +129,12 @@ pub(crate) async fn authorize(
     }
     let must_be_visible = policy == Some(MobileReadScopePolicy::ProjectScopedResource);
     if (is_read && !must_be_visible) || (!is_read && handler_checks_write_scope(req.path)) {
-        return Ok(scope);
+        return pass(scope, is_orchestrator_path(req.path));
     }
     let Some(resource) = BoundResource::from_path(req.path) else {
-        return Ok(scope);
+        return pass(scope, is_orchestrator_path(req.path));
     };
+    let is_shared = matches!(resource, BoundResource::Bot(_) | BoundResource::Room(_));
     let quote_gated = is_quote_gated_path(req.path, is_read);
     let (status, code, message) = if quote_gated {
         (
@@ -135,8 +155,9 @@ pub(crate) async fn authorize(
     })
     .await;
     match binding {
-        Ok(Binding::Visible) => Ok(scope),
-        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(scope),
+        Ok(Binding::Visible) => pass(scope, is_shared),
+        Ok(Binding::Projectless) => pass(scope, true),
+        Ok(Binding::Missing) if !is_read && !quote_gated => pass(scope, false),
         Ok(_) => Err(deny(status, code, &message)),
         Err(_) => Err(deny(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -153,6 +174,47 @@ fn handler_checks_write_scope(path: &str) -> bool {
         ["", "api", "sessions", _, "switch-account"]
             | ["", "api", "bots", _, "result-checklists", ..]
     )
+}
+
+fn is_orchestrator_path(path: &str) -> bool {
+    path.strip_prefix("/api/orchestration/orchestrator")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+pub(crate) async fn strip_foreign_items(
+    db: Option<&Arc<DeskDb>>,
+    scope: RecallProjectScope,
+    response: Response<BoxBody>,
+) -> Result<Response<BoxBody>, std::io::Error> {
+    let is_json = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let (true, true, Some(db)) = (is_json, response.status().is_success(), db) else {
+        return Ok(response);
+    };
+    let (mut parts, body) = response.into_parts();
+    let raw = body
+        .collect()
+        .await
+        .map_err(std::io::Error::other)?
+        .to_bytes();
+    let filtered = run_db(db, move |db| {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&raw) else {
+            return Ok(raw);
+        };
+        let aliases = Registry::aliases(db)?;
+        ForeignOwners::new(db, &aliases, &scope).strip_response(&mut body)?;
+        Ok(Bytes::from(body.to_string()))
+    })
+    .await
+    .map_err(|_| std::io::Error::other("The project scope of this response is unknown"))?;
+    parts.headers.remove(CONTENT_LENGTH);
+    Ok(boxed_response(Response::from_parts(
+        parts,
+        Full::new(filtered),
+    )))
 }
 
 fn is_quote_gated_path(path: &str, is_read: bool) -> bool {
