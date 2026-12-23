@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
+import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.ui.UiFormat
 import java.util.Locale
 
@@ -26,6 +27,9 @@ internal fun completionCheckPresentation(check: CompletionCheck): CompletionChec
     hasUnknownReason(check) -> CompletionCheckPresentation(NOT_RUN_TITLE)
     else -> knownPresentation(check)
 }
+
+internal fun completionCheckUsageFailureText(error: Throwable): String =
+    (error as? CompletionCheckUsageFailure)?.reason ?: "사용량을 불러오지 못했어요."
 
 private const val NOT_RUN_TITLE = "실행하지 못함"
 private const val NOT_RUN_BADGE = "안 함"
@@ -129,6 +133,7 @@ private fun usageRow(check: CompletionCheck): CompletionCheckRow {
     val title = "그동안 쓴 양"
     if (check.returnedCount == 0) return CompletionCheckRow(title, null, "없음")
     if (check.isUsageLoading) return CompletionCheckRow(title, null, LOADING)
+    check.usageFailure?.let { return CompletionCheckRow(title, it, UNKNOWN) }
     val usage = check.usage ?: return CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", UNKNOWN)
     val tokens = usage.totalTokens ?: return CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", UNKNOWN)
     val note = usage.unknownTurns.takeIf { it > 0 }?.let { "${it}개 턴은 모름" }

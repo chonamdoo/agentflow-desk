@@ -27,6 +27,8 @@ data class CompletionCheckUsage(
     val costUsd: Double? = null,
 )
 
+class CompletionCheckUsageFailure(val reason: String?) : Exception()
+
 @Immutable
 data class CompletionCheck(
     val id: String,
@@ -42,14 +44,16 @@ data class CompletionCheck(
     val afterMessageId: String? = null,
     val usage: CompletionCheckUsage? = null,
     val isUsageLoading: Boolean = false,
+    val usageFailure: String? = null,
 )
 
 fun ImmutableList<CompletionCheck>.withUsage(
     usage: CompletionCheckUsage?,
     isLoading: Boolean = false,
+    failure: String? = null,
 ): ImmutableList<CompletionCheck> {
     val owner = singleOrNull { it.autoTurnIds.isNotEmpty() } ?: return this
     val own = usage?.takeIf { it.turns == owner.autoTurnIds.distinct().size }
     val waits = isLoading && own?.totalTokens == null
-    return map { if (it.id == owner.id) it.copy(usage = own, isUsageLoading = waits) else it }.toImmutableList()
+    return map { if (it.id == owner.id) it.copy(usage = own, isUsageLoading = waits, usageFailure = failure.takeIf { !isLoading }) else it }.toImmutableList()
 }

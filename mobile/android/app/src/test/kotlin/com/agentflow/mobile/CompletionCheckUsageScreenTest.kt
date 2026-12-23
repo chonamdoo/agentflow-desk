@@ -25,6 +25,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
@@ -156,9 +157,26 @@ class CompletionCheckUsageScreenTest {
     fun aFailedReadKeepsTheConversationAndTheResult() {
         answer = { Result.failure(IllegalStateException("offline")) }
         show()
-        assertCardSays("검사 통과", "모름", "이 대화의 합계만 알 수 있어요.")
-        assertCardOmits("불러오는 중…")
+        assertCardSays("검사 통과", "모름", "사용량을 불러오지 못했어요.")
+        assertCardOmits("불러오는 중…", "이 대화의 합계만 알 수 있어요.", "offline")
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("고쳤어요"))
+    }
+
+    @Test
+    fun aRefusedReadShowsThePermissionReason() {
+        val reason = "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
+        answer = { Result.failure(CompletionCheckUsageFailure(reason)) }
+        show()
+        assertCardSays("모름", reason)
+        assertCardOmits("사용량을 불러오지 못했어요.", "이 대화의 합계만 알 수 있어요.")
+    }
+
+    @Test
+    fun aReadThatOnlyKnowsTheTotalSaysSo() {
+        answer = { Result.success(null) }
+        show()
+        assertCardSays("모름", "이 대화의 합계만 알 수 있어요.")
+        assertCardOmits("사용량을 불러오지 못했어요.")
     }
 
     @Test
