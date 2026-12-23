@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
-use af_desk_server::vault::VAULT_FILE_NAME;
+use af_desk_server::vault::{
+    InMemoryKeyStore, KeyStoreError, MapEnvLookup, PersistenceMode, ServerVault, VAULT_FILE_NAME,
+};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -44,7 +46,18 @@ struct TestServer {
 
 impl TestServer {
     async fn start(label: &str) -> Self {
-        let root_dir = temp_dir(label);
+        Self::start_in(label, temp_dir(label)).await
+    }
+
+    async fn start_in(label: &str, root_dir: PathBuf) -> Self {
+        Self::start_prepared(label, root_dir, |_| {}).await
+    }
+
+    async fn start_prepared(
+        label: &str,
+        root_dir: PathBuf,
+        prepare: impl FnOnce(&mut ServerState),
+    ) -> Self {
         let data_dir = root_dir.join("data");
         let lock_dir = root_dir.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -70,11 +83,11 @@ impl TestServer {
             web_dir: None,
             migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
-        let state = Arc::new(
-            ServerState::from_config(cfg, port, None)
-                .await
-                .expect("from_config"),
-        );
+        let mut state = ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config");
+        prepare(&mut state);
+        let state = Arc::new(state);
         let signals = ShutdownSignals::register().expect("signals");
         let srv_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -141,6 +154,248 @@ fn write_fake_stdio_mcp_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
     }
     path
+}
+
+#[tokio::test]
+async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_until_moved() {
+    let root = temp_dir("unread-vault");
+    let vault_file = root.join("data").join(VAULT_FILE_NAME);
+    fs::create_dir_all(root.join("data")).expect("mkdir data");
+    fs::write(&vault_file, "{ damaged vault").expect("write damaged vault");
+    let srv = TestServer::start_in("unread-vault", root.clone()).await;
+    let connector = json!({
+        "id": "slack-unread",
+        "kind": "slack",
+        "label": "Slack",
+        "persistenceMode": "remember",
+        "secrets": { "botToken": "synthetic-connector-secret-7" }
+    });
+    let install = json!({
+        "installId": "unread-vault-probe",
+        "catalogId": "custom",
+        "name": "unread-vault-probe",
+        "titleKo": "로컬 MCP 테스트",
+        "publisher": "test",
+        "trustTier": "community_pinned",
+        "category": "dev_code",
+        "transport": "stdio",
+        "riskTier": "read_only",
+        "pinnedVersion": "1.2.3",
+        "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
+        "secrets": { "MCP_TEST_SECRET": "synthetic-mcp-secret-7" },
+        "rememberSecrets": true,
+        "targetProviders": ["claude"],
+        "targetBotIds": []
+    });
+    let requests = [
+        ("/api/connectors", connector),
+        ("/api/mcp-marketplace/install", install),
+    ];
+    for (path, body) in &requests {
+        let (status, refused) = srv.send(Method::POST, path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(VAULT_FILE_NAME), "{refused}");
+        assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    }
+    assert_eq!(
+        fs::read_to_string(&vault_file).expect("read vault"),
+        "{ damaged vault"
+    );
+    let (_, listed) = srv.send(Method::GET, "/api/connectors", None).await;
+    assert!(!listed.to_string().contains("slack-unread"), "{listed}");
+    let (_, installs) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert!(
+        !installs.to_string().contains("unread-vault-probe"),
+        "{installs}"
+    );
+    let (status, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "unread-vault-intent",
+                "configValues": { "teamId": "T12345" },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let confirmed = json!({
+        "intentId": preview["intentId"],
+        "expectedIntentHash": preview["intentHash"],
+        "confirmedByOwner": true,
+        "secrets": { "SLACK_BOT_TOKEN": "synthetic-intent-secret-7" },
+        "rememberSecrets": true
+    });
+    for _ in 0..2 {
+        let (status, refused) = srv
+            .send(
+                Method::POST,
+                "/api/mcp-marketplace/install",
+                Some(confirmed.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    }
+
+    fs::rename(&vault_file, root.join("moved-vault")).expect("move damaged vault");
+    let (status, saved) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(confirmed),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    for (path, body) in requests {
+        let (status, saved) = srv.send(Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+    }
+    assert!(vault_file.exists());
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn a_keystore_locked_after_the_vault_was_read_keeps_the_mcp_intent_and_the_file() {
+    let root = temp_dir("locked-intent");
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(root.join("data")),
+        keystore.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    let _ = vault.load_persisted();
+    let shared = Arc::clone(&vault);
+    let srv = TestServer::start_prepared("locked-intent", root.clone(), move |state| {
+        state.batch3_state.set_vault(Some(Arc::clone(&shared)));
+        state.vault = shared;
+    })
+    .await;
+    vault
+        .set_secret(
+            "connector.seed",
+            "synthetic-seed",
+            PersistenceMode::Remember,
+        )
+        .expect("seed the vault file");
+    let (status, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "locked-intent",
+                "configValues": { "teamId": "T12345" },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let confirmed = json!({
+        "intentId": preview["intentId"],
+        "expectedIntentHash": preview["intentHash"],
+        "confirmedByOwner": true,
+        "secrets": { "SLACK_BOT_TOKEN": "synthetic-intent-secret-8" },
+        "rememberSecrets": true
+    });
+    let install = || {
+        srv.send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(confirmed.clone()),
+        )
+    };
+    let vault_file = root.join("data").join(VAULT_FILE_NAME);
+    let on_disk = fs::read(&vault_file).expect("read vault");
+
+    keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    for _ in 0..2 {
+        let (status, refused) = install().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    }
+    let (_, installs) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert!(
+        !installs.to_string().contains("locked-intent"),
+        "{installs}"
+    );
+    assert_eq!(fs::read(&vault_file).expect("read vault"), on_disk);
+
+    keystore.set_read_failure(None);
+    let (status, saved) = install().await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn a_rejected_connector_save_never_removes_the_secret_remembered_on_disk() {
+    let srv = TestServer::start("rejected-save").await;
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let reopen = || {
+        let vault = Arc::new(ServerVault::with_backends(
+            Some(srv.data_dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        ));
+        let _ = vault.load_persisted();
+        srv.state.batch3_state.set_vault(Some(Arc::clone(&vault)));
+        vault
+    };
+    let request = |mode: &str, transport: &str, token: &str| {
+        json!({
+            "id": "slack-kept",
+            "kind": "slack",
+            "label": "Slack",
+            "transportMode": transport,
+            "persistenceMode": mode,
+            "secrets": { "botToken": token }
+        })
+    };
+    let remembered = |vault: &ServerVault| {
+        vault
+            .get_secret("connector.slack-kept")
+            .is_some_and(|value| value.contains("synthetic-first-token"))
+    };
+    let post = |body: Value| srv.send(Method::POST, "/api/connectors", Some(body));
+    reopen();
+    let (status, saved) = post(request("remember", "socket", "synthetic-first-token")).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    for (mode, unlock_first) in [
+        ("memory_only", false),
+        ("memory_only", true),
+        ("remember", true),
+    ] {
+        keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+        assert!(!remembered(&reopen()));
+        if unlock_first {
+            keystore.set_read_failure(None);
+        }
+        let (status, refused) = post(request(mode, "bogus", "synthetic-second-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_transport_mode");
+        keystore.set_read_failure(None);
+        assert!(remembered(&reopen()), "{mode}");
+    }
+    for mode in ["memory_only", "remember"] {
+        let vault = reopen();
+        let (status, refused) = post(request(mode, "bogus", "synthetic-second-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(remembered(&vault), "{mode}");
+        assert!(remembered(&reopen()), "{mode}");
+    }
+    srv.shutdown();
 }
 
 #[tokio::test]
