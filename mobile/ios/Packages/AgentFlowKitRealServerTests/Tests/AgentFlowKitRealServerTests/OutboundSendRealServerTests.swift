@@ -115,6 +115,7 @@ private struct OwnerDesk {
 @MainActor
 private final class RealPhone {
     let store: InboxStore
+    private let access = ApprovalAccess()
 
     init(baseURL: URL, token: String) async throws {
         let api = AgentFlowAPIClient()
@@ -125,7 +126,14 @@ private final class RealPhone {
         let repository = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: RealServerStubSigner())
         let sender = LiveOutboundSendRepository(apiClient: api, profileStore: profiles)
         let resolve = ResolveApprovalUseCase(repository: repository, biometrics: ApprovingBiometrics())
+        let access = self.access
         store = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let connection, let attempt) = effect {
+                return AppStores.startSend(
+                    approval, connection: connection, attempt: attempt, access: access,
+                    host: { host }, repository: sender, dispatch: dispatch
+                )
+            }
             Task { @MainActor in
                 switch effect {
                 case .fetchApprovals(let generation):
@@ -142,18 +150,12 @@ private final class RealPhone {
                     } catch {
                         dispatch(.decisionFailed(key: key, message: error.localizedDescription, connection: connection, attempt: attempt))
                     }
-                case .executeSend(let approval, let connection, let attempt):
-                    do {
-                        let result = try await OutboundSendEffect.run(approval, host: host, repository: sender)
-                        dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
-                    } catch {
-                        dispatch(.accessLost(error.localizedDescription))
-                    }
-                case .observeApprovals, .sessionUnauthorized:
+                case .executeSend, .observeApprovals, .sessionUnauthorized:
                     break
                 }
             }
         }
+        access.onRevoke = { [weak store = self.store] error in store?.send(.accessLost(error.localizedDescription)) }
     }
 
     func approve(_ id: String) async throws {
