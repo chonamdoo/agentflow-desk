@@ -59,7 +59,7 @@ internal fun BotWatchedNumbers(
         modifier = Modifier.fillMaxWidth().testTag("bot-watched-number-add"),
     )
     if (draft != null) {
-        WatchedNumberSheet(draft, blockedReason, busy, error, onEditDraft, onAdd)
+        WatchedNumberSheet(draft, busy, error, onEditDraft, onAdd)
     }
 }
 
@@ -67,7 +67,6 @@ internal fun BotWatchedNumbers(
 @Composable
 private fun WatchedNumberSheet(
     draft: String,
-    blockedReason: String?,
     busy: Boolean,
     error: String?,
     onEditDraft: (String?) -> Unit,
@@ -90,16 +89,15 @@ private fun WatchedNumberSheet(
                 value = draft,
                 onValueChange = onEditDraft,
                 placeholder = { Text("예: 이번 달 신청자 수") },
-                enabled = !busy && blockedReason == null,
+                enabled = !busy,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("bot-watched-number-input"),
             )
             error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.failed) }
-            blockedReason?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.fg2) }
             PrimaryActionButton(
                 label = if (busy) "추가 중" else "추가",
                 onClick = onAdd,
-                enabled = !busy && blockedReason == null,
+                enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("bot-watched-number-save"),
             )
         }
@@ -108,7 +106,7 @@ private fun WatchedNumberSheet(
 
 private val BotDashboardMetric.displayValue: String
     get() {
-        val known = value?.takeIf { valueState == "known" && it.isFinite() } ?: return "정해지지 않음"
+        val known = value?.takeIf { valueState == "known" && it.isFinite() } ?: return "—"
         val number = if (known == 0.0) "0" else BigDecimal.valueOf(known).stripTrailingZeros().toPlainString()
         return "$number $unit".trim()
     }

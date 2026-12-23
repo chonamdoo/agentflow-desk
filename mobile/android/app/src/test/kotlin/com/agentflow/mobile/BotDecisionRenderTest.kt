@@ -130,6 +130,6 @@ class BotDecisionRenderTest {
         compose.onNodeWithText("42 명").assertExists()
         compose.onNodeWithText("0 명").assertExists()
         compose.onNodeWithText("1.5 명").assertExists()
-        compose.onNodeWithText("정해지지 않음").assertExists()
+        compose.onNodeWithText("—").assertExists()
     }
 }

@@ -90,6 +90,6 @@ class BotWatchedNumberServerTest : WiringServerCase() {
         compose.runOnIdle { vm = reopened }
         await { (reopened.state.value.dashboard as? BotDashboardSnapshot.Active)?.metrics?.size == 1 }
         compose.onNodeWithText("이번 달 신청자 수").assertExists()
-        compose.onNodeWithText("정해지지 않음").assertExists()
+        compose.onNodeWithText("—").assertExists()
     }
 }

@@ -1404,7 +1404,6 @@ fun AgentFlowAppShell(
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
                                     onConfirmDecision = botParityViewModel::confirmDecision,
-                                    estopActive = snapshot?.estop?.active == true,
                                     onEditNumberDraft = botParityViewModel::editNumberDraft,
                                     onAddWatchedNumber = botParityViewModel::addWatchedNumber,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,

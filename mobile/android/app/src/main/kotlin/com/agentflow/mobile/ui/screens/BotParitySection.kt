@@ -5,24 +5,33 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -42,6 +51,7 @@ import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageBlock
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.viewmodel.BotParityUiState
+import kotlinx.coroutines.launch
 
 private enum class BotParityTab(val label: String) {
     DASHBOARD("대시보드"),
@@ -66,7 +76,6 @@ fun BotParitySection(
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
     onConfirmDecision: (String) -> Unit = {},
-    estopActive: Boolean = false,
     onEditNumberDraft: (String?) -> Unit = {},
     onAddWatchedNumber: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -105,7 +114,6 @@ fun BotParitySection(
         when (selectedTab) {
             BotParityTab.DASHBOARD -> BotDashboardCard(
                 state,
-                estopActive,
                 onConfirmDashboard,
                 onConfirmDecision,
                 onEditNumberDraft,
@@ -162,7 +170,7 @@ fun BotParitySection(
             )
         }
         state.memoryDraft?.let { draft ->
-            BotMemoryEditorDialog(
+            BotMemoryEditorSheet(
                 draft = draft,
                 conflict = state.memoryConflict,
                 error = state.memoryError,
@@ -262,7 +270,6 @@ private fun BotPagesCard(
 @Composable
 private fun BotDashboardCard(
     state: BotParityUiState,
-    estopActive: Boolean,
     onConfirmDashboard: (String) -> Unit,
     onConfirmDecision: (String) -> Unit,
     onEditNumberDraft: (String?) -> Unit,
@@ -288,11 +295,7 @@ private fun BotDashboardCard(
                 )
             }
             is BotDashboardSnapshot.Active -> {
-                val blockedReason = when {
-                    !state.writable -> "보기 전용 연결이라 바꿀 수 없어요."
-                    estopActive -> "전체 정지 중에는 바꿀 수 없어요."
-                    else -> null
-                }
+                val blockedReason = "보기 전용 연결이라 바꿀 수 없어요.".takeUnless { state.writable }
                 StatusPill(dash.state.label, StatusTone.IDLE)
                 blockedReason?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.fg2)
@@ -459,8 +462,9 @@ private fun BotMemoryCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BotMemoryEditorDialog(
+private fun BotMemoryEditorSheet(
     draft: BotMemoryDraft,
     conflict: Boolean,
     error: String?,
@@ -470,49 +474,70 @@ private fun BotMemoryEditorDialog(
     onSave: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                OutlinedTextField(
-                    value = draft.title,
-                    onValueChange = { onChange(draft.copy(title = it)) },
-                    label = { Text("제목") },
-                    singleLine = true,
-                    enabled = writable && !saving,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = draft.body,
-                    onValueChange = { onChange(draft.copy(body = it)) },
-                    label = { Text("내용") },
-                    minLines = 3,
-                    enabled = writable && !saving,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (conflict) {
-                    NoticeBox(
-                        "버전 충돌",
-                        "초안을 유지했습니다. 최신 버전을 확인한 뒤 다시 저장하세요.",
-                        tone = NoticeTone.WARN,
-                    )
-                }
-                error?.takeIf { !conflict }?.let { err ->
-                    NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = onSave,
-                enabled = writable && !saving && draft.title.isNotBlank() && draft.body.isNotBlank(),
-            ) { Text(if (saving) "저장 중" else "저장") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !saving) { Text("닫기") }
-        },
+    val busy by rememberUpdatedState(saving)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = remember { { target: SheetValue -> target != SheetValue.Hidden || !busy } },
     )
+    val scope = rememberCoroutineScope()
+    AgentFlowModalBottomSheet(
+        onDismissRequest = { if (busy) scope.launch { sheetState.show() } else onDismiss() },
+        sheetState = sheetState,
+        sheetGesturesEnabled = false,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
+                .testTag("bot-memory-sheet"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            Text(
+                if (draft.noteId == null) "기억 추가" else "기억 수정",
+                style = MaterialTheme.typography.titleSmall,
+                color = AgentFlowTokens.colors.fg,
+            )
+            OutlinedTextField(
+                value = draft.title,
+                onValueChange = { onChange(draft.copy(title = it)) },
+                label = { Text("제목") },
+                singleLine = true,
+                enabled = writable && !saving,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = draft.body,
+                onValueChange = { onChange(draft.copy(body = it)) },
+                label = { Text("내용") },
+                minLines = 3,
+                enabled = writable && !saving,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (conflict) {
+                NoticeBox(
+                    "버전 충돌",
+                    "초안을 유지했습니다. 최신 버전을 확인한 뒤 다시 저장하세요.",
+                    tone = NoticeTone.WARN,
+                )
+            }
+            error?.takeIf { !conflict }?.let { err ->
+                NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+            ) {
+                TextButton(onClick = onDismiss, enabled = !saving) { Text("닫기") }
+                TextButton(
+                    onClick = onSave,
+                    enabled = writable && !saving && draft.title.isNotBlank() && draft.body.isNotBlank(),
+                ) { Text(if (saving) "저장 중" else "저장") }
+            }
+        }
+    }
 }
 
 @Composable
