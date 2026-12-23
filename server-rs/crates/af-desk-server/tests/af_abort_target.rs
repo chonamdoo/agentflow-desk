@@ -58,6 +58,7 @@ impl Harness {
                echo '{{\"resolved\":\"{}\"}}'\n\
                exit 0\n\
              fi\n\
+             case \"$1\" in --version|capabilities) exit 0 ;; esac\n\
              printf '[%s]' \"$@\" >> \"{}\"\n\
              printf '{{human=%s}}\\n' \"${{AF_HUMAN_SURFACE:-}}\" >> \"{}\"\n\
              echo '{{\"ok\":true}}'\n",
