@@ -7,7 +7,7 @@ import {
   type UsageCostStatus,
   type UsageTotals,
 } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
   Activity,
@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
-import { type BotsStatusPayload, postToggleEstop } from "@/components/bots/bots-api";
+import { postToggleEstop } from "@/components/bots/bots-api";
 import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
@@ -46,7 +46,7 @@ import {
   quotaPeriod,
   remainingLimit,
 } from "@/components/usage/format";
-import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { isMockMode, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -58,21 +58,11 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
+import { BOTS_STATUS_KEY, useShellBotsStatus } from "./bots-status";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
 
-const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
 const REMAINING_WARN_THRESHOLD = 20;
-
-async function fetchShellBotsStatus(): Promise<BotsStatusPayload | null> {
-  try {
-    const res = await fetch(`${serverOrigin}/api/bots/status`, { credentials: "include" });
-    if (!res.ok) return null;
-    return (await res.json()) as BotsStatusPayload;
-  } catch {
-    return null;
-  }
-}
 
 function useDisplayedSocket() {
   const socket = useConnectionStore((s) => s.socket);
@@ -103,13 +93,7 @@ export function AmbientTopBar({
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
 
-  const botsStatus = useQuery({
-    queryKey: BOTS_STATUS_KEY,
-    queryFn: fetchShellBotsStatus,
-    enabled: enableLiveEstopStatus,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const botsStatus = useShellBotsStatus(enableLiveEstopStatus);
 
   const estopActive = localEstopOverride ?? botsStatus.data?.estop ?? false;
   const confirmCount = useConfirmCount();
