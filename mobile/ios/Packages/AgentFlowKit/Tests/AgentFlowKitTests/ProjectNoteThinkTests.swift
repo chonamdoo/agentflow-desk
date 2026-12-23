@@ -173,7 +173,7 @@ final class ProjectNoteThinkTests: XCTestCase {
 
     func testAFailedStartKeepsTheMemoAfterARestart() async throws {
         for reply in [
-            (500, #"{"error":{"code":"provider_unavailable","message":"지금은 시작할 수 없습니다"}}"#, "지금은 시작할 수 없습니다"),
+            (409, #"{"error":{"code":"provider_disabled","message":"지금은 시작할 수 없습니다"}}"#, "지금은 시작할 수 없습니다"),
             (200, #"{"status":"blocked","sessionId":"think-1"}"#, "서버가 대화를 시작하지 않았어요."),
             (0, "", "생각 세션을 시작할 수 없습니다.")
         ] {
@@ -472,6 +472,23 @@ final class ProjectNoteThinkTests: XCTestCase {
         )
         XCTAssertEqual(phone.desk.server.requests(create).count, 1)
         XCTAssertEqual(phone.note, "아이디어")
+    }
+
+    func testAServerFailureWithAReasonIsNotARefusalBecauseItMayHaveStarted() async throws {
+        for status in [500, 502] {
+            let phone = try await phone()
+            phone.desk.server.reply(create, status: status, #"{"error":{"code":"internal_error","message":"첫 턴 저장 실패"}}"#)
+            start("아이디어", on: phone) { _ in XCTFail("서버가 실패했는데 대화를 열었습니다") }
+            await failed(phone)
+
+            XCTAssertEqual(
+                phone.notes.thinking.failure(phone.editor),
+                "응답을 받지 못했어요. 대화가 시작됐을 수 있으니 지난 생각 정리를 확인해 주세요.",
+                "\(status)"
+            )
+            XCTAssertEqual(phone.desk.server.requests(create).count, 1)
+            XCTAssertEqual(phone.note, "아이디어")
+        }
     }
 
     func testErasingRemovesTheStoredMemoAndSendsNothing() async throws {
