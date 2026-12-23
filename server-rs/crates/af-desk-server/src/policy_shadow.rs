@@ -737,6 +737,27 @@ fn effective_parent_session_id_of(
     }
 }
 
+pub(crate) fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
+    matches!(
+        forked_from
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str),
+        Some("review" | "side_chat")
+    )
+}
+
+fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
+    if is_read_only_chat(forked_from)
+        || plan_mode
+        || crate::session_runner::tool_profile_for_session_role(role)
+            != crate::session_runner::ToolProfile::WriteWorker
+    {
+        AutonomyLevel::ReadOnly
+    } else {
+        AutonomyLevel::Full
+    }
+}
+
 pub fn resolve_parent_cap_by_id(
     db: &DeskDb,
     settings: &Value,
@@ -763,14 +784,11 @@ pub fn resolve_parent_cap_by_id(
                 .unwrap_or(AutonomyLevel::WorkspaceAuto),
             owner_cap: read_owner_cap_level(settings),
             unattended_cap: read_unattended_cap_level(settings),
-            shape_cap: if crate::session_runner::tool_profile_for_session_role(&parent.role)
-                != crate::session_runner::ToolProfile::WriteWorker
-                || parent.plan_mode
-            {
-                AutonomyLevel::ReadOnly
-            } else {
-                AutonomyLevel::Full
-            },
+            shape_cap: session_shape_cap(
+                &parent.role,
+                parent.plan_mode,
+                parent.forked_from.as_ref(),
+            ),
             parent_cap: AutonomyLevel::Full,
             grant: parent_grant,
             attended: !is_unattended_session_on_db(db, &parent),
@@ -863,14 +881,7 @@ pub fn build_session_body_autonomy_input(
         } else {
             AutonomyLevel::WorkspaceAuto
         });
-    let shape_cap = if crate::session_runner::tool_profile_for_session_role(role)
-        != crate::session_runner::ToolProfile::WriteWorker
-        || plan_mode
-    {
-        AutonomyLevel::ReadOnly
-    } else {
-        AutonomyLevel::Full
-    };
+    let shape_cap = session_shape_cap(role, plan_mode, body.get("forkedFrom"));
     (
         AutonomyInput {
             requested,
@@ -974,14 +985,11 @@ pub fn build_session_autonomy_input(
         Some(tp) => tp.attended,
         None => !is_unattended_session_on_db(db, session),
     };
-    let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
-        != crate::session_runner::ToolProfile::WriteWorker
-        || session.plan_mode
-    {
-        AutonomyLevel::ReadOnly
-    } else {
-        AutonomyLevel::Full
-    };
+    let shape_cap = session_shape_cap(
+        &session.role,
+        session.plan_mode,
+        session.forked_from.as_ref(),
+    );
     let parent_cap = resolve_parent_cap_for_session(db, settings, session, grant);
     let model_for_bb = effective_model
         .and_then(|m| normalize_requested_model(Some(m)))
@@ -3331,5 +3339,92 @@ mod tests {
             is_unattended_session_on_db(&db, &session),
             "DB read error during automation_runs lookup must fail closed as unattended"
         );
+    }
+
+    #[test]
+    fn review_and_side_chats_are_read_only_for_every_provider_and_saved_permission() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        let open = |provider: &str, forked_from: Value, parent: Option<&str>| {
+            db.create_session(
+                &json!({
+                    "provider": provider,
+                    "role": "agent",
+                    "cwd": "/tmp",
+                    "autonomy": "full",
+                    "parentSessionId": parent,
+                    "forkedFrom": forked_from,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session")
+            .0
+        };
+        let level = |session: &SessionRecord, grant: Option<ElevationGrant>| {
+            let provenance = grant.map(|grant| TurnProvenance {
+                grant,
+                attended: true,
+            });
+            evaluate_session_autonomy_on_db(&db, &settings, session, None, provenance).0
+        };
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            let source = open(provider, Value::Null, None);
+            assert_eq!(source.autonomy, "full", "{provider}");
+            assert_eq!(level(&source, None), AutonomyLevel::Full, "{provider}");
+            assert_eq!(
+                level(&source, Some(ElevationGrant::MobileStandard)),
+                AutonomyLevel::Supervised,
+                "{provider}"
+            );
+            for kind in ["review", "side_chat"] {
+                let origin = json!({ "sessionId": source.id, "kind": kind });
+                let chat = open(provider, origin.clone(), Some(&source.id));
+                assert_eq!(chat.autonomy, "full", "{provider} {kind}");
+                for grant in [
+                    None,
+                    Some(ElevationGrant::Owner),
+                    Some(ElevationGrant::MobileStandard),
+                ] {
+                    assert_eq!(
+                        level(&chat, grant),
+                        AutonomyLevel::ReadOnly,
+                        "{provider} {kind} {grant:?}"
+                    );
+                }
+                let child = open(provider, Value::Null, Some(&chat.id));
+                assert_eq!(
+                    level(&child, None),
+                    AutonomyLevel::ReadOnly,
+                    "{provider} child of {kind}"
+                );
+                let (requested, _) = build_session_body_autonomy_input(
+                    &db,
+                    &settings,
+                    &json!({ "provider": provider, "autonomy": "full", "forkedFrom": origin }),
+                    "agent",
+                    ElevationGrant::Owner,
+                    None,
+                );
+                assert_eq!(
+                    effective_autonomy(&requested).0,
+                    AutonomyLevel::ReadOnly,
+                    "{provider} new {kind}"
+                );
+                let fork = open(
+                    provider,
+                    json!({ "sessionId": chat.id, "kind": "fork" }),
+                    Some(&chat.id),
+                );
+                assert_eq!(
+                    level(&fork, None),
+                    AutonomyLevel::Full,
+                    "{provider} fork of {kind}"
+                );
+            }
+        }
     }
 }
