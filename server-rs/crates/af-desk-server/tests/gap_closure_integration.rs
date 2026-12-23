@@ -1721,6 +1721,109 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(f_state["digests"].as_array().map(Vec::len), Some(1));
     assert_eq!(f_state["digests"][0]["id"], f_dig["id"]);
 
+    let digest_day = f_dig["day"].as_str().expect("digest day").to_string();
+    let digest_item = format!("inbox:factory-digest:{}:{digest_day}", proj.id);
+    let digest_path = format!("/api/projects/{}/factory/digest", proj.id);
+    let digest_entries = |inbox: &Value| -> Vec<Value> {
+        inbox
+            .as_array()
+            .expect("inbox list")
+            .iter()
+            .filter(|item| {
+                item["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("inbox:factory-digest:"))
+            })
+            .cloned()
+            .collect()
+    };
+    for _ in 0..2 {
+        let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+        assert_eq!(st, StatusCode::OK, "{inbox}");
+        let raised = digest_entries(&inbox);
+        assert_eq!(raised.len(), 1, "{inbox}");
+        assert_eq!(raised[0]["id"], digest_item.as_str());
+        assert_eq!(raised[0]["kind"], "message");
+        assert_eq!(raised[0]["status"], "open");
+        assert_eq!(raised[0]["notify"], "factory");
+        assert_eq!(raised[0]["priority"], "low");
+        assert_eq!(raised[0]["projectId"], proj.id.as_str());
+        assert!(
+            raised[0]["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("완료 1건 · 거절 1건")),
+            "{inbox}"
+        );
+        let (st, again) = http_req(
+            port,
+            token,
+            Method::POST,
+            &digest_path,
+            Some(json!({ "day": digest_day })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{again}");
+    }
+
+    let (st, resolved) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/inbox/{digest_item}/resolve"),
+        Some(json!({ "status": "resolved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["status"], "resolved");
+    let (st, again) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": digest_day })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let kept = digest_entries(&inbox);
+    assert_eq!(kept.len(), 1, "{inbox}");
+    assert_eq!(kept[0]["status"], "resolved", "{inbox}");
+
+    srv.state()
+        .db
+        .as_ref()
+        .expect("db")
+        .upsert_factory_item(
+            &proj.id,
+            Some("fi-3"),
+            "merged",
+            "issue-12",
+            &json!({ "id": "fi-3", "workKey": "issue-12", "stage": "merged", "attempts": 0 }),
+        )
+        .expect("seed fi-3");
+    let (st, again) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": digest_day })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let changed = digest_entries(&inbox);
+    assert_eq!(changed.len(), 1, "{inbox}");
+    assert_eq!(changed[0]["id"], digest_item.as_str());
+    assert_eq!(changed[0]["status"], "open", "{inbox}");
+    assert!(
+        changed[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.starts_with("완료 2건 · 거절 1건")),
+        "{inbox}"
+    );
+
     srv.shutdown().await;
 
     let srv2 = spawn_server(config, None).await.expect("respawn server");
