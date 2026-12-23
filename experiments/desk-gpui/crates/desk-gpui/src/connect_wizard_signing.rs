@@ -1,6 +1,6 @@
 use super::*;
 
-const KEEP_SAVED: &str = "비워 두면 전에 저장한 값을 그대로 써요";
+const KEEP_SAVED: &str = "저장한 값이 있으면 비워 둬도 그대로 써요";
 
 pub(super) fn field(kind: ExternalConnectorKind) -> Option<(&'static str, &'static str)> {
     match kind {
