@@ -272,7 +272,7 @@ public struct SessionWorkItemTransitionInput: Sendable, Equatable {
 }
 
 public enum SessionWorkItemsPolicy {
-    public static let runDoneBoundaryNoticeKo = "세션 체크리스트는 보고 TODO·봇 결과와 별개이며, 완료 표시가 서버 run.done 판정을 바꾸지 않습니다."
+    public static let runDoneBoundaryNoticeKo = "세션 체크리스트는 에이전트가 보고한 할 일이나 봇 결과와 별개이며, 완료로 표시해도 서버의 완료 판정은 바뀌지 않습니다."
 
     public static func canMutate(
         scope: MobileScope?,
@@ -328,12 +328,12 @@ public enum SessionWorkItemsPolicy {
                 if lowered == "mobile_readonly" || lowered == "readonly_scope" || lowered == "forbidden" {
                     return "읽기 전용 연결 또는 권한 부족으로 작업 항목을 변경할 수 없습니다."
                 }
-                return message.isEmpty ? "서버가 작업 항목 변경을 거절했습니다(\(code))." : message
+                return UserFacingCopy.refusalMessageKo(code: code, fallback: message.isEmpty ? "서버가 작업 항목 변경을 거절했습니다." : message)
             default:
                 return domainError.userFacingMessageKo
             }
         }
-        return error.localizedDescription
+        return UserFacingCopy.errorMessageKo(error)
     }
 }
 

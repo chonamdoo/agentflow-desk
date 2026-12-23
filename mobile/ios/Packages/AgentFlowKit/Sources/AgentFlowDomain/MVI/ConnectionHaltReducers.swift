@@ -36,7 +36,16 @@ public enum HostEnvironmentState: Sendable, Equatable {
 
 public struct ConnectionState: Sendable, Equatable {
     public var profiles: [RemoteHostProfile]
-    public var activeProfileId: String?
+    public var activeProfileId: String? {
+        didSet { if activeProfileId != oldValue { computerChanges &+= 1 } }
+    }
+    private var computerChanges: UInt64 = 0
+
+    public var computerKey: String {
+        guard let activeProfile else { return "none-\(computerChanges)" }
+        return "\(activeProfile.id)\n\(activeProfile.environmentId ?? "")"
+    }
+
     public var vpnStatus: VpnInterfaceStatus
     public var health: ServerHealth?
     public var isCheckingHealth: Bool
@@ -48,10 +57,17 @@ public struct ConnectionState: Sendable, Equatable {
     public var pairingRetry: PairingRetry?
     public var pairingAttemptId: UInt64
     public private(set) var pairedGeneration: UInt64 = 0
+    public var hasLoadedProfiles = false
 
     mutating func didPair() {
         pairedGeneration &+= 1
     }
+
+    mutating func startNewPairingAttempt() {
+        pairingAttemptId &+= 1
+        isPairing = false
+    }
+
     public var biometricRegistered: Bool
     public var notificationsAllowed: Bool?
     public var devices: [PairedDevice]
@@ -59,9 +75,13 @@ public struct ConnectionState: Sendable, Equatable {
     public var pushRegistration: PushRegistrationStatus
     public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
+    public var disconnectError: String?
+    public var biometricRegistrationError: String?
     public var errorMessage: String?
     public var requiresRepair: Bool
     public var isSigningOut: Bool
+    public var profileAction: HostProfileAction?
+    public var profileActionError: String?
 
     public init(
         profiles: [RemoteHostProfile] = [],
@@ -87,9 +107,13 @@ public struct ConnectionState: Sendable, Equatable {
         pushRegistration: PushRegistrationStatus = .notRegistered,
         hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
+        disconnectError: String? = nil,
+        biometricRegistrationError: String? = nil,
         errorMessage: String? = nil,
         requiresRepair: Bool = false,
-        isSigningOut: Bool = false
+        isSigningOut: Bool = false,
+        profileAction: HostProfileAction? = nil,
+        profileActionError: String? = nil
     ) {
         self.profiles = profiles
         self.activeProfileId = activeProfileId
@@ -109,9 +133,26 @@ public struct ConnectionState: Sendable, Equatable {
         self.pushRegistration = pushRegistration
         self.hostEnvironment = hostEnvironment
         self.devicesError = devicesError
+        self.disconnectError = disconnectError
+        self.biometricRegistrationError = biometricRegistrationError
         self.errorMessage = errorMessage
         self.requiresRepair = requiresRepair
         self.isSigningOut = isSigningOut
+        self.profileAction = profileAction
+        self.profileActionError = profileActionError
+    }
+
+    public var canChangeProfiles: Bool {
+        profileAction == nil && !isSigningOut && !isPairing
+    }
+
+    public var isDisconnecting: Bool {
+        if case .disconnect = profileAction { return true }
+        return false
+    }
+
+    public var hasCheckedDevices: Bool {
+        serverPush != nil || devicesError != nil || requiresRepair
     }
 
     public var shouldPollInForeground: Bool {
@@ -129,6 +170,12 @@ public struct ConnectionState: Sendable, Equatable {
     }
 }
 
+public enum HostProfileAction: Sendable, Equatable {
+    case select(String)
+    case delete(String)
+    case disconnect(String)
+}
+
 public enum ConnectionIntent: Sendable, Equatable {
     case load
     case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
@@ -142,6 +189,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case hostCodeMismatch
     case scopeAccepted
     case biometricRegistration(Bool)
+    case biometricRegistrationFailed(String)
     case notificationsResolved(Bool)
     case finishPairing
     case cancelPendingPairing
@@ -150,7 +198,9 @@ public enum ConnectionIntent: Sendable, Equatable {
     case pairingFailed(PairingError, attemptId: UInt64)
     case retryPairing(now: Date)
     case selectProfile(String)
+    case profileSelected(String)
     case deleteProfile(String)
+    case profileDeleted(String, activeId: String?)
     case checkHealth
     case healthChecked(ServerHealth)
     case healthFailed(String)
@@ -164,6 +214,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case pushRegistration(PushRegistrationStatus)
     case sessionUnauthorized
     case disconnectThisDevice
+    case disconnectFailed(String)
     case signOutThisDevice
     case signOutFailed(String)
     case disconnected(String)
@@ -196,11 +247,12 @@ public struct ConnectionReducer: MviReducer {
 
         case .loaded(let profiles, let activeId, let vpn):
             next.profiles = profiles
+            next.hasLoadedProfiles = true
             next.activeProfileId = activeId
             next.vpnStatus = vpn
             if let active = next.activeProfile {
                 next.isCheckingHealth = true
-                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices])
+                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices, .registerPendingPush])
             }
             return ReduceResult(state: next)
 
@@ -210,8 +262,9 @@ public struct ConnectionReducer: MviReducer {
 
         case .receiveDeepLinkURI(let rawURI):
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             next.pairingInput = trimmed
+            next.biometricRegistrationError = nil
             next.errorMessage = nil
             guard !trimmed.isEmpty else {
                 next.pendingConfirmation = nil
@@ -235,7 +288,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .submitPairingURI(let uri):
             let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             guard !trimmed.isEmpty else {
                 next.errorMessage = "agentflow://pair 주소를 입력하세요."
                 return ReduceResult(state: next)
@@ -249,6 +302,7 @@ public struct ConnectionReducer: MviReducer {
                 )
                 next.hostEnvironment = .idle
                 next.stage = .scanned
+                next.biometricRegistrationError = nil
                 next.errorMessage = nil
             } catch {
                 next.errorMessage = error.localizedDescription
@@ -256,7 +310,7 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .startManualPairing(let host, let credential):
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             do {
                 let uri = try PairingUriParser.buildManualPairingURI(host: host, credential: credential)
                 let payload = try PairingUriParser.parse(uri)
@@ -267,6 +321,7 @@ public struct ConnectionReducer: MviReducer {
                 )
                 next.pendingConfirmation = pending
                 next.pairingRetry = nil
+                next.biometricRegistrationError = nil
                 next.errorMessage = nil
                 if payload.bearerToken != nil, payload.pairingCode == nil {
                     next.hostEnvironment = .idle
@@ -286,7 +341,7 @@ public struct ConnectionReducer: MviReducer {
             guard next.pendingConfirmation != nil, next.stage == .scanned else {
                 return ReduceResult(state: next)
             }
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             next.stage = .hostCheck
             if let url = next.pendingConfirmation?.payload.primaryURL {
                 next.hostEnvironment = .loading
@@ -319,11 +374,23 @@ public struct ConnectionReducer: MviReducer {
 
         case .scopeAccepted:
             guard next.stage == .scope else { return ReduceResult(state: next) }
+            next.biometricRegistrationError = nil
+            next.errorMessage = nil
             next.stage = .permissions
             return ReduceResult(state: next)
 
         case .biometricRegistration(let registered):
             next.biometricRegistered = registered
+            if registered {
+                next.biometricRegistrationError = nil
+                next.errorMessage = nil
+            }
+            return ReduceResult(state: next)
+
+        case .biometricRegistrationFailed(let message):
+            next.biometricRegistered = false
+            next.biometricRegistrationError = message
+            next.errorMessage = message
             return ReduceResult(state: next)
 
         case .notificationsResolved(let allowed):
@@ -336,22 +403,26 @@ public struct ConnectionReducer: MviReducer {
             }
             next.stage = .connecting
             next.isPairing = true
+            next.biometricRegistrationError = nil
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.pairURI(pending.rawURI, attemptId: next.pairingAttemptId)])
 
         case .cancelPendingPairing:
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.hostEnvironment = .idle
+            next.biometricRegistrationError = nil
+            next.errorMessage = nil
             next.stage = .idle
             return ReduceResult(state: next)
 
         case .dismissPairingResult:
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.hostEnvironment = .idle
+            next.biometricRegistrationError = nil
             next.stage = .idle
             next.errorMessage = nil
             return ReduceResult(state: next)
@@ -361,29 +432,24 @@ public struct ConnectionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.didPair()
-            next.pairingAttemptId &+= 1
-            next.isPairing = false
+            next.startNewPairingAttempt()
             next.pairingInput = ""
             next.pendingConfirmation = nil
             next.pairingRetry = nil
             next.stage = .connected
-            next.requiresRepair = false
-            next.errorMessage = nil
             if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
                 next.profiles[index] = profile
             } else {
                 next.profiles.insert(profile, at: 0)
             }
             next.activeProfileId = profile.id
-            next.isCheckingHealth = true
-            return ReduceResult(state: next, effects: [.probeHealth(profile), .fetchDevices, .registerPendingPush])
+            return Self.startUsingActiveProfile(next)
 
         case .pairingFailed(let failure, let attemptId):
             guard attemptId == next.pairingAttemptId else {
                 return ReduceResult(state: next)
             }
-            next.pairingAttemptId &+= 1
-            next.isPairing = false
+            next.startNewPairingAttempt()
             next.pairingRetry = failure.canRetrySameQr ? next.pendingConfirmation.map(PairingRetry.exchange) : nil
             next.pendingConfirmation = nil
             next.errorMessage = nil
@@ -394,7 +460,7 @@ public struct ConnectionReducer: MviReducer {
             guard case .failed = next.stage, let retry = next.pairingRetry else {
                 return ReduceResult(state: next)
             }
-            next.pairingAttemptId &+= 1
+            next.startNewPairingAttempt()
             next.pairingRetry = nil
             let confirmation = retry.confirmation
             guard !confirmation.payload.isExpired(at: now) else {
@@ -415,20 +481,38 @@ public struct ConnectionReducer: MviReducer {
             }
 
         case .selectProfile(let id):
-            next.activeProfileId = id
-            next.health = nil
-            next.errorMessage = nil
-            next.requiresRepair = false
+            guard next.canChangeProfiles,
+                  next.activeProfile?.id != id,
+                  next.profiles.contains(where: { $0.id == id }) else {
+                return ReduceResult(state: next)
+            }
+            next.profileAction = .select(id)
+            next.profileActionError = nil
             return ReduceResult(state: next, effects: [.activateProfile(id)])
 
+        case .profileSelected(let id):
+            guard next.profileAction == .select(id) else { return ReduceResult(state: next) }
+            next.profileAction = nil
+            next.activeProfileId = id
+            return Self.startUsingActiveProfile(next)
+
         case .deleteProfile(let id):
-            next.profiles.removeAll { $0.id == id }
-            if next.activeProfileId == id {
-                next.activeProfileId = next.profiles.first?.id
-                next.health = nil
-                next.requiresRepair = false
+            guard next.canChangeProfiles, next.profiles.contains(where: { $0.id == id }) else {
+                return ReduceResult(state: next)
             }
+            next.profileAction = .delete(id)
+            next.profileActionError = nil
             return ReduceResult(state: next, effects: [.removeProfile(id)])
+
+        case .profileDeleted(let id, let activeId):
+            guard next.profileAction == .delete(id) else { return ReduceResult(state: next) }
+            let previousId = next.activeProfile?.id
+            next.profileAction = nil
+            next.profiles.removeAll { $0.id == id }
+            next.activeProfileId = activeId
+            return next.activeProfile?.id == previousId
+                ? ReduceResult(state: next)
+                : Self.startUsingActiveProfile(next)
 
         case .checkHealth:
             guard let active = next.activeProfile else {
@@ -453,7 +537,8 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .profileActionFailed(let message):
-            next.errorMessage = message
+            next.profileAction = nil
+            next.profileActionError = message
             return ReduceResult(state: next)
 
         case .vpnUpdated(let status):
@@ -480,7 +565,7 @@ public struct ConnectionReducer: MviReducer {
             let probedEnv = environment.environmentId?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !qrEnv.isEmpty, !probedEnv.isEmpty, probedEnv != qrEnv {
-                next.pairingAttemptId &+= 1
+                next.startNewPairingAttempt()
                 next.hostEnvironment = .failed(PairingFailureReason.environmentMismatch.titleKo)
                 next.pendingConfirmation = nil
                 next.pairingRetry = nil
@@ -522,32 +607,56 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .disconnectThisDevice:
-            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
-            next.devicesError = nil
+            guard let active = next.activeProfile, next.canChangeProfiles else { return ReduceResult(state: next) }
+            next.profileAction = .disconnect(active.id)
+            next.disconnectError = nil
             return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
 
+        case .disconnectFailed(let message):
+            next.profileAction = nil
+            next.disconnectError = message
+            return ReduceResult(state: next)
+
         case .signOutThisDevice:
-            guard let active = next.activeProfile, !next.isSigningOut else { return ReduceResult(state: next) }
+            guard let active = next.activeProfile, next.canChangeProfiles else { return ReduceResult(state: next) }
             next.isSigningOut = true
-            next.devicesError = nil
+            next.disconnectError = nil
             return ReduceResult(state: next, effects: [.signOutCurrent(profileId: active.id)])
 
         case .signOutFailed(let message):
             next.isSigningOut = false
-            next.devicesError = message
+            next.disconnectError = message
             return ReduceResult(state: next)
 
         case .disconnected(let id):
-            next.profiles.removeAll { $0.id == id }
-            next.activeProfileId = next.profiles.first?.id
-            next.health = nil
-            next.devices = []
-            next.serverPush = nil
-            next.pushRegistration = .notRegistered
-            next.requiresRepair = false
+            let previousId = next.activeProfile?.id
+            next.profileAction = nil
             next.isSigningOut = false
-            return ReduceResult(state: next)
+            next.disconnectError = nil
+            next.profiles.removeAll { $0.id == id }
+            guard previousId == id else { return ReduceResult(state: next) }
+            next.activeProfileId = next.profiles.first?.id
+            return Self.startUsingActiveProfile(next)
         }
+    }
+
+    private static func startUsingActiveProfile(
+        _ state: ConnectionState
+    ) -> ReduceResult<ConnectionState, ConnectionEffect> {
+        var next = state
+        next.health = nil
+        next.isCheckingHealth = false
+        next.biometricRegistrationError = nil
+        next.errorMessage = nil
+        next.requiresRepair = false
+        next.devices = []
+        next.devicesError = nil
+        next.disconnectError = nil
+        next.serverPush = nil
+        next.pushRegistration = .notRegistered
+        guard let active = next.activeProfile else { return ReduceResult(state: next) }
+        next.isCheckingHealth = true
+        return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices, .registerPendingPush])
     }
 
     private static let stagesBeforeExchange: [PairingStage] = [.hostCheck, .qrSummary, .scope, .permissions]
@@ -578,6 +687,7 @@ public struct GlobalHaltState: Sendable, Equatable {
     public var releaseStep: ReleaseStep
     public var isSubmitting: Bool
     public var errorMessage: String?
+    public var statusError: String?
     /// False until the server has answered once; `estop` is a placeholder before that.
     public var statusKnown: Bool
 
@@ -586,6 +696,7 @@ public struct GlobalHaltState: Sendable, Equatable {
         releaseStep: ReleaseStep = .idle,
         isSubmitting: Bool = false,
         errorMessage: String? = nil,
+        statusError: String? = nil,
         statusKnown: Bool = false
     ) {
         self.statusKnown = statusKnown
@@ -593,6 +704,7 @@ public struct GlobalHaltState: Sendable, Equatable {
         self.releaseStep = releaseStep
         self.isSubmitting = isSubmitting
         self.errorMessage = errorMessage
+        self.statusError = statusError
     }
 }
 
@@ -603,6 +715,9 @@ public enum GlobalHaltIntent: Sendable, Equatable {
     case advanceReleaseStep2
     case confirmRelease
     case cancelRelease
+    case resetForConnectionChange
+    case statusLoaded(EstopState)
+    case statusFailed(String)
     case updated(EstopState)
     case failed(String)
 }
@@ -652,8 +767,28 @@ public struct GlobalHaltReducer: MviReducer {
             return ReduceResult(state: next, effects: [.releaseEstop])
 
         case .cancelRelease:
+            guard !next.isSubmitting else { return ReduceResult(state: next) }
             next.releaseStep = .idle
             next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            return ReduceResult(state: GlobalHaltState())
+
+        case .statusLoaded(let estop):
+            guard !next.isSubmitting else { return ReduceResult(state: next) }
+            if estop.active != next.estop.active || estop.estopEpoch != next.estop.estopEpoch {
+                next.releaseStep = .idle
+                next.errorMessage = nil
+            }
+            next.estop = estop
+            next.statusKnown = true
+            next.statusError = nil
+            return ReduceResult(state: next)
+
+        case .statusFailed(let message):
+            guard !next.isSubmitting else { return ReduceResult(state: next) }
+            next.statusError = message
             return ReduceResult(state: next)
 
         case .updated(let estop):
@@ -662,6 +797,7 @@ public struct GlobalHaltReducer: MviReducer {
             next.isSubmitting = false
             next.releaseStep = .idle
             next.errorMessage = nil
+            next.statusError = nil
             return ReduceResult(state: next)
 
         case .failed(let message):

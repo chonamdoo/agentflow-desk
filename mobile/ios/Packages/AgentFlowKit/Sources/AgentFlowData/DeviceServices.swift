@@ -321,7 +321,7 @@ public actor ApprovalAlertService {
             let action = approval.source == .sessionTool ? approval.authorityTool : Self.kindLabel(approval.actionClass)
             content.body = "\(approval.botName): \(action) 승인 필요"
             content.sound = .default
-            let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: nil)
+            let request = UNNotificationRequest(identifier: AppLink.localApprovalIdentifier(approval.id), content: content, trigger: nil)
             // A refused local alert has nothing the user could act on; the approval itself stays in the inbox.
             try? await center.add(request)
         }
@@ -344,12 +344,11 @@ public actor ApprovalAlertService {
 }
 
 #if canImport(UserNotifications)
-/// Lets alerts show while the app is open and routes tapped `qa.result` notifications.
 public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
-    private let onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)?
+    private let onTap: @Sendable (String, [AnyHashable: Any]) -> Void
 
-    public init(onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)? = nil) {
-        self.onQaPush = onQaPush
+    public init(onTap: @escaping @Sendable (String, [AnyHashable: Any]) -> Void) {
+        self.onTap = onTap
         super.init()
     }
 
@@ -364,10 +363,8 @@ public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDe
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let userInfo = response.notification.request.content.userInfo
-        if let payload = QaPushNotificationPayload.parse(userInfo: userInfo) {
-            onQaPush?(payload)
-        }
+        let request = response.notification.request
+        onTap(request.identifier, request.content.userInfo)
     }
 }
 #endif

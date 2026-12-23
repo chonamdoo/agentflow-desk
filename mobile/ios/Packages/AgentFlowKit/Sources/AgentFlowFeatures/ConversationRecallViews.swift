@@ -1281,7 +1281,7 @@ struct NewSessionApprovedMemoriesCard: View {
                                     .foregroundStyle(palette.fg3)
                                 Spacer(minLength: 0)
                             }
-                            Text("승인 \(memory.approvedAt) · \(memory.visibilityLabelKo)")
+                            Text("승인 \(UserFacingCopy.formatIsoDateTimeKo(memory.approvedAt)) · \(memory.visibilityLabelKo)")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1893,7 +1893,7 @@ public struct ApprovedMemoriesSettingsView: View {
                                 )
                                 Spacer(minLength: 0)
                             }
-                            Text("\(entry.at) · \(entry.actor)")
+                            Text("\(UserFacingCopy.formatIsoDateTimeKo(entry.at)) · \(UserFacingCopy.actorLabelKo(entry.actor))")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1912,13 +1912,12 @@ public struct ApprovedMemoriesSettingsView: View {
                 .accessibilityIdentifier("recall-audit-list")
             }
         }
-        .confirmationDialog(
+        .alert(
             "이 기억을 철회할까요?",
             isPresented: Binding(
                 get: { viewModel.pendingRevokeMemory != nil },
                 set: { if !$0 { viewModel.cancelRevoke() } }
             ),
-            titleVisibility: .visible,
             presenting: viewModel.pendingRevokeMemory
         ) { targetMemory in
             Button("철회 확인", role: .destructive) {
@@ -1959,7 +1958,7 @@ public struct ApprovedMemoriesSettingsView: View {
                 KindTag("판 \(memory.contentRevision)")
                 Spacer(minLength: 0)
             }
-            Text("승인 \(memory.approvedAt) · \(memory.visibilityLabelKo)")
+            Text("승인 \(UserFacingCopy.formatIsoDateTimeKo(memory.approvedAt)) · \(memory.visibilityLabelKo)")
                 .font(AgentFlowFont.xxxs)
                 .foregroundStyle(palette.fg3)
                 .fixedSize(horizontal: false, vertical: true)
