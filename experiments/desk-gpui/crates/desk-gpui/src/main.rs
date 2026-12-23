@@ -3903,8 +3903,12 @@ impl DeskApp {
                     );
                 },
             ));
+            let backend_for_queue = backend_for_compact.clone();
             let backend_for_compaction_policy = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
+            pane.set_on_queue(Arc::new(move |sid, action| {
+                backend_for_queue.queued_messages(sid, action);
+            }));
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
             }));
@@ -9976,6 +9980,13 @@ impl DeskApp {
                     }
                 }
                 cx.notify();
+            }
+            BackendMsg::QueuedMessages {
+                session_id, reply, ..
+            } => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_queue_reply(&session_id, reply, cx);
+                });
             }
             BackendMsg::SessionCompacted {
                 session_id, result, ..

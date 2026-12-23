@@ -50,6 +50,9 @@ async fn with_the_real_server(screen: &mut Screen<'_>) -> Result<(), String> {
     a_failed_run_does_not_lose_the_next_message(screen, &relay).await?;
     reopening_keeps_the_waiting_message(screen, &relay).await?;
     stopping_keeps_the_text_and_says_it_was_not_sent(screen, &relay).await?;
+    a_waiting_message_can_be_deleted(screen).await?;
+    a_waiting_message_can_be_sent_ahead(screen).await?;
+    a_message_left_after_archiving_can_be_sent(screen).await?;
     nothing_is_queued_while_disconnected(screen, &relay).await?;
     a_read_only_device_keeps_its_text(screen, &relay, &probe).await
 }
@@ -150,6 +153,89 @@ async fn stopping_keeps_the_text_and_says_it_was_not_sent(
         screen.delivered("stopped") == ["first"] && relay.posts(&messages(&sid)) == 2,
         "a message cancelled by stopping still ran or was sent again",
     )
+}
+
+async fn a_waiting_message_can_be_deleted(screen: &mut Screen<'_>) -> Result<(), String> {
+    let sid = screen.start_run("delete", "hold").await?;
+    screen.enter("QUEUE:delete:second:go").await?;
+    let id = screen.kept("delete:second").await?;
+    screen.on_pane(|pane, cx| pane.press_delete_kept(&id, cx))?;
+    screen.rest(SETTLE).await;
+    ensure(
+        screen.server_queue(&sid) == [id.clone()],
+        "pressing delete removed the message before it was confirmed",
+    )?;
+    screen.on_pane(|pane, cx| pane.confirm_delete_kept(&id, cx))?;
+    screen
+        .until("the deleted message left the list", |pane| {
+            pane.current_kept_messages().is_empty()
+        })
+        .await?;
+    screen.label("delete:second", Some(NOT_SENT)).await?;
+    ensure(
+        screen.server_queue(&sid).is_empty(),
+        "the server still holds the deleted message",
+    )?;
+    screen.release("delete")?;
+    screen.rest(SETTLE).await;
+    ensure(
+        screen.delivered("delete") == ["first"],
+        "a deleted message still ran",
+    )
+}
+
+async fn a_waiting_message_can_be_sent_ahead(screen: &mut Screen<'_>) -> Result<(), String> {
+    let sid = screen.start_run("ahead", "hold").await?;
+    screen.enter("QUEUE:ahead:second:go").await?;
+    screen.enter("QUEUE:ahead:third:go").await?;
+    let id = screen.kept("ahead:third").await?;
+    screen.on_pane(|pane, cx| pane.press_send_kept(&id, cx))?;
+    screen
+        .wait_delivered("ahead", &["first", "third", "second"])
+        .await?;
+    screen
+        .until("nothing is left waiting", |pane| {
+            pane.current_kept_messages().is_empty() && pane.current_kept_error().is_none()
+        })
+        .await?;
+    ensure(
+        screen.server_queue(&sid).is_empty(),
+        "the server still holds a message that ran",
+    )
+}
+
+async fn a_message_left_after_archiving_can_be_sent(screen: &mut Screen<'_>) -> Result<(), String> {
+    let sid = screen.start_run("kept", "hold").await?;
+    screen.enter("QUEUE:kept:second:go").await?;
+    let id = screen.kept("kept:second").await?;
+    let other = screen.session("보관 전에 여는 대화")?;
+    screen.select(&other).await?;
+    screen.post(
+        &format!("/api/sessions/{sid}/archive"),
+        &json!({ "force": false }),
+    )?;
+    screen.post(&format!("/api/sessions/{sid}/unarchive"), &json!({}))?;
+    screen.rest(SETTLE).await;
+    ensure(
+        screen.delivered("kept") == ["first"],
+        "restoring the conversation sent the waiting message by itself",
+    )?;
+    screen.select(&sid).await?;
+    screen
+        .until("the restored conversation lists what was left", |pane| {
+            pane.current_kept_messages()
+                .iter()
+                .any(|(listed, _)| listed == &id)
+                && !crate::thread_pane::can_interrupt_session(&pane.session_status)
+        })
+        .await?;
+    screen.on_pane(|pane, cx| pane.press_send_kept(&id, cx))?;
+    screen.wait_delivered("kept", &["first", "second"]).await?;
+    screen
+        .until("the sent message left the list", |pane| {
+            pane.current_kept_messages().is_empty() && pane.current_kept_error().is_none()
+        })
+        .await
 }
 
 async fn nothing_is_queued_while_disconnected(
@@ -349,6 +435,52 @@ impl Screen<'_> {
                 .map_err(|e| e.to_string())
         })
         .await
+    }
+
+    async fn kept(&mut self, name: &str) -> Result<String, String> {
+        let needle = format!("QUEUE:{name}:");
+        let mut id = None;
+        self.until(&format!("{name} listed as waiting"), |pane| {
+            id = pane
+                .current_kept_messages()
+                .into_iter()
+                .find(|(_, text)| text.contains(&needle))
+                .map(|(id, _)| id);
+            id.is_some()
+        })
+        .await?;
+        id.ok_or_else(|| format!("{name} has no id"))
+    }
+
+    fn on_pane(
+        &mut self,
+        run: impl FnOnce(
+            &mut crate::thread_pane::ThreadPane,
+            &mut gpui::Context<crate::thread_pane::ThreadPane>,
+        ),
+    ) -> Result<(), String> {
+        self.app
+            .update(self.cx, |app, cx| app.thread_pane.update(cx, run))
+            .map_err(|e| e.to_string())
+    }
+
+    fn server_queue(&self, sid: &str) -> Vec<String> {
+        let path = format!("/api/sessions/{sid}/queue");
+        let (_, body) = http_json(self.base_url, "GET", &path, HOST_TOKEN, None);
+        body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Result<(), String> {
+        let (status, reply) = http_json(self.base_url, "POST", path, HOST_TOKEN, Some(body));
+        ensure(
+            (200..300).contains(&status),
+            &format!("{path} answered {status}: {reply}"),
+        )
     }
 
     async fn label(&mut self, name: &str, wanted: Option<&str>) -> Result<(), String> {

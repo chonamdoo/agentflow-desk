@@ -915,6 +915,7 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
         || ty.starts_with("agent.item.")
         || ty.starts_with("agent.thread.")
         || ty.starts_with("agent.session.")
+        || matches!(ty, "message.queued" | "message.dequeued" | "message.edited")
         || ty == "session.updated"
         || ty == "session.created"
         || ty == "session.work_items.updated";
@@ -1598,6 +1599,20 @@ fn initial_jitter_seed(base_url: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_in_the_waiting_messages_reloads_the_conversation() {
+        for event_type in ["message.queued", "message.dequeued", "message.edited"] {
+            let raw = RawEventEnvelope {
+                seq: 89,
+                session_id: Some("sess-1".into()),
+                event_type: event_type.into(),
+                payload: serde_json::json!({"sessionId": "sess-1", "messageId": "turn-42"}),
+                ts: String::new(),
+            };
+            assert_eq!(transcript_session_id(&raw), Some("sess-1"));
+        }
+    }
 
     #[test]
     fn classifies_private_personal_assist_notices() {

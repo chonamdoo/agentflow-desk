@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use desk_protocol::QueuedMessage;
 use gpui::{AppContext, Context, IntoElement};
 
 use crate::gallery::registry::{
@@ -8,8 +9,14 @@ use crate::gallery::registry::{
 use crate::theme::ThemeMode;
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
+use crate::thread_pane::kept_messages::{QueueAction, QueueReply};
 
-const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
+const SOURCES: &[&str] = &[
+    "thread_pane.rs",
+    "send_recovery.rs",
+    "slash_commands.rs",
+    "kept_messages.rs",
+];
 const SESSION_ID: &str = "session-demo";
 
 fn expected_composer_actions() -> Vec<String> {
@@ -50,6 +57,28 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_composer_actions),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "kept-messages",
+        class: StateClass::Typical,
+        build: kept_messages,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_composer_actions),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "kept-delete-confirm",
+        class: StateClass::Blocked,
+        build: kept_delete_confirm,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_composer_actions),
+        min_nodes: None,
+    },
 ];
 
 type Sent = Arc<Mutex<Option<Arc<SendIntent>>>>;
@@ -78,6 +107,36 @@ fn send_failed(fx: &mut FixtureCx) -> GalleryView {
             )),
             cx,
         );
+    })
+}
+
+fn hold_two_messages(pane: &mut ThreadPane, cx: &mut Context<ThreadPane>) {
+    let message = |id: &str, text: &str| QueuedMessage {
+        id: id.into(),
+        input: serde_json::json!({ "text": text }),
+    };
+    pane.apply_queue_reply(
+        SESSION_ID,
+        QueueReply {
+            action: QueueAction::Load,
+            outcome: Ok(()),
+            messages: Some(vec![
+                message("turn-1", "검토 의견을 반영한 뒤 다시 알려 주세요."),
+                message("turn-2", "끝나면 변경 요약도 함께 적어 주세요."),
+            ]),
+        },
+        cx,
+    );
+}
+
+fn kept_messages(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, _, cx| hold_two_messages(pane, cx))
+}
+
+fn kept_delete_confirm(fx: &mut FixtureCx) -> GalleryView {
+    session(fx, |pane, _, cx| {
+        hold_two_messages(pane, cx);
+        pane.press_delete_kept("turn-1", cx);
     })
 }
 

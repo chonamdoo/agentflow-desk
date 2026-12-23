@@ -497,6 +497,37 @@ pub struct SessionSnapshot {
     pub focused: Option<Value>,
 }
 
+/// A message the server is holding, from `GET /api/sessions/:id/queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedMessage {
+    pub id: String,
+    #[serde(default)]
+    pub input: serde_json::Value,
+}
+
+impl QueuedMessage {
+    pub fn text(&self) -> &str {
+        self.input
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| self.input.as_str())
+            .unwrap_or_default()
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.input
+            .get("attachments")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QueuedMessagesResponse {
+    #[serde(default)]
+    pub messages: Vec<QueuedMessage>,
+}
+
 /// How `POST /api/sessions/:id/messages` handles an active turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

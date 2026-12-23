@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "dictation.rs"]
 mod dictation;
+#[path = "kept_messages.rs"]
+pub mod kept_messages;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]
@@ -1995,6 +1997,8 @@ pub struct ThreadPane {
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
     waiting_sends: waiting_messages::WaitingSends,
+    kept: kept_messages::KeptMessages,
+    on_queue: Option<kept_messages::QueueHandler>,
     working_progress: ThreadTurnProgressTracker,
     pub(crate) awaiting_turn_confirmation: bool,
     pub(crate) working_was_active: bool,
@@ -2202,6 +2206,8 @@ impl ThreadPane {
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
             waiting_sends: waiting_messages::WaitingSends::default(),
+            kept: kept_messages::KeptMessages::default(),
+            on_queue: None,
             working_progress: ThreadTurnProgressTracker::default(),
             awaiting_turn_confirmation: false,
             working_was_active: false,
@@ -4802,6 +4808,7 @@ impl ThreadPane {
         }
         self.displayed_session_id = Some(sid);
         self.items = items;
+        self.refresh_kept_messages();
         if self.working_last_prompt.is_none()
             && self.working_last_attachments.is_empty()
             && self.working_last_user_item_id.is_none()
@@ -8204,6 +8211,9 @@ impl Render for ThreadPane {
                     )
                 });
             composer_card = composer_card.child(notices);
+        }
+        if let Some(card) = self.render_kept_messages(palette, cx) {
+            root = root.child(card);
         }
         let queues = self.answer_underway() && !self.sending();
         root = root.when(queues && can_send && has_draft && !lookup, |section| {

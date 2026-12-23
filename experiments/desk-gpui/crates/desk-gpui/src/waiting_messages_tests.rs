@@ -141,3 +141,33 @@ fn the_next_answer_is_timed_even_if_its_message_was_never_seen_waiting() {
     assert!(!next_prompt_began(&before, &picked_up, true));
     assert!(!next_prompt_began(&picked_up[1..], &picked_up, false));
 }
+
+#[test]
+fn sending_one_ahead_keeps_the_others_and_a_refusal_restores_the_order() {
+    let mut outbox = crate::thread_pane::chat_send::SendOutbox::default();
+    let mut sends = WaitingSends::default();
+    for (session, text) in [("a", "첫째"), ("b", "둘째"), ("c", "셋째")] {
+        let intent = outbox
+            .capture_retry(
+                std::sync::Arc::from("server"),
+                session,
+                text.to_string(),
+                Vec::new(),
+                None,
+            )
+            .expect("intent");
+        sends.add(&intent);
+    }
+    let order = |sends: &WaitingSends| {
+        sends
+            .0
+            .iter()
+            .map(|intent| intent.content.text.to_string())
+            .collect::<Vec<_>>()
+    };
+    let place = sends.send_first("셋째").expect("waiting");
+    assert_eq!(order(&sends), ["셋째", "첫째", "둘째"]);
+    sends.put_back(place);
+    assert_eq!(order(&sends), ["첫째", "둘째", "셋째"]);
+    assert_eq!(sends.send_first("없는 말"), None);
+}

@@ -49,6 +49,10 @@ pub fn is_delivered_prompt(item: &ThreadItemView) -> bool {
         && item.badge != NOT_SENT_BADGE
 }
 
+pub fn is_waiting_prompt(item: &ThreadItemView) -> bool {
+    item.role_kind == ThreadRoleKind::User && item.badge == WAITING_BADGE
+}
+
 pub fn next_prompt_began(
     before: &[ThreadItemView],
     after: &[ThreadItemView],
@@ -80,6 +84,22 @@ pub struct WaitingSends(VecDeque<Arc<SendIntent>>);
 impl WaitingSends {
     pub fn add(&mut self, intent: &Arc<SendIntent>) {
         self.0.push_back(Arc::clone(intent));
+    }
+
+    pub fn send_first(&mut self, prompt: &str) -> Option<usize> {
+        let place = self
+            .0
+            .iter()
+            .position(|intent| same_prompt(&intent.content.text, prompt))?;
+        let intent = self.0.remove(place)?;
+        self.0.push_front(intent);
+        Some(place)
+    }
+
+    pub fn put_back(&mut self, place: usize) {
+        if let Some(intent) = self.0.pop_front() {
+            self.0.insert(place.min(self.0.len()), intent);
+        }
     }
 
     pub fn forget(&mut self, id: u64) {

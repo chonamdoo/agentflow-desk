@@ -365,6 +365,11 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<UsageSessionSummary, String>,
     },
+    QueuedMessages {
+        connection: u64,
+        session_id: String,
+        reply: crate::thread_pane::kept_messages::QueueReply,
+    },
     SessionExported {
         session_id: String,
         format: ThreadExportFormat,
@@ -1357,6 +1362,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionCompactionPolicyPatched {
+                connection: generation,
+                ..
+            }
+            | Self::QueuedMessages {
                 connection: generation,
                 ..
             }
@@ -3244,6 +3253,48 @@ impl BackendController {
             if let Err(err) = client.stop_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
             }
+        });
+    }
+
+    pub fn queued_messages(
+        &self,
+        session_id: String,
+        action: crate::thread_pane::kept_messages::QueueAction,
+    ) {
+        use crate::thread_pane::kept_messages::{QueueAction, QueueReply};
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::QueuedMessages {
+                connection,
+                session_id,
+                reply: QueueReply {
+                    action,
+                    outcome: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                    messages: None,
+                },
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = match &action {
+                QueueAction::Load => Ok(()),
+                QueueAction::Delete(id) => client.delete_queued_message(&session_id, id).await,
+                QueueAction::SendNow(id) => client.send_queued_message_now(&session_id, id).await,
+            }
+            .map_err(|err| err.to_string());
+            let messages = client.list_queued_messages(&session_id).await.ok();
+            let _ = tx
+                .send(BackendMsg::QueuedMessages {
+                    connection,
+                    session_id,
+                    reply: QueueReply {
+                        action,
+                        outcome,
+                        messages,
+                    },
+                })
+                .await;
         });
     }
 
