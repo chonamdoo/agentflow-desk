@@ -667,7 +667,7 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         if scope.is_restricted() {
-            if body.get("budgets").is_none() {
+            if body.get("budgets").is_none_or(Value::is_null) {
                 body["budgets"] = json!([]);
             }
             let stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
@@ -1238,7 +1238,8 @@ async fn handle_automations(
                     }
                     if let Some(ref pid) = project_filter {
                         list.retain(|a| {
-                            crate::automation_engine::automation_matches_project(a, pid)
+                            scope.allows(Some(pid), &aliases)
+                                && crate::automation_engine::automation_matches_project(a, pid)
                         });
                     }
                     if want_list_envelope {
@@ -1701,7 +1702,10 @@ async fn handle_automations(
                         "Invalid projectId",
                     ));
                 }
-                list.retain(|a| crate::automation_engine::automation_matches_project(a, &pid));
+                list.retain(|a| {
+                    scope.allows(Some(&pid), &aliases)
+                        && crate::automation_engine::automation_matches_project(a, &pid)
+                });
             }
             crate::automation_engine::sharing::export_all(&list, &token)
         })
@@ -1739,7 +1743,8 @@ async fn handle_automations(
                 db,
                 &data_dir,
                 project_id.as_deref(),
-                |project_id| scope.allows_or_projectless(project_id, &aliases),
+                &aliases,
+                &scope,
                 limit,
             )?;
             if let Value::Array(items) = &mut upcoming {
@@ -2338,11 +2343,7 @@ async fn handle_automations(
                     )?;
                     if action_kind == "skip-next" || action_kind == "unskip-next" {
                         let upcoming = crate::automations_catalog::list_upcoming_runs(
-                            db,
-                            &data_dir,
-                            scope_pid,
-                            |_| true,
-                            100,
+                            db, &data_dir, scope_pid, &aliases, &scope, 100,
                         )?;
                         let want_skipped = action_kind == "skip-next";
                         let mut matched = upcoming

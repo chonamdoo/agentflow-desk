@@ -1,13 +1,17 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
-use af_desk_db::{AutomationRecord, BotOwned, DbError, DeskDb, EventRecord, InboxItemRecord};
+use af_desk_db::{
+    AutomationRecord, BotOwned, DbError, DeskDb, EventRecord, InboxItemRecord, RunnerRecord,
+};
 use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::EphemeralEvent;
 use crate::features::af_cli::attach_inbox::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 use crate::features::read_api::registry::Registry;
+use crate::routes_batch1::run_db;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileReadScopePolicy {
@@ -37,6 +41,7 @@ pub enum RealtimeEventScopePolicy {
     QaBound,
     BotOrRoomBound,
     FilterAutomationIdList,
+    FilterSettings(&'static str),
     ChannelTicketBound,
     ConflictBound,
     RunnerBound,
@@ -334,7 +339,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/images/engines",
         "/api/images/engines",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/projects/config-schema",
@@ -439,7 +444,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/mobile/devices",
         "/api/mobile/devices",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/mcp-marketplace/catalog",
@@ -962,6 +967,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy("bots.estop.updated", RealtimeEventScopePolicy::GlobalSafe),
     event_policy("providers.updated", RealtimeEventScopePolicy::GlobalSafe),
     event_policy(
+        "settings.updated",
+        RealtimeEventScopePolicy::FilterSettings("/settings"),
+    ),
+    event_policy(
         "personal_assist.capability_changed",
         RealtimeEventScopePolicy::GlobalSafe,
     ),
@@ -1061,6 +1070,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "session.queue.sent_now",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.queue.deleted",
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
@@ -1321,6 +1334,7 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy("bot.run.created", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.failed", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.run.estopped", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.started", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.updated", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy(
@@ -1427,6 +1441,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
+        "workflow.model_handoff.failed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
         "workflow.model_handoff.needs_you",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
@@ -1526,6 +1544,16 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         "connector.send_requested",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
+    event_policy(
+        "connector.sync_failed",
+        RealtimeEventScopePolicy::GlobalSafe,
+    ),
+    event_policy("connector.synced", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy(
+        "connector.test_failed",
+        RealtimeEventScopePolicy::GlobalSafe,
+    ),
+    event_policy("connector.tested", RealtimeEventScopePolicy::GlobalSafe),
     event_policy("connector.updated", RealtimeEventScopePolicy::GlobalSafe),
     event_policy("connector.upserted", RealtimeEventScopePolicy::GlobalSafe),
     event_policy(
@@ -1996,14 +2024,26 @@ pub(crate) fn keep_hidden_budgets(
     if !scope.is_restricted() {
         return;
     }
-    let hidden = stored["budgets"]
+    let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let (hidden, visible): (Vec<&Value>, Vec<&Value>) = stored["budgets"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)));
-    if let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) {
-        budgets.extend(hidden.cloned());
+        .partition(|budget| {
+            row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases))
+        });
+    let known: BTreeSet<&str> = visible
+        .into_iter()
+        .filter_map(|budget| non_empty_pointer(budget, "/id"))
+        .collect();
+    for budget in budgets.iter_mut() {
+        if non_empty_pointer(budget, "/id").is_some_and(|id| !known.contains(id)) {
+            budget["id"] = json!(format!("budget-{}", uuid::Uuid::new_v4().simple()));
+        }
     }
+    budgets.extend(hidden.into_iter().cloned());
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -2270,15 +2310,27 @@ fn check_runner_bound(
         return Ok(false);
     };
     let runners = db.list_runners()?;
-    let Some(runner) = runners.iter().find(|runner| runner.id == runner_id) else {
-        return Ok(false);
-    };
-    if let Some(session_id) = runner.session_id.as_deref()
-        && session_binding(db, aliases, scope, session_id)? == Binding::Foreign
-    {
-        return Ok(false);
+    match runners.iter().find(|runner| runner.id == runner_id) {
+        Some(runner) => runner_in_scope(db, aliases, scope, runner),
+        None => Ok(false),
     }
-    Ok(scope.allows_or_projectless(runner.project_id.as_deref(), aliases))
+}
+
+pub(crate) fn runner_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    runner: &RunnerRecord,
+) -> Result<bool, DbError> {
+    let project = Binding::of_project(runner.project_id.as_deref(), aliases, scope);
+    let Some(session_id) = runner.session_id.as_deref() else {
+        return Ok(project.permits());
+    };
+    let session = session_binding(db, aliases, scope, session_id)?;
+    Ok(match (project, session) {
+        (_, Binding::Foreign) | (Binding::Projectless, Binding::Missing) => false,
+        _ => project.permits(),
+    })
 }
 
 fn retain_automations_in_scope(
@@ -2509,6 +2561,13 @@ pub(crate) fn filter_persisted_ws_event(
         RealtimeEventScopePolicy::FilterAutomationIdList => {
             retain_automations_in_scope(db, aliases, scope, &mut event.payload).unwrap_or(false)
         }
+        RealtimeEventScopePolicy::FilterSettings(pointer) => {
+            let Some(settings) = event.payload.pointer_mut(pointer) else {
+                return false;
+            };
+            filter_settings_value(aliases, scope, settings);
+            true
+        }
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,
@@ -2544,7 +2603,24 @@ pub(crate) fn filter_persisted_ws_event(
     }
 }
 
-pub(crate) fn filter_ephemeral_ws_event(
+pub(crate) async fn ephemeral_event_in_scope(
+    db: &Arc<DeskDb>,
+    scope: &RecallProjectScope,
+    event: &EphemeralEvent,
+) -> bool {
+    if !scope.is_restricted() {
+        return true;
+    }
+    let (scope, event) = (scope.clone(), event.clone());
+    run_db(db, move |db| {
+        let aliases = Registry::aliases(db)?;
+        Ok(filter_ephemeral_ws_event(db, &aliases, &scope, &event))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn filter_ephemeral_ws_event(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2572,7 +2648,8 @@ pub(crate) fn filter_ephemeral_ws_event(
                 .is_some_and(|pid| scope.allows(Some(pid), aliases))
         }
         RealtimeEventScopePolicy::FilterProjectIdList(_)
-        | RealtimeEventScopePolicy::FilterAutomationIdList => false,
+        | RealtimeEventScopePolicy::FilterAutomationIdList
+        | RealtimeEventScopePolicy::FilterSettings(_) => false,
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,
