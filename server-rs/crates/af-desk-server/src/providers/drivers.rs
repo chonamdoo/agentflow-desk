@@ -638,6 +638,7 @@ where
                     cancel_rx: handles.cancel_rx,
                     launch_gate: handles.launch_gate,
                     tool_approval,
+                    live_progress,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
                 },
