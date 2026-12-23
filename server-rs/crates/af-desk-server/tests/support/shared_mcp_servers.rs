@@ -121,6 +121,13 @@ impl Desk {
         serde_json::from_str(&raw).expect("parse store")
     }
 
+    fn stored_text(&self) -> String {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&self.stored()).expect("encode")
+        )
+    }
+
     fn loaded(&self, provider: &str) -> Vec<Value> {
         discover_loaded_session_config_with_context(
             &self.data, &self.home, None, None, "s-shared", None, provider,
@@ -236,7 +243,13 @@ async fn saving_a_shared_server_changes_it_for_that_provider_only() {
 
         desk.check_untouched_stay_shared().await;
         let listed = desk.listed().await;
-        assert_eq!(named(&listed, "alpha").len(), provider_ids().len());
+        let rows = named(&listed, "alpha");
+        assert_eq!(rows.len(), provider_ids().len());
+        assert_eq!(
+            rows.last().expect("alpha")["spec"],
+            new_spec(),
+            "a client that keeps one server per name keeps the last one"
+        );
         for provider in provider_ids() {
             let expected = if provider == saver {
                 new_spec()
@@ -252,7 +265,7 @@ async fn saving_a_shared_server_changes_it_for_that_provider_only() {
                 "{provider} after {saver}: {listed:?}"
             );
         }
-        assert!(!json!(desk.loaded(UNSEEN)).to_string().contains(NEW_SECRET));
+        assert_eq!(sorted_names(&desk.loaded(UNSEEN)), ["beta", "gamma"]);
         assert_eq!(
             desk.previewed().await,
             [
@@ -299,6 +312,7 @@ async fn removing_a_shared_server_removes_it_for_that_provider_only() {
             ]
         );
 
+        assert_eq!(sorted_names(&desk.loaded(UNSEEN)), ["beta", "gamma"]);
         for provider in provider_ids() {
             desk.remove(provider, "alpha").await;
         }
@@ -386,21 +400,38 @@ async fn project_servers_leave_the_shared_ones_alone() {
 }
 
 #[tokio::test]
-async fn the_diff_of_a_removal_by_name_shows_what_the_removal_does() {
-    let desk = Desk::start("shared-by-name").await;
-    desk.share_three();
-    let shown = desk.diff(json!({ "name": "alpha" })).await;
-    let before = fs::read_to_string(desk.data.join("agent-config-mcp.json")).expect("before");
-    desk.ask(Method::DELETE, "/api/agent-config/mcp?name=alpha", None)
-        .await;
-    let after = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&desk.stored()).expect("encode")
-    );
-    assert_eq!(
-        shown["diff"],
-        compute_unified_diff(&before, &after, "agent-config-mcp.json")
-    );
+async fn the_diff_of_a_removal_shows_what_the_removal_does_when_a_part_is_left_out() {
+    let desk = Desk::start("shared-by-part").await;
+    let last = provider_ids()[provider_ids().len() - 1];
+    for (body, query) in [
+        (json!({ "name": "alpha" }), "name=alpha".to_string()),
+        (
+            json!({ "name": "alpha", "provider": last }),
+            format!("name=alpha&provider={last}"),
+        ),
+        (
+            json!({ "name": "alpha", "scope": "project", "projectId": "proj-1" }),
+            "name=alpha&scope=project&projectId=proj-1".to_string(),
+        ),
+    ] {
+        let mut own = entry(provider_ids()[0], "alpha", new_spec());
+        own["scope"] = json!("project");
+        own["projectId"] = json!("proj-1");
+        desk.write(&json!({
+            "servers": shared_servers(&["alpha", "beta", "gamma"]),
+            "entries": [own]
+        }));
+        let before = desk.stored_text();
+        let shown = desk.diff(body).await;
+        assert_eq!(shown["changed"], true, "{query}");
+        let path = format!("/api/agent-config/mcp?{query}");
+        desk.ask(Method::DELETE, &path, None).await;
+        assert_eq!(
+            shown["diff"],
+            compute_unified_diff(&before, &desk.stored_text(), "agent-config-mcp.json"),
+            "{query}"
+        );
+    }
     desk.stop().await;
 }
 
