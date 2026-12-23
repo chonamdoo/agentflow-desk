@@ -931,23 +931,7 @@ impl DeskDb {
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at,
-                        default_display_number, display_alias, auth_generation
-                 FROM provider_accounts
-                 WHERE archived_at IS NULL
-                 ORDER BY priority ASC, created_at ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_provider_account_json)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_provider_accounts_on_conn)
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
@@ -3744,6 +3728,24 @@ impl DeskDb {
             })
         })
     }
+}
+
+pub(crate) fn list_provider_accounts_on_conn(conn: &Connection) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                default_effort, created_at, updated_at, archived_at,
+                default_display_number, display_alias, auth_generation
+         FROM provider_accounts
+         WHERE archived_at IS NULL
+         ORDER BY priority ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_provider_account_json)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {

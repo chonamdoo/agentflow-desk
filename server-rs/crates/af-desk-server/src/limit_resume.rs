@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::limit_resume::{
-    LimitResumeAccount, LimitResumeCheck, LimitResumeReason, LimitResumeRequest,
-    LimitResumeReservation,
+    LimitResumeCheck, LimitResumeReason, LimitResumeRequest, LimitResumeReservation,
+    LimitResumeTarget,
 };
 use af_desk_db::{DbError, DeskDb, read_sessions_settings, read_settings_json};
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::account_failover::extract_reset_hint;
@@ -21,10 +22,8 @@ use crate::provider_update::{
     PROVIDER_UPDATE_IN_PROGRESS_CODE, PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
 use crate::session_runner::{
-    SpawnTurnParams, resolve_raw_session_autonomy_on_db,
-    resolve_session_account_isolation_for_state_with_generation,
+    SpawnTurnParams, next_turn_account, resolve_raw_session_autonomy_on_db,
     resolve_session_auto_retry_delays_override, spawn_session_turn_with_provenance,
 };
 
@@ -40,7 +39,7 @@ pub(crate) struct PendingLimitResume {
     pub data_dir: PathBuf,
     pub is_excluded: bool,
     pub resets_at: Option<String>,
-    pub account: Option<LimitResumeAccount>,
+    pub target: LimitResumeTarget,
     pub provenance: TurnProvenance,
     pub turn_wake: Option<TurnWake>,
     pub test_delays: Option<Vec<Duration>>,
@@ -52,7 +51,7 @@ impl PendingLimitResume {
             resume_at: self.resume_at(Utc::now()),
             provenance: self.provenance.encode(),
             turn_wake: self.turn_wake.as_ref().and_then(TurnWake::encode),
-            account: self.account.unwrap_or_default(),
+            target: self.target,
         }
     }
 
@@ -62,9 +61,6 @@ impl PendingLimitResume {
         }
         if self.is_excluded {
             return Err(LimitResumeReason::PolicyDenied);
-        }
-        if self.account.is_none() {
-            return Err(LimitResumeReason::AccountChanged);
         }
         let reset = self
             .resets_at
@@ -89,31 +85,11 @@ pub(crate) fn known_reset(resets_at: Option<&str>, message: &str) -> Option<Stri
         .filter(|reset| DateTime::parse_from_rfc3339(reset).is_ok())
 }
 
-pub(crate) async fn current_account(
-    state: &Batch3State,
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    session_id: &str,
-) -> Option<LimitResumeAccount> {
-    let sid = session_id.to_string();
-    let session = run_db(db, move |db| db.get_session(&sid)).await.ok()?;
-    resolve_session_account_isolation_for_state_with_generation(
-        state,
-        db,
-        data_dir,
-        &session.provider,
-        session.account_id.as_deref(),
-        None,
-    )
-    .await
-    .ok()
-    .map(|(_, _, id, auth_generation)| LimitResumeAccount {
-        id,
-        auth_generation,
-    })
+pub(crate) fn view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Result<Value, DbError> {
+    db.limit_resume_view(session_id, is_auto_retry_on(data_dir), next_turn_account)
 }
 
-pub(crate) fn is_auto_retry_on(data_dir: &Path) -> bool {
+fn is_auto_retry_on(data_dir: &Path) -> bool {
     read_sessions_settings(&read_settings_json(data_dir)).auto_retry
 }
 
@@ -189,7 +165,7 @@ async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservatio
         reservation.failed_turn_id.clone(),
     );
     let check = run_db(&runtime.db, move |db| {
-        db.check_limit_resume(&sid, &tid, Utc::now())
+        db.check_limit_resume(&sid, &tid, Utc::now(), next_turn_account)
     })
     .await;
     let session = match check {
@@ -198,16 +174,6 @@ async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservatio
         Ok(LimitResumeCheck::Gone) => return discard(runtime, reservation).await,
         Err(_) => return Attempt::Held,
     };
-    let account = current_account(
-        &runtime.state,
-        &runtime.db,
-        &runtime.data_dir,
-        &reservation.session_id,
-    )
-    .await;
-    if account.as_ref() != Some(&reservation.account) {
-        return close(runtime, reservation, LimitResumeReason::AccountChanged).await;
-    }
     let provenance =
         TurnProvenance::decode(&reservation.provenance).unwrap_or_else(TurnProvenance::narrowest);
     let provider = match authorize(runtime, reservation, provenance).await {

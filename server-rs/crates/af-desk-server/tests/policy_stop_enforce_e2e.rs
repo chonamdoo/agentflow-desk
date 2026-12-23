@@ -1311,7 +1311,7 @@ mod c19_estop_hold_resume {
     use af_desk_db::bot_approvals::AttachPendingApprovalMetaInput;
     use af_desk_db::connectors::{CreateOutboundSendApprovalInput, OutboundSendPreviewData};
     use af_desk_db::limit_resume::{
-        LimitFailure, LimitResumeAccount, LimitResumeRequest, USAGE_LIMIT_CODE,
+        LimitFailure, LimitResumeAccount, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
     };
     use af_desk_db::write::AutomationRunSpec;
     use af_desk_db::write::now_millis;
@@ -2008,7 +2008,13 @@ mod c19_estop_hold_resume {
                 resets_at: Some(resume_at.to_rfc3339()),
                 resume: Some(LimitResumeRequest {
                     resume_at: Ok(resume_at),
-                    account: LimitResumeAccount::default(),
+                    target: LimitResumeTarget::new(
+                        &session,
+                        LimitResumeAccount {
+                            id: None,
+                            auth_generation: Some(0),
+                        },
+                    ),
                     provenance: "owner:1".to_string(),
                     turn_wake: None,
                 }),

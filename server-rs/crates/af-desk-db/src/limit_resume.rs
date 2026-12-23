@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{SessionRecord, serialize_session_record_value};
 use crate::read::get_session_on_conn;
-use crate::write::{append_event_on_conn, with_write_tx};
+use crate::write::{append_event_on_conn, list_provider_accounts_on_conn, with_write_tx};
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::write_sessions::TurnOrigin;
 
@@ -47,10 +47,37 @@ pub struct LimitResumeAccount {
     pub auth_generation: Option<i64>,
 }
 
+pub type AccountOf = fn(&SessionRecord, &[Value]) -> Option<LimitResumeAccount>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitResumeTarget {
+    pub provider: String,
+    pub model: Option<String>,
+    pub account_id: Option<String>,
+    pub account: LimitResumeAccount,
+}
+
+impl LimitResumeTarget {
+    pub fn new(session: &SessionRecord, account: LimitResumeAccount) -> Self {
+        Self {
+            provider: session.provider.clone(),
+            model: session.model.clone(),
+            account_id: session.account_id.clone(),
+            account,
+        }
+    }
+
+    fn is_selected_in(&self, session: &SessionRecord) -> bool {
+        self.provider == session.provider
+            && self.model == session.model
+            && self.account_id == session.account_id
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LimitResumeRequest {
     pub resume_at: Result<DateTime<Utc>, LimitResumeReason>,
-    pub account: LimitResumeAccount,
+    pub target: LimitResumeTarget,
     pub provenance: String,
     pub turn_wake: Option<String>,
 }
@@ -67,20 +94,9 @@ pub struct LimitResumeReservation {
     pub failed_turn_id: String,
     pub resume_at: DateTime<Utc>,
     pub estop_epoch: i64,
-    pub provider: String,
-    pub model: Option<String>,
-    pub account_id: Option<String>,
-    pub account: LimitResumeAccount,
+    pub target: LimitResumeTarget,
     pub provenance: String,
     pub turn_wake: Option<String>,
-}
-
-impl LimitResumeReservation {
-    fn targets(&self, session: &SessionRecord) -> bool {
-        self.provider == session.provider
-            && self.model == session.model
-            && self.account_id == session.account_id
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,12 +119,14 @@ fn row_to_reservation(row: &Row<'_>) -> rusqlite::Result<LimitResumeReservation>
         failed_turn_id: row.get(1)?,
         resume_at,
         estop_epoch: row.get(3)?,
-        provider: row.get(4)?,
-        model: row.get(5)?,
-        account_id: row.get(6)?,
-        account: LimitResumeAccount {
-            id: row.get(7)?,
-            auth_generation: row.get(8)?,
+        target: LimitResumeTarget {
+            provider: row.get(4)?,
+            model: row.get(5)?,
+            account_id: row.get(6)?,
+            account: LimitResumeAccount {
+                id: row.get(7)?,
+                auth_generation: row.get(8)?,
+            },
         },
         provenance: row.get(9)?,
         turn_wake: row.get(10)?,
@@ -188,7 +206,7 @@ fn check_on_conn(
         Some(LimitResumeReason::Stopped)
     } else if now.signed_duration_since(reservation.resume_at) > MAX_LATENESS {
         Some(LimitResumeReason::Expired)
-    } else if !reservation.targets(&session) {
+    } else if !reservation.target.is_selected_in(&session) {
         Some(LimitResumeReason::AccountChanged)
     } else if streak.failures > MAX_CONSECUTIVE_LIMIT_FAILURES {
         Some(LimitResumeReason::AttemptsExhausted)
@@ -199,6 +217,22 @@ fn check_on_conn(
         Some(reason) => LimitResumeCheck::Refused(reason),
         None => LimitResumeCheck::Ready(Box::new(session)),
     })
+}
+
+fn check_with_account_on_conn(
+    conn: &Connection,
+    reservation: &LimitResumeReservation,
+    now: DateTime<Utc>,
+    account_of: AccountOf,
+) -> Result<LimitResumeCheck, DbError> {
+    let check = check_on_conn(conn, reservation, now)?;
+    if let LimitResumeCheck::Ready(session) = &check {
+        let accounts = list_provider_accounts_on_conn(conn)?;
+        if account_of(session, &accounts).as_ref() != Some(&reservation.target.account) {
+            return Ok(LimitResumeCheck::Refused(LimitResumeReason::AccountChanged));
+        }
+    }
+    Ok(check)
 }
 
 pub(crate) fn record_limit_resume_on_conn(
@@ -233,11 +267,11 @@ pub(crate) fn record_limit_resume_on_conn(
             resume_at.ok().map(time_text),
             resume_at.err().map(LimitResumeReason::as_str),
             estop_epoch_on_conn(conn)?,
-            session.provider,
-            session.model,
-            session.account_id,
-            request.account.id,
-            request.account.auth_generation,
+            request.target.provider,
+            request.target.model,
+            request.target.account_id,
+            request.target.account.id,
+            request.target.account.auth_generation,
             request.provenance,
             request.turn_wake,
         ],
@@ -305,10 +339,11 @@ pub(crate) fn stop_limit_resumes_on_estop_on_conn(conn: &Connection) -> Result<(
 
 fn view_on_conn(
     conn: &Connection,
-    session: &SessionRecord,
+    session_id: &str,
     auto_retry: bool,
+    account_of: AccountOf,
 ) -> Result<Value, DbError> {
-    let Some(streak) = limit_streak_on_conn(conn, &session.id)? else {
+    let Some(streak) = limit_streak_on_conn(conn, session_id)? else {
         return Ok(Value::Null);
     };
     let failed_turn_id = streak.last_turn_id;
@@ -316,19 +351,24 @@ fn view_on_conn(
         .query_row(
             "SELECT reason FROM session_limit_resumes \
              WHERE session_id = ?1 AND failed_turn_id = ?2 AND reason IS NOT NULL",
-            params![session.id, failed_turn_id],
+            params![session_id, failed_turn_id],
             |row| row.get(0),
         )
         .optional()?;
     let resume = match (
-        reservation_on_conn(conn, &session.id, &failed_turn_id)?,
+        reservation_on_conn(conn, session_id, &failed_turn_id)?,
         closed_reason,
     ) {
-        (Some(_), _) if !auto_retry => Err(LimitResumeReason::SettingOff.as_str().to_string()),
-        (Some(reservation), _) if !reservation.targets(session) => {
-            Err(LimitResumeReason::AccountChanged.as_str().to_string())
+        (Some(reservation), _) => {
+            match check_with_account_on_conn(conn, &reservation, Utc::now(), account_of)? {
+                LimitResumeCheck::Ready(_) if auto_retry => Ok(reservation.resume_at),
+                LimitResumeCheck::Ready(_) => {
+                    Err(LimitResumeReason::SettingOff.as_str().to_string())
+                }
+                LimitResumeCheck::Refused(reason) => Err(reason.as_str().to_string()),
+                LimitResumeCheck::Gone => return Ok(Value::Null),
+            }
         }
-        (Some(reservation), _) => Ok(reservation.resume_at),
         (None, Some(reason)) => Err(reason),
         (None, None) if streak.last_resets_at.is_some() => {
             Err(LimitResumeReason::PolicyDenied.as_str().to_string())
@@ -354,10 +394,11 @@ fn view_on_conn(
 impl DeskDb {
     pub fn limit_resume_view(
         &self,
-        session: &SessionRecord,
+        session_id: &str,
         auto_retry: bool,
+        account_of: AccountOf,
     ) -> Result<Value, DbError> {
-        self.with_conn(|conn| view_on_conn(conn, session, auto_retry))
+        self.with_conn(|conn| view_on_conn(conn, session_id, auto_retry, account_of))
     }
 
     pub fn next_limit_resume(&self) -> Result<Option<LimitResumeReservation>, DbError> {
@@ -380,10 +421,13 @@ impl DeskDb {
         session_id: &str,
         failed_turn_id: &str,
         now: DateTime<Utc>,
+        account_of: AccountOf,
     ) -> Result<LimitResumeCheck, DbError> {
         self.with_conn(
             |conn| match reservation_on_conn(conn, session_id, failed_turn_id)? {
-                Some(reservation) => check_on_conn(conn, &reservation, now),
+                Some(reservation) => {
+                    check_with_account_on_conn(conn, &reservation, now, account_of)
+                }
                 None => Ok(LimitResumeCheck::Gone),
             },
         )
@@ -506,7 +550,17 @@ mod tests {
         }
 
         fn fail(&self, sid: &str, code: &str, limit: LimitFailure) -> String {
-            let (thread_id, turn_id) = self.send(sid);
+            let turn = self.send(sid);
+            self.fail_turn(sid, turn, code, limit)
+        }
+
+        fn fail_turn(
+            &self,
+            sid: &str,
+            (thread_id, turn_id): (String, String),
+            code: &str,
+            limit: LimitFailure,
+        ) -> String {
             self.db
                 .fail_session_turn_with_params(FailSessionTurnParams {
                     session_id: sid,
@@ -521,29 +575,47 @@ mod tests {
             turn_id
         }
 
+        fn limit(
+            &self,
+            sid: &str,
+            resume_at: Result<DateTime<Utc>, LimitResumeReason>,
+        ) -> LimitFailure {
+            let session = self.db.get_session(sid).expect("session");
+            LimitFailure {
+                resets_at: Some(RESETS_AT.to_string()),
+                resume: Some(LimitResumeRequest {
+                    resume_at,
+                    target: LimitResumeTarget::new(&session, LimitResumeAccount::default()),
+                    provenance: "owner:1".to_string(),
+                    turn_wake: None,
+                }),
+            }
+        }
+
         fn hit_limit(
             &self,
             sid: &str,
             resume_at: Result<DateTime<Utc>, LimitResumeReason>,
         ) -> String {
-            self.fail(
-                sid,
-                USAGE_LIMIT_CODE,
-                LimitFailure {
-                    resets_at: Some(RESETS_AT.to_string()),
-                    resume: Some(LimitResumeRequest {
-                        resume_at,
-                        account: LimitResumeAccount::default(),
-                        provenance: "owner:1".to_string(),
-                        turn_wake: None,
-                    }),
-                },
-            )
+            self.fail(sid, USAGE_LIMIT_CODE, self.limit(sid, resume_at))
+        }
+
+        fn change_model(&self, sid: &str, model: Value) {
+            self.db
+                .update_session(sid, &json!({ "model": model }))
+                .expect("change model");
         }
 
         fn view(&self, sid: &str) -> Value {
-            let session = self.db.get_session(sid).expect("session");
-            self.db.limit_resume_view(&session, true).expect("view")
+            self.db
+                .limit_resume_view(sid, true, same_account)
+                .expect("view")
+        }
+
+        fn check(&self, sid: &str, failed_turn_id: &str, now: DateTime<Utc>) -> LimitResumeCheck {
+            self.db
+                .check_limit_resume(sid, failed_turn_id, now, same_account)
+                .expect("check")
         }
 
         fn turn_statuses(&self, sid: &str) -> Vec<String> {
@@ -583,6 +655,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn same_account(_: &SessionRecord, _: &[Value]) -> Option<LimitResumeAccount> {
+        Some(LimitResumeAccount::default())
     }
 
     fn in_one_hour() -> DateTime<Utc> {
@@ -691,11 +767,7 @@ mod tests {
                 Ok(())
             })
             .expect("bind run");
-        let check = || {
-            fx.db
-                .check_limit_resume(&bound, &failed_turn_id, Utc::now())
-                .expect("check")
-        };
+        let check = || fx.check(&bound, &failed_turn_id, Utc::now());
 
         fx.db
             .set_estop_with_expired_approvals(true)
@@ -704,6 +776,7 @@ mod tests {
             check(),
             LimitResumeCheck::Refused(LimitResumeReason::Stopped)
         ));
+        assert_eq!(fx.view(&bound)["reason"], "stopped");
         fx.db
             .set_estop_with_expired_approvals(false)
             .expect("estop off");
@@ -727,11 +800,7 @@ mod tests {
         let sid = fx.chat("acme-local");
         let resume_at = Utc::now();
         let failed_turn_id = fx.hit_limit(&sid, Ok(resume_at));
-        let check = |late: TimeDelta| {
-            fx.db
-                .check_limit_resume(&sid, &failed_turn_id, resume_at + late)
-                .expect("check")
-        };
+        let check = |late: TimeDelta| fx.check(&sid, &failed_turn_id, resume_at + late);
         assert!(matches!(
             check(TimeDelta::hours(24) - TimeDelta::seconds(1)),
             LimitResumeCheck::Ready(_)
@@ -753,21 +822,69 @@ mod tests {
         let fx = Fixture::new();
         let sid = fx.chat("acme-local");
         let failed_turn_id = fx.hit_limit(&sid, Ok(in_one_hour()));
-        let change_model = |model: Value| {
-            fx.db
-                .update_session(&sid, &json!({ "model": model }))
-                .expect("change model");
-        };
-        change_model(json!("another-model"));
+        fx.change_model(&sid, json!("another-model"));
         assert_eq!(fx.view(&sid)["reason"], "account_changed");
         assert!(matches!(
-            fx.db
-                .check_limit_resume(&sid, &failed_turn_id, Utc::now())
-                .expect("check"),
+            fx.check(&sid, &failed_turn_id, Utc::now()),
             LimitResumeCheck::Refused(LimitResumeReason::AccountChanged)
         ));
-        change_model(Value::Null);
+        fx.change_model(&sid, Value::Null);
         assert!(fx.is_scheduled(&sid));
+    }
+
+    #[test]
+    fn a_model_picked_during_the_turn_is_not_the_one_that_hit_the_limit() {
+        let fx = Fixture::new();
+        let sid = fx.chat("acme-local");
+        let turn = fx.send(&sid);
+        let limit = fx.limit(&sid, Ok(in_one_hour()));
+        fx.change_model(&sid, json!("another-model"));
+        let failed_turn_id = fx.fail_turn(&sid, turn, USAGE_LIMIT_CODE, limit);
+        assert_eq!(fx.view(&sid)["reason"], "account_changed");
+        assert!(matches!(
+            fx.check(&sid, &failed_turn_id, Utc::now()),
+            LimitResumeCheck::Refused(LimitResumeReason::AccountChanged)
+        ));
+        fx.change_model(&sid, Value::Null);
+        assert!(fx.is_scheduled(&sid));
+    }
+
+    #[test]
+    fn a_resume_that_cannot_happen_is_not_shown_as_scheduled() {
+        let fx = Fixture::new();
+        let limited_chat = |resume_at: DateTime<Utc>| {
+            let sid = fx.chat("acme-local");
+            fx.hit_limit(&sid, Ok(resume_at));
+            sid
+        };
+        let late = limited_chat(Utc::now() - TimeDelta::hours(25));
+        assert_eq!(fx.view(&late)["reason"], "expired");
+
+        let stopped = limited_chat(in_one_hour());
+        fx.db
+            .update_session(&stopped, &json!({ "status": "stopped" }))
+            .expect("stop");
+        assert_eq!(fx.view(&stopped)["reason"], "stopped");
+
+        let signed_in_again = limited_chat(in_one_hour());
+        let account_views: [AccountOf; 2] = [
+            |_, _| None,
+            |_, _| {
+                Some(LimitResumeAccount {
+                    id: None,
+                    auth_generation: Some(2),
+                })
+            },
+        ];
+        for account_of in account_views {
+            let view = fx
+                .db
+                .limit_resume_view(&signed_in_again, true, account_of)
+                .expect("view");
+            assert_eq!(view["reason"], "account_changed");
+            assert_eq!(view["resumeAt"], Value::Null);
+        }
+        assert!(fx.is_scheduled(&signed_in_again));
     }
 
     #[test]
@@ -805,8 +922,10 @@ mod tests {
 
         let sid = fx.chat("acme-local");
         fx.hit_limit(&sid, Ok(in_one_hour()));
-        let session = fx.db.get_session(&sid).expect("session");
-        let while_off = fx.db.limit_resume_view(&session, false).expect("view");
+        let while_off = fx
+            .db
+            .limit_resume_view(&sid, false, same_account)
+            .expect("view");
         assert_eq!(while_off["reason"], "setting_off");
         assert!(fx.is_scheduled(&sid));
     }

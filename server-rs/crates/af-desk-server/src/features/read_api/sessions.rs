@@ -25,9 +25,8 @@ fn with_limit_resume(
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<Value, DbError> {
-    let is_auto_retry_on = crate::limit_resume::is_auto_retry_on(data_dir);
     let mut detail = serde_json::to_value(session)?;
-    detail["limitResume"] = db.limit_resume_view(session, is_auto_retry_on)?;
+    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
     Ok(detail)
 }
 

@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::limit_resume::{LimitFailure, USAGE_LIMIT_CODE};
+use af_desk_db::limit_resume::{
+    LimitFailure, LimitResumeAccount, LimitResumeTarget, USAGE_LIMIT_CODE,
+};
 use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_sessions::{
     EverydayLens, FailSessionTurnParams, SessionModeKind, TurnOrigin,
@@ -3444,6 +3446,92 @@ fn claude_preflight_probe_env(
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
 }
 
+fn match_session_account(
+    provider: SupportedProvider,
+    accounts: &[Value],
+    account_id: Option<&str>,
+    subscription_only: bool,
+) -> Result<Option<Value>, CliTurnError> {
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| subscription_only || !is_default_host_account_alias(s));
+    if let Some(req_id) = explicit_id {
+        if !subscription_only
+            && provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(req_id)
+        {
+            Ok(None)
+        } else {
+            let Some(found) = accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
+            else {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+                ));
+            };
+            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+            let kind = found
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+                .unwrap_or_default();
+            if !enabled
+                || archived
+                || kind != provider.id()
+                || (subscription_only && found["authMode"] != "subscription_cli")
+            {
+                return Err(CliTurnError::new(
+                    "account_unavailable",
+                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+                ));
+            }
+            Ok(Some(found.clone()))
+        }
+    } else if subscription_only {
+        Ok(None)
+    } else {
+        Ok(select_active_account_for_provider(
+            accounts,
+            provider.id(),
+            account_id,
+        ))
+    }
+}
+
+fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
+    let id = matched
+        .and_then(|account| account.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let auth_generation = matched.map_or(0, |account| {
+        account
+            .get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1)
+    });
+    (id, Some(auth_generation))
+}
+
+pub(crate) fn next_turn_account(
+    session: &SessionRecord,
+    accounts: &[Value],
+) -> Option<LimitResumeAccount> {
+    let provider = SupportedProvider::from_id(&session.provider).ok()?;
+    let matched =
+        match_session_account(provider, accounts, session.account_id.as_deref(), false).ok()?;
+    let (id, auth_generation) = account_identity(matched.as_ref());
+    Some(LimitResumeAccount {
+        id,
+        auth_generation,
+    })
+}
+
 async fn resolve_session_account_isolation_with_agy_home(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3491,46 +3579,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             ));
         }
     }
-    let explicit_id = account_id
-        .map(str::trim)
-        .filter(|s| subscription_only || !is_default_host_account_alias(s));
-    let matched = if let Some(req_id) = explicit_id {
-        if !subscription_only && desc.setup.matches_legacy_account_alias(req_id) {
-            None
-        } else {
-            let Some(found) = accounts
-                .iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
-            else {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
-                ));
-            };
-            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
-            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
-            let kind = found
-                .get("providerKind")
-                .and_then(Value::as_str)
-                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                .unwrap_or_default();
-            if !enabled
-                || archived
-                || kind != norm_provider
-                || (subscription_only && found["authMode"] != "subscription_cli")
-            {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
-                ));
-            }
-            Some(found.clone())
-        }
-    } else if subscription_only {
-        None
-    } else {
-        select_active_account_for_provider(&accounts, &norm_provider, account_id)
-    };
+    let matched = match_session_account(official, &accounts, account_id, subscription_only)?;
     let matched_endpoint = matched
         .as_ref()
         .and_then(|acc| acc.get("endpointUrl"))
@@ -3601,19 +3650,7 @@ async fn resolve_session_account_isolation_with_agy_home(
             matched_endpoint,
         );
     }
-    let auth_generation = match matched.as_ref() {
-        Some(acc) => Some(
-            acc.get("authGeneration")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)
-                .max(1),
-        ),
-        None => Some(0),
-    };
-    let resolved_id = matched.and_then(|mut a| match a.get_mut("id")?.take() {
-        Value::String(id) => Some(id),
-        _ => None,
-    });
+    let (resolved_id, auth_generation) = account_identity(matched.as_ref());
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
@@ -10976,30 +11013,6 @@ pub fn spawn_session_turn_with_provenance(
                 .await;
                 let limit_reset =
                     crate::limit_resume::known_reset(error.resets_at.as_deref(), &error.message);
-                let limit_resume = if error.code == USAGE_LIMIT_CODE {
-                    let resets_at = limit_failover_terminal
-                        .as_ref()
-                        .and_then(|(_, _, reset)| reset.clone())
-                        .or_else(|| error.resets_at.clone());
-                    Some(PendingLimitResume {
-                        data_dir: data_dir.clone(),
-                        is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
-                        resets_at,
-                        account: crate::limit_resume::current_account(
-                            &state,
-                            &db,
-                            &data_dir,
-                            &session.id,
-                        )
-                        .await,
-                        provenance,
-                        turn_wake: turn_wake.clone(),
-                        test_delays: resolve_session_auto_retry_delays_override(&state),
-                    })
-                } else {
-                    None
-                };
-                let has_limit_resume = limit_resume.is_some();
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
@@ -11023,6 +11036,25 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
+                let limit_resume = has_limit_resume.then(|| PendingLimitResume {
+                    data_dir: data_dir.clone(),
+                    is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
+                    resets_at: limit_failover_terminal
+                        .as_ref()
+                        .and_then(|(_, _, reset)| reset.clone())
+                        .or_else(|| limit_reset.clone()),
+                    target: LimitResumeTarget::new(
+                        &session,
+                        LimitResumeAccount {
+                            id: resolved_account_id.clone(),
+                            auth_generation: turn_auth_generation,
+                        },
+                    ),
+                    provenance,
+                    turn_wake: turn_wake.clone(),
+                    test_delays: resolve_session_auto_retry_delays_override(&state),
+                });
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
