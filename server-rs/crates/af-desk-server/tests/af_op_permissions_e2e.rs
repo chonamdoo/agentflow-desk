@@ -634,6 +634,102 @@ async fn restricted_phones_cannot_leave_their_project() {
 }
 
 #[tokio::test]
+async fn a_dash_leading_task_reaches_af_as_text() {
+    let h = Harness::start("dash-task").await;
+    for caller in [
+        owner(),
+        h.ssh_owner().await,
+        h.phone("mobile:standard", None).await,
+        h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+    ] {
+        for op in ["start", "pm-start"] {
+            for (task, sent) in [
+                ("fix login", "fix login"),
+                ("- fix login", "할 일:\n- fix login"),
+                (
+                    "--exec-arg=--dangerously-skip-permissions",
+                    "할 일:\n--exec-arg=--dangerously-skip-permissions",
+                ),
+            ] {
+                let _ = fs::remove_file(&h.log);
+                let body = json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+                let (status, response) = h.af(&caller, op, body).await;
+                assert_eq!(status, StatusCode::OK, "{op} {task}: {response}");
+                let log = fs::read_to_string(&h.log).expect("af log");
+                assert!(log.contains(&format!("[{sent}]\n")), "{op} {task}: {log}");
+                assert!(!log.contains(&format!("[{task}]")) || task == sent, "{log}");
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_restricted_phones_keep_start_files_inside_the_project() {
+    let h = Harness::start("start-files").await;
+    for repo in [&h.repo_a.join("nested"), &h.repo_b] {
+        fs::write(repo.join("plan.md"), "plan").expect("start file");
+    }
+    symlink(h.repo_b.join("plan.md"), h.repo_a.join("linked.md")).expect("link to repo b file");
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let phone = h.phone("mobile:standard", None).await;
+    let inside = [
+        "nested/plan.md".to_string(),
+        "nested/../nested/plan.md".to_string(),
+        "missing.md".to_string(),
+        h.repo_a.join("nested/plan.md").display().to_string(),
+    ];
+    let outside = [
+        h.repo_b.join("plan.md").display().to_string(),
+        h.repo_b.join("missing.md").display().to_string(),
+        "../proj-b/plan.md".to_string(),
+        "../proj-b/missing.md".to_string(),
+        "link-to-b/plan.md".to_string(),
+        "linked.md".to_string(),
+    ];
+    let mut wrong = Vec::new();
+    for (name, caller, limited) in [
+        ("owner", owner(), false),
+        ("phone", phone, false),
+        ("restricted phone", restricted, true),
+    ] {
+        for (files, refused) in [(&inside[..], false), (&outside[..], limited)] {
+            for file in files {
+                for field in ["spec", "route"] {
+                    for op in ["start", "pm-start"] {
+                        let mut body = json!({
+                            "project": "proj-a",
+                            "request_id": REQUEST_ID,
+                            "task": "t",
+                        });
+                        body[field] = json!(file);
+                        let before = h.calls().len();
+                        let (status, response) = h.af(&caller, op, body).await;
+                        let calls = h.calls().split_off(before);
+                        let passed = format!("[--{field}][{file}]");
+                        let fine = if refused {
+                            status == StatusCode::FORBIDDEN
+                                && response["error"]["code"] == "project_forbidden"
+                                && calls.is_empty()
+                        } else {
+                            status == StatusCode::OK
+                                && calls.iter().any(|call| call.contains(&passed))
+                        };
+                        if !fine {
+                            wrong.push(format!(
+                                "{name} {op} {field}={file}: {status} {response} calls={calls:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn run_only_requests_use_the_project_of_the_run() {
     let h = Harness::start("run-only").await;
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
@@ -856,6 +952,20 @@ async fn owner_project_targets_use_fixed_fields() {
             vec!["doctor", "--project", "proj-a"],
         ),
         ("doctor", json!({}), false, &h.data_dir, vec!["doctor"]),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": null }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": [] }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
         (
             "reconcile",
             json!({ "project": h.repo_a, "all": true }),
