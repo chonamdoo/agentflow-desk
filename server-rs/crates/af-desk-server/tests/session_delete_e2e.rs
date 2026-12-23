@@ -439,10 +439,10 @@ async fn switching_delete_off_refuses_new_deletes_and_still_finishes_accepted_on
     assert_eq!(count(&root, unfinished), 1);
 
     let off = start_with_delete_off(&root).await;
-    let (status, body) = http(off.port, Method::GET, "/api/capabilities", None).await;
+    let (status, body) = http(off.port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        body["items"]["sessions.delete"],
+        body["capabilities"]["items"]["sessions.delete"],
         json!({ "state": "unavailable", "reason": "disabled" }),
         "{body}"
     );
