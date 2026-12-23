@@ -32,6 +32,9 @@ const GOOGLE_PRICES: PriceCatalog = PriceCatalog {
 /// Every bundled price catalog, in the order the price list shows them.
 pub const PRICE_CATALOGS: &[&PriceCatalog] = &[&ANTHROPIC_PRICES, &OPENAI_PRICES, &GOOGLE_PRICES];
 
+/// Image engine id that runs through the provider of the same name.
+pub const CODEX_IMAGE_ENGINE_ID: &str = "codex";
+
 /// How a turn's usage report relates to the turns before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageMode {

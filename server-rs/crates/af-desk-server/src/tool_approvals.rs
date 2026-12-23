@@ -21,7 +21,6 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -525,15 +524,16 @@ impl TurnToolApprovalContext {
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> (Value, ToolApprovalVerdict) {
-        if !matches!(
-            SupportedProvider::from_id(&self.provider),
-            Ok(SupportedProvider::Claude)
-        ) {
+        if !crate::providers::feature_flags::capabilities_of(&self.provider)
+            .is_some_and(|capabilities| capabilities.interactive_question)
+        {
             return (
                 json!({}),
                 ToolApprovalVerdict::Deny {
-                    message: "Interactive user questions are only supported for Claude sessions"
-                        .to_string(),
+                    message: format!(
+                        "{} sessions cannot ask the user an interactive question",
+                        self.provider
+                    ),
                 },
             );
         }

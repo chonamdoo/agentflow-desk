@@ -100,7 +100,9 @@ async fn handle_provider_history_preview(
         );
     }
     let provider_id = normalize_provider_id(raw_provider);
-    if provider_id != SupportedProvider::Codex.id() {
+    if !crate::providers::feature_flags::capabilities_of(provider_id)
+        .is_some_and(|capabilities| capabilities.history_hide)
+    {
         return b2_err(
             ctx,
             StatusCode::CONFLICT,
@@ -189,7 +191,9 @@ async fn handle_provider_history_hide(
     }
 
     let provider_id = normalize_provider_id(raw_provider);
-    if provider_id != SupportedProvider::Codex.id() {
+    if !crate::providers::feature_flags::capabilities_of(provider_id)
+        .is_some_and(|capabilities| capabilities.history_hide)
+    {
         return b2_err(
             ctx,
             StatusCode::CONFLICT,

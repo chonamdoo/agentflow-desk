@@ -426,7 +426,7 @@ pub(super) fn read_slash_commands_for_context(
         if !is_missing_or_symlink_dir(&agents_skills) {
             scan_skills_dir(
                 &agents_skills,
-                Some(SupportedProvider::Codex.id()),
+                crate::providers::feature_flags::sole_reader_of_project_skill_dir(".agents/skills"),
                 &mut out,
             );
         }

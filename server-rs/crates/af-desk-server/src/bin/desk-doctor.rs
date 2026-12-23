@@ -14,6 +14,7 @@ use af_desk_server::config::{
 };
 use af_desk_server::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES};
 use af_desk_server::lock::interpret_kill_probe;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::publish_credential::strip_publish_credential_env;
 use af_desk_server::tailscale_serve::TAILSCALE_DESIRED_FILE;
 use af_redact::redact_sensitive_text;
@@ -39,7 +40,6 @@ const WARN_FREE_DISK_BYTES: u64 = MIN_FREE_DISK_BYTES * 2;
 const MAX_LOCK_FILE_BYTES: u64 = 64;
 const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
-const PROVIDER_CLIS: [&str; 3] = ["claude", "codex", "agy"];
 const INFRA_CLIS: [&str; 1] = ["tailscale"];
 const AGENTFLOW_DB_FILENAME: &str = "agentflow.db";
 const DESK_LOCK_FILENAME: &str = "desk.server.lock";
@@ -980,7 +980,7 @@ fn check_provider_clis() -> DoctorCheck {
     let mut availability: BTreeMap<&str, bool> = BTreeMap::new();
     let mut provider_found = 0usize;
 
-    for bin in PROVIDER_CLIS {
+    for bin in SupportedProvider::ALL.map(|provider| provider.descriptor().binary_name) {
         let present = find_executable_in_path(bin, path_var.as_deref()).is_some();
         if present {
             provider_found += 1;
