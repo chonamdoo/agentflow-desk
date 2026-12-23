@@ -740,7 +740,7 @@ export function StudioSessionView({
             </div>
 
             <div className="flex items-center gap-2">
-              {session.status === "running" && draft.trim().length === 0 ? (
+              {session.status === "running" && (
                 <Button
                   type="button"
                   size="icon-sm"
@@ -753,7 +753,8 @@ export function StudioSessionView({
                 >
                   <Square className="size-3 fill-current" />
                 </Button>
-              ) : (
+              )}
+              {(session.status !== "running" || draft.trim().length > 0) && (
                 <ComposerSubmitButton
                   disabled={!canSend || draft.trim().length === 0}
                   onClick={handleSend}

@@ -452,8 +452,8 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     fireEvent.change(fileInput, { target: { files: [pngFile] } });
     expect(onAttachImage).toHaveBeenCalledWith(pngFile);
 
-    expect(screen.queryByRole("button", { name: /^(Stop|답변 멈추기)$/ })).toBeNull();
     fireEvent.change(textarea, { target: { value: "3번 컷 대사 더 짧게 다듬어줘" } });
+    expect(screen.getByRole("button", { name: /^(Stop|답변 멈추기)$/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /^(Send|전송)$/ }));
     expect(onSendMessage).toHaveBeenCalledWith({
       text: "3번 컷 대사 더 짧게 다듬어줘",

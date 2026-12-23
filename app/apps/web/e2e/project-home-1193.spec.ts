@@ -593,7 +593,7 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
   }
 });
 
-test("#2377 short home screen tightens the suggestion menu above the target row", async ({
+test("#2377 short home screen keeps the suggestion menu on screen with the target above the chat", async ({
   page,
 }, info) => {
   const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
@@ -610,18 +610,15 @@ test("#2377 short home screen tightens the suggestion menu above the target row"
     await field.fill("/pm");
     await page.getByTestId("home-project-target-select").selectOption(project.id);
     await expect(field).toHaveValue("");
-    await expect(composer.locator(".message-above")).toBeVisible();
+    await expect(page.getByTestId("home-target-bar")).toBeVisible();
+    await expect(composer.getByTestId("home-project-target-select")).toHaveCount(0);
     await field.fill("/");
     const menu = composer.locator(".candidate-menu");
-    const title = menu.locator(".candidate-title");
     await expect(menu).toBeVisible();
-    for (const [height, margin, padding] of [
-      [541, "8px", "6px"],
-      [410, "2px", "2px"],
-    ] as const) {
+    for (const height of [541, 410]) {
       await page.setViewportSize({ width: 320, height });
-      await expect(menu).toHaveCSS("margin-bottom", margin);
-      await expect(title).toHaveCSS("padding-top", padding);
+      await expect(menu).toBeInViewport({ ratio: 1 });
+      await expect(field).toBeInViewport({ ratio: 1 });
       await page.screenshot({
         path: info.outputPath(`home-menu-${height}.png`),
         animations: "disabled",

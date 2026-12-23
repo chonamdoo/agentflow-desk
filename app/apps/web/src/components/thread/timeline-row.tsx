@@ -145,7 +145,7 @@ export function TimelineRowView({
           const notices = noticeBatchOf(item);
           if (notices) return <NoticeBatchCard notices={notices} />;
           const checks = checkRunOf(item);
-          if (checks) return <CheckRunCard item={item} data={checks} />;
+          if (checks) return <CheckRunCard item={item} data={checks} sessionId={sessionId} />;
           return <NoticeCard item={item} />;
         }
         case "error":
