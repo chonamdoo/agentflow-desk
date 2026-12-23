@@ -197,6 +197,7 @@ struct ProjectChooser: View {
     var allTitle = "모든 프로젝트"
     var allDetail: String?
     var allSelected: Bool?
+    var waits: (ProjectSummary?) -> Bool = { _ in false }
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
@@ -215,6 +216,11 @@ struct ProjectChooser: View {
                 Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
                     .font(.subheadline).foregroundStyle(palette.fg3)
                     .accessibilityAddTraits(.isHeader)
+                if (allowsAll && waits(nil)) || matches.contains(where: { waits($0) }) {
+                    Text(HomeStartCopy.waitsForSend)
+                        .font(.footnote).foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 ScrollViewReader { reader in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
@@ -313,6 +319,8 @@ struct ProjectChooser: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(waits(project))
+        .accessibilityHint(waits(project) ? HomeStartCopy.waitsForSend : "")
         .accessibilityAddTraits(current ? .isSelected : [])
         .accessibilityIdentifier("project-choice-\(project?.id ?? "all")")
         .id(project?.id ?? "")
@@ -321,6 +329,7 @@ struct ProjectChooser: View {
     private func select(_ project: ProjectSummary?) {
         guard connection.state.activeProfile != nil, registeredId == nil, allowsAll || project != nil else { return }
         if let project, !store.state.projects.contains(where: { $0.id == project.id }) { return }
+        guard !waits(project) else { return }
         choose(project)
         dismiss()
     }

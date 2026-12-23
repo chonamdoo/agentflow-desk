@@ -17,7 +17,7 @@ public struct BriefingView: View {
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
-    private let newChatAccounts: [AccountFailoverProvider: String]
+    private let newChatSelection: NewChatSelection
     private let onTarget: (ProjectSummary?) -> Void
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
@@ -38,6 +38,7 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+    private let onSwitchProject: ((ProjectSummary?) -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -52,6 +53,7 @@ public struct BriefingView: View {
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var choosingTarget = false
+    @State private var choosingFromTitle = false
     @State private var browsingMaterials = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
@@ -70,8 +72,9 @@ public struct BriefingView: View {
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
-        newChatAccounts: [AccountFailoverProvider: String] = [:],
+        newChatSelection: NewChatSelection = .empty,
         onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
+        onSwitchProject: ((ProjectSummary?) -> Void)? = nil,
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -103,8 +106,9 @@ public struct BriefingView: View {
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
-        self.newChatAccounts = newChatAccounts
+        self.newChatSelection = newChatSelection
         self.onTarget = onTarget
+        self.onSwitchProject = onSwitchProject
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -181,6 +185,7 @@ public struct BriefingView: View {
                 onTapPill: { handlePillAction(topPill.action) },
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
+                    choosingFromTitle = true
                     choosingTarget = true
                 } : nil,
                 projectFocus: $targetButtonFocused,
@@ -231,7 +236,10 @@ public struct BriefingView: View {
                 if isConnected, let projects {
                     Color.clear
                         .frame(width: .zero, height: .zero)
-                        .sheet(isPresented: $choosingTarget, onDismiss: { targetButtonFocused = true }) {
+                        .sheet(isPresented: $choosingTarget, onDismiss: {
+                            choosingFromTitle = false
+                            targetButtonFocused = true
+                        }) {
                             ProjectChooser(
                                 store: projects,
                                 connection: connection,
@@ -239,7 +247,8 @@ public struct BriefingView: View {
                                 title: "프로젝트 바꾸기",
                                 allTitle: HomeStartCopy.overallChat,
                                 allDetail: HomeStartCopy.overallChatDetail,
-                                choose: target
+                                waits: waitsForSend,
+                                choose: chooseProject
                             )
                         }
                 }
@@ -249,6 +258,10 @@ public struct BriefingView: View {
                     composerText: state.composerText,
                     attachments: state.attachments
                 )
+
+                if isConnected, let startLabel = newChatStartLabel {
+                    NewChatStartLine(text: startLabel)
+                }
 
                 UnifiedChatComposer(
                     text: Binding(
@@ -410,7 +423,7 @@ public struct BriefingView: View {
             },
             orchestrator: orchestrator,
             currentProjectId: state.selectedProjectId,
-            targetLocked: state.isSending,
+            waits: { state.isSending && $0.id != state.selectedProjectId },
             connection: connection,
             projects: projects,
             appUpdates: appUpdates,
@@ -679,6 +692,30 @@ public struct BriefingView: View {
         return projects?.state.projects.contains(where: { $0.id == id }) == true
     }
 
+    private var selectedNewChatProject: ProjectSummary? {
+        projects?.state.projects.first {
+            $0.id == orchestrator.state.selectedProjectId && $0.visibleManager(fallback: nil) == nil
+        }
+    }
+
+    private var newChatStartLabel: String? {
+        guard connection.state.canEditWorkspace else { return nil }
+        return selectedNewChatProject.map { newChatSelection.startLabel(defaultProvider: $0.defaultProvider) }
+    }
+
+    private func waitsForSend(_ project: ProjectSummary?) -> Bool {
+        if choosingFromTitle && onSwitchProject != nil { return ChatStart.waitsForSend(project, orchestrator.state) }
+        return orchestrator.state.isSending && project?.id != orchestrator.state.selectedProjectId
+    }
+
+    private func chooseProject(_ project: ProjectSummary?) {
+        if choosingFromTitle, let onSwitchProject {
+            onSwitchProject(project)
+        } else {
+            target(project)
+        }
+    }
+
     private func target(_ project: ProjectSummary?) {
         guard !orchestrator.state.isSending else { return }
         if let project, projects?.state.projects.contains(where: { $0.id == project.id }) != true { return }
@@ -700,11 +737,8 @@ public struct BriefingView: View {
             return
         }
         composerFocused = false
-        let project = projects?.state.projects.first { $0.id == orchestrator.state.selectedProjectId }
-        orchestrator.send(.chooseNewChatAccount(project.flatMap {
-            $0.visibleManager(fallback: nil) == nil
-                ? NewChatAccount.resolve(defaultProvider: $0.defaultProvider, selected: newChatAccounts)
-                : nil
+        orchestrator.send(.chooseNewChatAccount(selectedNewChatProject.flatMap {
+            newChatSelection.account(defaultProvider: $0.defaultProvider)
         }))
         orchestrator.send(.submitPrompt)
     }

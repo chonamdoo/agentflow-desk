@@ -7,7 +7,7 @@ struct WorkspaceDrawer: ViewModifier {
     let onTarget: (ProjectSummary) -> Void
     let orchestrator: OrchestratorStore
     var currentProjectId: String?
-    var targetLocked = false
+    var waits: (ProjectSummary) -> Bool = { _ in false }
     let connection: ConnectionStore
     let projects: ProjectsStore?
     let appUpdates: AppUpdateStore?
@@ -74,10 +74,11 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                     },
                     projects: projects?.state.projects ?? [],
-                    onTarget: targetLocked ? nil : { project in
+                    onTarget: { project in
                         onTarget(project)
                         quickAccessPresented = false
                     },
+                    waits: waits,
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
                     availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                     onOpenAppUpdates: {
