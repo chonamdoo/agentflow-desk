@@ -149,6 +149,15 @@ process.stdout.write(JSON.stringify({
       await assertModelMenuHasNoContext(page, sessionComposer, {
         label: `session-${vp.label}`,
       });
+
+      const linkContext = await openPlusContextDialog(page, sessionComposer, {
+        label: `session-settings-link-${vp.label}`,
+      });
+      await linkContext.surface.getByTestId("open-compaction-settings").click();
+      await expect(page).toHaveURL(/\/settings\/general#compaction$/);
+      await expect(page.getByTestId("global-compaction-setting")).toBeInViewport();
+      await page.goBack();
+      await expect(sessionComposer).toBeVisible();
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });

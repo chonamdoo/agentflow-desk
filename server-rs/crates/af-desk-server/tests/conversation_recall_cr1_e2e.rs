@@ -1211,6 +1211,10 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
         let arch_iid = arch_turn["itemId"].as_str().expect("arch id").to_string();
         db.with_conn(|conn| {
             conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = '2026-12-02T00:02:00Z' WHERE session_id = ?1",
+                params![src_sid],
+            )?;
+            conn.execute(
                 "UPDATE sessions SET archived_at = '2026-12-03T00:00:00Z' WHERE id = ?1",
                 params![arch_sid],
             )?;
@@ -4454,6 +4458,50 @@ async fn cr1_r2_live_af_projector_preserves_registered_alias_mapping_across_star
     assert_eq!(st, StatusCode::NOT_FOUND, "{denied_non_wire}");
     assert_eq!(denied_non_wire["error"]["code"], "source_item_not_found");
 
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+async fn recall_state(port: u16) -> Value {
+    let (st, snapshot, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    snapshot["capabilities"]["items"]["sessions.approved_recall"].clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recall_that_is_already_on_stays_on_and_can_always_be_turned_off() {
+    let root = temp_dir("recall-already-on");
+    fs::create_dir_all(root.join("data")).expect("data dir");
+    let settings_path = root.join("data").join("settings.json");
+    fs::write(
+        &settings_path,
+        json!({ "sessions": { "approvedRecall": true } }).to_string(),
+    )
+    .expect("write settings");
+    let (cli_path, _, _) = build_recording_fake_claude(&root, None);
+    let server = spawn_test_server(&root, Some(cli_path)).await;
+    let port = server.port();
+    let available = json!({ "state": "available" });
+
+    assert_eq!(recall_state(port).await, available);
+    let (st, listed, raw) = http_req(port, Method::GET, "/api/recall/memories", None).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(raw, r#"{"items":[],"nextSession":null}"#);
+
+    for enabled in [true, false, true] {
+        let (st, saved, _) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "approvedRecall": enabled } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        assert_eq!(saved["sessions"]["approvedRecall"], json!(enabled));
+        assert_eq!(recall_state(port).await == available, enabled);
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

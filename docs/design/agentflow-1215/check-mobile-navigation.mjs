@@ -37,10 +37,10 @@ async function verify(device, theme) {
     await waitDepth(depth);
     assert.equal(await tabs.count(),depth==="root"?1:0,label);
     if (depth==="root") {
-      assert.deepEqual((await tabs.locator("button").allInnerTexts()).map(t=>t.trim()),["홈","확인","프로젝트"],label);
+      assert.deepEqual((await tabs.locator("button").allInnerTexts()).map(t=>t.trim()),["대화","확인","프로젝트"],label);
       assert.equal(await back.count(),0,label);
     } else if (id==="base-macsettings") {
-      assert.equal(await frame.getByRole("button",{name:"작업으로 돌아가기"}).count(),1,label);
+      assert.equal(await frame.getByRole("button",{name:"프로젝트로 돌아가기"}).count(),1,label);
     } else {
       assert.equal(await back.count(),1,label);
     }
@@ -72,7 +72,7 @@ async function verify(device, theme) {
   await frame.getByRole("button",{name:"설정",exact:true}).click();
   await waitDepth("task");
   assert.equal(await tabs.count(),0);
-  await frame.getByRole("button",{name:"작업으로 돌아가기"}).click();
+  await frame.getByRole("button",{name:"프로젝트로 돌아가기"}).click();
   await waitDepth("root");
   assert.equal(await tabs.count(),1);
   assert.equal(await back.count(),0);
