@@ -350,7 +350,9 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         const detail = worktree.message?.trim();
         let description = kept;
         if (kept && detail && !worktree.reason) description = detail;
-        if (kept && detail && worktree.reason === "unsafe_worktree") {
+        const unnamed =
+          worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
+        if (kept && detail && unnamed) {
           description = `${kept} ${detail}`;
         }
         toast.success(t("sidebar.archiveChatDone"), {

@@ -486,6 +486,15 @@ describe("ProjectGroup sidebar narrow layout", () => {
       "안전상 워크트리 폴더를 보존했습니다. The worktree has commits that were not pushed, so it was kept",
     ],
     [
+      "adds the server's sentence for a repository that is not approved",
+      {
+        status: "skipped_external",
+        reason: "unapproved_repository",
+        message: "af-bound session worktrees are managed by af gc and were kept.",
+      },
+      "안전상 워크트리 폴더를 보존했습니다. af-bound session worktrees are managed by af gc and were kept.",
+    ],
+    [
       "keeps the translated sentence for a cause it can name",
       {
         reason: "dirty_files",

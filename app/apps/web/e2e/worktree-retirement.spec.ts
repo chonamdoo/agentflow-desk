@@ -384,4 +384,73 @@ test.describe("archiving from the sidebar says why the folder stayed (#2596)", (
       cleanupExternalWorktree(repo, ext.path, ext.branch);
     }
   });
+
+  test("adds the server's cause for a folder with commits no branch holds", async ({ page }) => {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await api(page, "POST", "/setup/complete");
+    const project = await ensureProjectId(page);
+    const idle = async (id: string) => {
+      let worktreePath: string | null = null;
+      await expect
+        .poll(async () => {
+          const answer = await api<{
+            session: { status: string; worktreePath: string | null };
+          }>(page, "GET", `/sessions/${id}/snapshot`);
+          worktreePath = answer.session.worktreePath;
+          return answer.session.status;
+        })
+        .toMatch(/^(idle|completed)$/);
+      return worktreePath;
+    };
+    const source = await api<{ sessionId: string }>(page, "POST", "/sessions", {
+      projectId: project,
+      role: "agent",
+      provider: "codex",
+      purpose: `Sidebar detached worktree ${Date.now()}`,
+      workKey: `task:e2e-detached-sidebar-${Date.now()}`,
+      input: { text: "First request" },
+    });
+    await idle(source.sessionId);
+    const next = await api<{ sessionId: string }>(
+      page,
+      "POST",
+      `/sessions/${source.sessionId}/handoff`,
+      { provider: "codex" },
+    );
+    const worktree = await idle(next.sessionId);
+    if (!worktree) throw new Error("the continued chat has no folder of its own");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: worktree, stdio: "pipe" });
+    git("checkout", "--detach");
+    writeFileSync(join(worktree, "only-here.txt"), "kept\n");
+    git("add", "only-here.txt");
+    git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit", "-m", "only here");
+
+    await page.evaluate((id) => {
+      const state = { expandedProjects: { [id]: true } };
+      localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
+    }, project);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
+    const group = page.locator("aside").first().locator(`[data-project-id="${project}"]`);
+    await group.getByTestId(`sidebar-project-task-${next.sessionId}`).hover();
+    await group.getByTestId(`sidebar-project-task-delete-${next.sessionId}`).click();
+
+    const answer = page.waitForResponse((res) =>
+      res.url().includes(`/sessions/${next.sessionId}/archive`),
+    );
+    await page.getByTestId("confirm-task-delete-btn").click();
+    const body = (await (await answer).json()) as {
+      worktree: { status: string; reason: string; message: string };
+    };
+    expect(body.worktree.reason).toBe("unsafe_worktree");
+    expect(body.worktree.message).toContain("detached HEAD");
+
+    const toast = page.locator("[data-sonner-toast]");
+    await expect(toast).toContainText(
+      /안전상 워크트리 폴더를 보존했습니다\.|The worktree folder was kept/,
+    );
+    await expect(toast).toContainText(body.worktree.message);
+    await expect(toast).toHaveCSS("opacity", "1");
+    await page.screenshot({ path: test.info().outputPath("sidebar-detached-folder.png") });
+    expect(existsSync(join(worktree, "only-here.txt"))).toBe(true);
+  });
 });
