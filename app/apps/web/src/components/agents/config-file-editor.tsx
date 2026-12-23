@@ -42,6 +42,12 @@ const DYNAMIC_CONFIG_KINDS = new Set<AgentConfigFile["kind"]>([
   "auto_memory",
 ]);
 
+export interface ConfigFileEdit {
+  readonly draft: string;
+  readonly baseContent: string;
+  readonly baseSha256: string | null;
+}
+
 /**
  * Edit one native agent-config file in place (§12.4): CodeMirror, a server-side diff preview
  * before every write, optimistic concurrency on the file's hash, and delete with a backup.
@@ -49,6 +55,8 @@ const DYNAMIC_CONFIG_KINDS = new Set<AgentConfigFile["kind"]>([
  */
 export function ConfigFileEditor({
   file,
+  edit: localEdit,
+  onEdit: setLocalEdit,
   placeholder,
   onChanged,
   onDeleted,
@@ -56,6 +64,8 @@ export function ConfigFileEditor({
   onBack,
 }: {
   file: AgentConfigFile;
+  edit: ConfigFileEdit | null;
+  onEdit: (next: (prev: ConfigFileEdit | null) => ConfigFileEdit | null) => void;
   placeholder?: string;
   /** Called after a save or delete so lists can refresh. */
   onChanged: () => void;
@@ -77,11 +87,6 @@ export function ConfigFileEditor({
     queryFn: () => client.agentConfig.read(locator),
     enabled: !(isDynamicPath && deleted),
   });
-  const [localEdit, setLocalEdit] = useState<{
-    readonly draft: string;
-    readonly baseContent: string;
-    readonly baseSha256: string | null;
-  } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [review, setReview] = useState(false);
   const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
@@ -117,7 +122,7 @@ export function ConfigFileEditor({
     });
   };
   const adoptLatest = () => {
-    setLocalEdit(null);
+    setLocalEdit(() => null);
     setReloadNonce((n) => n + 1);
   };
   const stableDocKeyRef = useRef(`${file.absolutePath}-0-0`);
@@ -153,7 +158,7 @@ export function ConfigFileEditor({
         sha256: "sha256" in res ? res.sha256 : null,
       };
       queryClient.setQueryData(key, updatedFile);
-      setLocalEdit(null);
+      setLocalEdit(() => null);
       setReview(false);
       onChanged();
       toast.success(`Saved ${file.name}`, {
@@ -183,6 +188,7 @@ export function ConfigFileEditor({
     onSuccess: (res) => {
       setConfirmDelete(false);
       if (isDynamicPath) {
+        setLocalEdit(() => null);
         setDeleted(true);
         void queryClient.cancelQueries({ queryKey: key, exact: true });
         onDeleted?.(file);

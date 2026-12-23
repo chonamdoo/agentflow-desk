@@ -17,7 +17,7 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { PROVIDER_LABELS } from "./agent-config-labels";
-import { ConfigFileEditor } from "./config-file-editor";
+import { type ConfigFileEdit, ConfigFileEditor } from "./config-file-editor";
 import type { NewConfigKind } from "./config-templates";
 import { NewConfigFileDialog } from "./new-config-file-dialog";
 
@@ -110,6 +110,9 @@ export function ConfigFilesView({
   const [prevProjectId, setPrevProjectId] = useState(projectId);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [fileOpen, setFileOpen] = useState(false);
+  const [edits, setEdits] = useState<Readonly<Record<string, ConfigFileEdit | null>>>({});
+  const edit = (key: string, next: (prev: ConfigFileEdit | null) => ConfigFileEdit | null) =>
+    setEdits((all) => ({ ...all, [key]: next(all[key] ?? null) }));
   if (prevProjectId !== projectId) {
     setPrevProjectId(projectId);
     setSelectedKey(null);
@@ -311,6 +314,8 @@ export function ConfigFilesView({
         <ConfigFileEditor
           key={fileKey(current)}
           file={current}
+          edit={edits[fileKey(current)] ?? null}
+          onEdit={(next) => edit(fileKey(current), next)}
           placeholder={placeholder}
           onChanged={changed}
           onDeleted={deleted}
