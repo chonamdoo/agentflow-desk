@@ -136,7 +136,7 @@ function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApprova
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
   const text = specChangesUnsent(item)
     ? t("factory.spec.changesSaved")
-    : item.stage === "building" && item.runId && spec.sentAt === null
+    : item.stage !== "backlog" && item.runId && spec.sentAt === null
       ? t("factory.spec.startedWithout")
       : item.stage === "building"
         ? `${asked}: the agent revises its analysis, then asks you again.`

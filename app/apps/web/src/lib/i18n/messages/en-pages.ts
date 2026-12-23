@@ -209,7 +209,7 @@ export const enPages = {
     "Spec approval was off, so it didn't ask again. The agent started without the changes you asked for.",
   "factory.spec.changesPlaceholder": "What should change?",
   "factory.spec.changesSaved":
-    "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again.",
+    "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again. If spec approval is off by then, it starts right away.",
   "inbox.group.spec_approval": "Specs to approve",
   "inbox.group.setup_change": "Setup changes",
   "inbox.group.pr_review": "Pull requests ready",

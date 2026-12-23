@@ -292,7 +292,18 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
 }
 
 function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
-  const whole = FactoryItemResponse.safeParse(raw);
+  const whole = FactoryItemResponse.safeParse(
+    isRecord(raw) && isRecord(raw.item)
+      ? {
+          ...raw,
+          item: {
+            ...raw.item,
+            stage: mapRustItemStage(raw.item.stage),
+            specApproval: adaptSpecApproval(raw.item.specApproval, raw.updatedAt),
+          },
+        }
+      : raw,
+  );
   if (whole.success) return whole.data;
   const work = isRecord(raw) && typeof raw.id === "string" ? adaptRustWorkItem(raw) : null;
   if (!isRecord(raw) || !isRecord(raw.item) || !work) return FactoryItemResponse.parse(raw);

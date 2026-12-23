@@ -232,6 +232,30 @@ describe("a work item as the server sends it", () => {
         ),
     );
     await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: whole });
+
+    const decided = {
+      state: "approved",
+      requestedAt: at,
+      decidedAt: at,
+      by: "desktop_owner:local-human",
+      feedback: null,
+      rounds: 0,
+      sentAt: null,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: "item-1",
+          projectId: "p1",
+          stage: "queued",
+          item: { ...whole, stage: "queued", specApproval: decided },
+        }),
+      ),
+    );
+    await expect(api.item("p1", "item-1")).resolves.toMatchObject({
+      item: { ...whole, stage: "backlog", specApproval: { ...decided, by: "user" } },
+    });
   });
 
   it("rejects an answer without an item", async () => {

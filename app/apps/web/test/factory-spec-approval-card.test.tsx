@@ -83,6 +83,7 @@ describe("the spec card after a request for changes (#365)", () => {
       <SpecApprovalCard item={item({ specApproval })} projectId="p-app" />,
     );
     expect(card()).toContain("It isn't sent to the agent automatically yet.");
+    expect(card()).toContain("If spec approval is off by then, it starts right away.");
     expect(card()).not.toMatch(/revises its analysis/);
     unmount();
     renderWithClient(
@@ -106,6 +107,19 @@ describe("the spec card after a request for changes (#365)", () => {
     expect(card()).not.toMatch(/revises its analysis|asks for your approval again/);
     expect(screen.queryByTestId("factory-retry")).toBeNull();
   });
+
+  it.each(["verifying", "escalated", "merged"] as const)(
+    "still says the work ran without the changes when it is %s",
+    (stage) => {
+      const spec = item({}).specApproval;
+      const ran = item({ specApproval: spec && { ...spec, sentAt: null }, runId: "run-1", stage });
+      const { unmount } = renderWithClient(<SpecApprovalCard item={ran} projectId="p-app" />);
+      expect(card()).toContain("The agent started without the changes you asked for.");
+      unmount();
+      renderWithClient(<SpecApprovalCard item={{ ...ran, runId: null }} projectId="p-app" />);
+      expect(card()).not.toContain("The agent started without");
+    },
+  );
 
   it("shows the final decision once the revised analysis decided not to build it", () => {
     const stopped = item({
