@@ -759,6 +759,10 @@ fn profile_env_dirs_stay_blocked_by_name_for_every_provider() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn resolved_folder(path: &Path) -> PathBuf {
+    fs::canonicalize(path).expect("canonicalize folder")
+}
+
 fn with_linked_home(run: impl FnOnce(&Path)) {
     let root = std::env::temp_dir().join(format!("af-linked-home-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(root.join("Home")).expect("mkdir home");
@@ -996,7 +1000,7 @@ fn default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_
             ("/private/tmp/af-default-login", "/TMP/AF-Default-Login"),
         ]
         .map(|(home, repeated_home)| (PathBuf::from(home), PathBuf::from(repeated_home)));
-        let resolved_home = fs::canonicalize(root.join("Home")).expect("canonicalize home");
+        let resolved_home = resolved_folder(&root.join("Home"));
         let spelled_homes: Vec<_> = other_spellings(&resolved_home)
             .into_iter()
             .flat_map(|spelled| {
