@@ -24,7 +24,6 @@ import type {
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
-  DismissInboxResponse,
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponse,
@@ -68,7 +67,6 @@ import type {
   ResolveConflictResponse,
   RestoreFilesRequest,
   RestoreFilesResponse,
-  RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
   RevokeRecallMemoryResponse,
@@ -206,6 +204,17 @@ export interface SetBotRouteStepsBody {
   readonly steps: readonly SetBotRouteStepInput[];
 }
 
+export interface InboxDismissResult {
+  dismissed: number;
+  ids: string[];
+  kept: number;
+}
+
+export interface InboxRestoreResult {
+  restored: number;
+  ids: string[];
+}
+
 /**
  * Everything the UI asks of the server. Two implementations: `createHttpClient` (fetch +
  * WebSocket against the real server) and `createMockClient` (rich fixtures, scripted live
@@ -267,8 +276,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
-   * "Compact now": the provider compacts the conversation as a turn of its own
-   * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
+   * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
+   * interrupted and the waiting messages then go out in order. Rejects with 409 when archived.
    */
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
@@ -383,13 +392,8 @@ export interface CodeDenClient extends AfCompositionsApi {
    * one more attempt); resolves with the resolved item when it starts.
    */
   retryInbox(itemId: string): Promise<InboxItem>;
-  /**
-   * Dismiss several items in one request. Items that wait on the user (`inboxWaitsOnYou`) and
-   * ids that aren't open are skipped; the answer lists the ones dismissed, for Undo.
-   */
-  dismissInbox(itemIds: string[]): Promise<DismissInboxResponse>;
-  /** Undo a bulk dismiss: reopen those of `itemIds` it closed that are still dismissed. */
-  restoreInbox(itemIds: string[]): Promise<RestoreInboxResponse>;
+  dismissInbox(itemIds: string[]): Promise<InboxDismissResult>;
+  restoreInbox(itemIds: string[]): Promise<InboxRestoreResult>;
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;

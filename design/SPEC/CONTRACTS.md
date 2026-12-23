@@ -685,6 +685,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
+- **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다.
+
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
 ---
@@ -1205,7 +1207,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 ```
 
 - **`cards[]`.** origin마다 가장 최근 요청으로 §8을 계산한 것에, **origin 없이 시작한 run**(터미널에서 `af start`만 친 것)을 `key: "run:<run>"`, `origin: null`로 더한다. 터미널에서 시작한 일도 앱에 카드로 보인다(§7.5의 P2).
-- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·소유자 권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
+- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 소유자 연결과 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 보기 전용 휴대폰(`mobile:readonly`)과 다른 연결은 `403`으로 거절한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
 - **`review`(`afdesk/6`).** 전부 그 run의 원장과, 원장의 `bundle.pinned`가 `digest`로 고정한 프로필 사본(§4.5)에서 계산한다. 체크아웃의 설정 파일이나 호스트의 구독 판정에서 읽지 않는다. 화면의 "이 run에 쓰인 리뷰어"는 이 필드만 읽는다.
   - `floor`: genesis에 고정된 `review_floor`(없으면 `"cross_provider"`, §15.2). `required`: 필요한 승인 수(§15.2). `max_parallel`: 고정된 프로필 사본의 `review.max_parallel`(없으면 1).
   - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
@@ -4242,6 +4244,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `§26.11`을 더했다. 연결마다 `config.autoReceive`로 끄고 켜며 봇이 묶인 연결은 처음부터 켜져 있다. 켜기 전에 쌓인 글은 넘기고, 서버가 꺼져 있던 동안 온 글은 처리한다. 답의 승인은 그대로다. 소유자가 정했고, 껐다가 다시 켤 때의 규칙은 승인된 "쌓인 글은 넘김"을 PM이 그대로 적용한 것이다.
 
+### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
+
+`§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다: "병렬도 왜 맥에서만 승인야 폰 사용자는?"
+
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
 `§52.4`의 `multi_commit_rebase`에 병합 커밋의 제목, 파일의 옛 이름, 파일 수를 더하고, 비교도 같은 증거가 없으면 `pending`으로 두게 했다. 이름이 바뀐 파일의 옛 이름을 읽지 못하면 파일을 다 읽지 못한 것으로 본다. 파일 이름과 줄 수만 보면 rebase 병합의 마지막 커밋이 PR 전체처럼 보일 수 있기 때문이다. 되돌리기 PR을 만들지 않고 사람이 확인하는 경우만 늘어난다. 권한과 자동 동작은 늘지 않는다.
@@ -4249,6 +4255,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
 `§52`를 추가했다. 공장 루프가 병합 뒤 신호를 보고, 실패하면 멈추고, 모델 없이 `gh pr revert`로 되돌리기 PR 초안을 만든다. Claude, Codex, agy, 앞으로 추가되는 프로바이더에서 같게 동작하도록 판정 입력에서 프로바이더를 뺐다. §7.7의 닫힌 `af` 동사 집합은 바꾸지 않았고, GitHub 접근 문장에 새 쓰기 예외 하나를 적었다. 소유자가 2026-12-22에 커밋 `27a4fde10`의 §52와 `gh pr revert --draft` 쓰기를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 그 뒤에는 시험으로 판정할 수 있게 규칙을 채웠다: 신호별 통과와 실패, 마이그레이션 경로, 비교에 쓰는 읽기, 조건 6개의 판정법. 모르는 것은 "확인 못 함"이나 사람 확인으로 둔다. 권한과 자동 동작은 늘지 않는다. `limits` 저장 경로에 소유자 검사가 없다는 사실과 `#2568`이 더할 검사를 적고, `§28`에 `factory.regression_watch`를 적었다. 권한, 자동 동작, 사람이 결정하는 범위를 바꾸려면 다시 승인을 받는다. 모델은 `post_merge_watch_model`(615,624상태, 4,020,264전이에서 반례 0, 순환 0, 도달 27/27, 변이 44/44)이다.
+
+### 2026-12-23 · #2831 손으로 압축해도 줄 선 말을 남김
+
+§7.4에 손으로 압축할 때의 규칙을 적었다. 이전에는 압축이 줄 선 말을 취소해서 사용자가 보낸 말이 AI에게 가지 않았다. 도는 턴을 멈추는 것은 그대로다.
 
 ### 2026-12-22 · #2575 (#2564) Desk 서버의 판 배치와 자동 복귀 계약
 

@@ -5871,8 +5871,8 @@ async fn pair_telegram_sender(
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{confirmed}");
-    assert_eq!(confirmed["pairing"]["isOwner"], is_owner, "{confirmed}");
-    confirmed["pairing"]["id"]
+    assert_eq!(confirmed["record"]["isOwner"], is_owner, "{confirmed}");
+    confirmed["record"]["id"]
         .as_str()
         .expect("pairing id")
         .to_string()
@@ -6166,9 +6166,9 @@ async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
         let fx = ChannelFixture::start(&format!("ch-reply-{provider}")).await;
         let p = fx.h.port();
         fx.h.server.set_test_webhook_wake_runner(None);
-        let fake = fx.h.data_dir.join(format!("fake-{provider}"));
+        let fake = fx.h.data_dir.with_extension(format!("fake-{provider}"));
         write_fake_channel_provider(provider, &fake);
-        fx.h.server.set_test_provider_bin(Some(fake));
+        fx.h.server.set_test_provider_bin(Some(fake.clone()));
         create_channel_bot(p, "bot-channel", provider).await;
         bind_channel_bot(p, "bot-channel", true).await;
         fx.messenger
@@ -6194,6 +6194,7 @@ async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
                 let still_blocked = fx.sync().await;
                 assert_eq!(still_blocked["delivery"]["queued"], 0, "{still_blocked}");
                 fx.h.shutdown().await;
+                fs::remove_file(&fake).expect("remove fake provider");
                 continue;
             }
         }
@@ -6227,6 +6228,7 @@ async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
         );
         assert_eq!(fx.jobs().len(), 1, "{provider}");
         fx.h.shutdown().await;
+        fs::remove_file(&fake).expect("remove fake provider");
     }
 }
 

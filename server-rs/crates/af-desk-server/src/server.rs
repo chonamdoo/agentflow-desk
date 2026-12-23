@@ -4236,6 +4236,7 @@ async fn dispatch_authenticated(
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),
             b2: &state.batch2_state,
+            data_dir: state.data_dir.as_deref(),
             starts_held: is_boot_hold_blocked(
                 state,
                 &args.parts.method,

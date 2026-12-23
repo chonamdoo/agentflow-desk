@@ -8,8 +8,8 @@ import {
 } from "@playwright/test";
 import { discoveredModel } from "./support/claude-discovery";
 import {
+  addFakeSpeechRecognition,
   CANCEL_LABEL,
-  installFakeSpeechRecognition,
   setupVoiceWorkspace,
   trackMessagePosts,
 } from "./support/voice-2298";
@@ -77,7 +77,7 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
   test.setTimeout(90_000);
   const server = await setupVoiceWorkspace(request);
   try {
-    await page.addInitScript(installFakeSpeechRecognition);
+    await addFakeSpeechRecognition(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
     const messagePosts = trackMessagePosts(page);
@@ -168,7 +168,7 @@ test("starting dictation via keyboard shortcut closes open input tools menu and 
   const server = await setupVoiceWorkspace(request);
   try {
     const ordinarySession = await createOrdinaryAgentSession(request, server);
-    await page.addInitScript(installFakeSpeechRecognition);
+    await addFakeSpeechRecognition(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
     const messagePosts = trackMessagePosts(page);

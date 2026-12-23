@@ -20,9 +20,7 @@ use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
-use crate::features::af_cli::incidents::{
-    IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
-};
+use crate::incident_store::{IncidentHttpError, foreign_incident_ids, load_incidents_store_strict};
 use crate::mobile_project_scope::record_in_scope;
 use crate::provider_secrets_store::{
     account_probe_status, account_secret_configured, has_configured_secret,
@@ -378,6 +376,26 @@ pub(crate) fn evaluate_codex_image_engine(
     (false, Some("Codex 로그인이 필요합니다".to_string()))
 }
 
+fn project_entry<'a>(
+    projects: &'a serde_json::Map<String, Value>,
+    project_id: &str,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+) -> Option<&'a Value> {
+    if !scope.is_restricted() {
+        return projects.get(project_id);
+    }
+    if !scope.allows(Some(project_id), aliases) {
+        return None;
+    }
+    projects.get(project_id).or_else(|| {
+        projects
+            .iter()
+            .find(|(id, _)| RecallProjectScope::same_project_id(id, project_id, aliases))
+            .map(|(_, entry)| entry)
+    })
+}
+
 async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
@@ -385,14 +403,22 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (accounts, artifacts) = match run_db(ctx.db, |db| {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let artifact_scope = scope.clone();
+    let (accounts, artifacts, aliases) = match run_db(ctx.db, move |db| {
         let accounts = db.list_provider_accounts()?;
-        let artifacts = db.list_artifacts(None, None)?;
-        Ok((accounts, artifacts))
+        let aliases = artifact_scope.aliases_in(db)?;
+        let mut artifacts = Vec::new();
+        for artifact in db.list_artifacts(None, None)? {
+            if artifact_in_scope(db, &aliases, &artifact_scope, &artifact)? {
+                artifacts.push(artifact);
+            }
+        }
+        Ok((accounts, artifacts, aliases))
     })
     .await
     {
-        Ok(pair) => pair,
+        Ok(found) => found,
         Err(err) => return db_error_response(err, ctx),
     };
 
@@ -402,7 +428,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let proj_ig = project_id.as_deref().and_then(|pid| {
         ig.and_then(|m| m.get("projects"))
             .and_then(Value::as_object)
-            .and_then(|projects| projects.get(pid))
+            .and_then(|projects| project_entry(projects, pid, &aliases, &scope))
             .and_then(Value::as_object)
     });
 
