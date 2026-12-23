@@ -740,6 +740,10 @@ fn factory_digest_notice_body(digest: &Value) -> String {
                 .filter_map(|entry| entry["title"].as_str())
                 .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
         );
+        let hidden = entries.len().saturating_sub(DIGEST_TITLES_PER_GROUP);
+        if hidden > 0 {
+            lines.push(format!("- {label}: 외 {hidden}건"));
+        }
     }
     lines.join("\n")
 }
@@ -761,6 +765,9 @@ fn factory_digest_merge_facts(
         match serde_json::from_str::<ItemEvent>(&raw) {
             Ok(ItemEvent::Published { pr: found })
                 if found.number > 0
+                    && !found
+                        .url
+                        .contains(|c: char| c.is_whitespace() || c.is_control())
                     && found
                         .url
                         .strip_prefix("https://")
@@ -2693,9 +2700,10 @@ impl DeskDb {
         let day = body
             .get("day")
             .and_then(Value::as_str)
-            .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive())
+            .format("%Y-%m-%d")
+            .to_string();
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
