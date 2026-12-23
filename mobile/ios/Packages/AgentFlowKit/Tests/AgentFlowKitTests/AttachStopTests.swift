@@ -96,4 +96,23 @@ final class AttachStopTests: XCTestCase {
         XCTAssertTrue(state.hasFailed(projectID: "q", scope: scope))
         XCTAssertFalse(state.hasFailed(projectID: "p", scope: scope))
     }
+
+    func testNothingStoppedIsOnlySaidAfterTheAnswerArrives() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
+        let host = RemoteHostProfile(id: "a", label: "a", baseURL: url, scope: .standard)
+        let scope = DirectoryScope(ConnectionState(profiles: [host], activeProfileId: host.id))
+        let request = AttachStopRequest(scope: scope, projectID: "p", active: true, reloading: false)
+        var state = AttachStopState()
+
+        XCTAssertFalse(state.hasNone(projectID: "p", scope: scope))
+        state.begin(request)
+        XCTAssertFalse(state.hasNone(projectID: "p", scope: scope))
+        state.finish(nil, for: request)
+        XCTAssertFalse(state.hasNone(projectID: "p", scope: scope))
+        state.finish([stop("stalled")], for: request)
+        XCTAssertFalse(state.hasNone(projectID: "p", scope: scope))
+        state.finish([], for: request)
+        XCTAssertTrue(state.hasNone(projectID: "p", scope: scope))
+        XCTAssertFalse(state.hasNone(projectID: "q", scope: scope))
+    }
 }

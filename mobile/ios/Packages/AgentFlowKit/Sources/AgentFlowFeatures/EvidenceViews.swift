@@ -344,7 +344,7 @@ public struct EvidenceListView: View {
                                         .keyboardShortcut("k")
                                         .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
-                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && stops.isEmpty {
+                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty && attachStops.hasNone(projectID: project.id, scope: stopRequest.scope) {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
                                 if page == .overview && project.sessions.isEmpty {

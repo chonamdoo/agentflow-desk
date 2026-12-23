@@ -14,11 +14,13 @@ struct AttachStopState {
     private var current: AttachStopRequest?
     private var stops: [AttachStop] = []
     private var failed = false
+    private var loaded = false
 
     mutating func begin(_ request: AttachStopRequest) {
         if current?.scope != request.scope || current?.projectID != request.projectID {
             stops = []
             failed = false
+            loaded = false
         }
         current = request
     }
@@ -27,11 +29,16 @@ struct AttachStopState {
         guard current == request else { return }
         stops = result ?? []
         failed = result == nil
+        loaded = result != nil
     }
 
     func visible(projectID: String, scope: DirectoryScope) -> [AttachStop] {
         guard current?.projectID == projectID, current?.scope == scope else { return [] }
         return stops
+    }
+
+    func hasNone(projectID: String, scope: DirectoryScope) -> Bool {
+        current?.projectID == projectID && current?.scope == scope && loaded && stops.isEmpty
     }
 
     func hasFailed(projectID: String, scope: DirectoryScope) -> Bool {
