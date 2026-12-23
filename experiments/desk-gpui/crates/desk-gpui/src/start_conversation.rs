@@ -135,9 +135,10 @@ mod tests {
 
     #[test]
     fn last_conversation_is_the_newest_visible_conversation_of_any_project() {
-        let session = |id: &str, updated_at: &str| -> Session {
+        let session = |id: &str, provider: &str, updated_at: &str| -> Session {
             serde_json::from_value(serde_json::json!({
                 "id": id,
+                "provider": provider,
                 "status": "idle",
                 "createdAt": "2026-12-01T00:00:00.000Z",
                 "updatedAt": updated_at,
@@ -157,9 +158,13 @@ mod tests {
             tasks: Vec::new(),
         };
         let sessions = [
-            session("older", "2026-12-20T00:00:00.000Z"),
-            session("newest", "2026-12-22T00:00:00.000Z"),
-            session("home", "2026-12-23T00:00:00.000Z"),
+            session("older", "claude", "2026-12-20T00:00:00.000Z"),
+            session(
+                "newest",
+                "local-llm-added-later",
+                "2026-12-22T00:00:00.000Z",
+            ),
+            session("home", "codex", "2026-12-23T00:00:00.000Z"),
         ];
         let projects = [
             project("p-empty", None),
