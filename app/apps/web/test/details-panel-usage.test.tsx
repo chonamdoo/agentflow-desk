@@ -715,10 +715,10 @@ describe("manual compaction", () => {
       { withRouter: true },
     );
     expect(await screen.findByText("대화 문맥")).toBeTruthy();
-    fireEvent.click(await screen.findByRole("button", { name: "문맥 압축" }));
+    fireEvent.click(await screen.findByRole("button", { name: "지금 압축" }));
     fireEvent.click(await screen.findByRole("button", { name: "취소" }));
     expect(compact).not.toHaveBeenCalled();
-    fireEvent.click(await screen.findByRole("button", { name: "문맥 압축" }));
+    fireEvent.click(await screen.findByRole("button", { name: "지금 압축" }));
     fireEvent.click(await screen.findByRole("button", { name: "지금 압축" }));
     await waitFor(() => expect(compact).toHaveBeenCalledTimes(1));
     expect(compact).toHaveBeenCalledWith(ID);

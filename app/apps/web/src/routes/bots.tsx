@@ -1673,8 +1673,7 @@ function ScopedBotsPage({
                     rt.routineId === routineId
                       ? {
                           ...rt,
-                          precheckStatus: result.paused ? "paused" : "ok",
-                          lastTickResult: result.state,
+                          paused: result.paused,
                         }
                       : rt,
                   ),
