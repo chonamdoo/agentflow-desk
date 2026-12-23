@@ -10,7 +10,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, KNOWN_PROVIDER_IDS};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::mobile_crypto::{
     base64_decode, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const UNSEEN_PROVIDER: &str = "unseen-provider";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TestHarness {
@@ -1232,53 +1233,81 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
         .await;
         assert_eq!(st, StatusCode::OK, "{registered}");
     }
-    for (method, path, body, expected) in [
-        (
-            "POST",
-            "/api/connectors",
-            json!({
-                "id": "slack-push",
-                "kind": "slack",
-                "label": "Slack Push",
-                "accountLabel": "AcmeOps",
-                "apiBaseUrl": "http://connector.test.example/api",
-                "secrets": { "botToken": "xoxb-valid-slack-token-001" }
-            }),
-            StatusCode::CREATED,
-        ),
-        (
+    let (st, connector) = send_http(
+        h.port(),
+        "POST",
+        "/api/connectors",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "id": "slack-push",
+            "kind": "slack",
+            "label": "Slack Push",
+            "accountLabel": "AcmeOps",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{connector}");
+
+    let mut bots = Vec::new();
+    for provider in KNOWN_PROVIDER_IDS.iter().chain(&[UNSEEN_PROVIDER]) {
+        let unseen = *provider == UNSEEN_PROVIDER;
+        let name = format!("Send {provider}");
+        let (st, created) = send_http(
+            h.port(),
             "POST",
             "/api/bots",
-            json!({
-                "botId": "bot-push",
-                "slug": "bot-push",
-                "displayName": "Send Bot",
-                "agentHarness": "codex",
-                "subagentConfig": { "mode": "off" }
-            }),
-            StatusCode::CREATED,
-        ),
-        (
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "displayName": name,
+                "role": "engineer",
+                "agentHarness": if unseen { "claude" } else { *provider },
+                "model": "offline-model"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {created}");
+        let bot = created["bot"]["botId"].as_str().expect("botId").to_string();
+        if unseen {
+            let renamed = DeskDb::open(&h.root().join("data").join("agentflow.db"), None)
+                .expect("open db")
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE desk_flags SET value = replace(value, '\"claude\"', ?1) \
+                         WHERE key = ?2 AND instr(value, '\"claude\"') > 0",
+                        [
+                            format!("\"{UNSEEN_PROVIDER}\""),
+                            format!("bot_provider_pref:{bot}"),
+                        ],
+                    )
+                    .map_err(af_desk_db::DbError::from)
+                })
+                .expect("rename the provider");
+            assert_eq!(renamed, 1);
+        }
+        let (st, bound) = send_http(
+            h.port(),
             "PUT",
-            "/api/connectors/bots/bot-push/bindings/slack-push",
-            json!({ "mode": "send_with_approval", "ownerOnlyChat": true }),
-            StatusCode::OK,
-        ),
-    ] {
-        let (st, answer) = send_http(h.port(), method, path, Some(TEST_TOKEN), Some(&body)).await;
-        assert_eq!(st, expected, "{path}: {answer}");
+            &format!("/api/connectors/bots/{bot}/bindings/slack-push"),
+            Some(TEST_TOKEN),
+            Some(&json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {bound}");
+        bots.push((name, bot));
     }
 
     let mut expected = Vec::new();
-    for run in ["run-first", "run-second"] {
+    for (name, bot) in &bots {
         let (st, asked) = send_http(
             h.port(),
             "POST",
             "/api/connectors/slack-push/send-request",
             Some(TEST_TOKEN),
             Some(&json!({
-                "botId": "bot-push",
-                "runId": run,
+                "botId": bot,
+                "runId": format!("run-{bot}"),
                 "preview": {
                     "connectorId": "slack-push",
                     "kind": "slack",
@@ -1292,16 +1321,21 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED, "{asked}");
+        assert_eq!(st, StatusCode::CREATED, "{name}: {asked}");
         let card = format!("apr:{}", asked["approvalId"].as_str().expect("approvalId"));
-        expected.push(("/3/device/apns-send".to_string(), card.clone()));
-        expected.push(("/fcm/send".to_string(), card));
+        for path in ["/3/device/apns-send", "/fcm/send"] {
+            expected.push((
+                path.to_string(),
+                card.clone(),
+                format!("{name}: 보내기 승인 필요"),
+            ));
+        }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while captured.lock().expect("cap").len() < expected.len() {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{run}: {:?}",
+                "{name}: {:?}",
                 captured.lock().expect("cap")
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1320,8 +1354,11 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
         } else {
             (&push["cardId"], &push["aps"]["alert"]["body"])
         };
-        assert_eq!(text, "Send Bot: 보내기 승인 필요");
-        delivered.push((path.clone(), card.as_str().expect("cardId").to_string()));
+        delivered.push((
+            path.clone(),
+            card.as_str().expect("cardId").to_string(),
+            text.as_str().expect("text").to_string(),
+        ));
     }
     delivered.sort();
     expected.sort();
