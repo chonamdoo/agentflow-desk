@@ -59,6 +59,16 @@ internal fun botApprovalCards(
     return (current + finished).toImmutableList()
 }
 
+internal fun readableBotApprovals(
+    approvals: ImmutableList<BotApprovalItem>,
+    inbox: InboxUiState,
+): ImmutableList<BotApprovalItem> =
+    if (inbox.readState is ApprovalScreenReadState.Authoritative) {
+        approvals
+    } else {
+        approvals.filter { it.approvalId in inbox.outboundSends }.toImmutableList()
+    }
+
 internal fun outboundSendReadState(
     base: ApprovalScreenReadState,
     inbox: InboxUiState,
@@ -80,6 +90,7 @@ internal fun OutboundSendStatus(
     item: BotApprovalItem,
     card: OutboundSendCard?,
     canAct: Boolean,
+    canCheck: Boolean,
     dispatch: (InboxUiIntent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -106,7 +117,7 @@ internal fun OutboundSendStatus(
                 label = "결과 확인",
                 onClick = { dispatch(InboxUiIntent.CheckOutboundSend(approvalId)) },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = canAct,
+                enabled = canCheck,
             )
         }
         if ((card?.result as? OutboundSendResult.NotSent)?.retryApprovalId != null) {

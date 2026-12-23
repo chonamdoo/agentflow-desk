@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.OutboundSendResult
 import com.agentflow.mobile.core.model.serverErrorReasonKo
 import com.agentflow.mobile.core.network.api.OutboundSendApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.domain.approval.OutboundSendRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import java.io.IOException
@@ -29,21 +30,38 @@ class OutboundSendRepositoryImpl @Inject constructor(
         }
         val preview = item.sendPreview
         val previewWire = preview?.wireJson ?: return OutboundSendResult.Refused(PREVIEW_MISSING_KO)
-        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == host.baseUrl && hosts.activeProfile.value == host }
-            ?: return OutboundSendResult.Refused(HOST_CHANGED_KO)
+        val endpoint = endpointFor(host) ?: return OutboundSendResult.Refused(HOST_CHANGED_KO)
         val body = OutboundSendWire.requestBody(item, previewWire)
+        var lostAnswer = false
         repeat(MAX_CALLS) {
             try {
                 val response = api.execute(preview.connectorId, body.toRequestBody(JSON_MEDIA_TYPE), endpoint.binding)
-                return OutboundSendWire.read(response.code(), (response.body() ?: response.errorBody())?.string())
+                val result = OutboundSendWire.read(response.code(), (response.body() ?: response.errorBody())?.string())
+                return if (lostAnswer && result is OutboundSendResult.Refused) OutboundSendResult.Unanswered else result
             } catch (_: InterruptedIOException) {
                 return OutboundSendResult.Unanswered
             } catch (_: IOException) {
+                lostAnswer = true
                 if (registry.snapshot() !== endpoint) return OutboundSendResult.Unanswered
             }
         }
         return OutboundSendResult.Unanswered
     }
+
+    override suspend fun isApprovedAndUnsent(host: HostProfile, item: BotApprovalItem): Boolean? {
+        val endpoint = endpointFor(host) ?: return null
+        val body = try {
+            api.approvals(endpoint.binding).takeIf { it.isSuccessful }?.body()
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } ?: return null
+        return OutboundSendMapper.approvedButUnsent(body).any { it.approvalId == item.approvalId }
+    }
+
+    private fun endpointFor(host: HostProfile) =
+        registry.snapshot()?.takeIf { it.baseUrl == host.baseUrl && hosts.activeProfile.value == host }
 
     private companion object {
         const val MAX_CALLS = 2

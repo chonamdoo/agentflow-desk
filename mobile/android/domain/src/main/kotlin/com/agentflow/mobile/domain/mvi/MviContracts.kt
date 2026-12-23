@@ -230,6 +230,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         isLoading = false,
                         approvals = intent.items,
                         awaitingSnapshotIds = state.awaitingSnapshotIds.intersect(activeIds),
+                        outboundSends = OutboundSendReducer.loaded(state, activeIds),
                         errorMessage = (state.readState as? ApprovalScreenReadState.Error)?.message,
                     ),
                 )
@@ -316,6 +317,10 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         awaitingSnapshotIds = nextAwaiting,
                         terminalApprovalIds = nextTerminal,
                         lastOutcome = intent.outcome,
+                        outboundSends = OutboundSendReducer.without(
+                            state.outboundSends,
+                            setOfNotNull(intent.outcome.approvalId.takeIf { intent.outcome.accepted }),
+                        ),
                     ),
                     listOf(
                         InboxUiEffect.ShowMessage(

@@ -102,6 +102,7 @@ fun ApprovalPanel(
             hostMode != HostMode.ADOPTING
     }
     val canAct = !isTerminal && scopeAllowsAction
+    val canCheck = MobileScope.isMobileOwner(scope)
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
 
@@ -135,7 +136,7 @@ fun ApprovalPanel(
         if (item.botProseNote.isNotBlank()) {
             BotProseCard(text = item.botProseNote)
         }
-        if (!canAct && (decides || offersSend(item, sendCard) || offersCheck(sendCard))) {
+        if ((!canAct && (decides || offersSend(item, sendCard))) || (!canCheck && offersCheck(sendCard))) {
             val blockReason = when {
                 isTerminal -> "이 승인 요청은 이미 처리되었거나 만료되어 다시 실행할 수 없습니다."
                 estopActive -> "전체 봇 멈춤이 켜져 있어 승인·거절할 수 없습니다."
@@ -150,7 +151,7 @@ fun ApprovalPanel(
                 tone = NoticeTone.DANGER,
             )
         }
-        OutboundSendStatus(item, sendCard, canAct, dispatch)
+        OutboundSendStatus(item, sendCard, canAct, canCheck, dispatch)
         if (decides && descriptor.actionClass.requiresBiometric) {
             NoticeBox(
                 title = "지문 인증 필수",

@@ -51,7 +51,7 @@ internal object OutboundSendWire {
             code == CLOSED_CODE -> OutboundSendResult.NotSent(CLOSED_REASON_KO)
             code == EXPIRED_CODE -> OutboundSendResult.NotSent(EXPIRED_REASON_KO)
             code != null && (code in NEVER_LEFT_CODES || code.startsWith("egress_")) -> OutboundSendResult.NotSent(reason)
-            httpCode >= 500 -> OutboundSendResult.Unknown(reason)
+            httpCode >= 500 -> OutboundSendResult.Unanswered
             else -> OutboundSendResult.Refused(reason)
         }
     }

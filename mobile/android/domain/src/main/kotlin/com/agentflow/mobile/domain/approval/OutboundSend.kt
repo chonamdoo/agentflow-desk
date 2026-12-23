@@ -9,6 +9,7 @@ import javax.inject.Inject
 
 interface OutboundSendRepository {
     suspend fun send(host: HostProfile, item: BotApprovalItem): OutboundSendResult
+    suspend fun isApprovedAndUnsent(host: HostProfile, item: BotApprovalItem): Boolean?
 }
 
 class ApproveOutboundSendUseCase @Inject constructor(
@@ -25,8 +26,10 @@ class ApproveOutboundSendUseCase @Inject constructor(
             val outcome = resolveApproval(item, decision).getOrElse {
                 return OutboundSendResult.Refused(APPROVAL_UNANSWERED_KO)
             }
-            if (!outcome.accepted && outcome.errorCode != ALREADY_APPROVED_CODE) {
-                return OutboundSendResult.ApprovalRefused(outcome)
+            if (!outcome.accepted) {
+                val approved = if (outcome.errorCode == NOT_PENDING_CODE) sender.isApprovedAndUnsent(host, item) else false
+                if (approved == null) return OutboundSendResult.Refused(APPROVAL_UNANSWERED_KO)
+                if (!approved) return OutboundSendResult.ApprovalRefused(outcome)
             }
         }
         onApproved()
@@ -34,7 +37,7 @@ class ApproveOutboundSendUseCase @Inject constructor(
     }
 
     private companion object {
-        const val ALREADY_APPROVED_CODE = "approval_not_pending"
+        const val NOT_PENDING_CODE = "approval_not_pending"
         const val APPROVAL_UNANSWERED_KO = "연결이 끊겨 승인됐는지 확인하지 못했어요. 메시지는 보내지 않았어요."
     }
 }
