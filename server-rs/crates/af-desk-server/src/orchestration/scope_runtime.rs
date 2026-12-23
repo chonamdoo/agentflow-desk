@@ -269,6 +269,47 @@ fn scan_worktree_dirty(worktree: &Path, project_head: &str) -> Result<Vec<String
     Ok(dirty.without_harness_runtime_paths().all_paths)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunPathConflicts {
+    pub conflicts: Vec<RuntimeConflict>,
+    pub unmeasured: BTreeSet<String>,
+}
+
+pub fn measure_run_path_conflicts(
+    project_root: &Path,
+    worktrees: &BTreeMap<String, PathBuf>,
+) -> RunPathConflicts {
+    let Ok(project_head) = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
+    else {
+        return RunPathConflicts {
+            conflicts: Vec::new(),
+            unmeasured: worktrees.keys().cloned().collect(),
+        };
+    };
+    let mut runs = Vec::with_capacity(worktrees.len());
+    let mut unmeasured = BTreeSet::new();
+    for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
+        match scan_worktree_dirty(worktree, &project_head) {
+            Ok(paths) => runs.push(ActiveRunScopeSnapshot {
+                run_id: run_id.clone(),
+                slice_id: None,
+                declared_owned_paths: None,
+                dirty_paths: paths
+                    .into_iter()
+                    .filter(|path| find_protected_root_hit(path).is_none())
+                    .collect(),
+            }),
+            Err(_) => {
+                unmeasured.insert(run_id.clone());
+            }
+        }
+    }
+    RunPathConflicts {
+        conflicts: evaluate_runtime_overlaps(&runs, &[], &[]).conflicts,
+        unmeasured,
+    }
+}
+
 fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurement {
     let mut degraded = BTreeSet::new();
     let (project_head, tracked) = read_tracked_tree(project_root, &mut degraded);

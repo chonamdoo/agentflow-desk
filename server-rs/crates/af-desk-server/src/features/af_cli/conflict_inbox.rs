@@ -1,0 +1,586 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use af_desk_db::write::now_iso;
+use af_desk_db::{InboxItemRecord, ProjectionReader};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::config::HostMode;
+use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
+use crate::orchestration::scope_runtime::{measure_run_path_conflicts, released_runs_from_board};
+use crate::routes_wave0::HostModeHandle;
+
+pub const CONFLICT_KIND: &str = "conflict";
+const BOARD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const REMEASURE_INTERVAL: Duration = Duration::from_secs(30);
+const BODY_PATH_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveCard {
+    card_key: String,
+    request_id: Option<String>,
+    worktree: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectCards {
+    root: PathBuf,
+    by_run: BTreeMap<String, LiveCard>,
+}
+
+type BoardCards = BTreeMap<String, ProjectCards>;
+type RunPair = (String, String);
+type ProjectPairs = BTreeMap<RunPair, BTreeSet<String>>;
+
+#[derive(Default)]
+struct ConflictState {
+    pairs: BTreeMap<String, ProjectPairs>,
+    items: BTreeMap<String, InboxItemRecord>,
+}
+
+pub struct ConflictInbox {
+    state: Mutex<ConflictState>,
+    changes: watch::Sender<u64>,
+}
+
+impl Default for ConflictInbox {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ConflictState::default()),
+            changes: watch::channel(0).0,
+        }
+    }
+}
+
+impl ConflictInbox {
+    pub fn items(&self) -> Vec<InboxItemRecord> {
+        self.lock_state().items.values().cloned().collect()
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ConflictState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn refresh(&self, board: &BoardCards) {
+        let previous = self.lock_state().pairs.clone();
+        let pairs: BTreeMap<String, ProjectPairs> = board
+            .iter()
+            .map(|(project, cards)| {
+                let known = previous.get(project);
+                (project.clone(), measure_project(cards, known))
+            })
+            .collect();
+        let changed = {
+            let mut state = self.lock_state();
+            let items = build_items(board, &pairs, &state.items);
+            let changed = shown(&items) != shown(&state.items);
+            *state = ConflictState { pairs, items };
+            changed
+        };
+        if changed {
+            self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+}
+
+fn shown(items: &BTreeMap<String, InboxItemRecord>) -> Vec<(&str, Option<&Value>)> {
+    items
+        .iter()
+        .map(|(id, item)| (id.as_str(), item.resolution.as_ref()))
+        .collect()
+}
+
+fn read_board(data_dir: &Path) -> Option<BoardSnapshot> {
+    let reader = ProjectionReader::for_data_dir(data_dir);
+    if !reader.is_initialized() {
+        return None;
+    }
+    parse_all_board_snapshot(&reader.build_af_state_json(None).to_string()).ok()
+}
+
+fn cards_to_compare(board: &BoardSnapshot) -> BoardCards {
+    let released = released_runs_from_board(board);
+    let mut out = BoardCards::new();
+    for project in &board.projects {
+        let Some(root) = project.path.as_deref() else {
+            continue;
+        };
+        let worktrees: BTreeMap<&str, &str> = project
+            .runs
+            .iter()
+            .filter(|run| !released.contains(&run.run))
+            .filter_map(|run| Some((run.run.as_str(), run.worktree.as_deref()?)))
+            .collect();
+        let by_run: BTreeMap<String, LiveCard> = project
+            .cards
+            .iter()
+            .filter_map(|card| {
+                let run = card.run.as_deref()?;
+                let worktree = worktrees.get(run)?;
+                Some((
+                    run.to_string(),
+                    LiveCard {
+                        card_key: card.key.clone(),
+                        request_id: card.request_id.clone(),
+                        worktree: PathBuf::from(worktree),
+                    },
+                ))
+            })
+            .collect();
+        if by_run.len() > 1 {
+            out.insert(
+                project.id.clone(),
+                ProjectCards {
+                    root: PathBuf::from(root),
+                    by_run,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn measure_project(cards: &ProjectCards, known: Option<&ProjectPairs>) -> ProjectPairs {
+    let worktrees: BTreeMap<String, PathBuf> = cards
+        .by_run
+        .iter()
+        .map(|(run, card)| (run.clone(), card.worktree.clone()))
+        .collect();
+    let measured = measure_run_path_conflicts(&cards.root, &worktrees);
+    let mut pairs: ProjectPairs = measured
+        .conflicts
+        .into_iter()
+        .filter(|c| worktrees.get(&c.run_a) != worktrees.get(&c.run_b))
+        .map(|c| {
+            (
+                (c.run_a, c.run_b),
+                c.overlapping_paths.into_iter().collect(),
+            )
+        })
+        .collect();
+    for ((run_a, run_b), paths) in known.into_iter().flatten() {
+        let both_live = worktrees.contains_key(run_a) && worktrees.contains_key(run_b);
+        let not_measured =
+            measured.unmeasured.contains(run_a) || measured.unmeasured.contains(run_b);
+        if both_live && not_measured {
+            pairs.insert((run_a.clone(), run_b.clone()), paths.clone());
+        }
+    }
+    pairs
+}
+
+fn build_items(
+    board: &BoardCards,
+    pairs: &BTreeMap<String, ProjectPairs>,
+    previous: &BTreeMap<String, InboxItemRecord>,
+) -> BTreeMap<String, InboxItemRecord> {
+    let mut items = BTreeMap::new();
+    for (project, cards) in board {
+        let Some(project_pairs) = pairs.get(project) else {
+            continue;
+        };
+        for (run, card) in &cards.by_run {
+            let mut other_runs = BTreeSet::new();
+            let mut paths = BTreeSet::new();
+            for ((run_a, run_b), overlap) in project_pairs {
+                let other = if run_a == run {
+                    run_b
+                } else if run_b == run {
+                    run_a
+                } else {
+                    continue;
+                };
+                other_runs.insert(other.clone());
+                paths.extend(overlap.iter().cloned());
+            }
+            if other_runs.is_empty() {
+                continue;
+            }
+            let item = conflict_item(project, run, card, &other_runs, &paths);
+            let item = keep_times(item, previous);
+            items.insert(item.id.clone(), item);
+        }
+    }
+    items
+}
+
+fn keep_times(
+    mut item: InboxItemRecord,
+    previous: &BTreeMap<String, InboxItemRecord>,
+) -> InboxItemRecord {
+    if let Some(old) = previous.get(&item.id) {
+        item.created_at.clone_from(&old.created_at);
+        if item.resolution == old.resolution {
+            item.updated_at.clone_from(&old.updated_at);
+        }
+    }
+    item
+}
+
+fn conflict_body(other_runs: usize, paths: &BTreeSet<String>) -> String {
+    let listed = paths
+        .iter()
+        .take(BODY_PATH_LIMIT)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = match paths.len().saturating_sub(BODY_PATH_LIMIT) {
+        0 => String::new(),
+        n => format!(" 외 {n}개"),
+    };
+    format!(
+        "다른 작업 {other_runs}개와 같은 파일을 고쳤습니다: {listed}{rest}. 작업은 멈추지 않았습니다. 한쪽에서 겹치는 변경을 빼거나, 어느 작업을 먼저 합칠지 정하세요."
+    )
+}
+
+fn conflict_item(
+    project: &str,
+    run: &str,
+    card: &LiveCard,
+    other_runs: &BTreeSet<String>,
+    paths: &BTreeSet<String>,
+) -> InboxItemRecord {
+    let now = now_iso();
+    InboxItemRecord {
+        id: format!("af:{project}:{}:{CONFLICT_KIND}", card.card_key),
+        kind: CONFLICT_KIND.to_string(),
+        status: "open".to_string(),
+        priority: "high".to_string(),
+        notify: "needs_you".to_string(),
+        title: format!("같은 파일을 고치는 작업: {}", card.card_key),
+        body: Some(conflict_body(other_runs.len(), paths)),
+        project_id: Some(project.to_string()),
+        session_id: None,
+        thread_id: None,
+        item_id: None,
+        request_id: card.request_id.clone(),
+        issue: None,
+        pr: None,
+        automation_run_id: None,
+        attempts: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        resolved_at: None,
+        resolution: Some(json!({
+            "af": {
+                "project": project,
+                "cardKey": card.card_key,
+                "run": run,
+                "overlappingRuns": other_runs,
+                "overlappingPaths": paths,
+            }
+        })),
+        questions: None,
+    }
+}
+
+pub fn spawn_conflict_watch(
+    inbox: Arc<ConflictInbox>,
+    data_dir: PathBuf,
+    host_mode: HostModeHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(BOARD_CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last: Option<(BoardCards, Instant)> = None;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown_rx.wait_for(|stop| *stop) => break,
+            }
+            if host_mode.current_mode() != HostMode::Normal {
+                continue;
+            }
+            let dir = data_dir.clone();
+            let Ok(Some(board)) = tokio::task::spawn_blocking(move || read_board(&dir)).await
+            else {
+                continue;
+            };
+            let cards = cards_to_compare(&board);
+            if last
+                .as_ref()
+                .is_some_and(|(seen, at)| *seen == cards && at.elapsed() < REMEASURE_INTERVAL)
+            {
+                continue;
+            }
+            let target = Arc::clone(&inbox);
+            let measured = cards.clone();
+            if tokio::task::spawn_blocking(move || target.refresh(&measured))
+                .await
+                .is_ok()
+            {
+                last = Some((cards, Instant::now()));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use super::*;
+
+    const SHARED: &str = "src/shared.rs";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    struct Fixture {
+        base: PathBuf,
+        runs: Vec<(String, String)>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl Fixture {
+        fn new(runs: &[&str]) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("af-conflict-inbox-{}", uuid::Uuid::new_v4()));
+            let fx = Self {
+                base,
+                runs: runs
+                    .iter()
+                    .map(|run| ((*run).to_string(), "WORKING".to_string()))
+                    .collect(),
+            };
+            let repo = fx.repo();
+            fs::create_dir_all(repo.join("src")).expect("mkdir repo");
+            fs::write(repo.join(SHARED), "pub fn shared() {}\n").expect("write shared");
+            fs::write(repo.join("src/other.rs"), "pub fn other() {}\n").expect("write other");
+            git(&repo, &["init", "-q", "-b", "main"]);
+            git(&repo, &["config", "user.name", "Test"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-q", "-m", "init"]);
+            for run in runs {
+                let path = fx.worktree(run);
+                git(
+                    &repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        run,
+                        &path.display().to_string(),
+                    ],
+                );
+            }
+            fx
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.base.join("repo")
+        }
+
+        fn worktree(&self, run: &str) -> PathBuf {
+            self.base.join(run)
+        }
+
+        fn edit(&self, run: &str, path: &str) {
+            let file = self.worktree(run).join(path);
+            fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            fs::write(file, format!("changed by {run}\n")).expect("edit");
+        }
+
+        fn set_card_state(&mut self, run: &str, state: &str) {
+            for (id, card_state) in &mut self.runs {
+                if id == run {
+                    *card_state = state.to_string();
+                }
+            }
+        }
+
+        fn board(&self) -> BoardCards {
+            let runs: Vec<Value> = self
+                .runs
+                .iter()
+                .map(|(run, state)| {
+                    json!({
+                        "run": run,
+                        "origin": format!("card:{run}"),
+                        "desired": "live",
+                        "card_state": state,
+                        "provider": "never-seen-cli",
+                        "worktree": self.worktree(run).display().to_string(),
+                    })
+                })
+                .collect();
+            let cards: Vec<Value> = self
+                .runs
+                .iter()
+                .map(|(run, state)| {
+                    json!({
+                        "key": format!("card:{run}"),
+                        "origin": format!("card:{run}"),
+                        "title": run,
+                        "provider": "never-seen-cli",
+                        "host": "host-1",
+                        "request_id": format!("req-{run}"),
+                        "run": run,
+                        "card_state": state,
+                    })
+                })
+                .collect();
+            let snapshot = json!({
+                "schema": "af-board/1",
+                "state_root": "/tmp/state",
+                "global": { "hold": null, "roles": [] },
+                "self": { "version": "2.0.0-alpha.2" },
+                "projects": [{
+                    "id": "proj-c",
+                    "path": self.repo().display().to_string(),
+                    "kit": { "version": "2.0.0-alpha.2" },
+                    "board": {
+                        "schema": "af-board/1",
+                        "runs": runs,
+                        "requests": [],
+                        "cards": cards,
+                        "prs": [],
+                        "roles": [],
+                        "scope": null,
+                        "control": { "hold": null },
+                        "project": { "id": "proj-c" },
+                        "capacity": { "max_live_runs": 4, "counted": 1 }
+                    }
+                }]
+            });
+            let data_dir = self.base.join("data");
+            fs::create_dir_all(&data_dir).expect("mkdir data");
+            assert!(
+                af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+                    .apply_snapshot_json(&snapshot.to_string())
+                    .expect("apply snapshot")
+                    .is_complete()
+            );
+            cards_to_compare(&read_board(&data_dir).expect("board"))
+        }
+    }
+
+    fn ids(inbox: &ConflictInbox) -> Vec<String> {
+        inbox.items().into_iter().map(|item| item.id).collect()
+    }
+
+    fn id(run: &str) -> String {
+        format!("af:proj-c:card:{run}:conflict")
+    }
+
+    #[test]
+    fn the_same_changed_file_gives_one_contract_item_per_card_until_it_is_undone() {
+        let fx = Fixture::new(&["run-a", "run-b", "run-c"]);
+        fx.edit("run-a", SHARED);
+        git(&fx.worktree("run-a"), &["commit", "-q", "-am", "a"]);
+        fx.edit("run-b", SHARED);
+        fx.edit("run-c", "src/other.rs");
+        let inbox = ConflictInbox::default();
+        let mut changes = inbox.subscribe_changes();
+
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+        assert!(changes.has_changed().expect("sender alive"));
+        changes.borrow_and_update();
+        let first = inbox.items();
+        assert_eq!(first[0].kind, "conflict");
+        assert_eq!(first[0].notify, "needs_you");
+        assert_eq!(first[0].status, "open");
+        assert_eq!(first[0].priority, "high");
+        assert_eq!(first[0].project_id.as_deref(), Some("proj-c"));
+        assert_eq!(
+            first[0].resolution,
+            Some(json!({ "af": {
+                "project": "proj-c",
+                "cardKey": "card:run-a",
+                "run": "run-a",
+                "overlappingRuns": ["run-b"],
+                "overlappingPaths": [SHARED],
+            } }))
+        );
+        assert!(first[0].body.as_deref().is_some_and(|b| b.contains(SHARED)));
+
+        inbox.refresh(&fx.board());
+        assert!(!changes.has_changed().expect("sender alive"));
+        assert_eq!(inbox.items()[0].created_at, first[0].created_at);
+
+        let restarted = ConflictInbox::default();
+        restarted.refresh(&fx.board());
+        assert_eq!(ids(&restarted), ids(&inbox));
+
+        git(&fx.worktree("run-b"), &["checkout", "-q", "--", SHARED]);
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), Vec::<String>::new());
+        assert!(changes.has_changed().expect("sender alive"));
+        assert!(fx.worktree("run-a").join(SHARED).is_file());
+    }
+
+    #[test]
+    fn a_finished_run_leaves_the_comparison() {
+        for state in ["MERGED", "CANCELLED", "FAILED"] {
+            let mut fx = Fixture::new(&["run-a", "run-b"]);
+            fx.edit("run-a", SHARED);
+            fx.edit("run-b", SHARED);
+            let inbox = ConflictInbox::default();
+            inbox.refresh(&fx.board());
+            assert_eq!(inbox.items().len(), 2, "{state}");
+            fx.set_card_state("run-b", state);
+            inbox.refresh(&fx.board());
+            assert_eq!(ids(&inbox), Vec::<String>::new(), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_failed_measurement_keeps_the_item_and_a_removed_worktree_clears_it() {
+        let fx = Fixture::new(&["run-a", "run-b"]);
+        fx.edit("run-a", SHARED);
+        fx.edit("run-b", SHARED);
+        let inbox = ConflictInbox::default();
+        inbox.refresh(&fx.board());
+        assert_eq!(inbox.items().len(), 2);
+
+        fs::write(fx.worktree("run-b").join(".git"), "broken").expect("break worktree");
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+
+        fs::remove_dir_all(fx.worktree("run-b")).expect("remove worktree");
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), Vec::<String>::new());
+    }
+
+    #[test]
+    fn harness_folders_do_not_count_as_the_same_file() {
+        let fx = Fixture::new(&["run-a", "run-b"]);
+        fx.edit("run-a", ".claude/settings.json");
+        fx.edit("run-b", ".claude/settings.json");
+        let inbox = ConflictInbox::default();
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), Vec::<String>::new());
+    }
+}

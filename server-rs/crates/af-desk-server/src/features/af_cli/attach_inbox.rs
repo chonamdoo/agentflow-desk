@@ -11,6 +11,7 @@ use crate::features::af_cli::attach::{
     ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
     attach_contract_json, epoch_ms_to_rfc3339,
 };
+use crate::features::af_cli::conflict_inbox::{CONFLICT_KIND, ConflictInbox};
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{AF_INBOX_ID_PREFIX, AfAttachReadView, run_db};
 
@@ -49,10 +50,11 @@ static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 pub fn versioned_af_inbox_with_dir(
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
+    conflicts: Option<&ConflictInbox>,
 ) -> (Vec<InboxItemRecord>, Value) {
     AF_INBOX_VERSION
         .get_or_init(AfInboxVersion::new)
-        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor))
+        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor, conflicts))
 }
 
 pub fn is_af_inbox_id(id: &str) -> bool {
@@ -71,6 +73,10 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
     {
         format!(
             "Inbox item {id} is computed by the attach loop and is read-only; use POST /api/af/attach/retry."
+        )
+    } else if id.ends_with(&format!(":{CONFLICT_KIND}")) {
+        format!(
+            "Inbox item {id} is computed from overlapping worktree changes and is read-only; remove the overlapping paths from one of the worktrees or slices, or have a person decide which work lands first."
         )
     } else {
         format!("Inbox item {id} is computed from af and is read-only.")
@@ -491,6 +497,7 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
 pub fn computed_af_inbox_with_dir(
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
+    conflicts: Option<&ConflictInbox>,
 ) -> Vec<InboxItemRecord> {
     let mut items = Vec::new();
     if let Some(dir) = data_dir {
@@ -505,19 +512,28 @@ pub fn computed_af_inbox_with_dir(
                 .filter_map(computed_item),
         );
     }
+    if let Some(conflicts) = conflicts {
+        items.extend(conflicts.items());
+    }
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items
 }
 
 pub struct AfAttachRead {
     supervisor: Option<Arc<AfAttachSupervisor>>,
+    conflicts: Option<Arc<ConflictInbox>>,
     data_dir: Option<PathBuf>,
 }
 
 impl AfAttachRead {
-    pub fn new(supervisor: Option<Arc<AfAttachSupervisor>>, data_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        supervisor: Option<Arc<AfAttachSupervisor>>,
+        conflicts: Option<Arc<ConflictInbox>>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             supervisor,
+            conflicts,
             data_dir,
         }
     }
@@ -529,31 +545,46 @@ impl AfAttachReadView for AfAttachRead {
     }
 
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord> {
-        computed_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
-            .into_iter()
-            .filter(|item| project_id.is_none_or(|pid| item.project_id.as_deref() == Some(pid)))
-            .collect()
+        computed_af_inbox_with_dir(
+            self.data_dir.as_deref(),
+            self.supervisor.as_deref(),
+            self.conflicts.as_deref(),
+        )
+        .into_iter()
+        .filter(|item| project_id.is_none_or(|pid| item.project_id.as_deref() == Some(pid)))
+        .collect()
     }
 
     fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
-        versioned_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
+        versioned_af_inbox_with_dir(
+            self.data_dir.as_deref(),
+            self.supervisor.as_deref(),
+            self.conflicts.as_deref(),
+        )
     }
 }
 
 pub fn spawn_af_inbox_broadcaster(
     supervisor: &Arc<AfAttachSupervisor>,
+    conflicts: Arc<ConflictInbox>,
     data_dir: PathBuf,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut changes = supervisor.subscribe_changes();
+    let mut conflict_changes = conflicts.subscribe_changes();
     let weak = Arc::downgrade(supervisor);
     tokio::spawn(async move {
         let mut last_sent = Value::Array(Vec::new());
         loop {
             tokio::select! {
                 changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = conflict_changes.changed() => {
                     if changed.is_err() {
                         break;
                     }
@@ -566,6 +597,7 @@ pub fn spawn_af_inbox_broadcaster(
             let peek = serde_json::to_value(computed_af_inbox_with_dir(
                 Some(&data_dir),
                 Some(&supervisor),
+                Some(&conflicts),
             ))
             .unwrap_or(Value::Null);
             drop(supervisor);
@@ -594,7 +626,7 @@ pub fn spawn_af_inbox_broadcaster(
                 break;
             };
             let (computed, version) =
-                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor));
+                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor), Some(&conflicts));
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
             items.extend(computed);
