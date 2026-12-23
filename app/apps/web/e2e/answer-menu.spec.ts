@@ -140,13 +140,18 @@ test("an answer can be quoted or asked about on the side while the chat stays as
 
     const pmChat = page.getByRole("main");
     await expect(pmChat.getByText("정원에서 신청한 사람 수를 빼요.").last()).toBeVisible();
-    await pmChat.getByRole("button", { name: "입력 도구" }).click();
-    await page.getByRole("menuitem", { name: "잠깐 물어보기", exact: true }).click();
+    const openAnswerMenu = async () => {
+      await pmChat.getByText("정원에서 신청한 사람 수를 빼요.").last().hover();
+      await pmChat.getByRole("button", { name: "답변 더 보기" }).last().click();
+    };
+    const askAside = page.getByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" });
+    await openAnswerMenu();
+    await askAside.click();
     await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
     await expect(side).toHaveCount(0);
     await expect(page.getByText("잠깐 물어보기를 닫았어요")).toHaveCount(0);
-    await pmChat.getByRole("button", { name: "입력 도구" }).click();
-    await page.getByRole("menuitem", { name: "잠깐 물어보기", exact: true }).click();
+    await openAnswerMenu();
+    await askAside.click();
     await side.getByRole("combobox", { name: "메시지" }).fill("지금 뭐가 남았어?");
     await side.getByRole("button", { name: "전송", exact: true }).click();
     const sideAnswer = side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
@@ -160,10 +165,17 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(sideAnswer).toBeVisible();
     await side.getByRole("button", { name: "잠깐 물어보기 닫기" }).click();
     await page.reload();
-    await pmChat.getByRole("button", { name: "입력 도구" }).click();
-    await expect(page.getByText("잠깐 물어본 대화 다시 열기")).toBeVisible();
+    await openAnswerMenu();
+    const past = page.getByRole("group").getByRole("menuitem");
+    await expect(
+      page.locator('[data-slot="dropdown-menu-label"]').filter({ hasText: /^물어본 대화$/ }),
+    ).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-reopen-menu.png") });
-    await page.getByRole("group").getByRole("menuitem").first().click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await openAnswerMenu();
+    await past.first().focus();
+    await page.keyboard.press("Enter");
     await expect(sideAnswer).toBeVisible();
     expect((await sideChats()).length).toBe(count);
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
