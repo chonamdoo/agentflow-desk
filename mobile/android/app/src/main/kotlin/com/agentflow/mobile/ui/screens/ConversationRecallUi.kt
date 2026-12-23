@@ -926,6 +926,7 @@ internal fun ApprovedMemoriesRoute(
     modifier: Modifier = Modifier,
     viewModel: ApprovedMemoriesViewModel = hiltViewModel(),
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val defaultProjectId = projects.firstOrNull()?.projectId
@@ -942,6 +943,7 @@ internal fun ApprovedMemoriesRoute(
         onBack = onBack,
         onOpenPairing = onOpenPairing,
         modifier = modifier,
+        onReconnectExpired = onReconnectExpired,
     )
 }
 
@@ -956,6 +958,7 @@ internal fun ApprovedMemoriesScreen(
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val memoryGate = ConversationRecallPolicy.evaluateApprovedRecallGate(
@@ -964,7 +967,13 @@ internal fun ApprovedMemoriesScreen(
         authExpired = state.capabilitiesError == ConversationRecallBlockReason.Unauthorized,
         scope = host?.scope,
     )
-    SettingsLayerList(onCloseSettings, modifier, onBack, listModifier = Modifier.testTag("approved-memories-screen")) {
+    SettingsLayerList(
+        onCloseSettings,
+        modifier,
+        onBack,
+        listModifier = Modifier.testTag("approved-memories-screen"),
+        onReconnectExpired = onReconnectExpired,
+    ) {
         item {
             ScreenTitle(
                 text = "승인한 기억",
@@ -1057,7 +1066,7 @@ internal fun ApprovedMemoriesScreen(
             }
         }
         if (state.capabilitiesError != null) {
-            item {
+            if (onReconnectExpired == null) item {
                 NoticeBox(
                     title = "기능 상태를 확인하지 못했습니다",
                     body = state.capabilitiesError.userFacingMessageKo,
@@ -1075,7 +1084,7 @@ internal fun ApprovedMemoriesScreen(
                 )
             }
         } else {
-            state.memoriesError?.let { error ->
+            state.memoriesError?.takeIf { onReconnectExpired == null }?.let { error ->
                 item {
                     NoticeBox(
                         title = "기억 목록을 불러오지 못했습니다",
@@ -1128,7 +1137,7 @@ internal fun ApprovedMemoriesScreen(
         }
         item { SectionLabel("회상 감사 기록 (원문 미포함)") }
         if (state.auditError != null) {
-            item {
+            if (onReconnectExpired == null) item {
                 NoticeBox(
                     title = "감사 기록을 불러오지 못했습니다",
                     body = state.auditError.userFacingMessageKo,

@@ -459,6 +459,11 @@ fun AgentFlowAppShell(
     val realtimeConnected = connected && !homeState.authExpired
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
+    val reconnectExpired: (() -> Unit)? = if (homeState.authExpired) {
+        { push(AppDestination.Pairing) }
+    } else {
+        null
+    }
     val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
@@ -1047,6 +1052,7 @@ fun AgentFlowAppShell(
                         onBack = ::pop,
                         onDeleteBot = botCatalogViewModel::deleteBot,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.BotCatalog),
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.Schedules> {
@@ -1106,6 +1112,7 @@ fun AgentFlowAppShell(
                         onUpdateAffectedRoute = healthStudioViewModel::updateAffectedRoute,
                         onSubmitReproPlan = healthStudioViewModel::submitReproPlan,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.HealthStudio),
+                        onReconnectExpired = reconnectExpired,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onBack = ::pop,
                     )
@@ -1497,6 +1504,7 @@ fun AgentFlowAppShell(
                         onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
                         afParityViewModel = afParityViewModel,
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.Reference> { key ->
@@ -1507,14 +1515,14 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Usage> {
                     LaunchedEffect(activeHost) { usageViewModel.load() }
                     key(activeHost?.id) {
-                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
+                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onReconnectExpired = reconnectExpired, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
                             { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
                         } else null)
                     }
                 }
                 entry<AppDestination.Incidents> {
                     LaunchedEffect(Unit) { incidentsViewModel.load() }
-                    IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Incidents))
+                    IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Incidents), onReconnectExpired = reconnectExpired)
                 }
                 entry<AppDestination.QaList> {
                     LaunchedEffect(connected) {

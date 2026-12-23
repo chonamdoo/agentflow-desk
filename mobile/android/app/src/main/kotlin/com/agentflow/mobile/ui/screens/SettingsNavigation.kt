@@ -40,6 +40,7 @@ import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -94,11 +95,13 @@ internal fun SettingsLayerList(
     action: (@Composable () -> Unit)? = null,
     spacing: Dp = AgentFlowSpacing.s3u,
     listModifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     if (onClose == null) {
         ScreenList(modifier.then(listModifier), spacing) {
             item { BackHeader(requireNotNull(onBack), label = standaloneLabel, trailing = action) }
+            connectionExpiredItem(onReconnectExpired)
             content()
         }
         return
@@ -112,8 +115,15 @@ internal fun SettingsLayerList(
             onBack = onBack,
             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
         )
-        ScreenList(modifier = Modifier.weight(1f).then(listModifier), spacing = spacing, content = content)
+        ScreenList(modifier = Modifier.weight(1f).then(listModifier), spacing = spacing) {
+            connectionExpiredItem(onReconnectExpired)
+            content()
+        }
     }
+}
+
+private fun LazyListScope.connectionExpiredItem(onReconnect: (() -> Unit)?) {
+    if (onReconnect != null) item(key = "connection-expired") { ConnectionExpiredLine(onReconnect) }
 }
 
 @Composable

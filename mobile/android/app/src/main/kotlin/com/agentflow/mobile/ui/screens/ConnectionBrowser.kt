@@ -196,6 +196,7 @@ internal fun ConnectionBrowser(
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
     initialTab: String = "목록",
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     var filter by rememberSaveable(host.id, stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
@@ -295,6 +296,7 @@ internal fun ConnectionBrowser(
             modifier,
             onBack = { tab = "목록" },
             backLabel = "연결 · 채널",
+            onReconnectExpired = onReconnectExpired.takeIf { tab == "탐색" },
             action = {
                 TextButton({ refresh++ }, Modifier.heightIn(min = AgentFlowComponentSize.controlMd)) {
                     ConnectionLabel("새로 고침")
@@ -365,7 +367,7 @@ internal fun ConnectionBrowser(
                         ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
                     }
                 }
-                sources.forEach { (name, result) ->
+                if (onReconnectExpired == null) sources.forEach { (name, result) ->
                     if (result?.isFailure == true) item { NoticeBox(name, connectionFailure(result.exceptionOrNull())) }
                 }
                 item { SectionLabel(filter.group.title + " 연결 · " + results.size) }
