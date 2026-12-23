@@ -145,11 +145,11 @@ pub use channel_tickets::{
     IssueBotActionTicketInput,
 };
 pub use connectors::{
-    CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
-    ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, EXTERNAL_CONNECTOR_KINDS,
-    OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord, OutboundSendPreviewData,
-    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_secret_key_name,
-    is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
+    CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,
+    ConnectorRuntimePatch, ConnectorRuntimeRecord, CreateOutboundSendApprovalInput,
+    EXTERNAL_CONNECTOR_KINDS, OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord,
+    OutboundSendPreviewData, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
+    is_secret_key_name, is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
     normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
 pub use direct_api_binding::{
