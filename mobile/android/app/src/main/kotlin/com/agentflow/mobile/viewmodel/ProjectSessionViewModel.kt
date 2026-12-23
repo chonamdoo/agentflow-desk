@@ -249,7 +249,6 @@ class ProjectSessionViewModel internal constructor(
         APPLIED,
         SUPERSEDED,
         FAILED,
-        UNAVAILABLE,
     }
 
     private val mutableState = MutableStateFlow(ProjectSessionUiState())
@@ -2984,7 +2983,6 @@ class ProjectSessionViewModel internal constructor(
                 LoadOutcome.FAILED -> {
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }
-                LoadOutcome.UNAVAILABLE -> pollJob?.cancel()
                 LoadOutcome.SUPERSEDED -> Unit
             }
         }
@@ -3013,8 +3011,8 @@ class ProjectSessionViewModel internal constructor(
         }.onFailure { error ->
             if (error is CancellationException) throw error
             if (error is ConversationUnavailableException) {
-                forgetConversation(sessionId)
-                return LoadOutcome.UNAVAILABLE
+                mutableState.value = mutableState.value.copy(isLoading = false, isUnavailable = true, errorMessage = null)
+                return LoadOutcome.FAILED
             }
             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
             val clearedSubagents = if (offlineError || error is UnauthorizedSessionException) {
@@ -3042,18 +3040,6 @@ class ProjectSessionViewModel internal constructor(
             }
         }
         return outcome
-    }
-
-    private fun forgetConversation(sessionId: String) {
-        saveCurrentSessionDraft()
-        workItemsJob?.cancel()
-        workItemsHistoryJob?.cancel()
-        starterIssuesJob?.cancel()
-        cancelRecallJobs(resetIdempotency = true)
-        cancelSubagentStopJobs()
-        subagentCoordinator.reset(sessionId)
-        expectActivePollsRemaining = 0
-        mutableState.value = ProjectSessionUiState(sessionId = sessionId, isUnavailable = true)
     }
 
     private fun resolveTurnStartMs(serverUpdatedAtEpochMs: Long): Long {
@@ -3214,7 +3200,6 @@ class ProjectSessionViewModel internal constructor(
                         LoadOutcome.FAILED -> {
                             consecutiveFailures += 1
                         }
-                        LoadOutcome.UNAVAILABLE -> break
                     }
                 }
             } finally {

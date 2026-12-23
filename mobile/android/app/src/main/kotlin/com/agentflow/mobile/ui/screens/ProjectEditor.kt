@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.viewmodel.newChatAccount
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 @Composable
@@ -125,21 +126,12 @@ internal fun ProjectEditor(
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
                         ProjectForm.START -> {
                             val targetProject = requireNotNull(project)
-                            val matchedProvider = AccountFailoverProvider.fromWire(targetProject.defaultProvider)
-                            val (overrideProvider, overrideAccountId) = when {
-                                matchedProvider != null && selectedNewChatAccounts.containsKey(matchedProvider) ->
-                                    targetProject.defaultProvider to selectedNewChatAccounts[matchedProvider]
-                                targetProject.defaultProvider == null && selectedNewChatAccounts.size == 1 -> {
-                                    val entry = selectedNewChatAccounts.entries.first()
-                                    entry.key.wire to entry.value
-                                }
-                                else -> null to null
-                            }
+                            val account = newChatAccount(targetProject.defaultProvider, selectedNewChatAccounts)
                             WorkspaceEdit.Start(
                                 project = targetProject,
                                 title = input,
-                                provider = overrideProvider,
-                                accountId = overrideAccountId,
+                                provider = account?.provider,
+                                accountId = account?.accountId,
                             )
                         }
                         ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
