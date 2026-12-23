@@ -135,6 +135,20 @@ export const enSettings = {
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+  "settings.compaction.threshold": "Auto-compact threshold",
+  "settings.compaction.thresholdHelp":
+    "Compacts automatically when the context reaches {percent}%.",
+  "settings.compaction.thresholdDelegated":
+    "Currently follows each provider's default compaction threshold.",
+  "settings.compaction.thresholdInput": "Global auto-compact threshold (%)",
+  "settings.compaction.apply": "Apply",
+  "settings.compaction.reset": "Reset",
+  "settings.compaction.idle": "Compact idle conversations early",
+  "settings.compaction.idleHelp":
+    "When you return to a long conversation after more than an hour, only a summary and the recent messages are sent instead of everything. The AI may need to read files again. Currently applies only to Claude conversations that used a one-hour cache.",
+  "settings.compaction.idleMin": "Conversations to compact",
+  "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
+  "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
@@ -427,8 +441,12 @@ export const enSettings = {
   "settings.voice.browserUnavailableBefore": "Speech recognition isn't available here.",
   "settings.voice.browserUnavailableAction": "Use Local (Whisper)",
   "settings.voice.browserUnavailableAfter": ", which runs on this machine, or a cloud engine.",
+  "settings.voice.browserUnavailableSetup":
+    "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
     "Runs Whisper on this machine through the AgentFlow server; audio never leaves it.",
+  "settings.voice.localSetup":
+    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart AgentFlow. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
     "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",

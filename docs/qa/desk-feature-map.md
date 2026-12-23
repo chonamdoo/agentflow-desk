@@ -186,7 +186,8 @@
 |---|---|---|---|
 | Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-close-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 좁거나 낮은 창에서는 `testid:settings-mobile-back-btn`으로 같은 설정 목록을 열고 다시 항목을 선택한다. `testid:settings-exit-btn`·`testid:settings-close-btn`은 직전 이력(이력이 없으면 `/` 홈)으로 돌아간다. |
 | Web (사용량·예산) | `testid:settings-nav-usage` | 한국어 화면에서 `/settings/general` 열기 (`settings.tsx`) | 설정 검색에 ‘예산’을 입력하고 `testid:settings-nav-usage`를 선택한다. 주소가 `/settings/usage`로 바뀌고 사용량·예산 화면이 열린다. 계정에서 한도 정보를 제공하지 않으면 ‘한도 정보 미제공’을 표시하고 잔여 한도 막대를 그리지 않는다. |
-| Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`sections-core.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
+| Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`compaction-settings.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
+| Web (쉬는 대화 미리 압축) | `testid:idle-compaction-switch`, `testid:idle-compaction-min-input`, `testid:idle-compaction-min-apply` | 설정 일반 섹션(`compaction-settings.tsx`). 서버가 `idleCompactEnabled`를 줄 때만 보인다. | `testid:idle-compaction-switch`를 켜고 끄면 바로 저장한다. 켜면 `testid:idle-compaction-min-input`에 40–90% 정수를 입력하고 `testid:idle-compaction-min-apply`로 압축할 대화의 최소 사용량을 저장한다(범위 밖이면 비활성). |
 | Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
 
 ### 6.1.1 초기 설정 저장과 채널 연결 관리
@@ -651,7 +652,8 @@
 | 스레드 JSON 다운로드 | `testid:thread-download-json` | 같은 메뉴 항목이다. | "JSON으로 다운로드"를 고른다. .json 파일 저장을 시작하고 "Downloaded 파일명" 알림이 뜬다. 내보내기 실패 시 "Couldn't export the session" 알림이 뜬다. |
 | 대화 이전 턴 | `testid:transcript-earlier` | 대화 맨 위에 더 불러올 이전 턴이 있을 때만 나온다. 더 없으면 "Start of the session" 글자가 있다. | "N earlier turns"나 "Load earlier turns"를 누른다. "Loading earlier turns…"로 바뀌고 비활성이 된다. 위쪽 끝 근처로 스크롤해도 같다. |
 | 하위 에이전트 펼치기 | `testid:subagents-expand-toggle` | 진행 패널의 하위 에이전트가 기본 표시 개수보다 많을 때만 나온다. | "N more — expand"를 누른다. 모든 하위 에이전트가 보이고 문구가 "접기"로 바뀐다. |
-| 문맥 압축 | `testid:compact-now` | 세션 옵션 메뉴나 세부 정보 패널의 문맥 영역에서, 압축을 지원하는 세션만 나온다. 막힌 이유가 있으면 비활성이고 아래에 이유가 보인다. | "문맥 압축"을 누른다. "이 대화의 문맥을 압축할까요?" 창이 뜬다. "취소"는 닫기만 한다. "지금 압축"은 창을 닫고 요청하며 버튼이 "압축 요청 중…"이 된다. |
+| 지금 압축 | `testid:compact-now` | 세션 옵션 메뉴나 세부 정보 패널의 문맥 영역에서, 압축을 지원하는 세션만 나온다. 막힌 이유가 있으면 비활성이고 아래에 이유가 보인다. | "지금 압축"을 누른다. "이 대화의 문맥을 압축할까요?" 창이 뜬다. "취소"는 닫기만 한다. "지금 압축"은 창을 닫고 요청하며 버튼이 "압축 요청 중…"이 된다. |
+| 압축 설정 열기 | `testid:open-compaction-settings` | 대화의 사용량 창과 세부 정보 패널. 이 대화의 압축 기준과 바꾸는 칸은 그 아래에 바로 보인다. | 누르면 설정 일반의 `에이전트 세션` 안에 있는 압축 칸으로 간다. |
 | 모델 선택기 제공자 연결 | `testid:model-picker-connect-shortcut` | 연결된 제공자가 없으면 선택기 안에 "Connect provider"로 나온다. 제공자 탭 연결 안내에서는 대상이 제공자 설정인 버튼이다. | "Connect provider"를 누른다. 선택기가 닫히고 설정 마법사로 이동한다. 연결 안내 버튼은 설정의 제공자 섹션으로 이동한다. |
 | 봇 설정 패널 | `testid:toggle-inspector-btn` | 봇 대화 머리의 버튼이다. | "설정"을 누른다. 설정 패널이 열리고 문구가 "설정 닫기"로 바뀐다. |
 | 봇 첫 대화 제안 수락 | `testid:first-chat-accept-btn` | 받지 않은 첫 대화 제안 카드가 있을 때만 나온다. 전체 봇 멈춤 중이거나 보기 전용 연결이면 비활성이다. | "멈춤 상태로 예약 추가"를 누른다. 제안 예약을 멈춤 상태로 추가하도록 요청한다. 실패하면 오류 문구가 뜬다. |

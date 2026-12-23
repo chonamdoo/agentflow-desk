@@ -169,6 +169,12 @@ export const enPages = {
   "role.send": "Send",
   "role.sendError": "Message not sent",
   "inbox.title": "Confirm",
+  "inbox.factory.held": "Factory · needs you",
+  "inbox.factory.heldSettled": "Factory · settled",
+  "inbox.factory.spec": "Spec to approve · needs you",
+  "inbox.factory.specSettled": "Spec · settled",
+  "inbox.factory.openItem": "Open the work item",
+  "inbox.factory.openPr": "Open PR",
   "inbox.waitingMeta": "{count} waiting on you",
   "inbox.loading": "Loading…",
   "inbox.loadingAria": "Loading confirmations",
@@ -206,6 +212,12 @@ export const enPages = {
   "inbox.viewChanges": "View changes",
   "inbox.noChanges": "No sessions with changes to inspect",
   "inbox.reportIncident": "Report an incident",
+  "inbox.routine.runNow": "Run now",
+  "inbox.routine.starting": "Starting…",
+  "inbox.routine.botLink": "Open bot",
+  "inbox.routine.started": "Routine started",
+  "inbox.routine.startedHint": "See the result in the bot's run history.",
+  "inbox.routine.failed": "Couldn't start the routine",
   "inbox.caughtUpTitle": "You're all caught up",
   "inbox.caughtUpBody": "Questions, approvals, PRs ready for review and failed runs show up here.",
   "inbox.conflictsSection": "Conflicts · {count}",
@@ -457,6 +469,14 @@ export const enPages = {
   "project.modeCancel": "Cancel",
   "project.modeDescription":
     "How much {project} runs on its own. Protected areas always come back to you.",
+  "bots.menu.message": "Message",
+  "bots.menu.copySelection": "Copy selection",
+  "bots.menu.copyMessage": "Copy message",
+  "bots.menu.find": "Find in conversation",
+  "bots.menu.bot": "Bot",
+  "bots.menu.openSettings": "Open bot settings",
+  "bots.menu.closeSettings": "Close bot settings",
+  "bots.menu.copyBotId": "Copy bot ID",
   "bots.chainEnded": "Chain ended",
   "bots.repliesComplete": "Replies complete {count}/{total}",
   "bots.repliesCount": "Replies {count}/{total}",
@@ -586,6 +606,21 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
+  "af.attach.noScope":
+    "This task has no run scope, so no worker can join it. Reset the run scope, then start it again.",
+  "af.attach.unsupported": "This provider can't be connected automatically.",
+  "af.attach.needsPerson":
+    "This task has no permission to run on its own, so it needs an interactive session.",
+  "af.attach.needsPersonNext":
+    "Next: continue this task yourself on the computer, or check the permission of the project or bot that started it. A changed permission applies to tasks you start after that.",
+  "af.attach.providerNotLocked":
+    "This provider isn't in the provider lock list, so no worker can join.",
+  "af.attach.backedOff": "Resting after repeated quick exits",
+  "af.attach.exits": "exits: {count}",
+  "af.attach.retryAt": "retry: {time}",
+  "af.attach.stalled": "The connection stopped after turns without progress",
+  "af.attach.turns": "turns: {count}",
+  "af.attach.other": "Couldn't connect",
   "agents.mcp.savedOnly":
     "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
   "agents.mcp.empty": "Servers you add show up here.",
@@ -746,7 +781,7 @@ export const enPages = {
   "composer.archivedProjectReadonly":
     "This project is archived, so its sessions are read-only. Add its folder again to restore it.",
   "composer.voice.unsupported":
-    "Dictation isn't available in this browser. Choose Local (Whisper) in Settings > Voice.",
+    "Dictation isn't available in this browser. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.",
   "composer.voice.cancel": "Cancel dictation",
   "composer.voice.listening": "Listening…",
   "composer.voice.error": "Dictation failed",
@@ -807,6 +842,8 @@ export const enPages = {
     "Your browser supports speech to text. Press {shortcut} in the composer.",
   "setup.dictationUnsupported":
     "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings.",
+  "setup.dictationUnsupportedSetup":
+    "This browser has no speech recognition. Pick a cloud engine in Settings, or set up local Whisper as described below.",
   "setup.available": "Available",
   "setup.unavailable": "Unavailable",
   "setup.readAloudTitle": "Read final messages aloud",
@@ -1057,7 +1094,7 @@ export const enPages = {
     "Review a proposed HTTP tool schema and list required input and output fields.",
   "bots.pack.eggbot.title": "Dr. Eggbot (0-LLM Routine Doctor)",
   "bots.pack.eggbot.summary":
-    "Deterministic zero-LLM diagnostic analyzer over usage and trigger metrics proposing precheck, tabular sandbox, and cadence optimizations.",
+    "Deterministic zero-LLM diagnostic analyzer over usage and trigger metrics proposing tabular sandbox and cadence optimizations.",
   "bots.pack.eggbot.starter1":
     "Audit routine tick history with 0 LLM calls and flag noisy polling schedules.",
   "bots.pack.eggbot.starter2":
