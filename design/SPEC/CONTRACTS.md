@@ -2884,6 +2884,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
    - 결과는 새 읽기 전용 경로 `GET /api/updates/deployment`가 준다. 결정 1의 `GET /api/updates` 21개 키는 바꾸지 않는다. 소유자 세션만 읽는다. 모바일과 `qa:node` 토큰은 `403 forbidden`이다.
    - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). `#2577`이 기본 `disabled`(`503 capability_unavailable`)로 등록하고, `#2578`이 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다.
+   - 서버는 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`가 절대 경로일 때만 이 표지를 켠다. 값은 §23.1의 경로(`/opt/afdesk`, `/var/lib/afdesk` 등) 앞에 붙는 뿌리이고 운영 값은 `/`다. 값이 없거나 상대 경로면 `disabled`(`503 capability_unavailable`)다. 이 경로는 응답에 넣지 않는다.
    - 응답은 `{ "state", "kind", "currentRelease", "previousRelease", "targetRelease", "reason", "verified", "finishedAt" }`이다. 호스트 경로, 볼륨 일련번호, 구조 지문, 백업 정보는 넣지 않는다.
 
    | `state` | 배포 기록 | 화면의 뜻 |
@@ -4614,6 +4615,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2764 사용 한도 뒤 이어 하기를 재기동 뒤에도 유지
 
 `§30.1`의 **다시 시작** 아래에 규칙 4개를 더했다. 한도로 멈춘 대화의 이어 하기 예약이 서버 메모리에만 있어서, 서버를 다시 켜면 말없이 사라졌다. 화면도 이어 하기가 정말 예약됐는지 알 수 없었다. 이제 예약을 DB에 저장하고, 보내기 직전에 설정, 정지, 계정, 정책을 다시 확인한다. 예약을 지우는 것과 새 턴을 접수하는 것은 한 트랜잭션이라 두 번 보내지 않는다. 다른 계정, 프로바이더, 모델로 보내지 않는다. 소유자가 2026-12-23에 서버를 다시 켜도 유지하기로 정했고([결정 기록](https://github.com/chonamdoo/agentflow-desk/issues/2764)), 네 문장을 승인했다. 닿는 패키지: `af-desk-db`(`limit_resume.rs`, `write_sessions.rs`, `write_bots.rs`), `af-desk-server`(`limit_resume.rs`, `session_runner.rs`, `features/read_api/sessions.rs`).
+
+### 2026-12-23 · #2577 배포 기록을 읽는 위치
+
+§38의 5번에 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`를 적었다. 값이 없으면 표지 `updates.server_deployment`는 전처럼 꺼져 있다. 실제 배포와 권한은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
 
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
