@@ -808,6 +808,7 @@ public struct HomeProjectCandidate: Identifiable, Sendable, Equatable, Hashable 
 public struct NewChatAccount: Sendable, Equatable, Hashable {
     public let provider: String
     public let accountId: String
+    public var pick = 0
 
     public static func resolve(
         defaultProvider: String?,

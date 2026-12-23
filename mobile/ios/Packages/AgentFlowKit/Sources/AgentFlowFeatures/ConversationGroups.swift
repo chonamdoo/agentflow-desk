@@ -35,12 +35,17 @@ struct ConversationGroup: Identifiable, Equatable {
 
     var id: Kind { kind }
 
-    static func groups(_ projects: [ProjectSummary], notifications: [NotificationItem]) -> [ConversationGroup] {
-        var requests: [String: NotificationItem] = [:]
-        for item in notifications where item.needsYou {
-            guard let id = item.sessionId else { continue }
-            if let known = requests[id], (known.createdAt ?? .distantPast) >= (item.createdAt ?? .distantPast) { continue }
-            requests[id] = item
+    static func groups(
+        _ projects: [ProjectSummary], notifications: [NotificationItem], approvals: [ApprovalRequest]
+    ) -> [ConversationGroup] {
+        let asked = notifications.filter(\.needsYou).compactMap { item in
+            item.sessionId.map { (session: $0, title: item.title, at: item.createdAt ?? .distantPast) }
+        }
+        let tools = approvals.filter { $0.source == .sessionTool }.map {
+            (session: $0.runId, title: $0.title, at: $0.createdAt)
+        }
+        let requests = Dictionary(grouping: asked + tools, by: { $0.session }).compactMapValues { waiting in
+            waiting.max { $0.at < $1.at }?.title
         }
         var rows: [Kind: [Row]] = [:]
         for conversation in WorkspaceMatches.recentConversations(projects) {
@@ -49,7 +54,7 @@ struct ConversationGroup: Identifiable, Equatable {
                 rows[kind, default: []].append(Row(project: conversation.project, session: session, note: note))
             }
             if let request = requests[session.id] {
-                add(.needsYou, request.title)
+                add(.needsYou, request)
             } else if session.statusTone == .needs {
                 add(.needsYou, Kind.needsYou.label)
             } else if session.isActiveTurn {
@@ -57,6 +62,13 @@ struct ConversationGroup: Identifiable, Equatable {
             }
         }
         return Kind.allCases.compactMap { kind in rows[kind].map { ConversationGroup(kind: kind, rows: $0) } }
+    }
+}
+
+extension AppStores {
+    func reloadConversationRequests() {
+        notifications.send(.load)
+        if !inbox.state.isLoading { inbox.send(.load) }
     }
 }
 

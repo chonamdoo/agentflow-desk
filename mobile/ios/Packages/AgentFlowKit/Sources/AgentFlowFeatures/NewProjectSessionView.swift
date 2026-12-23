@@ -508,7 +508,8 @@ public final class NewProjectSessionViewModel {
         quoteRefs: [QuoteRef] = [],
         excludeMemoryIds: [String] = [],
         provider: String? = nil,
-        accountId: String? = nil
+        accountId: String? = nil,
+        onSessionMade: () -> Void = {}
     ) async -> ProjectSessionSummary? {
         guard !isSending else { return nil }
         let submittedRawDraft = draftText
@@ -573,6 +574,7 @@ public final class NewProjectSessionViewModel {
                 provider: provider,
                 accountId: accountId
             )
+            onSessionMade()
             if contextGeneration != startContextGeneration {
                 if draftsByScope[submittedScope] == submittedRawDraft {
                     draftsByScope[submittedScope] = ""
@@ -632,7 +634,8 @@ public struct NewProjectSessionView: View {
     private let hostMode: HostMode?
     private let customClient: (any NewProjectSessionClient)?
     private let customRecallClient: (any ConversationRecallClientProtocol)?
-    private let selectedNewChatAccounts: [AccountFailoverProvider: String]
+    private let newChatSelection: NewChatSelection
+    private let onNewChatAccountUsed: (NewChatAccount) -> Void
     private let onManageMemories: (() -> Void)?
     private let onCreatedSession: (ProjectSessionSummary) -> Void
     private let onOpenExistingSession: (String, String, String, String?) -> Void
@@ -654,7 +657,8 @@ public struct NewProjectSessionView: View {
         hostMode: HostMode? = nil,
         client: (any NewProjectSessionClient)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
+        newChatSelection: NewChatSelection = .empty,
+        onNewChatAccountUsed: @escaping (NewChatAccount) -> Void = { _ in },
         onManageMemories: (() -> Void)? = nil,
         onCreatedSession: @escaping (ProjectSessionSummary) -> Void,
         onOpenExistingSession: @escaping (String, String, String, String?) -> Void
@@ -667,7 +671,8 @@ public struct NewProjectSessionView: View {
         self.hostMode = hostMode
         self.customClient = client
         self.customRecallClient = recallClient
-        self.selectedNewChatAccounts = selectedNewChatAccounts
+        self.newChatSelection = newChatSelection
+        self.onNewChatAccountUsed = onNewChatAccountUsed
         self.onManageMemories = onManageMemories
         self.onCreatedSession = onCreatedSession
         self.onOpenExistingSession = onOpenExistingSession
@@ -847,6 +852,9 @@ public struct NewProjectSessionView: View {
 
                 let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let canOpenRecallSearch = projectsStore != nil && activeRecallClient != nil
+                if let newTaskStartLabel {
+                    NewChatStartLine(text: newTaskStartLabel)
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { viewModel.draftText },
@@ -1172,6 +1180,16 @@ public struct NewProjectSessionView: View {
         }
     }
 
+    private var newTaskStartLabel: String? {
+        guard connection.state.canEditWorkspace,
+              let project = projectsStore?.state.projects.first(where: { $0.id == projectId }) else { return nil }
+        return newChatSelection.startLabel(defaultProvider: project.defaultProvider)
+    }
+
+    private func defaultProvider(of projectId: String) -> String? {
+        projectsStore?.state.projects.first { $0.id == projectId }?.defaultProvider
+    }
+
     private func triggerExplicitSend() {
         composerFocused = false
         let startBoundaryKey = connectionBoundaryKey
@@ -1210,10 +1228,9 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
-            let account = connection.state.canEditWorkspace ? NewChatAccount.resolve(
-                defaultProvider: projectsStore?.state.projects.first { $0.id == startProjectId }?.defaultProvider,
-                selected: selectedNewChatAccounts
-            ) : nil
+            let account = connection.state.canEditWorkspace
+                ? newChatSelection.account(defaultProvider: defaultProvider(of: startProjectId))
+                : nil
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,
@@ -1223,7 +1240,8 @@ public struct NewProjectSessionView: View {
                 quoteRefs: verifiedQuoteRefs,
                 excludeMemoryIds: verifiedExcludes,
                 provider: account?.provider,
-                accountId: account?.accountId
+                accountId: account?.accountId,
+                onSessionMade: { if let account { onNewChatAccountUsed(account) } }
             ) {
                 recallController.clearQuotesAfterSend()
                 onCreatedSession(created)
