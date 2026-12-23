@@ -11,7 +11,7 @@ import { CommandPalette } from "@/components/shell/command-palette";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { createMockClient } from "@/lib/api/mock";
 import { translate } from "@/lib/i18n";
-import { snapshotWork } from "@/lib/orchestration";
+import { useProjectStatus } from "@/lib/orchestration";
 import { activeSessions } from "@/lib/session-filter";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -46,6 +46,17 @@ async function onlyATaskRuns() {
 beforeEach(() => act(() => useLocaleStore.getState().setLanguage("ko")));
 afterEach(() => act(() => useUiStore.getState().setPaletteOpen(false)));
 
+function RunningWork({ projectId }: { projectId: string }) {
+  const { work } = useProjectStatus(projectId);
+  return (
+    <ul>
+      {work.map((item) => (
+        <li key={item.id}>{`${item.id}|${item.purpose}`}</li>
+      ))}
+    </ul>
+  );
+}
+
 describe("a split task's session, whose role is worker", () => {
   it("counts as running work in the top bar and the status bar", async () => {
     const { client } = await onlyATaskRuns();
@@ -65,10 +76,13 @@ describe("a split task's session, whose role is worker", () => {
   });
 
   it("is in the project's running work by its title, and not in its session list", async () => {
-    const { snapshot, projectId } = await onlyATaskRuns();
-    expect(snapshotWork(snapshot, projectId).map((work) => [work.id, work.purpose])).toEqual([
-      ["s-worker", "포스터 시안"],
-    ]);
+    const { client, snapshot, projectId } = await onlyATaskRuns();
+    const status = await client.orchestration.projectStatus(projectId);
+    vi.spyOn(client.orchestration, "projectStatus").mockResolvedValue({ ...status, sessions: [] });
+    renderWithClient(<RunningWork projectId={projectId} />, client);
+    const listed = await screen.findByRole("listitem");
+    expect(listed.textContent).toBe("s-worker|포스터 시안");
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
     expect(activeSessions(snapshot.sessions, projectId).map((s) => s.id)).not.toContain("s-worker");
   });
 

@@ -33,6 +33,7 @@ interface UiState {
   archiveWork: ArchiveWorkTarget | null;
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
+  stopAllOpen: boolean;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   /** A native browser view is on screen (toasts move away from it). */
@@ -48,6 +49,7 @@ interface UiState {
   setArchiveWork: (target: ArchiveWorkTarget | null) => void;
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
+  setStopAllOpen: (open: boolean) => void;
   setNavOpen: (open: boolean) => void;
   setNativeBrowserShown: (shown: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
@@ -89,6 +91,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   archiveWork: null,
   addProjectOpen: false,
   shortcutsOpen: false,
+  stopAllOpen: false,
   navOpen: false,
   nativeBrowserShown: false,
   composerBounds: null,
@@ -113,6 +116,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setArchiveWork: (archiveWork) => set({ archiveWork }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  setStopAllOpen: (stopAllOpen) => set({ stopAllOpen }),
   setNavOpen: (navOpen) => set({ navOpen }),
   setNativeBrowserShown: (nativeBrowserShown) => set({ nativeBrowserShown }),
   setComposerBounds: (composerBounds) => {

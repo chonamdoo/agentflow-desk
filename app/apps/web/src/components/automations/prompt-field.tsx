@@ -28,13 +28,14 @@ function PlaceholderMenu({
   onClosed: () => void;
   disabled?: boolean;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const groups = placeholdersFor(trigger, lang);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button size="xs" variant="outline" disabled={disabled}>
-          <Braces /> Insert placeholder <ChevronDown className="opacity-60" />
+          <Braces /> {t("automations.form.insertPlaceholder")}{" "}
+          <ChevronDown className="opacity-60" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -86,15 +87,17 @@ export function PromptField({
   docKey: string;
   placeholder: string;
 }) {
+  const { t } = useI18n();
+  const [before, after] = t("automations.form.promptHelp").split("{token}");
   const api = useRef<CodeEditorApi | null>(null);
   return (
     <div className="space-y-1.5">
-      <div className="flex items-end gap-2">
-        <span className="flex-1 text-xs font-medium">{label}</span>
+      <div className="flex flex-wrap items-end gap-2">
+        <span className="min-w-0 flex-auto text-xs font-medium">{label}</span>
         {!disabled && (
           <PlaceholderMenu
             trigger={trigger}
-            onPick={(t) => api.current?.insert(t)}
+            onPick={(token) => api.current?.insert(token)}
             onClosed={() => api.current?.focus()}
           />
         )}
@@ -116,8 +119,9 @@ export function PromptField({
         )}
       </div>
       <p className="text-3xs text-muted-foreground">
-        Markdown. Placeholders like <code className="font-mono">{"{{project.name}}"}</code> are
-        filled in when it runs.
+        {before}
+        <code className="font-mono">{"{{project.name}}"}</code>
+        {after}
       </p>
     </div>
   );

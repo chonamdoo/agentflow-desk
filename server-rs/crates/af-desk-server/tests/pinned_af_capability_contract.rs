@@ -485,10 +485,10 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
     fs::write(&file, "notes").unwrap();
     let endpoint = "/api/af/reconcile";
     for body in [
-        json!({"argv":["--project",repo,"--all"]}),
-        json!({"argv":[format!("--project={}", subdir.display()),"--all"]}),
-        json!({"project":file,"argv":["--all"]}),
-        json!({"project":id,"argv":["--all"]}),
+        json!({"project":repo,"all":true}),
+        json!({"project":subdir,"all":true}),
+        json!({"project":file,"all":true}),
+        json!({"project":id,"all":true}),
     ] {
         let (status, response) = h.request(Method::POST, endpoint, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -514,7 +514,7 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
             .request(
                 Method::POST,
                 endpoint,
-                Some(json!({"argv":["--project",path,"--all"]})),
+                Some(json!({"project":path,"all":true})),
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path:?}: {response}");
@@ -553,7 +553,7 @@ async fn desk_reconcile_matches_aliases_once_and_rejects_duplicate_registered_ro
             .unwrap()
             .is_complete()
     );
-    let request = json!({"project":repo,"argv":["--all"]});
+    let request = json!({"project":repo,"all":true});
     let (status, response) = h
         .request(Method::POST, "/api/af/reconcile", Some(request.clone()))
         .await;
@@ -1086,7 +1086,7 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
     assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
     assert_ne!(ro_denied["error"]["code"], "owner_approval_required");
 
-    let (st, non_owner) = send_with_bearer(
+    let (st, phone_stale) = send_with_bearer(
         h.server().port(),
         Method::POST,
         "/api/af/act",
@@ -1096,12 +1096,12 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
             "run": "019a1b2c-3d4e-7f80-9123-456789abcd01",
             "op": "approve",
             "index": 0,
-            "action_key": approve_key
+            "action_key": "mismatched-key"
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{non_owner}");
-    assert_eq!(non_owner["error"]["code"], "owner_approval_required");
+    assert_eq!(st, StatusCode::CONFLICT, "{phone_stale}");
+    assert_eq!(phone_stale["error"]["code"], "action_unavailable");
 
     for (expected_status, expected_code, payload) in [
         (

@@ -151,11 +151,11 @@ test.describe("provider login status after OAuth 401", () => {
     expect(seededStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
 
     await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`, { waitUntil: "commit" });
     const initialStatusResponse = page.waitForResponse((res) => {
       const parsed = new URL(res.url());
       return parsed.pathname === "/api/setup/status" && res.status() === 200;
     });
-    await page.goto(`${server.url}/settings/providers`);
     const initialStatus = (await (await initialStatusResponse).json()) as SetupStatusResponse;
     expect(initialStatus.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
     expect(initialStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
@@ -238,7 +238,7 @@ test.describe("provider login status after OAuth 401", () => {
     const retry = page.getByRole("button", { name: "이 요청만 다시 시도", exact: true });
     await expect(login).toBeVisible();
     await expect(page.getByText(/OAuth token has expired/)).toHaveCount(1);
-    await expect(page.getByText(/Turn failed/)).toHaveCount(0);
+    await expect(page.getByText(/답변하지 못했어요|Turn failed/)).toHaveCount(0);
     const draft = page.getByRole("combobox", { name: "메시지", exact: true });
     await page.screenshot({ path: test.info().outputPath("expired.png") });
     await draft.fill("다음 요청은 초안으로 보존");
