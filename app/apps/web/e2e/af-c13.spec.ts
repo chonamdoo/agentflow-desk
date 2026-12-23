@@ -252,10 +252,11 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     for (const invalidBody of [
       { project: "proj-c13", argv: ["--project", "proj-c13-other", "--all"] },
       { project: "proj-c13", argv: ["--project=proj-c13-other", "--all"] },
+      { project: "proj-c13", run: "orphan-term", all: true },
       { project: "proj-c13", run: "orphan-term", argv: ["--all"] },
       { project: "proj-c13", run: "orphan-term", argv: ["--run", "other"] },
       { argv: ["--project", "proj-c13", "--project", "proj-c13-other", "--all"] },
-      { project: "   ", argv: ["--all"] },
+      { project: "   ", all: true },
     ]) {
       const badReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
         headers: authHeaders,
@@ -266,8 +267,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     }
     for (const missingBody of [
       { project: "proj-does-not-exist", run: "orphan-term" },
-      { project: "proj-does-not-exist", argv: ["--all"] },
-      { argv: ["--project", "proj-does-not-exist", "--all"] },
+      { project: "proj-does-not-exist", all: true },
       { project: server.home, run: "orphan-term" },
     ]) {
       const missingProjReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
@@ -285,7 +285,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const scopedAllReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
       headers: authHeaders,
-      data: { project: "proj-c13", argv: ["--all"] },
+      data: { project: "proj-c13", all: true },
     });
     expect(scopedAllReconcile.status()).toBe(200);
     expect(await scopedAllReconcile.json()).toMatchObject({ code: 0 });
@@ -326,7 +326,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const globalReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
       headers: authHeaders,
-      data: { argv: ["--all"] },
+      data: { all: true },
     });
     expect(globalReconcile.status()).toBe(200);
     expect(await globalReconcile.json()).toMatchObject({ code: 0 });

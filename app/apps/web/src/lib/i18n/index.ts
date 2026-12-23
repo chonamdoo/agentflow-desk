@@ -1,10 +1,12 @@
 import type { UiLanguage } from "@codeden/contracts";
 import { useCallback } from "react";
 import { useLocaleStore } from "@/stores/locale";
+import { enAutomations } from "./messages/en-automations";
 import { enPages } from "./messages/en-pages";
 import { enSettings } from "./messages/en-settings";
 import { enShell } from "./messages/en-shell";
 import { enWork } from "./messages/en-work";
+import { koAutomations } from "./messages/ko-automations";
 import { koPages } from "./messages/ko-pages";
 import { koSettings } from "./messages/ko-settings";
 import { koShell } from "./messages/ko-shell";
@@ -15,6 +17,7 @@ const enMessages = {
   ...enSettings,
   ...enPages,
   ...enWork,
+  ...enAutomations,
 } as const;
 
 export type MessageKey = keyof typeof enMessages;
@@ -25,6 +28,7 @@ const koMessages: Record<MessageKey, string> = {
   ...koSettings,
   ...koPages,
   ...koWork,
+  ...koAutomations,
 };
 
 export const MESSAGES: Record<UiLanguage, Record<MessageKey, string>> = {

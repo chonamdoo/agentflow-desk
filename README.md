@@ -163,11 +163,16 @@ python3 tools/dev-check.py changed main
 - Rust 실행에서는 `CARGO_INCREMENTAL` 값을 지우고 Cargo 기본값(개발·시험 빌드는 증분)을 씁니다. `af-desk-server`에서 함수 하나를 고친 뒤 `--lib` 시험을 다시 빌드할 때 CPU 시간은 증분 20초, `CARGO_INCREMENTAL=0` 343초였습니다. 같은 폴더라도 작업 트리 경로가 바뀌면 증분 캐시를 쓰지 못하므로 다른 작업 트리의 `target`을 복사하거나 나눠 쓰지 마세요.
 - `server` 시험이 `af-desk-server`를 고르면 실행기가 `--features af-desk-server/test-support`를 붙입니다. Cargo를 직접 부를 때는 `-p af-desk-server --features test-support`로 부르세요. 빠뜨리면 `af-test-support-guard`가 컴파일을 멈춥니다. 편집기의 rust-analyzer에는 `rust-analyzer.cargo.features`를 `["af-desk-server/test-support"]`로 설정하세요. 라이브러리를 두 번 컴파일하지 않으면서, 시험이 운영용 프로바이더 경로로 빌드되는 것을 막는 장치입니다.
 - 작업 트리는 `~/.agentflow-worktrees/<이름>`처럼 재부팅해도 남는 곳에 만드세요. macOS는 재부팅할 때 `/tmp`를 비우므로 커밋하지 않은 변경도 사라집니다.
+- Rust 명령을 실제로 실행한 뒤에는 최대 30분에 한 번, 분리된 프로세스가 연결된 작업 트리의 Cargo 캐시를 정리합니다. 대상은 `server-rs/target`, `experiments/desk-gpui/target`, 화면 갤러리 빌드의 `debug`·`release` 안에 있는 `deps`와 `incremental`입니다. 다시 필요하면 Cargo가 처음부터 빌드합니다. `CARGO_TARGET_DIR`로 지정한 다른 폴더는 정리하지 않습니다.
+  - 12시간 동안 쓰지 않은 캐시를 지웁니다. 합계가 100GiB를 넘으면 오래 쓰지 않은 것부터 지우되, 최근 1시간 안에 쓴 것은 남기므로 100GiB를 넘을 수 있습니다.
+  - 기본 체크아웃과 `git worktree lock`한 작업 트리는 정리하지 않습니다. 실행 중인 프로세스의 현재 폴더, 실행 파일, 명령줄 가운데 하나라도 작업 트리를 가리키면 그 트리도 남깁니다. 에이전트나 셸이 열려 있는 트리가 여기에 해당합니다. 프로세스를 확인하지 못하면 아무것도 지우지 않습니다.
+  - Cargo의 잠금(`.cargo-lock`)을 잡고 지웁니다. 그 사이 시작한 Cargo는 정리가 끝날 때까지 기다립니다.
+  - `python3 tools/dev-check.py sweep`은 간격과 관계없이 바로 정리합니다. 마지막 결과는 저장소의 `.git/af-dev-check-sweep.log`에 JSON으로 남습니다.
 - Rust 시험과 데스크톱 빌드의 `CARGO_BUILD_JOBS` 기본값은 6입니다. 기존 환경값이 있으면 유지합니다. Android·iOS·웹 시험은 작업자 수를 4로 지정합니다.
 - 병렬 Rust 실행은 단독 실행이 쓰는 첫 자리를 마지막에 잡습니다. 단독 실행은 첫 자리를 잡은 뒤부터 새 병렬 실행에 밀리지 않습니다. 모든 자리가 찬 동안에는 첫 자리가 날 때까지 기다립니다.
 - 공용 잠금과 입장 잠금은 막힌 상태로 기다리다가 마감 시각에 끝납니다. 짧게 다시 확인하는 방식은 `lockf -k` 대기자에게 계속 밀려서 쓰지 않습니다.
 - 기존 `lockf -k /tmp/af-heavy.lock`과 상호 배제합니다. 기존 접두사를 제거한 뒤 호출하세요. 실행기 안에서 다시 실행기를 호출하지 마세요. 파일이 남아 있어도 잠금이 풀릴 수 있으므로 잠금 파일을 지우지 마세요.
-- 외부 포트·서버·기기·공유 캐시를 쓰거나 전체 인수 시험을 돌릴 때는 병렬 옵션을 쓰지 마세요. 서버·GPUI의 병렬 시험은 `--test` 또는 `--lib`로 범위를 지정하세요. `--workspace`, `--all`, `--all-targets`는 단독으로 실행하세요. 선별 시험으로 전체 인수 검사를 대체하지 마세요. 전용 작업 트리와 출력 경로를 사용하세요.
+- 외부 포트·서버·기기·공유 캐시를 쓰거나 전체 인수 시험을 돌릴 때는 병렬 옵션을 쓰지 마세요. 서버·GPUI의 병렬 시험은 `--test` 또는 `--lib`로 범위를 지정하세요. `--workspace`, `--all`, `--all-targets`는 단독으로 실행하세요. 선별 시험으로 전체 인수 검사를 대체하지 마세요. 전용 작업 트리를 사용하세요.
 - 잠금은 실행기만 보유합니다. 중단할 때는 Ctrl+C를 사용하세요. 실행기를 강제 종료(`SIGKILL`)하면 빌드가 남을 수 있으므로 재실행 전에 확인하세요.
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
 - 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
@@ -213,6 +218,40 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 - 옮긴 항목은 `~/.Trash/af-reclaim-<시각>/`에 있습니다. 옮긴 작업 트리만 `git worktree remove --force`로 등록을 지웁니다. 로컬 브랜치와 공용 캐시는 지우지 않습니다. 휴지통을 비우기 전에는 여유 공간이 늘지 않습니다.
 - 시험은 `python3 tools/test-reclaim-merged.py`로 실행합니다.
 
+
+<a id="local-dictation"></a>
+
+### 이 컴퓨터에서 음성을 글로 바꾸기
+
+음성 입력의 `로컬 (Whisper)` 엔진은 `whisper-cli`를 직접 설치하고 위치와 SHA-256을 알려 줘야 켜집니다. AgentFlow는 `whisper-cli`를 내려받거나 설치하지 않습니다. 준비하지 않아도 브라우저 엔진과 클라우드 엔진은 쓸 수 있습니다.
+
+1. `whisper-cli`를 준비합니다. Homebrew에서는 `brew install whisper-cpp`로 설치합니다. 직접 빌드하려면 다음 명령을 씁니다.
+
+   ```sh
+   git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp
+   cmake -S whisper.cpp -B whisper.cpp/build -DBUILD_SHARED_LIBS=OFF
+   cmake --build whisper.cpp/build --target whisper-cli
+   ```
+
+2. 두 환경 변수를 함께 정합니다. 직접 빌드했다면 `BIN`에 `$PWD/whisper.cpp/build/bin/whisper-cli`를 넣습니다.
+
+   ```sh
+   export AFDESK_WHISPER_CLI_BIN="$(command -v whisper-cli)"
+   export AFDESK_WHISPER_CLI_SHA256="$(shasum -a 256 "$AFDESK_WHISPER_CLI_BIN" | cut -d ' ' -f 1)"
+   ```
+
+3. 실행 중인 AgentFlow를 완전히 끄고 **같은 터미널에서** 다시 켭니다. 응용 프로그램 폴더에서 열면 이 값이 전달되지 않습니다.
+
+   ```sh
+   /Applications/AgentFlow.app/Contents/MacOS/desk-gpui
+   ```
+
+4. 설정의 `알림 · 음성`에서 음성 입력 엔진을 `로컬 (Whisper)`로 바꿉니다. 모델을 고르고 `Download`를 누릅니다. 모델은 Hugging Face에서 한 번만 받으며 크기는 32~190MB입니다. 받은 뒤 `Test`로 확인합니다.
+
+켜지지 않으면 다음을 확인합니다.
+
+- 두 값 중 하나만 있으면 켜지지 않습니다. SHA-256은 16진수 64자여야 합니다.
+- `whisper-cli`를 업데이트하면 SHA-256이 달라집니다. 2번부터 다시 합니다.
 
 ## 주요 기능 (v0.7.14)
 

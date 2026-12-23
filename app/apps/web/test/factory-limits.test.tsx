@@ -1,4 +1,4 @@
-import type { Project, SetAutonomyModeResponse } from "@codeden/contracts";
+import { NO_SIZE_LIMIT, type Project, type SetAutonomyModeResponse } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -85,6 +85,36 @@ describe("factory settings in the autonomy dialog", () => {
     }
   });
 
+  it.each([
+    ["software_factory", true],
+    ["dark_factory", false],
+  ] as const)("saves spec approval with the limits in %s as %s", async (mode, expected) => {
+    const success = vi.spyOn(toast, "success").mockReturnValue("t");
+    const client = createMockClient();
+    const save = vi.spyOn(client.factory, "setMode");
+    const project: Project = {
+      ...storefront,
+      autonomyMode: mode,
+      factoryLimits: { ...storefront.factoryLimits, specApproval: mode === "dark_factory" },
+    };
+    try {
+      renderWithClient(<AutonomyDialog project={project} open onOpenChange={vi.fn()} />, client, {
+        withRouter: true,
+      });
+      const button = await screen.findByRole("button", { name: "Save settings" });
+      const approval = screen.queryByRole("switch", { name: "Approve specs before building" });
+      expect(approval !== null).toBe(expected);
+      if (approval) fireEvent.click(approval);
+      await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(button);
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0]?.[1].limits?.specApproval).toBe(expected);
+      expect(save.mock.calls[0]?.[1].tuning ?? {}).not.toHaveProperty("specApproval");
+    } finally {
+      success.mockRestore();
+    }
+  });
+
   it("shows the size limits, saves an empty box as no limit and keeps valid trusted authors", async () => {
     const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
     const client = createMockClient();
@@ -94,10 +124,16 @@ describe("factory settings in the autonomy dialog", () => {
     });
 
     const lines = (await screen.findByLabelText("Largest change (lines)")) as HTMLInputElement;
-    await waitFor(() => expect(lines.value).toBe("5000"));
+    await waitFor(() => expect(lines.value).toBe("1000"));
+    await screen.findByLabelText("Revise rounds");
     const files = screen.getByLabelText("Most files changed") as HTMLInputElement;
-    expect(files.value).toBe("");
+    expect(files.value).toBe("50");
     expect(files.placeholder).toBe("No limit");
+    const openPrs = screen.getByLabelText("PRs open at most") as HTMLInputElement;
+    expect(openPrs.value).toBe("2");
+    fireEvent.change(openPrs, { target: { value: "9999999999" } });
+    fireEvent.blur(openPrs);
+    expect(screen.getByText("The most is 4294967295.")).toBeTruthy();
     expect(screen.getByText(/Lockfiles and generated files don't count/)).toBeTruthy();
 
     fireEvent.change(lines, { target: { value: "" } });
@@ -109,8 +145,14 @@ describe("factory settings in the autonomy dialog", () => {
     await waitFor(() => expect(setMode).toHaveBeenCalled());
     expect(setMode.mock.calls[0]?.[1]).toMatchObject({
       mode: "dark_factory",
-      limits: { autoMerge: false, trustedAuthors: ["octocat", "my-teammate"] },
-      tuning: { maxChangedLines: null, maxChangedFiles: 120, requireCi: true },
+      limits: {
+        autoMerge: false,
+        trustedAuthors: ["octocat", "my-teammate"],
+        maxOpenPrs: NO_SIZE_LIMIT,
+        maxReviewableLines: NO_SIZE_LIMIT,
+        maxReviewableFiles: 120,
+      },
+      tuning: { requireCi: true },
     });
     success.mockRestore();
   });
@@ -153,7 +195,6 @@ describe("factory settings in the autonomy dialog", () => {
       // Unchanged knobs keep their saved values.
       discoveryIntervalMin: 360,
       maxIssuesPerRound: 3,
-      maxChangedLines: 5000,
       requireCi: true,
       reviewerFallback: "wait",
       reviewerProvider: "auto",

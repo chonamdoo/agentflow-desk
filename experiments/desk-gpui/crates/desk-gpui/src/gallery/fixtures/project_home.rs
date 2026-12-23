@@ -42,7 +42,6 @@ fn bar_callbacks() -> PreSendBarCallbacks {
     PreSendBarCallbacks {
         on_change_target: Some(Arc::new(|_, _| {})),
         on_clear_target: None,
-        on_add_project: Some(Arc::new(|_, _| {})),
         on_toggle_evidence_panel: None,
         on_apply_suggestion: None,
         on_dismiss_suggestion: None,

@@ -44,6 +44,7 @@ import { useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
+import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
@@ -349,6 +350,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       {!isDisconnected && <HandoffDialog />}
       {!isDisconnected && <ReviewDialog />}
       {!isDisconnected && <WorktreeRemovalDialog />}
+      {!isDisconnected && <StopAllDialog />}
       <ShortcutsDialog />
       <SetupFixDialogHost />
     </div>
