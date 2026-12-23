@@ -56,7 +56,7 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
 }
 
 pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
-    if crate::completion_checks::is_class_b_off() {
+    if crate::mcp_schema_compat::is_class_b_off() {
         return State::Unavailable(Reason::Disabled);
     }
     probe

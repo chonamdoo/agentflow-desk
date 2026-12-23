@@ -57,7 +57,7 @@ use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::connectors_runtime::with_no_store;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+pub use crate::mcp_schema_compat::{CLASS_B_OFF_ENV, is_class_b_off, is_class_b_off_value};
 pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, capability/mod.rs (Verb::GetPut and completion_checks_override), capability/sessions.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, supports_session_continuation in every provider descriptor, the af-qa-node dependency of af-desk-server, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
 pub const MAX_FAILURE_LOG_TAIL_BYTES: usize = 8192;
 const REAP_GRACE_DURATION: Duration = Duration::from_secs(2);
@@ -95,14 +95,6 @@ impl CheckEnv {
             _ = shutdown.changed() => false,
         }
     }
-}
-
-pub fn is_class_b_off_value(val: Option<&str>) -> bool {
-    val.is_some_and(|v| v.trim() == "1")
-}
-
-pub fn is_class_b_off() -> bool {
-    is_class_b_off_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
 }
 
 fn stored_to_restart_identity(stored: &StoredCheckProcessIdentity) -> RestartCheckIdentity {
