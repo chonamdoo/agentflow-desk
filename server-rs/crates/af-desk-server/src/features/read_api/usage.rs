@@ -1,11 +1,6 @@
-use std::collections::HashMap;
-use std::path::Path;
-
-use af_desk_db::budget_periods::BudgetPeriods;
-use af_desk_db::settings::read_usage_settings_json;
 use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
@@ -14,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::budget_alerts::{budget_periods_in, budget_storage_ids};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -658,34 +654,6 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "cacheHitRate": row.cache_hit_rate,
         },
     })
-}
-
-pub(crate) fn budget_storage_ids(
-    db: &DeskDb,
-    data_dir: &Path,
-) -> Result<HashMap<String, String>, DbError> {
-    let settings = read_usage_settings_json(data_dir);
-    let names_a_project = settings["budgets"].as_array().is_some_and(|budgets| {
-        budgets.iter().any(|budget| {
-            budget["projectId"]
-                .as_str()
-                .is_some_and(|id| !id.trim().is_empty())
-        })
-    });
-    if !names_a_project {
-        return Ok(HashMap::new());
-    }
-    Ok(super::registry::Registry::aliases(db)?
-        .storage_ids()
-        .clone())
-}
-
-pub(crate) fn budget_periods_in(
-    data_dir: &Path,
-    now: DateTime<Utc>,
-) -> Result<BudgetPeriods, DbError> {
-    let settings = read_usage_settings_json(data_dir);
-    crate::schedule::budget_periods(settings.get("timezone").and_then(Value::as_str), now)
 }
 
 pub(crate) fn parse_tz_offset_query(

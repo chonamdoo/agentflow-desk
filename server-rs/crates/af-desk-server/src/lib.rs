@@ -11,6 +11,7 @@ pub mod artifact_security;
 pub mod auth;
 pub mod automation_engine;
 pub mod automations_catalog;
+pub(crate) mod blocking_db;
 pub mod body_limit;
 pub mod boot_hold;
 pub mod bot_chat_runner;
@@ -102,6 +103,7 @@ pub mod swarm_scope_core;
 pub mod tailscale_serve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub(crate) mod timezone;
 pub mod tool_approvals;
 pub mod triangulation;
 mod turn_files;
