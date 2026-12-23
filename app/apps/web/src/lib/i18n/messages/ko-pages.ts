@@ -993,7 +993,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "이 봇은 다른 사람도 말을 걸 수 있는 채널에 연결돼 있어요. 채널을 나만 쓰게 바꾼 뒤 다시 저장해 주세요.",
   "bots.helpers.corrupt":
     "저장된 도우미 설정을 읽지 못해요. 처음 값으로 되돌리면 다시 고를 수 있어요.",
-  "bots.helpers.providerUnverified": "이 프로바이더를 확인할 수 없어요. 일을 맡기지 못할 수 있어요",
+  "bots.helpers.providerUnverified": "이 화면에서 확인할 수 없는 프로바이더예요. 저장한 설정은 그대로 둬요",
   "bots.helpers.accountsFailed": "계정 목록을 불러오지 못했어요.",
   "bots.helpers.reset": "처음 값으로 되돌리기",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",

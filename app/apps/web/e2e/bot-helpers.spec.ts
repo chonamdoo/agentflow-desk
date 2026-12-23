@@ -261,6 +261,74 @@ test("an account with only an API key can be chosen although the server lists no
   expect(helper.model ?? null).toBeNull();
 });
 
+test("every helper the menu offers is saved and gets work", async ({ page }) => {
+  test.setTimeout(150_000);
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "GET", "/setup/status?refresh=1");
+  await call(page, "POST", "/providers/claude/refresh-models", {});
+  await call(page, "PATCH", "/settings", {
+    appearance: { language: "ko" },
+    providers: {
+      allowlist: [discoveredModel, HELPER_MODEL].map((model) => ({
+        provider: "claude",
+        account: "default",
+        model,
+      })),
+    },
+  });
+  await call(page, "PUT", "/secrets/offered_key", { value: "not-a-real-key" });
+  for (const [id, providerKind, label] of [
+    ["offered-codex", "codex", "코덱스 키"],
+    ["offered-gemini", "gemini", "제미나이 키"],
+  ]) {
+    await call(page, "POST", "/provider-accounts", {
+      id,
+      providerKind,
+      label,
+      authMode: "api_key",
+      vaultSecretRef: "vault:offered_key",
+    });
+  }
+  const botId = await createBot(page, "offered-bot", "Offered Bot");
+
+  const openMenu = async () => {
+    const panel = await openHelpers(page, botId);
+    await panel
+      .getByTestId("bot-helpers-mode")
+      .getByRole("button", { name: "직접 고르기" })
+      .click();
+    const remove = panel.getByRole("button", { name: "도우미 1 빼기" });
+    if (await remove.count()) await remove.click();
+    await expect(remove).toHaveCount(0);
+    await panel.getByTestId("bot-helpers-add").getByRole("button").click();
+    const menu = page.getByTestId("bot-model-picker-menu");
+    await expect(menu.getByRole("menuitem").first()).toBeVisible();
+    return { panel, menu };
+  };
+  const offered = await (await openMenu()).menu.getByRole("menuitem").allInnerTexts();
+  console.log(`offered: ${JSON.stringify(offered)}`);
+  expect(offered.join("\n")).toContain("코덱스 키");
+  expect(offered.join("\n")).not.toContain("제미나이 키");
+
+  for (const [index, name] of offered.entries()) {
+    const { panel, menu } = await openMenu();
+    await menu.getByRole("menuitem").nth(index).click();
+    await expect(panel.getByRole("button", { name: "도우미 1 빼기" })).toBeVisible();
+    await expect.poll(async () => (await savedHelpers(page, botId)).subAgents.length).toBe(1);
+    const [helper] = (await savedHelpers(page, botId)).subAgents;
+    console.log(`saved ${JSON.stringify(name)}: ${JSON.stringify(helper)}`);
+    takeCalls();
+    await ask(page, botId, `Split this ${index}`);
+    await expect
+      .poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 })
+      .toContain("helper ");
+    await expect
+      .poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 })
+      .toContain("joined ");
+  }
+});
+
 test("settings that cannot be read are reset from the same place the warning points to", async ({
   page,
 }) => {

@@ -50,6 +50,33 @@ function serveBot(config: unknown, status = "valid", refusal?: string, models: o
   return saved;
 }
 
+function descriptor(id: string, autoFallback: boolean) {
+  return {
+    id,
+    displayName: id,
+    aliases: [],
+    enabled: true,
+    setupLabel: id,
+    setupSubtitle: "",
+    loginCommand: null,
+    loginDeferredToSession: false,
+    manualRefreshOnly: false,
+    modelRefresh: "background",
+    capabilities: {
+      reasoningEffort: false,
+      routingTools: false,
+      autoFallback,
+      afCodingDelegation: false,
+      readOnly: true,
+      liveTodoStream: false,
+      liveSubagentStream: false,
+    },
+    cliSyncSupported: false,
+    cliSyncPath: null,
+    configRoot: null,
+  };
+}
+
 async function openPanel(
   enabled: readonly boolean[] = [true, true],
   readOnly = false,
@@ -72,10 +99,10 @@ async function openPanel(
       providers: { ...snapshot.settings.providers, disabled },
     },
     providers: providers ?? [
-      { id: "alpha", capabilities: { autoFallback: true } },
-      { id: "beta", capabilities: { autoFallback: true } },
-      { id: "gamma", capabilities: { autoFallback: false } },
-      { id: "acme" },
+      descriptor("alpha", true),
+      descriptor("beta", true),
+      descriptor("gamma", false),
+      descriptor("acme", false),
     ],
   };
   const account = (id: string, providerKind: string, on: boolean) => ({
@@ -256,7 +283,7 @@ describe("bot helpers", () => {
       extra: [keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" })],
     });
     const list = await screen.findByTestId("bot-helpers-list");
-    expect(within(list).getAllByText(/cannot be checked here/)).toHaveLength(1);
+    expect(within(list).getAllByText(/cannot check this provider/)).toHaveLength(1);
     expect(within(list).queryByText(/off or removed/)).toBeNull();
     expect((await optionNames()).filter((name) => name?.startsWith("Studio"))).toEqual([]);
   });
@@ -309,8 +336,11 @@ describe("bot helpers", () => {
     [
       "that only answers through a direct API",
       { providerKind: "openai-responses" },
-      /cannot be checked here/,
+      /cannot check this provider/,
     ],
+    ["of a retired provider", { providerKind: "gemini" }, /cannot check this provider/],
+    ["of a local server", { providerKind: "ollama" }, /cannot check this provider/],
+    ["of another local server", { providerKind: "lmstudio" }, /cannot check this provider/],
   ])("does not offer an account %s", async (_, over, note) => {
     const account = keyed("one", over);
     serveBot(
@@ -328,6 +358,17 @@ describe("bot helpers", () => {
     serveBot(SAVED);
     await openPanel([true, true], false, { disabled: ["alpha"] });
     expect(await screen.findByText(/off or removed/)).toBeTruthy();
+  });
+
+  it("keeps a saved helper it cannot check when another setting is saved", async () => {
+    const unlisted = { harness: "cursor", accountId: null, model: "composer", effort: null };
+    const saved = serveBot({ ...SAVED, maxConcurrency: 1, subAgents: [unlisted] });
+    await openPanel();
+    expect(await screen.findByText(/cannot check this provider/)).toBeTruthy();
+    expect(screen.queryByText(/off or removed/)).toBeNull();
+    press("bot-helpers-max", "3");
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({ maxConcurrency: 3, subAgents: [unlisted] });
   });
 
   it("does not overwrite helpers that were changed somewhere else", async () => {
