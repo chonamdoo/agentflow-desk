@@ -21,8 +21,8 @@ use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
-    hydrate_connector_status, load_connector_secrets, require_connector_gate_open, resolve_vault,
-    safe_connector_http_request,
+    hydrate_connector_status, load_connector_secrets, messenger_account,
+    require_connector_gate_open, resolve_vault, safe_connector_http_request,
 };
 use crate::routes_wave0::json_response_opts;
 use crate::workflow_runtime::channel_text::{
@@ -385,8 +385,20 @@ pub async fn handle_channel_tickets(
     None
 }
 
+fn without_bot_mention(text: &str) -> String {
+    let (word, rest) = match text.find(char::is_whitespace) {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
+    };
+    match word.split_once('@') {
+        Some((command, _)) if command.starts_with('/') => format!("{command}{rest}"),
+        _ => text.to_string(),
+    }
+}
+
 fn parse_inbound_command(text: &str) -> (Value, Option<&'static str>, Option<String>) {
-    let trimmed = text.trim();
+    let command_text = without_bot_mention(text.trim());
+    let trimmed = command_text.as_str();
     if let Some(rest) = trimmed.strip_prefix("/board") {
         let project = rest.trim();
         let proj_opt = (!project.is_empty()).then(|| project.to_string());
@@ -475,7 +487,7 @@ fn parse_inbound_command(text: &str) -> (Value, Option<&'static str>, Option<Str
         );
     }
     (
-        json!({ "kind": "untrusted_text", "text": trimmed }),
+        json!({ "kind": "untrusted_text", "text": text.trim() }),
         None,
         None,
     )
@@ -499,6 +511,7 @@ pub(crate) struct IncomingChannelText<'a> {
     pub connector_id: Option<&'a str>,
     pub channel_id: &'a str,
     pub message_id: Option<&'a str>,
+    pub sender_name: Option<&'a str>,
     pub text: &'a str,
 }
 
@@ -542,13 +555,17 @@ pub(crate) async fn hand_over_channel_text(
         raw_text: incoming.text.to_string(),
         ask,
         sender,
+        sender_name: incoming.sender_name.map(str::to_string),
     };
+    let vault = resolve_vault(ctx);
     let limiter = std::sync::Arc::clone(&ctx.state.webhook_rate_limiter);
     let handoff = run_db(ctx.db, move |db| {
-        hand_channel_message_to_bots(db, &limiter, &message)
+        hand_channel_message_to_bots(db, &limiter, &message, &|connector| {
+            messenger_account(&vault, connector)
+        })
     })
     .await;
-    if !matches!(handoff, Ok(ChannelHandoff::Duplicate)) {
+    if matches!(handoff, Ok(ChannelHandoff::Queued(_))) {
         ctx.state.webhook_wake_notify.notify_one();
     }
     handoff
@@ -767,6 +784,7 @@ pub async fn handle_channel_inbound_routes(
                 connector_id: None,
                 channel_id,
                 message_id,
+                sender_name: None,
                 text: raw_text,
             };
             match hand_over_channel_text(ctx, incoming, sender).await {

@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
+use af_desk_db::direct_api_binding::BotRuntimeSelection;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    CreateOutboundSendApprovalInput, DeskDb, OutboundSendPreviewData, PairedChannelRecord,
-    ProjectionReader, WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord, WebhookBotWakeStore,
-    WebhookDeliveryWakeInput,
+    ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, DeskDb, OutboundSendPreviewData,
+    PairedChannelRecord, ProjectionReader, WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord,
+    WebhookBotWakeStore, WebhookDeliveryWakeInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +52,7 @@ pub(crate) struct ChannelMessage {
     pub raw_text: String,
     pub ask: ChannelAsk,
     pub sender: PairedChannelRecord,
+    pub sender_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,23 +113,70 @@ pub(crate) fn channel_conversation_id(
     )
 }
 
+fn allowlist_admits(
+    allowlist: &Value,
+    message: &ChannelMessage,
+) -> Result<(), (&'static str, &'static str)> {
+    let listed = |key: &str, candidates: &[Option<&str>]| {
+        let entries: Vec<&str> = allowlist
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .collect();
+        entries.is_empty()
+            || candidates
+                .iter()
+                .flatten()
+                .any(|candidate| entries.contains(candidate))
+    };
+    let sender = [
+        Some(message.sender.sender_id.as_str()),
+        message.sender_name.as_deref(),
+    ];
+    if listed("allowlistedSenders", &sender)
+        && listed("allowlistedChannels", &[Some(message.channel_id.as_str())])
+    {
+        return Ok(());
+    }
+    Err((
+        "webhook_sender_forbidden",
+        "Sender or channel is not in the allowlist",
+    ))
+}
+
 fn sender_may_reach(
     binding: &Value,
-    sender: &PairedChannelRecord,
+    message: &ChannelMessage,
 ) -> Result<(), (&'static str, &'static str)> {
-    match check_webhook_sender_policy(binding, &json!({ "senderId": sender.sender_id })) {
-        Err(("webhook_owner_approval_required", _)) if sender.is_owner => Ok(()),
-        Err(("webhook_owner_approval_required", _)) => Err((
+    let owner_only = binding.get("ownerOnlyChat").and_then(Value::as_bool) != Some(false);
+    if owner_only && !message.sender.is_owner {
+        return Err((
             "webhook_sender_forbidden",
             "Bound bot only accepts channel messages from its owner",
-        )),
-        other => other,
+        ));
     }
+    let sender = json!({ "senderId": message.sender.sender_id });
+    match check_webhook_sender_policy(binding, &sender) {
+        Ok(()) | Err(("webhook_owner_approval_required", _)) => {}
+        Err(refusal) => return Err(refusal),
+    }
+    allowlist_admits(&binding["allowlist"], message)
 }
 
 struct ChannelTarget {
     bot_id: String,
     connector_id: String,
+    account: Option<String>,
+}
+
+fn uses_direct_api(db: &DeskDb, bot_id: &str) -> Result<bool, DbError> {
+    Ok(matches!(
+        db.bot_runtime_selection(bot_id)?,
+        BotRuntimeSelection::DirectApi(_)
+    ))
 }
 
 fn provider_can_answer(db: &DeskDb, bot_id: &str) -> Result<bool, DbError> {
@@ -148,12 +197,14 @@ fn provider_can_answer(db: &DeskDb, bot_id: &str) -> Result<bool, DbError> {
 fn find_targets(
     db: &DeskDb,
     message: &ChannelMessage,
+    account_of: &dyn Fn(&ConnectorRuntimeRecord) -> Option<String>,
 ) -> Result<Result<Vec<ChannelTarget>, ChannelHandoff>, DbError> {
     let mut targets: Vec<ChannelTarget> = Vec::new();
     let mut refused = None;
     let mut saw_paused = false;
     let mut saw_stopped = false;
     let mut saw_unavailable = false;
+    let mut saw_direct_api = false;
     for connector in db.list_connectors_rich()? {
         if connector.id != message.provider && connector.kind != message.provider {
             continue;
@@ -170,6 +221,11 @@ fn find_targets(
             saw_paused = true;
             continue;
         }
+        if let Err((code, reason)) = allowlist_admits(&connector.allowlist, message) {
+            refused.get_or_insert(ChannelHandoff::Refused(code, reason));
+            continue;
+        }
+        let account = account_of(&connector);
         for binding in resolve_bound_bots_for_connector(db, &connector.id)? {
             let Some(bot_id) = binding.get("botId").and_then(Value::as_str) else {
                 continue;
@@ -177,7 +233,7 @@ fn find_targets(
             if targets.iter().any(|target| target.bot_id == bot_id) {
                 continue;
             }
-            if let Err((code, reason)) = sender_may_reach(&binding, &message.sender) {
+            if let Err((code, reason)) = sender_may_reach(&binding, message) {
                 refused.get_or_insert(ChannelHandoff::Refused(code, reason));
                 continue;
             }
@@ -200,13 +256,20 @@ fn find_targets(
                 saw_stopped = true;
                 continue;
             }
-            if matches!(message.ask, ChannelAsk::Talk { .. }) && !provider_can_answer(db, bot_id)? {
-                saw_unavailable = true;
-                continue;
+            if matches!(message.ask, ChannelAsk::Talk { .. }) {
+                if uses_direct_api(db, bot_id)? {
+                    saw_direct_api = true;
+                    continue;
+                }
+                if !provider_can_answer(db, bot_id)? {
+                    saw_unavailable = true;
+                    continue;
+                }
             }
             targets.push(ChannelTarget {
                 bot_id: bot_id.to_string(),
                 connector_id: connector.id.clone(),
+                account: account.clone(),
             });
         }
     }
@@ -220,6 +283,8 @@ fn find_targets(
         ChannelHandoff::Waiting("scope_paused")
     } else if saw_unavailable {
         ChannelHandoff::Waiting("provider_unavailable")
+    } else if saw_direct_api {
+        ChannelHandoff::NotRun("direct_api_channel_not_supported")
     } else if let Some(refusal) = refused {
         refusal
     } else if saw_paused {
@@ -240,72 +305,120 @@ fn delivery_already_queued(db: &DeskDb, delivery_key: &str) -> Result<bool, DbEr
     })
 }
 
+struct FreshDelivery {
+    target: ChannelTarget,
+    delivery_id: Option<String>,
+    envelope_digest: String,
+    body_digest: String,
+}
+
+impl FreshDelivery {
+    fn new(target: ChannelTarget, message: &ChannelMessage) -> Self {
+        let account = target.account.as_deref();
+        let sender_id = &message.sender.sender_id;
+        let body = json!([account, message.channel_id, sender_id, message.raw_text]).to_string();
+        let delivery_id = message.message_id.as_ref().map(|id| {
+            sha256_lower_hex(
+                json!([account, message.channel_id, id])
+                    .to_string()
+                    .as_bytes(),
+            )
+        });
+        let envelope_digest = delivery_id
+            .clone()
+            .unwrap_or_else(|| sha256_lower_hex(format!("{body}:{}", new_uuid()).as_bytes()));
+        Self {
+            target,
+            delivery_id,
+            envelope_digest,
+            body_digest: sha256_lower_hex(body.as_bytes()),
+        }
+    }
+
+    fn record<'a>(&'a self, provider: &'a str) -> RecordSignedWebhookDeliveryInput<'a> {
+        RecordSignedWebhookDeliveryInput {
+            provider,
+            connector_id: &self.target.connector_id,
+            envelope_digest: &self.envelope_digest,
+            body_digest: &self.body_digest,
+            explicit_delivery_id: self.delivery_id.as_deref(),
+            body_event_id: None,
+            ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+        }
+    }
+
+    fn is_repeat(&self, db: &DeskDb, provider: &str, now_ms: i64) -> Result<bool, DbError> {
+        let scope = format!("{}:{}", self.target.connector_id, self.target.bot_id);
+        let delivery_key = format!("{provider}:{scope}:{}", self.envelope_digest);
+        Ok(delivery_already_queued(db, &delivery_key)?
+            || db.signed_webhook_delivery_seen(self.record(provider), &scope, now_ms)?)
+    }
+}
+
+fn bots_by_connector(deliveries: &[FreshDelivery]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for ChannelTarget {
+        bot_id,
+        connector_id,
+        ..
+    } in deliveries.iter().map(|delivery| &delivery.target)
+    {
+        match groups.iter_mut().find(|(id, _)| id == connector_id) {
+            Some((_, bots)) => bots.push(bot_id.clone()),
+            None => groups.push((connector_id.clone(), vec![bot_id.clone()])),
+        }
+    }
+    groups
+}
+
 pub(crate) fn hand_channel_message_to_bots(
     db: &DeskDb,
     limiter: &WebhookRateLimiter,
     message: &ChannelMessage,
+    account_of: &dyn Fn(&ConnectorRuntimeRecord) -> Option<String>,
 ) -> Result<ChannelHandoff, DbError> {
     if db.is_estop_active()? {
         return Ok(ChannelHandoff::Waiting("estop_active"));
     }
-    let targets = match find_targets(db, message)? {
+    let targets = match find_targets(db, message, account_of)? {
         Ok(targets) => targets,
         Err(handoff) => return Ok(handoff),
     };
 
-    let sender_id = message.sender.sender_id.clone();
-    let body = json!([message.channel_id, sender_id, message.raw_text]).to_string();
-    let body_digest = sha256_lower_hex(body.as_bytes());
-    let delivery_id = message
-        .message_id
-        .as_ref()
-        .map(|id| sha256_lower_hex(json!([message.channel_id, id]).to_string().as_bytes()));
-    let envelope_digest = delivery_id
-        .clone()
-        .unwrap_or_else(|| sha256_lower_hex(format!("{body}:{}", new_uuid()).as_bytes()));
     let provider = format!("{CHANNEL_DELIVERY_PREFIX}{}", message.provider);
     let payload_json = serde_json::to_string(&ChannelJobPayload {
-        sender_id,
+        sender_id: message.sender.sender_id.clone(),
         channel_id: message.channel_id.clone(),
         ask: message.ask.clone(),
     })?;
-
     let now_ms = now_millis();
-    let mut queued = Vec::new();
+    let mut fresh = Vec::new();
     for target in targets {
-        let delivery_key = format!(
-            "{provider}:{}:{}:{envelope_digest}",
-            target.connector_id, target.bot_id
-        );
-        if delivery_already_queued(db, &delivery_key)? {
-            continue;
+        let delivery = FreshDelivery::new(target, message);
+        if !delivery.is_repeat(db, &provider, now_ms)? {
+            fresh.push(delivery);
         }
-        if let Err(limit) = limiter.check_and_record(
-            &target.connector_id,
-            std::slice::from_ref(&target.bot_id),
-            now_ms,
-        ) {
-            return Ok(ChannelHandoff::RateLimited(limit.retry_after_secs));
-        }
+    }
+    if fresh.is_empty() {
+        return Ok(ChannelHandoff::Duplicate);
+    }
+    if let Err(limit) = limiter.check_and_record_all(&bots_by_connector(&fresh), now_ms) {
+        return Ok(ChannelHandoff::RateLimited(limit.retry_after_secs));
+    }
+
+    let mut queued = Vec::new();
+    for delivery in fresh {
         let outcome =
             db.record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
-                delivery: RecordSignedWebhookDeliveryInput {
-                    provider: &provider,
-                    connector_id: &target.connector_id,
-                    envelope_digest: &envelope_digest,
-                    body_digest: &body_digest,
-                    explicit_delivery_id: delivery_id.as_deref(),
-                    body_event_id: None,
-                    ttl_ms: WEBHOOK_DEDUP_TTL_MS,
-                },
-                bot_id: &target.bot_id,
+                delivery: delivery.record(&provider),
+                bot_id: &delivery.target.bot_id,
                 payload_json: &payload_json,
                 taint_level: 1,
                 authority_ceiling: 1,
                 now_ms,
             })?;
         if matches!(outcome, WebhookBotWakeEnqueueOutcome::Enqueued(_)) {
-            queued.push(target.bot_id);
+            queued.push(delivery.target.bot_id);
         }
     }
     Ok(if queued.is_empty() {

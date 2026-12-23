@@ -55,28 +55,38 @@ impl WebhookRateLimiter {
         bot_ids: &[String],
         now_ms: i64,
     ) -> Result<(), WebhookRateLimitExceeded> {
+        self.check_and_record_all(&[(connector_id.to_string(), bot_ids.to_vec())], now_ms)
+    }
+
+    pub fn check_and_record_all(
+        &self,
+        connectors: &[(String, Vec<String>)],
+        now_ms: i64,
+    ) -> Result<(), WebhookRateLimitExceeded> {
         let cutoff = now_ms.saturating_sub(RATE_WINDOW_MS);
         let mut conn_map = self
             .connector_hits
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let conn_q = conn_map.entry(connector_id.to_string()).or_default();
-        while conn_q.front().is_some_and(|&ts| ts <= cutoff) {
-            conn_q.pop_front();
-        }
-        if conn_q.len() >= CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN {
-            let oldest = conn_q.front().copied().unwrap_or(now_ms);
-            let wait_ms = oldest
-                .saturating_add(RATE_WINDOW_MS)
-                .saturating_sub(now_ms)
-                .max(1_000);
-            return Err(WebhookRateLimitExceeded {
-                scope: "connector",
-                retry_after_secs: (wait_ms as u64).div_ceil(1_000),
-            });
+        for (connector_id, _) in connectors {
+            let conn_q = conn_map.entry(connector_id.clone()).or_default();
+            while conn_q.front().is_some_and(|&ts| ts <= cutoff) {
+                conn_q.pop_front();
+            }
+            if conn_q.len() >= CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN {
+                let oldest = conn_q.front().copied().unwrap_or(now_ms);
+                let wait_ms = oldest
+                    .saturating_add(RATE_WINDOW_MS)
+                    .saturating_sub(now_ms)
+                    .max(1_000);
+                return Err(WebhookRateLimitExceeded {
+                    scope: "connector",
+                    retry_after_secs: (wait_ms as u64).div_ceil(1_000),
+                });
+            }
         }
         let mut bot_map = self.bot_hits.lock().unwrap_or_else(|p| p.into_inner());
-        for bot_id in bot_ids {
+        for bot_id in connectors.iter().flat_map(|(_, bot_ids)| bot_ids) {
             let q = bot_map.entry(bot_id.clone()).or_default();
             while q.front().is_some_and(|&ts| ts <= cutoff) {
                 q.pop_front();
@@ -93,9 +103,14 @@ impl WebhookRateLimiter {
                 });
             }
         }
-        conn_q.push_back(now_ms);
-        for bot_id in bot_ids {
-            bot_map.entry(bot_id.clone()).or_default().push_back(now_ms);
+        for (connector_id, bot_ids) in connectors {
+            conn_map
+                .entry(connector_id.clone())
+                .or_default()
+                .push_back(now_ms);
+            for bot_id in bot_ids {
+                bot_map.entry(bot_id.clone()).or_default().push_back(now_ms);
+            }
         }
         Ok(())
     }
