@@ -27,7 +27,6 @@ import com.agentflow.mobile.domain.repository.ProjectOverviewRepository
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -153,7 +152,7 @@ class ProjectOverviewScreenTest {
         compose.onNodeWithText("reviewer · 일시 정지").assertIsDisplayed()
     }
 
-    private object NoWorkspace : Workspace {
+    private object NoWorkspace : TestWorkspace {
         private fun <T> unused(): Result<T> = Result.failure(IllegalStateException("unused"))
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> = unused()
         override suspend fun catalog(host: HostProfile) = unused<List<com.agentflow.mobile.domain.repository.CatalogTool>>()

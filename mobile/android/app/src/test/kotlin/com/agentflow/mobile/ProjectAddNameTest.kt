@@ -20,7 +20,6 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -41,7 +40,7 @@ class ProjectAddNameTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private class Edits : Workspace {
+    private class Edits : TestWorkspace {
         val saved = mutableListOf<WorkspaceEdit>()
         var renameResult: Result<String> = Result.success("new")
 
