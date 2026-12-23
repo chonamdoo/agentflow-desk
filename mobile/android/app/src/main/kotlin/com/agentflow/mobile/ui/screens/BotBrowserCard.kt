@@ -151,10 +151,11 @@ fun BotBrowserActivityCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
