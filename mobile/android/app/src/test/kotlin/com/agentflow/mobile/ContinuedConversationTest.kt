@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.SentMessage
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -42,6 +43,7 @@ class ContinuedConversationTest {
     private class Desk : TestProjectSessionRepository {
         var answer = CompletableDeferred<SentMessage>()
         val gone = mutableSetOf<String>()
+        var failing = false
 
         override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
             if (sessionId in gone) {
@@ -66,7 +68,8 @@ class ContinuedConversationTest {
             quoteRefs: List<QuoteRef>,
             excludeMemoryIds: List<String>,
             clientMessageId: String?,
-        ): Result<SentMessage> = Result.success(answer.await())
+        ): Result<SentMessage> =
+            if (failing) Result.failure(IOException("끊김")) else Result.success(answer.await())
     }
 
     private val desk = Desk()
@@ -142,7 +145,7 @@ class ContinuedConversationTest {
 
         card().assertIsDisplayed()
         compose.onNodeWithText("새 대화에서 이어졌어요").assertIsDisplayed()
-        compose.onNodeWithText("마지막에 보낸 말은 새 대화에서 답하고 있어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.")
+        compose.onNodeWithText("마지막에 보낸 말은 새 대화로 이어졌어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.")
             .assertIsDisplayed()
         compose.onNodeWithText("s1 의 말").assertIsDisplayed()
         compose.onNodeWithContentDescription("새 대화 열기").performClick()
@@ -185,6 +188,63 @@ class ContinuedConversationTest {
         }
         conversation.open("s1")
         card().assertIsDisplayed()
+        conversation.finish()
+    }
+
+    @Test
+    fun aMessageKeptInTheOldConversationTakesTheCardAwayForGood() {
+        val conversation = show()
+        conversation.open("s1")
+        listOf(null, "s1").forEach { kept ->
+            conversation.send("s2")
+            conversation.open("s2")
+            conversation.open("s1")
+            card().assertIsDisplayed()
+
+            conversation.send(kept)
+            card().assertDoesNotExist()
+
+            conversation.open("s3")
+            conversation.open("s1")
+            card().assertDoesNotExist()
+            assertNull(conversation.state.value.continuedSessionId)
+        }
+        conversation.finish()
+    }
+
+    @Test
+    fun movingOnAgainPointsTheCardAtTheLatestConversation() {
+        val conversation = show()
+        conversation.open("s1")
+        conversation.send("s2")
+        conversation.open("s2")
+        conversation.open("s1")
+        conversation.send("s4")
+        conversation.open("s4")
+        conversation.open("s1")
+
+        card().assertIsDisplayed()
+        compose.onNodeWithContentDescription("새 대화 열기").performClick()
+        assertEquals(listOf("s4" to "책방"), opened)
+        conversation.finish()
+    }
+
+    @Test
+    fun aFailedSendInTheOldConversationKeepsTheCard() {
+        val conversation = show()
+        conversation.open("s1")
+        conversation.send("s2")
+        conversation.open("s2")
+        conversation.open("s1")
+        desk.failing = true
+        compose.runOnIdle {
+            conversation.editInput("다시 해 줘")
+            conversation.sendMessage()
+        }
+        compose.waitForIdle()
+
+        card().assertIsDisplayed()
+        assertEquals("s2", conversation.state.value.continuedSessionId)
         conversation.finish()
     }
 

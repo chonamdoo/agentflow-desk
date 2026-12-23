@@ -19,7 +19,7 @@ internal fun ContinuedConversationCard(onOpen: () -> Unit) {
         SectionLabel("이어진 대화")
         Text("새 대화에서 이어졌어요", style = MaterialTheme.typography.titleSmall)
         Text(
-            "마지막에 보낸 말은 새 대화에서 답하고 있어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.",
+            "마지막에 보낸 말은 새 대화로 이어졌어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요.",
             style = MaterialTheme.typography.bodyMedium,
             color = AgentFlowTokens.colors.fg2,
         )
