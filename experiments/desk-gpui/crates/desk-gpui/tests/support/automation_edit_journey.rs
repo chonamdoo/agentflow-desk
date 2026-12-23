@@ -821,26 +821,29 @@ async fn every_failed_save_is_told(screen: &Screen<'_>, cx: &mut AsyncApp) {
             })
             .await;
     }
+    let told = screen
+        .pane
+        .read_with(cx, |pane, _| {
+            (pane.closed_failures.len(), pane.status_message.clone())
+        })
+        .expect("read automations pane");
+    assert_eq!(
+        told,
+        (2, None),
+        "failed saves were not all told on their own"
+    );
     screen.show(cx, CenterMode::Automations);
     screen
         .wait(cx, "the list to come back", |pane| !pane.loading)
         .await;
     screen.draw(cx);
-    let told = screen
+    let shown = screen
         .probe
         .borrow()
         .iter()
         .filter(|(text, _)| text.contains("닫은 자동화 'before'"))
         .count();
-    let old_success = screen
-        .pane
-        .read_with(cx, |pane, _| pane.status_message.clone())
-        .expect("read automations pane");
-    assert_eq!(
-        (told, old_success),
-        (2, None),
-        "failed saves were not all told on their own"
-    );
+    assert_eq!(shown, 2, "both failed saves must be on the screen");
     screen.act(cx, |pane, _, cx| pane.press_refresh(cx));
 }
 
