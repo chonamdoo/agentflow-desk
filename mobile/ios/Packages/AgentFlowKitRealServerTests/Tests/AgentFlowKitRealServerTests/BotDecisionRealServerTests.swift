@@ -36,7 +36,7 @@ final class BotDecisionRealServerTests: XCTestCase {
             let (model, _) = await screen(phone)
             let (refused, refusedClient) = await screen(stale)
             let price = try XCTUnwrap(model.dashboard?.decisionItems.first { $0.title == "가격" })
-            let refusedResult = await refused.updateDecisionStatus(item: price, status: .resolved, client: refusedClient)
+            let refusedResult = await refused.updateDecisionStatus(item: price, to: .resolved, client: refusedClient)
             XCTAssertFalse(refusedResult)
             let untouched = try await stored()
             XCTAssertEqual(untouched, ["가격 open", "날짜 open"])
@@ -46,7 +46,7 @@ final class BotDecisionRealServerTests: XCTestCase {
             }
             try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": saved + [item("장소")]])
             XCTAssertEqual(model.dashboard?.decisionItems.count, 2)
-            let confirmed = await model.updateDecisionStatus(item: price, status: .resolved, client: client)
+            let confirmed = await model.updateDecisionStatus(item: price, to: .resolved, client: client)
             XCTAssertTrue(confirmed)
             let after = try await stored()
             XCTAssertEqual(after, ["가격 resolved", "날짜 open", "장소 open"])
