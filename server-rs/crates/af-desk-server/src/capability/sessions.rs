@@ -31,11 +31,21 @@ pub(crate) fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) const APPROVED_RECALL_PREREQUISITES_VERIFIED: bool = true;
+
 fn approved_recall_state_from(settings: Option<&serde_json::Value>) -> State {
-    if settings
-        .and_then(|s| s.pointer("/sessions/approvedRecall"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    approved_recall_state_with(settings, APPROVED_RECALL_PREREQUISITES_VERIFIED)
+}
+
+fn approved_recall_state_with(
+    settings: Option<&serde_json::Value>,
+    prerequisites_verified: bool,
+) -> State {
+    if prerequisites_verified
+        && settings
+            .and_then(|s| s.pointer("/sessions/approvedRecall"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     {
         State::Available
     } else {
@@ -197,5 +207,18 @@ mod tests {
             let settings = serde_json::json!({ "sessions": { "approvedRecall": value } });
             assert_eq!(approved_recall_state_from(Some(&settings)), disabled);
         }
+    }
+
+    #[test]
+    fn approved_recall_stays_off_while_release_prerequisites_are_unverified() {
+        let on = serde_json::json!({ "sessions": { "approvedRecall": true } });
+        assert_eq!(
+            approved_recall_state_with(Some(&on), false),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            approved_recall_state_with(Some(&on), true),
+            State::Available
+        );
     }
 }
