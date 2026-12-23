@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "usage-ledger-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(10);
-const SHOP_PHONE: &str = "usage-ledger-shop-phone-0123456789abcdef";
+const SHOP_PHONE: &str = "cds_usage-ledger-shop-phone-0123456789abcdef";
 
 struct Fixture {
     server: RunningServer,
@@ -32,20 +32,26 @@ struct Fixture {
 impl Fixture {
     async fn start(future_reset: &str) -> Self {
         let root = std::env::temp_dir().join(format!("usage-ledger-{}", uuid::Uuid::new_v4()));
-        Self::launch(root, future_reset).await
+        Self::launch(root, future_reset, 0).await
     }
 
     async fn restart(self, future_reset: &str) -> Self {
         self.server.shutdown().await;
-        Self::launch(self.root, future_reset).await
+        Self::launch(self.root, future_reset, 0).await
     }
 
-    async fn launch(root: PathBuf, future_reset: &str) -> Self {
+    async fn restart_on_same_port(self, future_reset: &str) -> Self {
+        let port = self.server.port();
+        self.server.shutdown().await;
+        Self::launch(self.root, future_reset, port).await
+    }
+
+    async fn launch(root: PathBuf, future_reset: &str, port: u16) -> Self {
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create lock dir");
         let server = spawn_server(
             Config {
-                port: 0,
+                port,
                 host: "127.0.0.1".to_string(),
                 token: TOKEN.to_string(),
                 allowed_origins: Vec::new(),
@@ -2005,6 +2011,7 @@ async fn a_phone_limited_to_one_project_sees_only_that_projects_budget_alert() {
     assert!(shop.starts_with("budget:shop:"), "{alerts:?}");
 
     pair_phone(&fx, SHOP_PHONE, &projects[0]);
+    let fx = fx.restart_on_same_port(&reset).await;
     for path in ["/api/inbox?status=open", "/api/snapshot"] {
         let (status, body) = fx.request_as(SHOP_PHONE, Method::GET, path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
