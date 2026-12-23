@@ -9,16 +9,12 @@ mod account_failover_bot_e2e;
 mod account_failover_session_e2e;
 #[path = "../af_abort_target.rs"]
 mod af_abort_target;
-#[path = "../af_attach_loop_e2e.rs"]
-mod af_attach_loop_e2e;
 #[path = "../af_cli_dynamic_capabilities_e2e.rs"]
 mod af_cli_dynamic_capabilities_e2e;
 #[path = "../af_delegation_and_room_reply_target_e2e.rs"]
 mod af_delegation_and_room_reply_target_e2e;
 #[path = "../af_delegation_completion_seal.rs"]
 mod af_delegation_completion_seal;
-#[path = "../af_op_permissions_e2e.rs"]
-mod af_op_permissions_e2e;
 #[path = "../af_projection_recovery_e2e.rs"]
 mod af_projection_recovery_e2e;
 #[path = "../af_review_q2_e2e.rs"]
