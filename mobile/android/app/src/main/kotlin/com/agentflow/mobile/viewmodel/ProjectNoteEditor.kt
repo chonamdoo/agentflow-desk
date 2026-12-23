@@ -59,10 +59,11 @@ internal class ProjectNoteEditor(
         if (current.original == sent) empty(if (current.text == sent) "" else current.text)
     }
 
-    fun leave(open: () -> Unit) = afterPending {
+    fun leave(saving: () -> Unit = {}, open: () -> Unit) = afterPending {
         val current = mutable.value
         val unsaved = current.original != null && current.failure == null &&
             current.text.isNotEmpty() && current.text != current.original
+        if (unsaved) saving()
         if (!unsaved || store(current.text)) open()
     }
 

@@ -61,7 +61,7 @@ class ThinkRepositoryImpl @Inject constructor(
         }.fold(
             onSuccess = { id -> if (id.isBlank()) ThinkStart.NoAnswer else ThinkStart.Started(id) },
             onFailure = { error ->
-                if (error is ParityFailureException && error.code in unansweredCodes) {
+                if (error is ParityFailureException && (error.code in unansweredCodes || (error.httpStatus ?: 0) >= 500)) {
                     ThinkStart.NoAnswer
                 } else {
                     ThinkStart.Refused(error.message.orEmpty())

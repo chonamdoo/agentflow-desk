@@ -46,8 +46,9 @@ internal fun ThinkMemo(
         onDispose { think.memoHidden(slot, opener) }
     }
     val sending = slot in state.sending
+    val forgetFailure = { think.forgetFailure(slot) }
     val blocked = if (MobileScope.isMobileOwner(host.scope)) null else "보기 전용 기기에서는 생각 정리를 시작할 수 없어요."
-    WorkspaceNote(editor, locked = sending) { note ->
+    WorkspaceNote(editor, locked = sending, memoWritten = forgetFailure) { note ->
         PrimaryActionButton(
             label = if (sending) "시작하는 중" else "생각 정리 시작",
             onClick = { think.start(slot, editor, changed) },
@@ -66,7 +67,7 @@ internal fun ThinkMemo(
                 SettingsRow(
                     row.title,
                     subtitle = UiFormat.relativeAgo(now, row.updatedAtEpochMs).ifEmpty { null },
-                    onClick = { editor.leave { open(row.sessionId) } },
+                    onClick = { editor.leave(saving = forgetFailure) { open(row.sessionId) } },
                 )
             }
         }
@@ -74,7 +75,7 @@ internal fun ThinkMemo(
 }
 
 @Composable
-internal fun EraseMemoButton(editor: ProjectNoteEditor, note: NoteState, locked: Boolean) {
+internal fun EraseMemoButton(editor: ProjectNoteEditor, note: NoteState, locked: Boolean, memoWritten: () -> Unit) {
     var asking by remember { mutableStateOf(false) }
     TextButton(
         onClick = { asking = true },
@@ -91,6 +92,7 @@ internal fun EraseMemoButton(editor: ProjectNoteEditor, note: NoteState, locked:
                 TextButton(
                     onClick = {
                         asking = false
+                        memoWritten()
                         editor.erase()
                     },
                     modifier = Modifier.testTag("project-note-erase-confirm"),

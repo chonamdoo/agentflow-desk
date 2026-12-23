@@ -35,6 +35,10 @@ class ThinkMemoViewModel @Inject constructor(
         if (screens[slot] === open) screens.remove(slot)
     }
 
+    internal fun forgetFailure(slot: ThinkSlot) {
+        mutable.update { it.copy(failures = it.failures - slot) }
+    }
+
     internal fun start(slot: ThinkSlot, editor: ProjectNoteEditor, changed: () -> Unit) {
         val sent = editor.state.value.text
         val prompt = sent.trim()

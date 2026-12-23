@@ -57,7 +57,12 @@ internal fun <T> WorkspaceChoices(
 }
 
 @Composable
-internal fun WorkspaceNote(editor: ProjectNoteEditor, locked: Boolean = false, actions: @Composable (NoteState) -> Unit = {}) {
+internal fun WorkspaceNote(
+    editor: ProjectNoteEditor,
+    locked: Boolean = false,
+    memoWritten: () -> Unit = {},
+    actions: @Composable (NoteState) -> Unit = {},
+) {
     val state by editor.state.collectAsStateWithLifecycle()
     LaunchedEffect(editor) { editor.load() }
     DsCard {
@@ -80,9 +85,12 @@ internal fun WorkspaceNote(editor: ProjectNoteEditor, locked: Boolean = false, a
             if (state.saved) Text("저장했습니다")
             TextButton(
                 enabled = !locked && !state.busy && state.text != state.original && state.failure == null,
-                onClick = editor::save,
+                onClick = {
+                    memoWritten()
+                    editor.save()
+                },
             ) { Text(if (state.busy) "저장 중" else "저장") }
-            EraseMemoButton(editor, state, locked)
+            EraseMemoButton(editor, state, locked, memoWritten)
             actions(state)
         } else if (state.failure == null) {
             Text("메모를 불러오는 중")
