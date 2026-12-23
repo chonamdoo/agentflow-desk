@@ -2033,7 +2033,7 @@ function ScopedBotsPage({
           ) : null}
         </div>
       ) : null}
-      <div className="shrink-0 px-[var(--s4u)] pt-[var(--s4u)]">
+      <div className="shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0">
         <CollapsibleWorkBoard
           projection={workBoard.projection}
           filter={workBoard.filter}
