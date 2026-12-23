@@ -451,10 +451,12 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         text: String,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         account: NewChatAccount?,
+        onCreated: () -> Unit,
     ): Result<String> = runSuspendCatching {
         requireWritableHost(hostRepository)
         require(text.isNotBlank() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
-        val response = api.openProjectPm(projectId, OpenProjectPmRequestDto(account?.provider, account?.accountId))
+        val computer = registry.snapshot()
+        val response = api.openProjectPm(projectId, OpenProjectPmRequestDto(account?.provider, account?.accountId), computer)
         if (response.code() == 401) throw UnauthorizedSessionException()
         val session = response.body()?.session
         if (!response.isSuccessful || session == null) {
@@ -467,8 +469,9 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         check(session.projectId == projectId && session.role == "pm") {
             "열린 대화가 고른 프로젝트와 다릅니다. 새로고침한 뒤 다시 보내 주세요."
         }
-        dispatchSessionTurn(hostRepository, text, null, attachments) { request ->
-            api.sendSessionMessage(session.id, request)
+        if ((response.body()?.seq ?: 0L) > 0L) onCreated()
+        dispatchSessionTurn(hostRepository, text, null, attachments, checkHost = false) { request ->
+            api.sendSessionMessage(session.id, request, computer)
         }
         session.id
     }
@@ -859,9 +862,10 @@ private suspend fun dispatchSessionTurn(
     excludeMemoryIds: List<String> = emptyList(),
     clientMessageId: String? = null,
     classifyRecallSend: Boolean = false,
+    checkHost: Boolean = true,
     call: suspend (SendMessageRequestDto) -> retrofit2.Response<SendMessageResponseDto>,
 ): SendMessageResponseDto {
-    requireWritableHost(hostRepository)
+    if (checkHost) requireWritableHost(hostRepository)
     val trimmed = text.trim()
     require(trimmed.isNotEmpty() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
     val uploadAttachments = attachments

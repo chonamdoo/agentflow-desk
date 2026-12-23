@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SideChatRepository
+import com.agentflow.mobile.ui.screens.sideChatBlockedReason
 import com.agentflow.mobile.viewmodel.SideChatUiState
 import com.agentflow.mobile.viewmodel.SideChatViewModel
 import java.io.IOException
@@ -154,6 +155,33 @@ class SideChatViewModelTest {
         advanceUntilIdle()
         assertEquals(SideChatUiState("other"), model.state.value)
         assertEquals(0, loads)
+    }
+
+    @Test
+    fun anAnswerForAnEarlierVisitIsIgnored() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Result<String>>()
+        started = { gate.await() }
+        ask()
+        runCurrent()
+        model.bind(host, "other")
+        model.bind(host, "main")
+        gate.complete(Result.success("side"))
+        advanceUntilIdle()
+        assertEquals(SideChatUiState("main"), model.state.value)
+        assertEquals(0, loads)
+    }
+
+    @Test
+    fun theEntryFollowsWhatTheComputerSaysForEveryProvider() {
+        for (provider in listOf("claude", "codex", "agy", "local-llm")) {
+            assertNull(provider, sideChatBlockedReason(true, provider, emptySet()))
+            assertEquals(
+                provider,
+                "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요.",
+                sideChatBlockedReason(true, " ${provider.uppercase()} ", setOf(provider)),
+            )
+            assertEquals(provider, "이 컴퓨터의 AgentFlow는 따로 물어보기를 지원하지 않아요.", sideChatBlockedReason(false, provider, emptySet()))
+        }
     }
 
     @Test
