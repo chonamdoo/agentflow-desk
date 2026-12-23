@@ -2661,6 +2661,8 @@ pub struct DeskApp {
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
     delete_confirm_focus_handle: FocusHandle,
+    empty_focus_handle: FocusHandle,
+    drawn_center_mode: Option<CenterMode>,
     pending_removing_project_id: Option<String>,
     pending_archiving_session_ids: HashSet<String>,
     pending_archiving_session_snapshots: HashMap<String, PendingSessionArchiveRollback>,
@@ -5683,6 +5685,8 @@ impl DeskApp {
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
             delete_confirm_focus_handle: cx.focus_handle(),
+            empty_focus_handle: cx.focus_handle(),
+            drawn_center_mode: None,
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
@@ -5915,7 +5919,7 @@ impl DeskApp {
 
     fn schedule_workspace_focus(&mut self) {
         match self.center_mode {
-            CenterMode::Home | CenterMode::Project => {
+            CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty => {
                 self.pending_thread_focus = true;
             }
             CenterMode::Bots => {
@@ -19595,6 +19599,7 @@ impl DeskApp {
                 });
             })),
         )
+        .track_focus(&self.empty_focus_handle)
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
@@ -23781,8 +23786,17 @@ impl Render for DeskApp {
             if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
                 self.thread_pane
                     .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            } else if self.center_mode == CenterMode::WorkspaceEmpty {
+                self.empty_focus_handle.focus(window);
             }
         }
+        if self.center_mode == CenterMode::WorkspaceEmpty
+            && self.drawn_center_mode != Some(CenterMode::WorkspaceEmpty)
+            && !self.root_modal_open()
+        {
+            self.empty_focus_handle.focus(window);
+        }
+        self.drawn_center_mode = Some(self.center_mode);
         if let Some(seq) = self.pending_task_ready_seq.take() {
             let bench_ref = self.bench.clone();
             window.on_next_frame(move |_, _| {

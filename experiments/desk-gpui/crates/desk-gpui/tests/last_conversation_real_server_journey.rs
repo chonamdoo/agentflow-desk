@@ -63,16 +63,13 @@ fn create_session(base_url: &str, root: &Path, project: (&str, &str), title: &st
     created_id(status, &body, "session")
 }
 
-async fn open_app(
+fn open_window(
     cx: &mut AsyncApp,
     runtime: &Arc<Runtime>,
-    base_url: &str,
     session_id: Option<&str>,
-) -> (AnyWindowHandle, Entity<DeskApp>) {
+) -> (AnyWindowHandle, Entity<DeskApp>, Arc<BackendController>) {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(runtime), ui_tx));
-    let client =
-        DeskClient::new(DeskConfig::new(base_url, TOKEN).expect("config")).expect("client");
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
         None,
@@ -127,13 +124,25 @@ async fn open_app(
         );
     })
     .expect("read first frame");
+    (window.into(), app, backend)
+}
+
+async fn open_app(
+    cx: &mut AsyncApp,
+    runtime: &Arc<Runtime>,
+    base_url: &str,
+    session_id: Option<&str>,
+) -> (AnyWindowHandle, Entity<DeskApp>) {
+    let client =
+        DeskClient::new(DeskConfig::new(base_url, TOKEN).expect("config")).expect("client");
+    let (window, app, backend) = open_window(cx, runtime, session_id);
     backend.connect_client(client);
     wait_for(cx, "startup conversation decided", WAIT, |cx| {
         app.read_with(cx, |app, _| !app.start_conversation.opening)
             .unwrap_or(false)
     })
     .await;
-    (window.into(), app)
+    (window, app)
 }
 
 fn close(cx: &mut AsyncApp, window: AnyWindowHandle) {
@@ -196,6 +205,16 @@ fn press(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
 }
 
 async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root: &Path) {
+    let (window, app, _backend) = open_window(cx, runtime, None);
+    press(cx, window, "secondary-,");
+    let shortcut_worked = app
+        .read_with(cx, |app, _| app.center_mode == CenterMode::Settings)
+        .expect("read the shortcut result");
+    if !shortcut_worked {
+        eprintln!("LOST a shortcut on the first screen");
+    }
+    close(cx, window);
+
     let (window, app) = open_app(cx, runtime, base_url, None).await;
     app.update(cx, |app, cx| {
         assert_eq!(app.center_mode, CenterMode::WorkspaceEmpty);
@@ -314,6 +333,10 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     .expect("choose another empty project");
     close(cx, window);
     eprintln!("LAST_CONVERSATION_OWN_CHOICE_VERIFIED");
+    assert!(
+        shortcut_worked,
+        "a shortcut works on the first screen before anything is clicked"
+    );
 }
 
 pub fn run() {
