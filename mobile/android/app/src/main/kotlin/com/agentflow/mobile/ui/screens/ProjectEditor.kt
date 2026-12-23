@@ -20,11 +20,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionSummary
-import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.viewmodel.newChatAccount
+import com.agentflow.mobile.viewmodel.newConversationStartLabel
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
 
@@ -41,6 +43,7 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    accountSlices: List<ProviderFailoverSlice> = emptyList(),
 ) {
     val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
@@ -108,6 +111,9 @@ internal fun ProjectEditor(
                         } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
                     }
                     else -> {
+                        if (form == ProjectForm.START && writable && project != null) {
+                            NewChatStartLine(newConversationStartLabel(providers, project.defaultProvider, selectedNewChatAccounts, accountSlices), Modifier)
+                        }
                         OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                             label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
                         if (form == ProjectForm.ADD) {
@@ -129,13 +135,12 @@ internal fun ProjectEditor(
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
                         ProjectForm.START -> {
                             val targetProject = requireNotNull(project)
-                            val (overrideProvider, overrideAccountId) =
-                                newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
+                            val account = newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
                             WorkspaceEdit.Start(
                                 project = targetProject,
                                 title = input,
-                                provider = overrideProvider,
-                                accountId = overrideAccountId,
+                                provider = account?.provider,
+                                accountId = account?.accountId,
                             )
                         }
                         ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
@@ -156,18 +161,4 @@ internal fun ProjectEditor(
         },
         dismissButton = { TextButton(onClose, enabled = !busy) { Text(if (writable) "취소" else "닫기") } },
     )
-}
-
-internal fun newChatAccount(
-    providers: ProviderDirectory,
-    defaultProvider: String?,
-    selected: Map<ProviderId, String>,
-): Pair<String?, String?> {
-    val matched = providers.idOf(defaultProvider)
-    val picked = matched?.let { selected[it] }
-    return when {
-        picked != null -> defaultProvider to picked
-        defaultProvider == null && selected.size == 1 -> selected.entries.first().let { it.key.wire to it.value }
-        else -> null to null
-    }
 }

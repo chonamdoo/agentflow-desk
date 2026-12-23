@@ -69,6 +69,7 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import com.agentflow.mobile.ui.screens.activeProjectSessions
 import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
@@ -2868,7 +2869,7 @@ class BriefingViewModel internal constructor(
             } else {
                 current.copy(
                     resultIsError = true,
-                    resultMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.",
+                    resultMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요.",
                 )
             }
         }
@@ -2960,7 +2961,12 @@ class BriefingViewModel internal constructor(
         }
     }
 
-    fun send(sessionId: String?, projects: List<RegisteredProject> = emptyList()) {
+    fun send(
+        sessionId: String?,
+        projects: List<RegisteredProject> = emptyList(),
+        accounts: Map<AccountFailoverProvider, String> = emptyMap(),
+        onAccountUsed: (String?) -> Unit = {},
+    ) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
         if (!BriefingReducer.canSend(current, targetSessionId)) return
@@ -2968,9 +2974,9 @@ class BriefingViewModel internal constructor(
         val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
         val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
         if (explicitProjectId != null || directive != null) {
-            if (current.attachments.isNotEmpty()) {
+            if (explicitProjectId == null && current.attachments.isNotEmpty()) {
                 mutableState.value = current.copy(
-                    resultMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요.",
+                    resultMessage = "첨부 파일은 위쪽 제목에서 프로젝트를 고른 뒤 보내 주세요.",
                     resultIsError = true,
                 )
                 return
@@ -3001,6 +3007,10 @@ class BriefingViewModel internal constructor(
                     requestId = java.util.UUID.randomUUID().toString(),
                 )
             }
+            val sentAttachments = current.attachments
+            val account = matchedProject
+                ?.takeIf { project -> project.activeProjectSessions().none { it.role == "pm" } }
+                ?.let { newChatAccount(it.defaultProvider, accounts) }
             val sendId = ++nextSendId
             activeSendId = sendId
             isConnected = true
@@ -3014,13 +3024,33 @@ class BriefingViewModel internal constructor(
                 ),
             )
             viewModelScope.launch {
-                quickInstruction.sendHomeProjectRequest(request)
+                val sent = if (matchedProject != null && (sentAttachments.isNotEmpty() || account != null)) {
+                    quickInstruction.startProjectChat(matchedProject.projectId, content, sentAttachments, account) {
+                        onAccountUsed(account?.provider)
+                    }.map { openedId ->
+                        HomeProjectRequestResult.Delivered(
+                            bindingId = "",
+                            homeMessageId = "",
+                            projectId = matchedProject.projectId,
+                            sessionId = openedId,
+                        )
+                    }
+                } else {
+                    quickInstruction.sendHomeProjectRequest(request)
+                }
+                sent
                     .onSuccess { result ->
                         val latest = mutableState.value
                         if (activeSendId != sendId) return@onSuccess
                         activeSendId = null
+                        val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
                         val sameTarget = latest.activeDraftTargetKey == sentTargetKey
                         val shouldClearInput = sameTarget && latest.input.trim() == trimmedInput
+                        val remainingAttachments = if (sameTarget) {
+                            latest.attachments.filterNot { it.id in sentAttachmentIds }.toImmutableList()
+                        } else {
+                            latest.attachments
+                        }
                         val nextDrafts = if (shouldClearInput) {
                             (latest.draftsByTarget - sentTargetKey).toPersistentMap()
                         } else {
@@ -3055,6 +3085,7 @@ class BriefingViewModel internal constructor(
                         }
                         mutableState.value = latest.copy(
                             input = if (shouldClearInput) "" else latest.input,
+                            attachments = remainingAttachments,
                             draftsByTarget = nextDrafts,
                             undoByTarget = nextUndo,
                             undoExpectedTextByTarget = nextUndoExpected,
@@ -3245,7 +3276,7 @@ class BriefingViewModel internal constructor(
                     val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = BriefingReducer.failed(
                         mutableState.value,
-                        error.message ?: "홈 대화를 불러오지 못했습니다",
+                        error.message ?: "대화를 불러오지 못했습니다",
                         connectionLost = isOfflineError,
                     )
                 }
@@ -3277,7 +3308,7 @@ class BriefingViewModel internal constructor(
                     val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
-                        resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
+                        resultMessage = error.message ?: "대화를 불러오지 못했습니다",
                         resultIsError = true,
                         connectionLost = isOfflineError,
                     )
@@ -3455,6 +3486,7 @@ class SettingsViewModel @Inject constructor(
     private var loadJob: Job? = null
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
+    private val newChatPicks = NewChatAccountPicks()
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
@@ -3514,10 +3546,22 @@ class SettingsViewModel @Inject constructor(
         if (!failoverSnapshot.allowConversationAccountSwitch || !account.isVerified) return
         val exists = failoverSnapshot.accounts.any { it.provider == account.provider && it.id == account.id && it.isVerified }
         if (!exists) return
+        newChatPicks.picked(account.provider)
         mutableAccountFailover.update { state ->
             state.copy(
                 selectedNewChatAccounts = (state.selectedNewChatAccounts + (account.provider to account.id)).toImmutableMap(),
             )
+        }
+    }
+
+    fun holdNewChatAccounts(): (String?) -> Unit {
+        val unchanged = newChatPicks.hold()
+        return { wire ->
+            unchanged(wire)?.let { used ->
+                mutableAccountFailover.update {
+                    it.copy(selectedNewChatAccounts = (it.selectedNewChatAccounts - used).toImmutableMap())
+                }
+            }
         }
     }
 

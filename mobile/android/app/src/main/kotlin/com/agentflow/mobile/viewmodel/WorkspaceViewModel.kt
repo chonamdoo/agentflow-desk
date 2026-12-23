@@ -8,6 +8,7 @@ import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.LastChat
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.sync.Mutex
@@ -36,6 +37,11 @@ class WorkspaceViewModel @Inject constructor(
         prefs.setPinnedSessions(host.id, updated)
         return updated
     }
+
+    fun lastChat(host: HostProfile): LastChat? = prefs.lastChat(host.id)
+
+    fun rememberChat(host: HostProfile, projectId: String, sessionId: String?) =
+        prefs.setLastChat(host.id, LastChat(projectId, sessionId))
 
     suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = repository.record(host, project, query)
 

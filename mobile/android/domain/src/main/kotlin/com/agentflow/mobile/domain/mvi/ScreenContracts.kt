@@ -424,7 +424,7 @@ object BriefingReducer {
     fun canSend(state: BriefingUiState, sessionId: String? = state.sessionId): Boolean {
         if (state.isSending) return false
         if (isProjectTargetedInput(state)) {
-            return state.input.isNotBlank()
+            return state.input.isNotBlank() || (state.selectedProjectId != null && state.attachments.isNotEmpty())
         }
         return (state.input.isNotBlank() || state.attachments.isNotEmpty()) &&
             (sessionId ?: state.sessionId) != null

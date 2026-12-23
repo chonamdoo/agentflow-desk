@@ -14,6 +14,7 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
@@ -192,12 +193,12 @@ class BriefingHomeGuideRealServerE2eTest {
                 "이 권한으로 연결",
                 "생체 인증 없이 완료",
                 "완료",
-                "홈으로",
+                "대화로 가기",
                 "닫기",
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyNodeWithText("무엇을 도와드릴까요?")) {
+                if (composeRule.onAllNodesWithTag("home-project-target-picker").fetchSemanticsNodes().isNotEmpty()) {
                     break
                 }
                 var clicked = false
@@ -217,19 +218,13 @@ class BriefingHomeGuideRealServerE2eTest {
                 }
             }
 
-            waitForText("무엇을 도와드릴까요?", timeoutMs = 20_000L)
             waitForText("다른 프로젝트 최신 대화", timeoutMs = 20_000L)
             composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
-
-            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            waitForText("agentflow-desk", timeoutMs = 10_000L)
-            composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.openNewChat("agentflow-desk")
 
             waitForText("로그인 오류 확인", timeoutMs = 10_000L)
             waitForText("첫 문단 다듬기", timeoutMs = 25_000L)
-            composeRule.onNode(hasText("프로젝트") and isSelectable()).assertIsSelected()
+            composeRule.onNode(hasText("대화") and isSelectable()).assertIsSelected()
             composeRule.onNodeWithTag("project-start-material").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("Android synthetic material").assertIsDisplayed()
             writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.csv")
@@ -278,7 +273,7 @@ class BriefingHomeGuideRealServerE2eTest {
             composeRule.waitForIdle()
 
             waitForText("아직 대화 내용이 없습니다", timeoutMs = 15_000L)
-            composeRule.onAllNodesWithText("무엇을 도와드릴까요?").assertCountEquals(0)
+            composeRule.onAllNodesWithTag("home-idle-scroll").assertCountEquals(0)
             composeRule.onAllNodesWithText("로그인 오류 확인").onFirst().assertIsDisplayed()
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().assertIsDisplayed()
         }

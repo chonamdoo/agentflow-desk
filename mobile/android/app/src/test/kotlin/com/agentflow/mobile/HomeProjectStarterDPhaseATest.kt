@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -54,6 +55,9 @@ import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiPayload
 import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.core.model.HomeProjectRequestResult
+import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionDetail
@@ -70,6 +74,7 @@ import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
+import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
@@ -754,6 +759,119 @@ class HomeProjectStarterDPhaseATest {
     }
 
     @Test
+    fun theFirstProjectMessageCarriesAttachmentsAndTheAccountPickedForNewChats() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val opened = mutableListOf<String>()
+            val requested = mutableListOf<String>()
+            val quickRepo = object : TestQuickInstructionRepository {
+                override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                    Result.success(ProjectSessionSummary("sess-home", "", "전체", "idle"))
+
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "", "전체", "idle")))
+
+                override suspend fun startProjectChat(
+                    projectId: String,
+                    text: String,
+                    attachments: List<ChatAttachmentDraft>,
+                    account: NewChatAccount?,
+                    onCreated: () -> Unit,
+                ): Result<String> {
+                    opened += "$projectId|$text|${attachments.joinToString { it.name }}|${account?.provider}|${account?.accountId}"
+                    return Result.success("pm-$projectId")
+                }
+
+                override suspend fun sendHomeProjectRequest(input: HomeProjectRequestInput): Result<HomeProjectRequestResult> {
+                    requested += "${input.targetProjectId}|${input.content}"
+                    return Result.success(HomeProjectRequestResult.Delivered("b", "h", input.targetProjectId.orEmpty(), "pm-old"))
+                }
+            }
+            val pm = ProjectSessionSummary("pm-old", "with-pm", "담당", "idle", role = "pm")
+            val projects = listOf(
+                RegisteredProject("fresh", "새 프로젝트", defaultProvider = "claude"),
+                RegisteredProject("with-pm", "하던 프로젝트", defaultProvider = "claude", sessions = persistentListOf(pm)),
+            )
+            val accounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-2")
+            val vm = BriefingViewModel(quickRepo)
+            fun say(project: String, text: String, vararg files: String) {
+                vm.selectProjectTarget(project)
+                vm.edit(text)
+                files.forEach { vm.addAttachment(sampleAttachment(it, it)) }
+                vm.send(null, projects, accounts)
+                runCurrent()
+                assertEquals("", vm.state.value.input)
+                assertTrue(vm.state.value.attachments.isEmpty())
+            }
+
+            say("fresh", "계정만")
+            assertEquals("pm-fresh", (vm.state.value.projectRequestState as HomeProjectRequestUiState.Delivered).sessionId)
+            say("with-pm", "사진도", "a.png")
+            say("fresh", "", "b.png")
+            assertEquals(
+                listOf("fresh|계정만||claude|acc-2", "with-pm|사진도|a.png|null|null", "fresh||b.png|claude|acc-2"),
+                opened,
+            )
+            assertTrue(requested.isEmpty())
+
+            say("with-pm", "글만")
+            assertEquals(listOf("with-pm|글만"), requested)
+            assertEquals(3, opened.size)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aProjectWithAProviderTheAppDoesNotKnowIsStartedWithoutAnAccount() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val opened = mutableListOf<String>()
+            val requested = mutableListOf<String>()
+            val quickRepo = object : TestQuickInstructionRepository {
+                override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                    Result.success(ProjectSessionSummary("sess-home", "", "전체", "idle"))
+
+                override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                    Result.success(ProjectSessionDetail(ProjectSessionSummary(sessionId, "", "전체", "idle")))
+
+                override suspend fun startProjectChat(
+                    projectId: String,
+                    text: String,
+                    attachments: List<ChatAttachmentDraft>,
+                    account: NewChatAccount?,
+                    onCreated: () -> Unit,
+                ): Result<String> {
+                    opened += "$projectId|$text|${attachments.joinToString { it.name }}|$account"
+                    return Result.success("pm-$projectId")
+                }
+
+                override suspend fun sendHomeProjectRequest(input: HomeProjectRequestInput): Result<HomeProjectRequestResult> {
+                    requested += "${input.targetProjectId}|${input.content}"
+                    return Result.success(HomeProjectRequestResult.Delivered("b", "h", input.targetProjectId.orEmpty(), "pm-new"))
+                }
+            }
+            val projects = listOf(RegisteredProject("local", "내 컴퓨터 모델", defaultProvider = "brand-new-local"))
+            val accounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-2")
+            val vm = BriefingViewModel(quickRepo)
+            vm.selectProjectTarget("local")
+            vm.edit("글만")
+            vm.send(null, projects, accounts)
+            runCurrent()
+            assertEquals(listOf("local|글만"), requested)
+            vm.selectProjectTarget("local")
+            vm.addAttachment(sampleAttachment("c.png", "c.png"))
+            vm.send(null, projects, accounts)
+            runCurrent()
+            assertEquals(listOf("local||c.png|null"), opened)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun viewModelsIsolateDraftsAndAttachmentsAcrossHomeProjectsAndSessions() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
@@ -774,6 +892,14 @@ class HomeProjectStarterDPhaseATest {
                     sentCalls += text
                     return Result.success(HomeInstructionReceipt("running", "sess-home"))
                 }
+
+                override suspend fun startProjectChat(
+                    projectId: String,
+                    text: String,
+                    attachments: List<ChatAttachmentDraft>,
+                    account: NewChatAccount?,
+                    onCreated: () -> Unit,
+                ): Result<String> = Result.failure(IllegalStateException("프로젝트 대화를 열지 못했습니다"))
             }
             val briefingVm = BriefingViewModel(quickRepo)
             briefingVm.edit("홈 초안")
@@ -787,7 +913,7 @@ class HomeProjectStarterDPhaseATest {
             briefingVm.send("sess-home", listOf(RegisteredProject("proj-1", "Proj 1")))
             runCurrent()
             assertTrue(sentCalls.isEmpty())
-            assertTrue(briefingVm.state.value.resultIsError)
+            assertTrue(briefingVm.state.value.projectRequestState is HomeProjectRequestUiState.Error)
             assertEquals("프로젝트1 초안", briefingVm.state.value.input)
             assertEquals(1, briefingVm.state.value.attachments.size)
 

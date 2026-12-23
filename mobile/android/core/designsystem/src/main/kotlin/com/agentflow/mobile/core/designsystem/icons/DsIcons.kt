@@ -45,12 +45,6 @@ private fun build(name: String, vararg parts: Part): ImageVector {
 }
 
 object DsIcons {
-    val TabHome = build(
-        "tab-home",
-        line("M3.6 10.6 12 3.8l8.4 6.8"),
-        line("M5.6 9.4v9.4a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V9.4"),
-        line("M9.8 20.4v-5.6a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2v5.6"),
-    )
     val TabApprovals = build(
         "tab-approvals",
         line("M12 3.2 20 6.2v5.8c0 4.6-3.2 7.8-8 9-4.8-1.2-8-4.4-8-9V6.2z"),

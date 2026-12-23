@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -46,6 +47,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -57,6 +59,7 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
@@ -100,7 +103,10 @@ internal fun WorkspaceScreen(
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    accountSlices: List<ProviderFailoverSlice> = emptyList(),
+    holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    waits: (String) -> Boolean = { false },
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -133,6 +139,7 @@ internal fun WorkspaceScreen(
         busy = true
         error = null
         kept = null
+        val accountUsed = holdNewChatAccounts()
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
@@ -146,7 +153,10 @@ internal fun WorkspaceScreen(
                     onRefresh()
                     when (change) {
                         is WorkspaceEdit.Add -> { query = ""; filter = ProjectList.ALL; open(id) }
-                        is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
+                        is WorkspaceEdit.Start -> {
+                            accountUsed(change.provider)
+                            onSession(id, project?.name.orEmpty())
+                        }
                         else -> Unit
                     }
                 }.onFailure { error = it.message }
@@ -305,8 +315,19 @@ internal fun WorkspaceScreen(
                         when (tab) {
                             ProjectTab.OVERVIEW -> item {
                                 FlowRow {
-                                    TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
+                                    TextButton(
+                                        { onRequest(project.projectId) },
+                                        enabled = writable && !busy && !waits(project.projectId),
+                                    ) { Text("담당 PM에게 요청") }
                                     TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
+                                    if (waits(project.projectId)) {
+                                        Text(
+                                            WAITS_FOR_SEND,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = AgentFlowTokens.colors.fg2,
+                                        )
+                                    }
                                 }
                                 SettingsRow("활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
                             }
@@ -387,6 +408,7 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                accountSlices = accountSlices,
             )
         }
     }
@@ -440,7 +462,15 @@ internal fun TranscriptSearchScreen(
     var picking by rememberSaveable { mutableStateOf(false) }
     if (picking) {
         BackHandler { picking = false }
-        ProjectTargetList(projects, projectId, { projectId = it; picking = false }, { picking = false }, modifier.fillMaxSize())
+        ProjectTargetList(
+            projects = projects,
+            selectedId = projectId,
+            onSelect = { projectId = it; picking = false },
+            onDismiss = { picking = false },
+            modifier = modifier.fillMaxSize(),
+            title = "검색할 프로젝트",
+            allProjectsLabel = "모든 프로젝트",
+        )
         return
     }
     val term = query.trim()

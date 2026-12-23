@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -37,7 +39,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
@@ -50,10 +51,10 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
@@ -69,6 +70,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConversationHeader
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
@@ -144,6 +146,9 @@ fun ProjectSessionScreen(
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     focusItemId: String? = null,
+    onOpenDrawer: (() -> Unit)? = null,
+    onSwitchProject: (() -> Unit)? = null,
+    headerStatus: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -221,6 +226,24 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
+        val projectName = state.projectName.takeIf { it.isNotBlank() }
+        val sessionTitle = session?.title?.takeIf { it.isNotBlank() } ?: "프로젝트 대화"
+        ConversationHeader(
+            title = projectName ?: sessionTitle,
+            subtitle = sessionTitle.takeIf { projectName != null },
+            leading = {
+                if (onOpenDrawer != null) {
+                    FloatingDrawerButton(onClick = onOpenDrawer, modifier = Modifier.testTag("home-drawer-button"))
+                } else {
+                    IconButton(onClick = onBack, modifier = Modifier.size(AgentFlowSpacing.s8u).testTag("chat-back-button")) {
+                        Icon(DsIcons.Back, contentDescription = "뒤로", tint = tokens.fg2)
+                    }
+                }
+            },
+            titleModifier = Modifier.testTag("home-project-target-picker"),
+            onSwitchProject = onSwitchProject,
+            trailing = headerStatus,
+        )
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -229,14 +252,7 @@ fun ProjectSessionScreen(
             focus = searchHitFocus(state, focusItemId.takeIf { sessionSynced }, state.isSending || isTurnActive),
         ) {
             item {
-                BackHeader(onBack = onBack, label = "프로젝트")
-            }
-            item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    ScreenTitle(
-                        text = session?.title ?: "프로젝트 대화",
-                        subtitle = state.projectName.takeIf { it.isNotBlank() },
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(
                             text = session?.statusLabelKo ?: "대기",
