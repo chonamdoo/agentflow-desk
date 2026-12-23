@@ -490,7 +490,7 @@ class BotParityViewModel @Inject constructor(
         latest: BotDashboardDecisionItem?,
     ): String? = when {
         latest == null -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
-        latest.status == "resolved" || latest.status == "dismissed" -> "다른 기기에서 이미 정한 항목이에요. 목록을 새로 불러왔어요."
+        latest.status != "open" -> "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
         latest.title != shown?.title || latest.reason != shown.reason ->
             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
         else -> null

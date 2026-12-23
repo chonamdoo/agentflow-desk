@@ -423,7 +423,7 @@ class BotParityViewModelTest {
 
     @Test
     fun aDecisionAnotherDeviceAlreadyMadeIsNotOverwritten() = runTest {
-        listOf("dismissed", "resolved").forEach { status ->
+        listOf("dismissed", "resolved", "never-seen-status").forEach { status ->
             val repo = DecisionRepo(listOf(decision("a")))
             val vm = BotParityViewModel(repo)
             vm.bind(hostA, "b1")
@@ -435,7 +435,7 @@ class BotParityViewModelTest {
 
             assertTrue(repo.writes.isEmpty())
             assertEquals(status, shownDecisions(vm).single().status)
-            assertEquals("다른 기기에서 이미 정한 항목이에요. 목록을 새로 불러왔어요.", vm.state.value.dashboardError)
+            assertEquals("그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요.", vm.state.value.dashboardError)
         }
     }
 
