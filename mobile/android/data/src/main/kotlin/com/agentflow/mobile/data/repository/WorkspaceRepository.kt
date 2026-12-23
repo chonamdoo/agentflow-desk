@@ -221,7 +221,7 @@ class WorkspaceRepository @Inject constructor(
         val response = api.updateSettings(binding, patch)
         if (response.code() == 403) {
             response.errorBody()?.close()
-            throw Rejected("이 기기에서는 바꿀 수 없어요. Mac에서 바꿔 주세요.")
+            throw Rejected("이 기기의 권한으로는 바꿀 수 없어요. 승인·검토 권한으로 다시 연결해 주세요.")
         }
         response.value()
         return api.settings(binding).value()

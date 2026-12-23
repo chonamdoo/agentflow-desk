@@ -87,9 +87,9 @@ internal fun usageLimitBody(limit: UsageLimitUi, zone: ZoneId = ZoneId.systemDef
     val account = if (limit.canPickAccount) {
         "다른 계정으로 하려면 한도 설정의 연결 계정에서 고른 뒤, 프로젝트의 새 작업으로 새 대화를 시작하세요."
     } else {
-        "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
+        null
     }
-    return listOf(usageLimitReset(limit.nowMs, resetsAt, zone), next, account).joinToString(" ")
+    return listOfNotNull(usageLimitReset(limit.nowMs, resetsAt, zone), next, account).joinToString(" ")
 }
 
 internal fun canStartWithAnotherAccount(
@@ -198,14 +198,14 @@ internal fun UsageLimitSettings(
                         )
                     },
                 )
-                if (!writable) SettingsRow("Mac에서 바꾸기", subtitle = "이 기기는 보기만 할 수 있어요. Mac의 설정에서 바꿔 주세요.")
+                if (!writable) SettingsRow("보기 전용", subtitle = "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요.")
             }
             SettingsRow(
                 "휴대폰에서 계정 바꾸기",
                 subtitle = if (canPickAccount) {
                     "켜져 있어요. 아래 연결 계정에서 고른 계정은 프로젝트의 새 작업으로 시작하는 새 대화에 써요."
                 } else {
-                    "Mac의 설정에서 켜요. 켜면 새 대화에 쓸 계정을 여기서 고를 수 있어요."
+                    "컴퓨터의 AgentFlow 설정에서 켜면 새 대화에 쓸 계정을 여기서 고를 수 있어요."
                 },
             )
             Text(
