@@ -1,6 +1,7 @@
 import type { Project } from "@codeden/contracts";
 import {
   PredicateOperatorSchema,
+  stableStringify,
   WORKFLOW_PREDICATE_ERROR_CODES,
   type WorkflowPredicate,
   type WorkflowPredicateErrorCode,
@@ -468,6 +469,8 @@ function buildPredicate(draft: PredicateDraft, t: (key: MessageKey) => string): 
   });
 }
 
+const differs = (a: unknown, b: unknown) => stableStringify(a) !== stableStringify(b);
+
 function reconcileDecideRuleTargets(
   prevDrafts: readonly WorkflowStepDraft[],
   nextDrafts: readonly WorkflowStepDraft[],
@@ -785,7 +788,7 @@ function SingleBotWorkflowBuilder({
   const [definitions, setDefinitions] = useState<WorkflowDefinitionRecordWeb[]>([]);
   const [runs, setRuns] = useState<WorkflowRunRecordWeb[]>([]);
   const [creating, setCreating] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<WorkflowDefinitionRecordWeb | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [triggerType, setTriggerType] = useState<WorkflowTriggerWeb["type"]>("manual");
@@ -1009,7 +1012,7 @@ function SingleBotWorkflowBuilder({
     (loadFailed ? "워크플로우를 새로 불러오지 못했습니다. 패널을 다시 열어 주세요." : null);
 
   const openCreator = () => {
-    setEditingId(null);
+    setEditing(null);
     setCreating(true);
     setNameDraft("");
     setDescDraft("");
@@ -1023,7 +1026,7 @@ function SingleBotWorkflowBuilder({
   const openEditor = (def: WorkflowDefinitionRecordWeb) => {
     const legacyMsg = t("bots.workflows.predicate.error.legacyInvalid");
     setCreating(false);
-    setEditingId(def.workflowId);
+    setEditing(def);
     setNameDraft(def.name);
     setDescDraft(def.description);
     setTriggerType(def.trigger.type);
@@ -1034,9 +1037,11 @@ function SingleBotWorkflowBuilder({
   };
 
   const buildTrigger = (): WorkflowTriggerWeb => {
+    const stored = editing?.trigger.type === triggerType ? editing.trigger : null;
     if (triggerType === "schedule") {
-      return { type: "schedule", cron: triggerCron.trim() || "0 9 * * 1-5" };
+      return { ...stored, type: "schedule", cron: triggerCron.trim() || "0 9 * * 1-5" };
     }
+    if (stored) return stored;
     if (triggerType === "watch") return { type: "watch", watchId: "default-watch" };
     if (triggerType === "event") return { type: "event", event: "pr.opened" };
     return { type: "manual" };
@@ -1077,6 +1082,7 @@ function SingleBotWorkflowBuilder({
               throw new Error(t("bots.workflows.predicate.error.branchInvalid"));
             }
             builtSteps.push({
+              ...draft.step,
               kind: "decide_rule",
               stepName: draft.step.stepName,
               predicate,
@@ -1084,15 +1090,12 @@ function SingleBotWorkflowBuilder({
               elseNextIndex,
             });
           } else {
-            const outputKey =
-              typeof draft.step.outputKey === "string" && draft.step.outputKey.length > 0
-                ? draft.step.outputKey
-                : undefined;
+            const { outputKey, ...step } = draft.step;
             builtSteps.push({
+              ...step,
               kind: "check",
-              stepName: draft.step.stepName,
               predicate,
-              ...(outputKey !== undefined ? { outputKey } : {}),
+              ...(typeof outputKey === "string" && outputKey.length > 0 ? { outputKey } : {}),
             });
           }
           nextDrafts.push({ ...draft, predicateError: undefined });
@@ -1115,13 +1118,14 @@ function SingleBotWorkflowBuilder({
     setBusy(true);
     setErrorMsg(null);
     try {
-      if (editingId) {
-        await patchBotWorkflowDefinition(botId, editingId, {
-          name: nameDraft.trim(),
-          description: descDraft.trim(),
-          trigger: buildTrigger(),
-          skillIds: selectedSkills,
-          steps: builtSteps,
+      if (editing) {
+        const trigger = buildTrigger();
+        await patchBotWorkflowDefinition(botId, editing.workflowId, {
+          ...(nameDraft !== editing.name && { name: nameDraft.trim() }),
+          ...(descDraft !== editing.description && { description: descDraft.trim() }),
+          ...(differs(trigger, editing.trigger) && { trigger }),
+          ...(differs(selectedSkills, editing.skillIds) && { skillIds: selectedSkills }),
+          ...(differs(builtSteps, editing.definition.steps) && { steps: builtSteps }),
         });
       } else {
         await createBotWorkflowDefinition(botId, {
@@ -1134,7 +1138,7 @@ function SingleBotWorkflowBuilder({
         });
       }
       setCreating(false);
-      setEditingId(null);
+      setEditing(null);
       await reloadOpenPanels(botId);
     } catch (err) {
       setErrorMsg(formatWorkflowError(err, "워크플로우 저장에 실패했습니다."));
@@ -1349,13 +1353,13 @@ function SingleBotWorkflowBuilder({
         </div>
       ) : null}
 
-      {creating || editingId ? (
+      {creating || editing ? (
         <div
           data-testid="workflow-editor-panel"
           className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
         >
           <div className="font-semibold text-foreground">
-            {editingId ? "워크플로우 편집" : "새 워크플로우 만들기"}
+            {editing ? "워크플로우 편집" : "새 워크플로우 만들기"}
           </div>
           <label className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">이름</span>
@@ -1854,7 +1858,7 @@ function SingleBotWorkflowBuilder({
               type="button"
               onClick={() => {
                 setCreating(false);
-                setEditingId(null);
+                setEditing(null);
               }}
               className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
             >

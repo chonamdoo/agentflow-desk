@@ -141,6 +141,18 @@ impl ProjectionReader {
         Ok(Some(rows))
     }
 
+    pub fn projects_of_run(&self, run: &str) -> Result<Vec<String>, DbError> {
+        let Some(conn) = self.try_open_readonly()? else {
+            return Ok(Vec::new());
+        };
+        require_projection_tables(&conn, false)?;
+        let mut stmt = conn.prepare("SELECT project FROM runs WHERE run = ?1 ORDER BY project")?;
+        let projects = stmt
+            .query_map([run], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(projects)
+    }
+
     pub fn read_run_completion_map(&self) -> ProjectedRunCompletionMap {
         let Some(conn) = self.open_readonly() else {
             return ProjectedRunCompletionMap::default();
