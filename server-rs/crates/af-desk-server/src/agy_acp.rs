@@ -4512,37 +4512,39 @@ where
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
     let mut derived_identity_guard: Option<AgyAcpIdentityGuard> = None;
-    let mut withheld_key: Option<String> = None;
-    if let Some(resume_id) = effective_plan.resume_session_id.as_deref() {
-        let track_key = format!("{cwd}:{resume_id}");
-        let prior_binding = tracker.tracked_binding(&track_key);
-        let invalidated =
-            tracker.is_session_invalidated(&track_key, &connection_binding.account_id);
+    let mut resume_withheld = false;
+    let source_key = effective_plan
+        .resume_session_id
+        .as_deref()
+        .map(|resume_id| format!("{cwd}:{resume_id}"));
+    if let Some(track_key) = source_key.as_deref() {
+        let prior_binding = tracker.tracked_binding(track_key);
+        let invalidated = tracker.is_session_invalidated(track_key, &connection_binding.account_id);
         if prior_binding.is_some() || invalidated {
             let known_identity = prior_binding
                 .as_ref()
                 .and_then(|binding| binding.identity.clone());
             let identity_known = known_identity.is_some();
             if let Some(prior_id) = known_identity
-                && tracker.awaits_identity_check(&track_key)
+                && tracker.awaits_identity_check(track_key, &connection_binding)
             {
                 derived_identity_guard = Some(AgyAcpIdentityGuard {
                     expected_identity: Some(prior_id),
                     require_verified_on_reconnect: true,
                 });
             }
-            match tracker.resolve_turn_resume(&track_key, &connection_binding, false) {
+            match tracker.resolve_turn_resume(track_key, &connection_binding, false) {
                 Ok(Some(_)) => {}
-                Ok(None) => withheld_key = Some(track_key),
+                Ok(None) => resume_withheld = true,
                 Err(reason) => {
                     if matches!(
                         reason,
                         AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
                     ) && derived_identity_guard.is_some()
                     {
-                        withheld_key = Some(track_key);
+                        resume_withheld = true;
                     } else {
-                        tracker.invalidate_session(&track_key);
+                        tracker.invalidate_session(track_key);
                         return Err(CliTurnError::new(
                             reason.error_code(),
                             reason.user_message(),
@@ -4550,22 +4552,21 @@ where
                     }
                 }
             }
-            if identity_known
-                && derived_identity_guard.is_none()
-                && let Some(key) = withheld_key.as_deref()
-            {
-                tracker.block_history(key);
+            if resume_withheld && identity_known && derived_identity_guard.is_none() {
+                tracker.block_history(track_key);
             }
         }
     }
-    let history_needed = withheld_key
+    let history_blocked = source_key
         .as_deref()
-        .is_some_and(|key| !tracker.is_history_blocked(key));
-    if withheld_key.is_some() {
+        .is_some_and(|key| tracker.is_history_blocked(key));
+    let history_needed = resume_withheld && !history_blocked;
+    if history_blocked {
+        effective_plan.fallback_prompt = None;
+    }
+    if resume_withheld {
         effective_plan.resume_session_id = None;
-        if let Some(fallback) = effective_plan.fallback_prompt.take()
-            && history_needed
-        {
+        if let Some(fallback) = effective_plan.fallback_prompt.take() {
             effective_plan.prompt = fallback;
         }
     }
@@ -4824,6 +4825,9 @@ where
                 connection_binding.identity = observed_identity;
                 let track_key = format!("{cwd}:{sid}");
                 tracker.record_connected(&track_key, connection_binding, Some(sid.to_string()));
+                if history_blocked {
+                    tracker.block_history(&track_key);
+                }
             }
             output.routing_call = routing_call.map(Box::new);
             Ok(output)
@@ -4842,8 +4846,8 @@ where
             )))
         }
         Err(TurnInterrupt::Failure(AcpFailure::IdentityUnverified { reason })) => {
-            if let Some(key) = withheld_key.as_deref() {
-                tracker.block_history(key);
+            if let Some(key) = source_key.as_deref().filter(|_| resume_withheld) {
+                tracker.reject_identity(key);
             }
             if let Some(sid) = state.session_id.as_deref() {
                 tracker.invalidate_session(&format!("{cwd}:{sid}"));

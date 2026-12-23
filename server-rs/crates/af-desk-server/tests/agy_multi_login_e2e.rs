@@ -1436,6 +1436,13 @@ async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_iden
             assert_eq!(fixture.take_session_calls(), ["new conv-7"]);
             send_chat(port, &control, "next question", 5).await;
             assert_eq!(fixture.take_session_calls(), ["resume conv-7"]);
+            fixture.set_logged_in(false);
+            send_chat(port, &control, "logged out again", 6).await;
+            fixture.set_logged_in(true);
+            fixture.take_session_calls();
+            let renewed = send_chat(port, &control, "after second login", 7).await;
+            assert_ne!(renewed["turns"][6]["status"], "failed", "{renewed}");
+            assert_eq!(fixture.take_session_calls(), ["new conv-8"]);
         } else {
             assert_eq!(fixture.take_session_calls(), ["new conv-6", "handoff"]);
         }
@@ -1475,6 +1482,32 @@ async fn send_bot_message(port: u16, text: &str, answers: usize) -> Value {
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+#[test]
+fn chat_finished_under_an_older_login_still_awaits_an_identity_check() {
+    let records = AgyProvenanceUsageCache::default();
+    let tracker = records.acp_sessions();
+    let binding = |auth_generation| AgyAcpConnectionBinding {
+        account_id: AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        auth_generation,
+        profile_fingerprint: "profile".to_string(),
+        identity: Some(AgyAccountIdentity {
+            subject: "acct-alpha".to_string(),
+            organization: None,
+            source: AgyIdentitySource::AcpSession,
+        }),
+    };
+    let current = records.bump_generation(AGY_HOST_SHARED_CACHE_KEY);
+    tracker.record_connected("chat", binding(current - 1), Some("conv".to_string()));
+    assert!(tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(!tracker.awaits_identity_check("chat", &binding(current)));
+
+    tracker.block_history("chat");
+    tracker.record_connected("chat", binding(current), Some("conv".to_string()));
+    assert!(tracker.is_history_blocked("chat"));
 }
 
 #[tokio::test]

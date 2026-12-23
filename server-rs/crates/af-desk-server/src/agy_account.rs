@@ -259,13 +259,17 @@ impl AgyAcpSessionTracker {
         }
         state.next_seq = state.next_seq.saturating_add(1);
         let seq = state.next_seq;
+        let history_blocked = state
+            .sessions
+            .get(desk_session_id)
+            .is_some_and(|entry| entry.history_blocked);
         state.sessions.insert(
             desk_session_id.to_string(),
             AgyAcpTrackedSession {
                 binding,
                 acp_resume_session_id,
                 invalidated: false,
-                history_blocked: false,
+                history_blocked,
                 touched_seq: seq,
             },
         );
@@ -356,6 +360,19 @@ impl AgyAcpSessionTracker {
         }
     }
 
+    pub fn reject_identity(&self, desk_session_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+            entry.history_blocked = true;
+            if !entry.invalidated {
+                entry.binding.identity = None;
+            }
+        }
+    }
+
     pub fn is_history_blocked(&self, desk_session_id: &str) -> bool {
         let state = self
             .state
@@ -367,13 +384,20 @@ impl AgyAcpSessionTracker {
             .is_some_and(|entry| entry.history_blocked)
     }
 
-    pub fn awaits_identity_check(&self, desk_session_id: &str) -> bool {
+    pub fn awaits_identity_check(
+        &self,
+        desk_session_id: &str,
+        current_binding: &AgyAcpConnectionBinding,
+    ) -> bool {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.sessions.get(desk_session_id).is_some_and(|entry| {
-            !entry.history_blocked && (entry.invalidated || entry.acp_resume_session_id.is_none())
+            entry.invalidated
+                || entry.binding.account_id == current_binding.account_id
+                    && (entry.acp_resume_session_id.is_none()
+                        || entry.binding.auth_generation < current_binding.auth_generation)
         })
     }
 
