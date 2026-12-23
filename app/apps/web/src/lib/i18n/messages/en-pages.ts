@@ -428,6 +428,11 @@ export const enPages = {
   "channels.pairing.codeOnce":
     "The confirmation code for {name} is shown only once. Enter it in the confirmation code field below to confirm pairing.",
   "channels.pairing.dismissCode": "Dismiss",
+  "channels.receive.on": "Receiving",
+  "channels.receive.off": "Send only",
+  "channels.receive.label": "Receive messages",
+  "channels.receive.offHelp": "It's off. Only what the bot sends goes out.",
+  "channels.receive.failed": "Not changed: {reason}",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",
   "channels.inbound.none": "No registered webhooks.",

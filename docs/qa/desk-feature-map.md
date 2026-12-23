@@ -511,6 +511,7 @@
 | --- | --- | --- | --- |
 | 연결 추가 | `testid:channels-open-wizard-btn` | 채널 화면. 넓은 화면의 외부 수신 탭에서는 탭 줄 오른쪽 | "연결 추가"를 누른다. Slack이 선택된 "외부 채널 연결 (1/3)" 마법사가 열린다. |
 | 채널 새로고침 | `testid:channels-refresh-btn` | 채널 화면 | "새로고침"을 누른다. 불러오는 동안 버튼이 비활성화되고 아이콘이 돈다. 실패하면 위쪽에 오류 띠가 보인다. |
+| 텔레그램 메시지 받기 | `testid:telegram-receive-switch-<connectorId>` | 채널 화면의 연결 관리 탭. 서버가 `autoReceive`를 보내는 폴링 방식 Telegram 연결 | "메시지 받기"를 끄면 "보내기만"과 "꺼져 있어요. 봇이 보내는 글만 올라가요."가 보이고, 켜면 "받는 중"이 보인다. 서버가 거절하면 까닭이 보이고 스위치는 그대로다. 연결이 둘 이상이면 연결 이름마다 한 줄이다. |
 | 마법사 1단계 비밀 칸 | `testid:wizard-slack-app-token`, `testid:wizard-slack-bot-token`, `testid:wizard-bot-token`, `testid:wizard-imap-password` | 마법사 1단계, 가짜 값 | 종류를 바꿔 본다. Slack은 토큰 두 칸, Telegram과 Discord는 Bot Token 칸, IMAP / SMTP는 앱 비밀번호 칸만 보이고 글자가 가려진다. |
 | 마법사 이름·계정 칸 | `testid:wizard-label-input`, `testid:wizard-account-label` | 마법사 종류 선택 | 1단계에는 표시 이름 칸이 늘 보이고, IMAP / SMTP는 이메일 주소 칸도 보인다. 브라우저 인증 종류는 두 칸이 고급 패널에 "(선택)" 항목으로 나온다. |
 | 마법사 단계 이동 | `testid:wizard-next-btn`, `testid:wizard-confirm-policy-checkbox` | 브라우저 인증이 아닌 종류의 1단계 | "다음"을 누른다. 입력 검사 없이 2단계로 간다. 2단계는 정책 확인을 체크해야 "다음"이 활성화된다. |

@@ -1,0 +1,102 @@
+import { useState } from "react";
+import { SettingRow } from "@/components/settings/settings-ui";
+import { Badge } from "@/components/ui/design-system";
+import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
+import {
+  configureChannelConnector,
+  type ExternalConnectorStatus,
+  MESSENGER_PROVIDER_LABELS,
+} from "./channels-api";
+
+type SwitchableConnector = ExternalConnectorStatus & { readonly autoReceive: boolean };
+
+function hasReceiveSwitch(connector: ExternalConnectorStatus): connector is SwitchableConnector {
+  return (
+    connector.kind === "telegram" &&
+    connector.transportMode === "polling" &&
+    typeof connector.autoReceive === "boolean"
+  );
+}
+
+export function TelegramReceiveSwitches({
+  connectors,
+  onReload,
+}: {
+  readonly connectors: readonly ExternalConnectorStatus[];
+  readonly onReload: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ id: string; reason: string } | null>(null);
+  const rows = connectors.filter(hasReceiveSwitch);
+  if (rows.length === 0) return null;
+
+  async function save(connectorId: string, autoReceive: boolean) {
+    setBusyId(connectorId);
+    setFailure(null);
+    try {
+      await configureChannelConnector("telegram", { config: { autoReceive } }, connectorId);
+      await onReload();
+    } catch (error) {
+      setFailure({
+        id: connectorId,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const channel = MESSENGER_PROVIDER_LABELS.telegram;
+  return (
+    <section className="flex flex-col gap-3" data-testid="telegram-receive-section">
+      {rows.map((connector) => {
+        const name = rows.length > 1 ? connector.label : channel;
+        const shared = rows.filter((other) => other.label === connector.label).length > 1;
+        const detail = connector.accountLabel || (shared ? connector.id : null);
+        return (
+          <div
+            key={connector.id}
+            className="flex flex-col gap-2"
+            data-testid={`telegram-receive-${connector.id}`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="t-ui min-w-0 font-semibold text-fg [overflow-wrap:anywhere]">
+                {name}
+              </h2>
+              <Badge
+                tone={connector.autoReceive ? "done" : "idle"}
+                icon={connector.autoReceive ? "check" : "idle"}
+              >
+                {t(connector.autoReceive ? "channels.receive.on" : "channels.receive.off")}
+              </Badge>
+              {rows.length > 1 && detail ? (
+                <span className="t-2xs min-w-0 text-fg3 [overflow-wrap:anywhere]">{detail}</span>
+              ) : null}
+            </div>
+            <div className="card">
+              <SettingRow
+                label={t("channels.receive.label")}
+                help={connector.autoReceive ? undefined : t("channels.receive.offHelp")}
+              >
+                <Switch
+                  aria-label={`${name}: ${t("channels.receive.label")}`}
+                  data-testid={`telegram-receive-switch-${connector.id}`}
+                  checked={connector.autoReceive}
+                  disabled={busyId !== null}
+                  onCheckedChange={(on) => void save(connector.id, on)}
+                />
+              </SettingRow>
+            </div>
+            {failure?.id === connector.id ? (
+              <p role="alert" className="t-2xs text-[var(--failed)] [overflow-wrap:anywhere]">
+                {t("channels.receive.failed", { reason: failure.reason })}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+    </section>
+  );
+}

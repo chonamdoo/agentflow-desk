@@ -109,6 +109,7 @@ export const ExternalConnectorStatusSchema = z
     accountLabel: z.string().nullable(),
     scopes: z.array(z.string()),
     allowlist: ChannelAllowlistRuleSchema,
+    autoReceive: z.boolean().nullable().optional(),
     boundBotCount: z.number().int().nonnegative(),
     lastInboundAt: z.string().nullable(),
     lastOutboundAt: z.string().nullable(),

@@ -431,6 +431,7 @@ export interface ExternalConnectorStatus {
   readonly accountLabel: string | null;
   readonly scopes: readonly string[];
   readonly allowlist: ChannelAllowlistRule;
+  readonly autoReceive?: boolean | null;
   readonly boundBotCount: number;
   readonly lastInboundAt: string | null;
   readonly lastOutboundAt: string | null;

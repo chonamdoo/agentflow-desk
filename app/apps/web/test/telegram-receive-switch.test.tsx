@@ -1,0 +1,198 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExternalConnectorStatus } from "@/components/channels/channels-api";
+import { ChannelsPage } from "@/routes/channels";
+import { renderWithClient } from "./utils";
+
+function connector(
+  id: string,
+  extra: Partial<ExternalConnectorStatus> = {},
+): ExternalConnectorStatus {
+  return {
+    id,
+    kind: "telegram",
+    label: id,
+    transportMode: "polling",
+    state: "connected",
+    hasCredentials: true,
+    credentialFingerprint: "sha256:99887766",
+    accountLabel: null,
+    scopes: [],
+    allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+    boundBotCount: 1,
+    lastInboundAt: null,
+    lastOutboundAt: null,
+    lastError: null,
+    updatedAt: "2026-12-23T00:00:00.000Z",
+    autoReceive: true,
+    ...extra,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+interface PutCall {
+  readonly url: string;
+  readonly body: { readonly connectorId: string; readonly config: { autoReceive: boolean } };
+}
+
+function serve(
+  initial: ExternalConnectorStatus[],
+  refusal?: { readonly status: number; readonly code: string; readonly message: string },
+) {
+  let connectors = initial;
+  const puts: PutCall[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/channels/connectors/telegram") && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as PutCall["body"];
+        puts.push({ url, body });
+        if (refusal) {
+          return jsonResponse(
+            { error: { code: refusal.code, message: refusal.message } },
+            refusal.status,
+          );
+        }
+        connectors = connectors.map((item) =>
+          item.id === body.connectorId ? { ...item, autoReceive: body.config.autoReceive } : item,
+        );
+        return jsonResponse({ connector: {} });
+      }
+      if (url.endsWith("/api/channels/connectors")) {
+        return jsonResponse({ connectors: [], recentEvents: [] });
+      }
+      if (url.endsWith("/api/channels/pairings")) {
+        return jsonResponse({ pairings: [], pending: [] });
+      }
+      if (url.endsWith("/api/channels/tickets")) return jsonResponse({ tickets: [] });
+      if (url.endsWith("/api/connectors")) {
+        return jsonResponse({
+          connectors,
+          gate: { blocked: false, code: null, hostMode: "owner", estop: false },
+          mcpConnectors: [],
+        });
+      }
+      return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
+    }),
+  );
+  return { puts };
+}
+
+function renderPage() {
+  renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+}
+
+async function row(id: string) {
+  return within(await screen.findByTestId(`telegram-receive-${id}`));
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("Telegram receive switch", () => {
+  it("shows a connection that receives as on and turns it off through the server", async () => {
+    const { puts } = serve([connector("tg-main")]);
+    renderPage();
+    const view = await row("tg-main");
+    const toggle = view.getByRole("switch", { name: "Telegram: Receive messages" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(view.getByText("Receiving")).toBeTruthy();
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+    expect(puts.map((call) => call.body)).toEqual([
+      { connectorId: "tg-main", config: { autoReceive: false } },
+    ]);
+    expect(view.getByText("Send only")).toBeTruthy();
+    expect(view.getByText("It's off. Only what the bot sends goes out.")).toBeTruthy();
+  });
+
+  it("shows a connection that is off and turns it on", async () => {
+    const { puts } = serve([connector("tg-main", { autoReceive: false })]);
+    renderPage();
+    const view = await row("tg-main");
+    const toggle = view.getByRole("switch");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(view.getByText("Send only")).toBeTruthy();
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(puts[0]?.body).toEqual({ connectorId: "tg-main", config: { autoReceive: true } });
+    expect(view.queryByText("It's off. Only what the bot sends goes out.")).toBeNull();
+  });
+
+  it("gives each connection its own row and changes only the one that was pressed", async () => {
+    const { puts } = serve([
+      connector("tg-team", { label: "Team alerts" }),
+      connector("tg-home", { label: "Home" }),
+    ]);
+    renderPage();
+    const team = await row("tg-team");
+    const home = await row("tg-home");
+    expect(team.getByRole("heading", { name: "Team alerts" })).toBeTruthy();
+
+    fireEvent.click(home.getByRole("switch", { name: "Home: Receive messages" }));
+
+    await waitFor(() =>
+      expect(home.getByRole("switch").getAttribute("aria-checked")).toBe("false"),
+    );
+    expect(team.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(puts.map((call) => call.body.connectorId)).toEqual(["tg-home"]);
+  });
+
+  it("tells apart two connections with the same name by their id", async () => {
+    serve([connector("tg-a", { label: "telegram" }), connector("tg-b", { label: "telegram" })]);
+    renderPage();
+    expect((await row("tg-a")).getByText("tg-a")).toBeTruthy();
+    expect((await row("tg-b")).getByText("tg-b")).toBeTruthy();
+  });
+
+  it("shows no switch when the server sends null or nothing", async () => {
+    const absent = connector("tg-old");
+    delete (absent as { autoReceive?: boolean | null }).autoReceive;
+    serve([absent, connector("sl", { kind: "slack", autoReceive: null })]);
+    renderPage();
+    await screen.findByTestId("unified-disconnect-btn-slack");
+    expect(screen.queryByTestId("telegram-receive-section")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("shows no switch for a webhook connection, which the server receives either way", async () => {
+    serve([connector("tg-hook", { transportMode: "webhook" })]);
+    renderPage();
+    await screen.findByTestId("channels-refresh-btn");
+    await waitFor(() =>
+      expect(screen.getByTestId("channels-refresh-btn").hasAttribute("disabled")).toBe(false),
+    );
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it.each([
+    { status: 409, code: "estop_active", message: "Global E-Stop is active" },
+    { status: 400, code: "invalid_auto_receive", message: "config.autoReceive must be a boolean" },
+  ])("says why a $status refusal failed and keeps the switch as it was", async (refusal) => {
+    const { puts } = serve([connector("tg-main")], refusal);
+    renderPage();
+    const view = await row("tg-main");
+
+    fireEvent.click(view.getByRole("switch"));
+
+    expect((await view.findByRole("alert")).textContent).toBe(`Not changed: ${refusal.message}`);
+    expect(view.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(view.getByRole("switch").hasAttribute("disabled")).toBe(false);
+    expect(view.getByText("Receiving")).toBeTruthy();
+    expect(puts).toHaveLength(1);
+  });
+});
