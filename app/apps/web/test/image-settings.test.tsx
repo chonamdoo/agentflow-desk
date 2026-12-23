@@ -44,13 +44,19 @@ describe("image generation settings", () => {
     expect(screen.getByText("The test uses Unseen Engine.")).toBeTruthy();
   });
 
-  it("says agents have no image tool and shows no control the server ignores", async () => {
-    setup();
+  it("says agents have no image tool and saves the size and quality", async () => {
+    const { updateSettings } = setup();
     await screen.findByText("Unseen Engine");
     expect(screen.getByText(/Agents don't have an image tool/)).toBeTruthy();
     expect(document.body.textContent).not.toContain("generate_image");
-    expect(screen.queryByText(/quality/i)).toBeNull();
-    expect(screen.queryByText(/default size/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Landscape" }));
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    await waitFor(() =>
+      expect(updateSettings.mock.calls).toEqual([
+        [{ imageGeneration: { defaultSize: "1536x1024" } }],
+        [{ imageGeneration: { quality: "high" } }],
+      ]),
+    );
   });
 
   it("offers the server's engines and saves the choice once", async () => {

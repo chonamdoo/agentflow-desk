@@ -1,8 +1,7 @@
-import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCompositionDisposition,
-  type AfCompositionFinding,
-  type AfStartRefusalDiagnostic,
+import type {
+  AfCompositionDisposition,
+  AfCompositionFinding,
+  AfStartRefusalDiagnostic,
 } from "@codeden/contracts";
 
 export const AF_MODEL_PRIORITY_SUMMARY =

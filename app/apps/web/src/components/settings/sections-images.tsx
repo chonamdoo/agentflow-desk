@@ -141,7 +141,7 @@ export function ImageSettings() {
             ]}
           />
         </SettingRow>
-        <SettingRow label={t("settings.images.quality")}>
+        <SettingRow label={t("settings.images.quality")} help={t("settings.images.qualityHelp")}>
           <Segmented
             value={ig.quality}
             onChange={(quality) => update({ imageGeneration: { quality } })}
