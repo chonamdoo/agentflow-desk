@@ -84,6 +84,23 @@ fn select_messenger_record<'a>(
         })
 }
 
+fn polling_active(status: &Value, rec: &ConnectorRuntimeRecord, receiving: bool) -> bool {
+    receiving && status["hasCredentials"] == true && rec.receives_on_its_own()
+}
+
+fn connector_list_item(
+    vault: &ServerVault,
+    rec: &ConnectorRuntimeRecord,
+    receiving: bool,
+) -> Value {
+    let mut status = hydrate_connector_status(vault, rec);
+    let polling = status["autoReceive"]
+        .is_boolean()
+        .then(|| polling_active(&status, rec, receiving));
+    status["pollingActive"] = json!(polling);
+    status
+}
+
 fn build_messenger_adapter_status(
     provider: &str,
     rec: Option<&ConnectorRuntimeRecord>,
@@ -119,6 +136,7 @@ fn build_messenger_adapter_status(
     let configured = has_credentials;
     let enabled = configured && rec.state != "paused";
     let mode = normalize_messenger_mode(provider, &rec.transport_mode);
+    let polling = polling_active(&status, rec, receiving);
     if let Some(obj) = status.as_object_mut() {
         obj.insert("provider".to_string(), Value::String(provider.to_string()));
         obj.insert("connectorId".to_string(), Value::String(rec.id.clone()));
@@ -135,10 +153,7 @@ fn build_messenger_adapter_status(
             Value::String(CHANNEL_WEBHOOK_SIGNATURE_HEADER.to_string()),
         );
         obj.insert("signatureVerified".to_string(), Value::Bool(false));
-        obj.insert(
-            "pollingActive".to_string(),
-            Value::Bool(receiving && configured && rec.receives_on_its_own()),
-        );
+        obj.insert("pollingActive".to_string(), Value::Bool(polling));
     }
     status
 }
@@ -1297,6 +1312,7 @@ async fn handle_connectors(
                 Ok(g) => g,
                 Err(resp) => return Some(resp),
             };
+            let receiving = telegram_receive::is_on(ctx.state);
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let connectors = channels_ops::visible_connectors(db, &scope)?;
@@ -1309,7 +1325,7 @@ async fn handle_connectors(
                 Ok((list, mcp_connectors)) => {
                     let hydrated: Vec<Value> = list
                         .iter()
-                        .map(|rec| hydrate_connector_status(&vault, rec))
+                        .map(|rec| connector_list_item(&vault, rec, receiving))
                         .collect();
                     json_response_opts(
                         StatusCode::OK,
