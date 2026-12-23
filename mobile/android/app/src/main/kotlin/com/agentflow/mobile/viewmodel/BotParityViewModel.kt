@@ -429,12 +429,11 @@ class BotParityViewModel @Inject constructor(
         }
     }
 
-    fun confirmDecision(itemId: String) {
+    fun confirmDecision(shown: BotDashboardDecisionItem) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
         val expectedBinding = bindingGeneration
-        val shown = _state.value.decisionItem(itemId)
         dashboardEdits++
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
         viewModelScope.launch {
@@ -446,20 +445,20 @@ class BotParityViewModel @Inject constructor(
                 if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
                 _state.update { it.copy(dashboard = latest) }
                 val items = (latest as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
-                val changed = whyDecisionCannotBeConfirmed(shown, items.filter { it.itemId == itemId })
-                if (changed != null) {
-                    _state.update { it.copy(dashboardError = changed) }
+                val position = items.indices.filter { items[it].looksLike(shown) }.singleOrNull()
+                if (position == null || shown.status != "open") {
+                    _state.update { it.copy(dashboardError = whyDecisionCannotBeConfirmed(shown, items)) }
                     return@launch
                 }
                 val updated = repository.updateDecisions(
                     host,
                     botId,
-                    items.map { item ->
+                    items.mapIndexed { index, item ->
                         BotDashboardDecisionDraft(
                             itemId = item.itemId,
                             title = item.title,
                             reason = item.reason,
-                            status = if (item.itemId == itemId) "resolved" else item.status,
+                            status = if (index == position) "resolved" else item.status,
                             evidenceLinks = item.evidenceLinks,
                         )
                     },
@@ -482,19 +481,25 @@ class BotParityViewModel @Inject constructor(
         }
     }
 
-    private fun BotParityUiState.decisionItem(itemId: String): BotDashboardDecisionItem? =
-        (dashboard as? BotDashboardSnapshot.Active)?.decisionItems?.firstOrNull { it.itemId == itemId }
+    private fun BotDashboardDecisionItem.looksLike(shown: BotDashboardDecisionItem): Boolean =
+        status == shown.status && hasSameContent(shown)
+
+    private fun BotDashboardDecisionItem.hasSameContent(shown: BotDashboardDecisionItem): Boolean =
+        itemId == shown.itemId && title == shown.title && reason == shown.reason && evidenceLinks == shown.evidenceLinks
 
     private fun whyDecisionCannotBeConfirmed(
-        shown: BotDashboardDecisionItem?,
-        found: List<BotDashboardDecisionItem>,
-    ): String? = when {
-        found.isEmpty() -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
-        found.size > 1 -> "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요."
-        found.single().status != "open" -> "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
-        found.single().let { it.title != shown?.title || it.reason != shown.reason || it.evidenceLinks != shown.evidenceLinks } ->
-            "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
-        else -> null
+        shown: BotDashboardDecisionItem,
+        latest: List<BotDashboardDecisionItem>,
+    ): String {
+        val sameNumber = latest.filter { it.itemId == shown.itemId }
+        return when {
+            sameNumber.isEmpty() -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
+            shown.status == "open" && sameNumber.any { it.looksLike(shown) } ->
+                "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
+            sameNumber.any { it.hasSameContent(shown) } || sameNumber.all { it.status != shown.status } ->
+                "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
+            else -> "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
+        }
     }
 
     private fun showDashboardFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {

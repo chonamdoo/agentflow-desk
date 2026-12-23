@@ -67,7 +67,7 @@ fun BotParitySection(
     onForgetMemory: (BotMemoryNote) -> Unit,
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
-    onConfirmDecision: (String) -> Unit = {},
+    onConfirmDecision: (BotDashboardDecisionItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
@@ -255,7 +255,7 @@ private fun BotPagesCard(
 private fun BotDashboardCard(
     state: BotParityUiState,
     onConfirmDashboard: (String) -> Unit,
-    onConfirmDecision: (String) -> Unit,
+    onConfirmDecision: (BotDashboardDecisionItem) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard(Modifier.testTag("bot-dashboard-card")) {
@@ -302,7 +302,7 @@ private fun BotDashboardCard(
                             item = item,
                             canConfirm = state.writable,
                             busy = state.mutatingDashboard,
-                            onConfirm = { onConfirmDecision(item.itemId) },
+                            onConfirm = { onConfirmDecision(item) },
                         )
                     }
                 }
