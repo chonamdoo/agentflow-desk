@@ -48,6 +48,7 @@ for i, arg in enumerate(argv):
             continue
 if codex:
     configs.append({"mcpServers":codex})
+record["servers"] = sorted(name for cfg in configs for name in cfg.get("mcpServers", {}))
 for cfg in configs:
     pm = cfg.get("mcpServers",{}).get("afdesk_pm")
     if pm and os.path.exists(os.path.join(log_dir,"home-targets.json")):
@@ -692,8 +693,37 @@ async fn interrupt_drops_the_wake_parked_for_a_queued_role_turn() {
 }
 
 #[tokio::test]
-async fn compact_drops_the_wake_parked_for_a_queued_role_turn() {
-    halt_running_role_turn("compact-drain", Halt::Compact).await;
+async fn compact_sends_the_queued_role_turn_with_its_wake() {
+    let h = Harness::start("compact-drain").await;
+    let pm_sid = queue_behind_slow_role_turn(&h).await;
+    let (st, out) = h
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/compact"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let detail = h.wait_idle(&pm_sid, 2).await;
+    let statuses: Vec<&str> = detail["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .filter_map(|t| t["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["interrupted", "completed"], "{detail}");
+    assert_eq!(h.call_count(), 2, "{detail}");
+    let servers = &h.call(2)["servers"];
+    assert_eq!(servers, &h.call(1)["servers"]);
+    assert!(
+        servers
+            .as_array()
+            .expect("servers")
+            .contains(&json!("afdesk_pm")),
+        "{servers}"
+    );
+    assert_eq!(parked_wakes(&h, &pm_sid), 0);
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -861,7 +891,6 @@ enum Halt {
     HttpEstop,
     McpEstop,
     Interrupt,
-    Compact,
 }
 
 fn parked_wakes(h: &Harness, session_id: &str) -> usize {
@@ -871,10 +900,9 @@ fn parked_wakes(h: &Harness, session_id: &str) -> usize {
         .parked_turn_wake_count(session_id)
 }
 
-async fn halt_running_role_turn(label: &str, halt: Halt) {
-    let h = Harness::start(label).await;
+async fn queue_behind_slow_role_turn(h: &Harness) -> String {
     let (alpha, _) = h.project("Alpha").await;
-    let pm_sid = pm_session(&h, &alpha).await;
+    let pm_sid = pm_session(h, &alpha).await;
     let (st, first) = h
         .req(
             Method::POST,
@@ -900,10 +928,16 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
         .await;
     assert_eq!(st, StatusCode::OK, "{second}");
     assert_eq!(
-        parked_wakes(&h, &pm_sid),
+        parked_wakes(h, &pm_sid),
         1,
         "queued user turn parks its wake"
     );
+    pm_sid
+}
+
+async fn halt_running_role_turn(label: &str, halt: Halt) {
+    let h = Harness::start(label).await;
+    let pm_sid = queue_behind_slow_role_turn(&h).await;
 
     match halt {
         Halt::McpEstop => {
@@ -929,16 +963,6 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
                 .req(
                     Method::POST,
                     &format!("/api/sessions/{pm_sid}/interrupt"),
-                    Some(json!({})),
-                )
-                .await;
-            assert_eq!(st, StatusCode::OK, "{out}");
-        }
-        Halt::Compact => {
-            let (st, out) = h
-                .req(
-                    Method::POST,
-                    &format!("/api/sessions/{pm_sid}/compact"),
                     Some(json!({})),
                 )
                 .await;
