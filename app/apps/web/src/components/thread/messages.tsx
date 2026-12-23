@@ -11,7 +11,9 @@ import {
 } from "@/lib/attachments";
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { foldDigest } from "@/lib/orchestration";
+import { AnswerMenu } from "./answer-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
@@ -236,6 +238,7 @@ export function UserMessage({
   item: ItemOf<"user_message">;
   timestamp?: string;
 }) {
+  const { lang } = useI18n();
   const { attachments, from: recorded } = item.input;
   const folded = useMemo(() => foldDigest(item.input.text), [item.input.text]);
   const sender = useMemo(() => splitSender(folded.text, recorded), [folded.text, recorded]);
@@ -244,7 +247,7 @@ export function UserMessage({
   }
   const from = sender.from === "user" ? null : sender.from;
   const text = folded.text;
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
     <div className="group flex flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
@@ -281,21 +284,25 @@ export function AssistantMessage({
   timestamp,
   sessionId,
   current = false,
+  menuTurnId,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
   current?: boolean;
+  menuTurnId?: string;
 }) {
-  const formatted = timestamp ? messageTimestamp(timestamp) : "";
+  const { lang } = useI18n();
+  const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   const rendered = useMemo(
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
     [sessionId, item.genuiBlocks],
   );
+  const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+      <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces
           sessionId={sessionId}
@@ -323,6 +330,9 @@ export function AssistantMessage({
             >
               <Copy className="size-3" /> Copy
             </button>
+          )}
+          {item.text && sessionId && menuTurnId && (
+            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} shown={shown} />
           )}
         </div>
       )}
