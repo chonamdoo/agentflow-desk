@@ -11,6 +11,7 @@ use crate::features::af_cli::attach::{
     ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
     attach_contract_json, epoch_ms_to_rfc3339,
 };
+use crate::features::af_cli::conflict_inbox::CONFLICT_KIND;
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{AF_INBOX_ID_PREFIX, AfAttachReadView, run_db};
 
@@ -72,6 +73,10 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
     {
         format!(
             "Inbox item {id} is computed by the attach loop and is read-only; use POST /api/af/attach/retry."
+        )
+    } else if id.ends_with(&format!(":{CONFLICT_KIND}")) {
+        format!(
+            "Inbox item {id} is computed from overlapping worktree changes and is read-only; remove the overlapping paths from one of the worktrees or slices, or have a person decide which work lands first."
         )
     } else {
         format!("Inbox item {id} is computed from af and is read-only.")
@@ -506,6 +511,7 @@ pub fn computed_af_inbox_with_dir(
                 .iter()
                 .filter_map(computed_item),
         );
+        items.extend(supervisor.conflicts().items());
     }
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items
