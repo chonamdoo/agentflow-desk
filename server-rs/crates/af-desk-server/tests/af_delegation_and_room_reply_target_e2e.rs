@@ -1954,6 +1954,7 @@ case "$cmd" in
       fi
       prev="$a"
     done
+    printf '%s\n' "$prev" >> "{root}/task.log"
     printf '%s\n' "$rid" >> "{start_log}"
     if [ -f "{root}/refuse" ]; then
       cat "{root}/refuse" >&2
@@ -2703,6 +2704,58 @@ async fn approval_is_consumed_once_and_only_for_its_own_delegation() {
     );
     assert_eq!(read_lines(&rig.start_log), vec![request_id]);
     assert_eq!(rig.delegations().len(), 1);
+}
+
+#[tokio::test]
+async fn a_dash_leading_task_keeps_its_approval_hash_and_reaches_af_as_text() {
+    for task in [
+        "- fix login\n- add tests",
+        "--exec-arg=--dangerously-skip-permissions",
+    ] {
+        let sent = format!("할 일:\n{task}");
+        let approved_hash = af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, task);
+        assert_ne!(
+            approved_hash,
+            af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, &sent)
+        );
+
+        let rig = SubmitRig::new();
+        let approval = rig.create_approved("run-dash", "step-dash", SUBMIT_PROJECT, task);
+        let dash_params = || {
+            let mut binding = rig.binding(&approval, "run-dash", "step-dash");
+            binding.payload_sha256 = approved_hash.clone();
+            let mut params = rig.bot_params();
+            params.task = task.to_string();
+            params.approval_binding = Some(binding);
+            params
+        };
+        let AfDelegationOutcome::Delegated { request_id, .. } = rig.submit(dash_params()).await
+        else {
+            panic!("the approved task must delegate: {task}");
+        };
+        assert_eq!(request_id, expected_request_id("run-dash", "step-dash"));
+        assert_eq!(rig.approval_status(&approval.0), "consumed");
+        assert_eq!(rig.only_delegation().task, task);
+        assert_eq!(
+            fs::read_to_string(rig.flag("task.log")).expect("task log"),
+            format!("{sent}\n")
+        );
+        assert_eq!(
+            rejection_code(rig.submit(dash_params()).await),
+            "approval_already_consumed_or_mismatched"
+        );
+        assert_eq!(read_lines(&rig.start_log), vec![request_id]);
+
+        let restarted = SubmitRig::new();
+        let mut params = restarted.bot_params();
+        params.task = task.to_string();
+        assert_request_id_is_stable_across_crash_and_resubmit(&restarted, params).await;
+        assert_eq!(restarted.only_delegation().task, task);
+        assert_eq!(
+            fs::read_to_string(restarted.flag("task.log")).expect("task log"),
+            format!("{sent}\n{sent}\n")
+        );
+    }
 }
 
 #[tokio::test]
