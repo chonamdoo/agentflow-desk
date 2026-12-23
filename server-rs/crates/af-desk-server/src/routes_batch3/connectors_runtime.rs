@@ -37,7 +37,7 @@ use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outb
 use crate::routes_wave0::json_response_opts;
 use crate::send_execute;
 use crate::vault::{
-    PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
+    PersistenceMode, SecretUndo, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
 };
 use crate::workflow_runtime::channel_text::ChannelHandoff;
 use crate::workflow_runtime::telegram_receive;
@@ -95,6 +95,7 @@ pub struct StoredSecretsMeta {
     pub fingerprint: String,
     pub configured_keys: Vec<String>,
     pub warning: Option<VaultWarning>,
+    pub undo: SecretUndo,
 }
 
 pub(crate) struct ConnectorHttpResponse {
@@ -280,8 +281,8 @@ pub fn store_connector_secrets(
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     write_connector_secrets(connector_id, secrets, |key, text| {
         vault
-            .set_secret(key, text, mode)
-            .map(|outcome| outcome.warning)
+            .set_secret_with_undo(key, text, mode)
+            .map(|(outcome, undo)| (outcome.warning, undo))
     })
 }
 
@@ -293,13 +294,15 @@ pub(crate) fn resave_connector_secrets(
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     write_connector_secrets(connector_id, secrets, |key, text| {
         match (vault.is_persisted(key), mode) {
-            (true, PersistenceMode::Remember) => vault.update_persisted(key, text).map(|()| None),
+            (true, PersistenceMode::Remember) => {
+                vault.update_persisted(key, text).map(|undo| (None, undo))
+            }
             (true, PersistenceMode::MemoryOnly) => {
-                vault.replace_in_memory(key, text).map(|()| None)
+                vault.replace_in_memory(key, text).map(|undo| (None, undo))
             }
             (false, _) => vault
-                .set_secret(key, text, mode)
-                .map(|outcome| outcome.warning),
+                .set_secret_with_undo(key, text, mode)
+                .map(|(outcome, undo)| (outcome.warning, undo)),
         }
     })
 }
@@ -319,7 +322,10 @@ pub(crate) fn forget_remembered_secrets(
 fn write_connector_secrets(
     connector_id: &str,
     secrets: &Value,
-    write: impl FnOnce(&str, &str) -> Result<Option<VaultWarning>, crate::vault::VaultError>,
+    write: impl FnOnce(
+        &str,
+        &str,
+    ) -> Result<(Option<VaultWarning>, SecretUndo), crate::vault::VaultError>,
 ) -> Result<StoredSecretsMeta, (StatusCode, &'static str, String)> {
     let Some(obj) = secrets.as_object() else {
         return Err((
@@ -368,12 +374,13 @@ fn write_connector_secrets(
     })?;
     let digest = sha256_lower_hex(serialized.as_bytes());
     let fingerprint = digest[..12].to_string();
-    let warning = write(&vault_key, &serialized).map_err(|err| vault_write_failed(&err))?;
+    let (warning, undo) = write(&vault_key, &serialized).map_err(|err| vault_write_failed(&err))?;
     Ok(StoredSecretsMeta {
         vault_ref: format!("vault:{vault_key}"),
         fingerprint,
         configured_keys: keys.into_iter().collect(),
         warning,
+        undo,
     })
 }
 
@@ -399,6 +406,18 @@ pub fn delete_connector_secrets_checked(
     let vault_key = connector_vault_key(connector_id)
         .map_err(|_| crate::vault::VaultError::DecryptionFailed)?;
     vault.delete_secret(&vault_key)
+}
+
+pub(crate) fn require_rememberable(
+    vault: &ServerVault,
+    mode: PersistenceMode,
+) -> Result<(), String> {
+    if mode != PersistenceMode::Remember {
+        return Ok(());
+    }
+    vault
+        .check_remember_available()
+        .map_err(|err| af_redact::redact_sensitive_text(&err.to_string()))
 }
 
 pub fn hydrate_connector_status(vault: &ServerVault, rec: &ConnectorRuntimeRecord) -> Value {
@@ -1559,6 +1578,13 @@ pub async fn handle_connector_oauth_start(
         Ok(m) => m,
         Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_persistence_mode", &msg),
     };
+    if let Err(msg) = require_rememberable(&resolve_vault(ctx), persistence_mode) {
+        return ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_write_failed",
+            &msg,
+        );
+    }
 
     let (env_cid, env_csec) = env_oauth_client_pair(kind);
     let client_id = body
@@ -1834,6 +1860,24 @@ pub async fn handle_connector_oauth_complete(
         None
     };
 
+    let requested_mode = persistence_override.or_else(|| {
+        ctx.state
+            .oauth_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&state_token)
+            .map(|pending| pending.persistence_mode)
+    });
+    if let Some(mode) = requested_mode
+        && let Err(msg) = require_rememberable(&resolve_vault(ctx), mode)
+    {
+        return ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_write_failed",
+            &msg,
+        );
+    }
+
     let session = {
         let mut guard = ctx
             .state
@@ -1997,7 +2041,7 @@ pub async fn handle_connector_oauth_complete(
     {
         Ok(r) => r,
         Err(err) => {
-            delete_connector_secrets(&vault, connector_id);
+            vault.undo_write(stored.undo);
             return db_error_response(err, &b1);
         }
     };
