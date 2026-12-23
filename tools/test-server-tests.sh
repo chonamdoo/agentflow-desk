@@ -91,6 +91,7 @@ case "$command" in
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
         select_tests "$@" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
+        echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
         mkdir -p "$CARGO_TARGET_DIR/nextest/default"
         echo "$group" > "$CARGO_TARGET_DIR/nextest/default/junit.xml"
@@ -326,6 +327,14 @@ af-skills-sync::sync_matrix matrix_test' ] || fail "nested group: $(ran_in neste
     *) fail "server binary not copied outside target: $copied" ;;
   esac
   [ ! -e "$copied" ] || fail "temporary server binary left behind"
+  template="$(sed -n 's/^template server \([^ ]*\) .*/\1/p' "$CALLS")"
+  case "$template" in
+    "$TMP_DIR/scratch/"*) ;;
+    *) fail "DB template folder not passed: $template" ;;
+  esac
+  for group in server other server-nested nested; do
+    has "$CALLS" "template $group $template drwx------"
+  done
   [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind"
   for group in server other server-nested nested; do
     [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "$group" ] || fail "$group junit lost"
