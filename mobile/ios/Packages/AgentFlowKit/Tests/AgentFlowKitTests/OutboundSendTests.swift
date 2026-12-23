@@ -241,9 +241,9 @@ final class OutboundSendTests: XCTestCase {
             409,
             #"{\#(closed),"delivery":{"state":"unknown","reasonCode":"result_not_recorded","reason":"Sending started, but its result was never recorded"}}"#
         )
-        XCTAssertEqual(lost, .unknown(reason: "Sending started, but its result was never recorded"))
+        XCTAssertEqual(lost, .unknown(reason: "보내기를 시작했지만 결과가 기록되지 않았습니다."))
         let codeOnly = try await answer(409, #"{\#(closed),"delivery":{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}}"#)
-        XCTAssertEqual(codeOnly, .notSent(reason: "gate_closed_before_dispatch"))
+        XCTAssertEqual(codeOnly, .notSent(reason: "보내기 직전에 보낼 수 없게 되어 보내지 않았습니다."))
 
         desk.reset()
         desk.answer(send: .json(409, #"{\#(closed)}"#))
@@ -320,6 +320,64 @@ final class OutboundSendTests: XCTestCase {
         XCTAssertEqual(desk.paths, [issue, dispatch, send, send])
     }
 
+    func testARefusedCardThatLeftTheListStillSendsOnceMore() async throws {
+        desk.reset(status: "approved")
+        desk.answer(send: .json(403, #"{"error":{"code":"forbidden","message":"no"}}"#), SendDesk.sent)
+        let phone = try await openPhone()
+        phone.approve()
+        guard case .refused = try await phone.settle() else { return XCTFail("\(String(describing: phone.card))") }
+        desk.forget()
+        try await phone.open()
+        XCTAssertTrue(phone.store.state.approvals.isEmpty)
+        XCTAssertTrue(try phone.status().offersSend)
+
+        phone.approve()
+        phone.approve()
+        guard case .sent = try await phone.settle() else { return XCTFail("\(String(describing: phone.card))") }
+        XCTAssertEqual(desk.sendBodies, [SendDesk.sendBody, SendDesk.sendBody])
+        try assertNoButtons(phone)
+    }
+
+    func testAnExpiredApprovalAsksForANewRequestInsteadOfAButton() async throws {
+        let expired = try await answer(409, #"{"error":{"code":"approval_expired","message":"Outbound send approval has expired"}}"#)
+        XCTAssertEqual(expired, .notSent(reason: "유효 시간이 지나 보내지 않았습니다. 새 요청이 필요해요."))
+
+        desk.reset(status: "approved")
+        desk.answer(send: .json(409, #"{"error":{"code":"approval_expired","message":"expired"}}"#))
+        let phone = try await openPhone()
+        phone.approve()
+        _ = try await phone.settle()
+        try assertNoButtons(phone)
+        phone.approve()
+        phone.store.send(.checkSend(approvalId: "send-1"))
+        XCTAssertEqual(desk.sendBodies.count, 1)
+    }
+
+    func testKnownReasonCodesAreShownInKoreanAndUnknownOnesKeepTheServerSentence() async throws {
+        let closed = #""error":{"code":"approval_already_consumed","message":"closed"}"#
+        let wasClosed = try await answer(
+            409,
+            #"{\#(closed),"delivery":{"state":"not_sent","reasonCode":"approval_closed","reason":"The approval was closed before the message was sent"}}"#
+        )
+        XCTAssertEqual(wasClosed, .notSent(reason: "이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."))
+        let unknownCode = try await answer(
+            502, #"{"error":{"code":"delivery_failed","message":"slack said no"},"delivery":{"state":"not_sent","reasonCode":"never_seen"}}"#
+        )
+        XCTAssertEqual(unknownCode, .notSent(reason: "slack said no"))
+    }
+
+    func testAConnectionSwitchCancelsTheSendThroughTheAppsOwnWiring() async throws {
+        desk.reset(status: "approved")
+        let held = HeldSendRepository()
+        let phone = try await SendPhone(sending: held)
+        try await phone.open()
+        phone.approve()
+        try await phone.wait { held.isStarted }
+        phone.access.invalidate()
+        try await phone.wait { held.isCancelled }
+        XCTAssertEqual(phone.card?.phase, .sending)
+    }
+
     func testAViewOnlyPhoneIsRefusedBeforeAnyRequest() async throws {
         desk.reset(status: "approved")
         let phone = try await openPhone(scope: .readonly)
@@ -381,7 +439,7 @@ final class OutboundSendTests: XCTestCase {
     }
 
     func testBrokenListsNeverLoseTheReader() {
-        for body in ["", "[]", "{", #"{"cards""#, #"{"cards":[{"approvalId":"a","sendPreview":{"#, #"{"cards":[1,"x",null],"approvals":{}}"#, #"{"cards":[}]"#] {
+        for body in ["", "[]", "{", #"{"cards""#, #"{"cards":[{"approvalId":"a","sendPreview":{"#, #"{"cards":[1,"x",null],"approvals":{}}"#, #"{"cards":[}]"#, #"{"cards":[{"approvalId":"a\"#, #"{"a\"#] {
             XCTAssertTrue(OutboundSendPreviewWire.previews(in: Data(body.utf8)).isEmpty, body)
         }
         let found = OutboundSendPreviewWire.previews(in: Data(#"{"x":[{"sendPreview":{"a":1}}],"cards":[{"sendPreview":{"n": 1.0},"approvalId":"a\u0031"}]}"#.utf8))
