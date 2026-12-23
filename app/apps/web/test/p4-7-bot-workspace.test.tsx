@@ -78,8 +78,7 @@ const SAMPLE_BOTS: BotRosterItem[] = [
         routineId: "rt-1",
         name: "아침 브리핑",
         triggerKind: "cron",
-        precheckStatus: "quiet",
-        lastTickResult: "unchanged_hash",
+        paused: false,
       },
     ],
     deliverables: [
@@ -354,9 +353,9 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     ) as HTMLDetailsElement;
     expect(routinesDisclosure.open).toBe(false);
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
-    expect(within(reopenedInspector).getByTestId("inspector-panel-routines").textContent).toContain(
-      "unchanged_hash",
-    );
+    const routinesPanel = within(reopenedInspector).getByTestId("inspector-panel-routines");
+    expect(routinesPanel.textContent).toContain("아침 브리핑");
+    expect(routinesPanel.textContent).toContain("활성");
 
     const libraryDisclosure = within(reopenedInspector).getByTestId(
       "inspector-disclosure-library",
@@ -378,7 +377,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
 
     fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "기록" }));
-    expect(screen.getByTestId("inspector-panel-history").textContent).toContain("unchanged_hash");
+    expect(screen.getByTestId("inspector-panel-history").textContent).toContain("아침 브리핑활성");
 
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     expect(screen.queryByTestId("bot-inspector")).toBeNull();

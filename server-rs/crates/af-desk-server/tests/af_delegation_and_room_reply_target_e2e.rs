@@ -2830,22 +2830,21 @@ async fn unapproved_and_foreign_class_approvals_are_never_consumed_or_denied() {
 }
 
 #[tokio::test]
-async fn approval_consumed_by_the_execute_path_cannot_be_reused_by_a_delegation() {
+async fn consumed_approval_cannot_be_reused_by_a_delegation() {
     let rig = SubmitRig::new();
     let approval = rig.create_approved("run-dup", "step-dup", SUBMIT_PROJECT, SUBMIT_TASK);
-    rig.db
-        .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
-            bot_id: SUBMIT_BOT,
-            approval_id: &approval.0,
-            decision: "approve",
-            run_id: None,
-            step_id: None,
-            expected_payload_sha256: None,
-            expected_policy_epoch: None,
-            channel: None,
-            actor: "local-human",
+    let consumed = rig
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_approvals SET status = 'consumed', consumed_at = approved_at \
+                 WHERE approval_id = ?1 AND status = 'approved'",
+                [&approval.0],
+            )
+            .map_err(af_desk_db::DbError::from)
         })
-        .expect("execute path consumes the approval first");
+        .expect("mark the approval consumed");
+    assert_eq!(consumed, 1);
 
     assert_eq!(
         rejection_code(submit_with(&rig, rig.binding(&approval, "run-dup", "step-dup")).await),
