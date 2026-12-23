@@ -344,6 +344,7 @@ public final class AppStores {
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
+        let sendRepo = container.outboundSendRepository()
         let botRepo = container.botRepository()
         let connectionRepo = container.connectionRepository()
         let estopRepo = container.estopRepository()
@@ -455,10 +456,22 @@ public final class AppStores {
                         let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
+                case .executeSend(let approval, let generation, let attempt):
+                    defer { access.finishDecision(decisionId) }
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        let result = try await OutboundSendEffect.run(approval, host: connection.state.activeProfile, repository: sendRepo)
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.sendSettled(approvalId: approval.id, result: result, connection: generation, attempt: attempt))
+                    } catch {
+                        access.revoke(token, .unauthorized)
+                    }
                 }
             }
             if case .executeDecision(_, let decision, _, _, _) = effect {
                 access.trackDecision(decisionId, task: task, approves: decision != .deny, token: token)
+            } else if case .executeSend = effect {
+                access.trackDecision(decisionId, task: task, approves: false, token: token)
             }
         }
         self.inbox = inbox

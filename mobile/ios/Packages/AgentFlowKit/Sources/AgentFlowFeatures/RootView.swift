@@ -553,7 +553,7 @@ public struct RootView: View {
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
         }
-        .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
+        .onChange(of: stores.inbox.state.handledRevision) { _, _ in
             stores.refreshData()
         }
         .onChange(of: stores.bots.state.lastDeletedBotId) { _, deletedBotId in
@@ -669,7 +669,8 @@ public struct RootView: View {
                 inbox: stores.inbox,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                onOpenApproval: { router.push(.approval(approvalId: $0)) }
             )
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {

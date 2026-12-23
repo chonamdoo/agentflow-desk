@@ -30,6 +30,9 @@ public struct InboxState: Sendable, Equatable {
     public fileprivate(set) var denialDraftOrder: [ApprovalDraftKey] = []
     public fileprivate(set) var loadGeneration = 0
     public fileprivate(set) var connectionGeneration = 0
+    public internal(set) var outboundSends: [String: OutboundSendCard] = [:]
+    public internal(set) var outboundSendAttempt = 0
+    public internal(set) var settledSendCount = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -158,6 +161,8 @@ public enum InboxIntent: Sendable, Equatable {
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
     case decisionSubmitted(ApprovalOutcome, key: ApprovalDraftKey, connection: Int, attempt: Int)
     case decisionFailed(key: ApprovalDraftKey, message: String, connection: Int, attempt: Int)
+    case sendSettled(approvalId: String, result: OutboundSendResult, connection: Int, attempt: Int)
+    case checkSend(approvalId: String)
     case updateDenialDraft(ApprovalDraftKey, String)
     case dismissNotice
     case resetForConnectionChange
@@ -169,6 +174,7 @@ public enum InboxEffect: Sendable, Equatable {
     case observeApprovals([ApprovalRequest])
     case sessionUnauthorized
     case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil, connection: Int, attempt: Int)
+    case executeSend(approval: ApprovalRequest, connection: Int, attempt: Int)
 }
 
 public struct InboxReducer: MviReducer {
@@ -199,6 +205,7 @@ public struct InboxReducer: MviReducer {
                 next.forgetOutcome(id)
             }
             next.settleResolved(liveIds: liveIds)
+            OutboundSendReducer.loaded(&next)
             next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
             next.pruneOutcomeKeys()
@@ -206,7 +213,7 @@ public struct InboxReducer: MviReducer {
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
             }
-            return ReduceResult(state: next, effects: [.observeApprovals(items)])
+            return ReduceResult(state: next, effects: [.observeApprovals(items.filter { !$0.awaitingSend })])
 
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
@@ -231,6 +238,8 @@ public struct InboxReducer: MviReducer {
                   next.acceptedMessages[approvalId] == nil else {
                 return ReduceResult(state: next)
             }
+            if let send = OutboundSendReducer.decide(next, approval: approval, decision: decision) { return send }
+            OutboundSendReducer.approving(&next, approval: approval, decision: decision)
             let key = ApprovalDraftKey(approval: approval)
             next.decisionAttempt += 1
             next.pendingSubmissionIds.insert(approvalId)
@@ -258,6 +267,7 @@ public struct InboxReducer: MviReducer {
                   next.ownsSubmission(key, connection: connection, attempt: attempt) else { return ReduceResult(state: next) }
             next.forgetSubmission(key.requestId)
             next.outcomeKeys[key.requestId] = key
+            if let send = OutboundSendReducer.decided(&next, outcome: outcome) { return send }
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
@@ -276,8 +286,19 @@ public struct InboxReducer: MviReducer {
             next.outcomeKeys[key.requestId] = key
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
-            next.decisionErrors[key.requestId] = message
+            let shown = OutboundSendReducer.undecided(&next, approvalId: key.requestId, message: message)
+            next.decisionErrors[key.requestId] = shown
             return ReduceResult(state: next)
+
+        case .sendSettled(let approvalId, let result, let connection, let attempt):
+            guard var settled = OutboundSendReducer.settled(
+                next, approvalId: approvalId, result: result, connection: connection, attempt: attempt
+            ) else { return ReduceResult(state: next) }
+            let fetch = settled.fetchApprovals()
+            return ReduceResult(state: settled, effects: [fetch])
+
+        case .checkSend(let approvalId):
+            return OutboundSendReducer.checkAgain(next, approvalId: approvalId)
 
         case .updateDenialDraft(let key, let text):
             if text.isEmpty {
