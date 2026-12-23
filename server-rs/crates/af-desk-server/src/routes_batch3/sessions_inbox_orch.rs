@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::{TurnOrigin, normalize_session_provider_id};
+use af_desk_db::write_sessions::{
+    TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
+};
 use af_desk_db::{
     DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
     resolve_session_body_with_enabled_provider,
@@ -3079,10 +3081,14 @@ pub async fn handle(
                     Ok(s) => s,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let eff_provider = requested_provider.unwrap_or_else(|| {
-                    normalize_session_provider_id(&current.provider)
-                        .unwrap_or_else(|| current.provider.clone())
-                });
+                let eff_provider = match requested_provider {
+                    Some(raw_p) => match patched_session_provider_id(&raw_p, &current.provider) {
+                        Ok(norm) => norm,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    },
+                    None => normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone()),
+                };
                 let eff_model = match body.get("model") {
                     Some(Value::Null) => None,
                     Some(Value::String(raw_m)) => {
@@ -3554,6 +3560,9 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
+                    if af_desk_db::settings::requested_session_provider(&body).is_none() {
+                        new_session_provider_id(&source.provider)?;
+                    }
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
                         &data_dir,

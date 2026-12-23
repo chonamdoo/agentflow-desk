@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
+use af_protocol::providers::ProviderId;
 pub use af_protocol::providers::{
     ACCOUNT_FAILOVER_PROVIDERS, CLI_AUTO_UPDATE_PROVIDERS, KNOWN_PROVIDER_IDS, TRANSIT_PROVIDER_IDS,
 };
@@ -65,7 +66,7 @@ fn read_settings_default_provider(settings: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
-        .filter(|s| is_known_provider_id(s))
+        .filter(|s| is_registered_provider_id(s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1850,6 +1851,10 @@ pub fn is_known_provider_id(id: &str) -> bool {
     KNOWN_PROVIDER_IDS.contains(&id)
 }
 
+pub fn is_registered_provider_id(id: &str) -> bool {
+    ProviderId::ALL.iter().any(|provider| provider.id() == id)
+}
+
 pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
     let norm = normalize_provider_id(id);
     !norm.is_empty()
@@ -2342,7 +2347,7 @@ pub fn resolve_enabled_provider(
             continue;
         }
         let norm = normalize_provider_id(trimmed);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             continue;
         }
         if is_provider_disabled(norm, disabled) {
@@ -2473,6 +2478,13 @@ pub fn resolve_session_body_with_enabled_provider(
     )
 }
 
+pub fn requested_session_provider(body: &Value) -> Option<&str> {
+    body.get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
 pub fn resolve_session_body_from_settings(
     db: &crate::DeskDb,
     settings: &Value,
@@ -2482,13 +2494,10 @@ pub fn resolve_session_body_from_settings(
     preferred_provider: Option<&str>,
     body: &Value,
 ) -> Result<Value, DbError> {
-    let requested = body.get("provider").and_then(Value::as_str);
-    if let Some(req) = requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-    {
+    let requested = requested_session_provider(body);
+    if let Some(req) = requested {
         let norm = normalize_provider_id(req);
-        if !is_known_provider_id(norm) {
+        if !is_registered_provider_id(norm) {
             return Err(DbError::InvalidInput {
                 code: "unknown_provider",
                 message: format!("Unknown provider '{norm}'"),
@@ -2503,7 +2512,7 @@ pub fn resolve_session_body_from_settings(
             return;
         }
         let norm = normalize_provider_id(trimmed);
-        if is_known_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
+        if is_registered_provider_id(norm) && !fallback.iter().any(|existing| existing == norm) {
             fallback.push(norm.to_string());
         }
     };
@@ -3535,6 +3544,51 @@ mod tests {
                 ..
             }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_registered_ids_start_a_session_and_a_stored_retired_default_is_kept_but_skipped() {
+        let dir = temp_dir("retired-provider-default");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let resolve = |body: Value| {
+            resolve_session_body_with_enabled_provider(&db, &dir, "agent", None, None, &body)
+        };
+
+        for provider in ProviderId::ALL {
+            let resolved =
+                resolve(json!({ "provider": provider.id() })).expect("registered provider");
+            assert_eq!(resolved["provider"], provider.id());
+        }
+        for name in ["cursor", "gemini", "never-registered"] {
+            let refused = resolve(json!({ "provider": name })).expect_err(name);
+            assert!(
+                matches!(
+                    refused,
+                    DbError::InvalidInput {
+                        code: "unknown_provider",
+                        ..
+                    }
+                ),
+                "{name}: {refused:?}"
+            );
+        }
+        for retired in ["cursor", "gemini"] {
+            db.patch_settings_json(
+                &dir,
+                &json!({ "providers": {
+                    "default": retired,
+                    "roles": { "agent": { "provider": retired } }
+                } }),
+            )
+            .expect("store retired default");
+            let resolved = resolve(json!({})).expect("skip retired default");
+            assert_eq!(resolved["provider"], "claude", "{retired}");
+            let stored = read_settings_json(&dir);
+            assert_eq!(stored["providers"]["default"], retired);
+            assert_eq!(stored["providers"]["roles"]["agent"]["provider"], retired);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
