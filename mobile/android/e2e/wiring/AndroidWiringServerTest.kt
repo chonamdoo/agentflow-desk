@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -39,6 +40,7 @@ import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.api.ProjectOverviewNetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
@@ -49,28 +51,35 @@ import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
+import com.agentflow.mobile.data.repository.ProjectOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.nio.file.Files
 import java.security.Security
@@ -130,6 +139,14 @@ class AndroidWiringServerTest {
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
+        val workspace = WorkspaceRepository(hosts, registry, NetworkModule.provideWorkspaceApi(retrofit), expiry, { error("unused") })
+        val overview = ProjectOverviewRepositoryImpl(
+            hosts,
+            registry,
+            ProjectOverviewNetworkModule.provideProjectOverviewApi(retrofit),
+            expiry,
+            json,
+        )
         val rooms = RoomRepositoryImpl(
             hosts,
             api,
@@ -235,6 +252,7 @@ class AndroidWiringServerTest {
                 "HOME" to File(root, "home").absolutePath,
                 "AFDESK_TEST" to "1",
                 "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
+                "AFDESK_TEST_GH_BIN" to File(root, "bin/gh").absolutePath,
             )
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
@@ -334,6 +352,89 @@ class AndroidWiringServerTest {
         compose.waitForIdle()
         compose.onAllNodesWithTag("session-question-submit-req-1").assertCountEquals(0)
         compose.onNode(hasText("운영", substring = true)).performScrollTo().assertIsDisplayed()
+    }
+
+    private fun git(folder: File, vararg args: String) {
+        val process = ProcessBuilder(listOf("git", "-C", folder.absolutePath) + args).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        check(process.waitFor() == 0) { output }
+    }
+
+    private fun writeFakeGithub() {
+        fun row(number: Int, kind: String, state: String, draft: Boolean = false) =
+            """{"number":$number,"title":"항목 $number","state":"$state","isDraft":$draft,"url":"https://github.com/acme/widget/$kind/$number","updatedAt":"2026-12-23T00:00:00Z"}"""
+        val issues = listOf(row(1, "issues", "OPEN"), row(2, "issues", "OPEN"), row(3, "issues", "CLOSED"))
+        val pulls = listOf(row(4, "pull", "OPEN"), row(5, "pull", "OPEN", draft = true), row(6, "pull", "MERGED"))
+        File(root, "bin/gh").apply {
+            writeText(
+                listOf(
+                    "#!/bin/sh",
+                    "case \"\$1 \$2\" in",
+                    "  'api user') printf '%s\\n' '{\"login\":\"wiring\"}' ;;",
+                    "  'issue list') printf '%s\\n' '${issues.joinToString(",", "[", "]")}' ;;",
+                    "  'pr list') printf '%s\\n' '${pulls.joinToString(",", "[", "]")}' ;;",
+                    "  *) exit 1 ;;",
+                    "esac",
+                ).joinToString("\n", postfix = "\n"),
+            )
+            setExecutable(true)
+        }
+    }
+
+    @Test
+    fun theProjectOverviewShowsWhatTheRealServerStored() {
+        writeFakeGithub()
+        val folder = File(root, "work/widget").apply { mkdirs() }
+        git(folder, "init", "-q")
+        git(folder, "remote", "add", "origin", "https://github.com/acme/widget.git")
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"위젯","source":{"type":"local","path":"${folder.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        call(
+            "POST",
+            "/api/bots",
+            """{"botId":"bot-a","slug":"bot-a","displayName":"점검 봇","role":"reviewer","agentHarness":"claude","model":"claude-test-model"}""",
+        )
+        call("PATCH", "/api/bots/bot-a", """{"projectId":"$projectId"}""")
+        val phone = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        val snapshot = runBlocking { phone.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshot.projects.single { it.projectId == projectId }.githubConnected)
+        val workspace = WorkspaceViewModel(phone.workspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val overview = ProjectOverviewViewModel(phone.overview)
+        compose.setContent {
+            AgentFlowTheme {
+                WorkspaceScreen(
+                    host = phone.host, snapshot = snapshot, splitProjects = false,
+                    selected = projectId, onSelectProject = {},
+                    online = true, scope = phone.host.scope, workspace = workspace,
+                    onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
+                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    overview = overview,
+                )
+            }
+        }
+        fun card(tag: String, text: String) = hasText(text) and hasAnyAncestor(hasTestTag(tag))
+        fun shows(tag: String, text: String) =
+            compose.onAllNodes(card(tag, text), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+
+        await { shows("overview-issues", "가져온 적 없음") && shows("overview-pulls", "가져온 적 없음") }
+
+        call("POST", "/api/projects/$projectId/github/sync", "{}")
+        compose.onNodeWithTag("overview-reload").performScrollTo().performClick()
+        await { shows("overview-issues", "2개") && shows("overview-pulls", "2개") }
+
+        compose.onNodeWithText("담당 봇").performClick()
+        await { compose.onAllNodesWithText("점검 봇").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("담당 봇 1개").assertIsDisplayed()
+
+        val refused = runBlocking {
+            staleReadonly.workspace.edit(staleReadonly.host, WorkspaceEdit.Name(projectId, "바꾼 이름"))
+        }
+        assertEquals("이 기기에는 권한이 없습니다.", refused.exceptionOrNull()?.message)
+        assertEquals("위젯", runBlocking { phone.snapshots.fetchSnapshot().getOrThrow() }.projects.single { it.projectId == projectId }.name)
     }
 
     @Test

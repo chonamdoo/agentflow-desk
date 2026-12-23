@@ -17,7 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,6 +57,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +97,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    overview: ProjectOverviewViewModel? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -228,6 +229,7 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
+                    val figures = rememberProjectOverview(overview, host, project)
                     ScreenList(Modifier.weight(1f).testTag("project-detail-list")) {
                         item {
                             ProjectDetailHeader(
@@ -253,16 +255,7 @@ internal fun WorkspaceScreen(
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
                         }
                         if (tab == ProjectTab.OVERVIEW) {
-                            item {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
-                                    listOf("열린 이슈", "열린 PR").forEach { label ->
-                                        DsCard(Modifier.weight(1f).semantics { stateDescription = "정보 미제공" }) {
-                                            Text(label, style = MaterialTheme.typography.labelMedium)
-                                            Text("—", style = MaterialTheme.typography.titleLarge)
-                                        }
-                                    }
-                                }
-                            }
+                            item { ProjectOverviewCounts(figures) }
                         }
                         if (selectedTab == ProjectTab.OVERVIEW) {
                             item {
@@ -305,7 +298,7 @@ internal fun WorkspaceScreen(
                                 val sessions = active.filter { tab != ProjectTab.BOTS || it.role == "pm" }.sortedByDescending { it.sessionId in pins }
                                 if (tab == ProjectTab.BOTS) {
                                     item {
-                                        SettingsRow("담당 봇 목록", subtitle = "—", modifier = Modifier.semantics { stateDescription = "정보 미제공" })
+                                        ProjectBotRows(figures)
                                         SectionLabel("담당 PM 대화")
                                     }
                                 } else item { SectionLabel("활성 대화") }

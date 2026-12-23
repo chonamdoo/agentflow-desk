@@ -60,7 +60,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import retrofit2.Response
 
-private class ParityRequestGuard(
+internal class ParityRequestGuard(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
     private val sessionExpiry: SessionExpiry,
