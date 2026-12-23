@@ -750,6 +750,29 @@ class AndroidWiringServerTest {
     }
 
     @Test
+    fun aRealSideQuestionAskedBackIsAnsweredFromThePhone() {
+        val project = newProject("reading-club")
+        val main = newConversation(project, "모임 준비")
+        val inSheet = hasAnyAncestor(hasTestTag("side-chat-sheet"))
+        onPhone(LastChat(project, main)) { _, _ ->
+            awaitText("모임 준비")
+            await { compose.onAllNodesWithTag("composer-plus-button").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("composer-plus-button").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("composer-side-chat-option").performClick()
+            compose.waitForIdle()
+            compose.onNode(hasSetTextAction() and inSheet).performTextInput("어디에 배포해?")
+            compose.onNode(hasTestTag("composer-primary-action") and inSheet).performClick()
+            await { compose.onAllNodesWithTag("session-question-option-req-1-q0_o1").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("session-question-option-req-1-q0_o1").performScrollTo().performClick()
+            compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().performClick()
+            waitForFile("replies.log")
+        }
+        val delivered = File(root, "replies.log").readLines().single()
+        assertTrue(delivered, "\"어디에 배포할까요?\":\"운영\"" in delivered)
+    }
+
+    @Test
     fun aRealNotificationOpensItsSessionFromTheScreen() {
         val sessionId = createSession("배포")
         call("POST", "/api/sessions/$sessionId/messages", """{"text":"배포해 줘"}""")

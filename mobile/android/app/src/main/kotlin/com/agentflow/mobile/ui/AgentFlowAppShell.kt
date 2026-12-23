@@ -188,6 +188,7 @@ fun AgentFlowAppShell(
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val sideChatViewModel: SideChatViewModel = hiltViewModel()
+    val sideAnswersViewModel: SessionParityViewModel = hiltViewModel(key = "side-chat")
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -214,6 +215,7 @@ fun AgentFlowAppShell(
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
     val sideChatState by sideChatViewModel.state.collectAsStateWithLifecycle()
+    val sideAnswersState by sideAnswersViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     val currentActivity = LocalActivity.current
     DisposableEffect(personalLifecycleOwner, currentActivity) {
@@ -960,6 +962,9 @@ fun AgentFlowAppShell(
                     LaunchedEffect(homeState.activeHost, sideChatParent) {
                         sideChatViewModel.bind(homeState.activeHost, sideChatParent)
                     }
+                    LaunchedEffect(homeState.activeHost, sideChatState.sessionId) {
+                        sideAnswersViewModel.bind(homeState.activeHost, sideChatState.sessionId)
+                    }
                     DisposableEffect(sideChatParent) { onDispose(sideChatViewModel::close) }
                     val pastSideChats = remember(snapshot?.projects, key.sessionId) {
                         snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
@@ -1041,6 +1046,10 @@ fun AgentFlowAppShell(
                                 onAsk = { sideChatViewModel.ask(homeViewModel::refresh) },
                                 onShow = sideChatViewModel::show,
                                 onReload = sideChatViewModel::reload,
+                                answers = sideAnswersState,
+                                onAnswer = { requestId, answers ->
+                                    sideAnswersViewModel.answerQuestion(requestId, answers, sideChatViewModel::reload)
+                                },
                             )
                         } else {
                             null
