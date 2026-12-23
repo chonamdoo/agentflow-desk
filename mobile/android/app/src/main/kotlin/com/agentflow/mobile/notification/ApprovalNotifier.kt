@@ -12,6 +12,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.isStoppedRunWithoutRecord
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationProjection
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -33,6 +34,7 @@ class ApprovalNotifier @Inject constructor(
         environmentId: String? = null,
         deviceId: String? = null,
     ): Boolean {
+        if (item.isStoppedRunWithoutRecord) return false
         val posted = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
             ensureChannel()
             val intent = buildApprovalIntent(

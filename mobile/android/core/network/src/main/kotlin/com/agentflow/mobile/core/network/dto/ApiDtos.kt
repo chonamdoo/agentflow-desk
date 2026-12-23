@@ -162,6 +162,8 @@ data class NeedsYouCardDto(
     val summary: ApprovalSummaryDto? = null,
     val sendPreview: OutboundSendPreviewDto? = null,
     val botExplanation: String = "",
+    val source: String = "",
+    val createdAt: JsonPrimitive? = null,
 )
 
 @Serializable

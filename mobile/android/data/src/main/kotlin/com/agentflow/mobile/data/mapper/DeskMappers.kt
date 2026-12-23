@@ -469,6 +469,10 @@ object DeskMappers {
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
+            if (item.stoppedRun) {
+                cards += stoppedRunBoardCard(item, nowMs)
+                return@forEach
+            }
             val remainingMin = ((item.expiresAtEpochMs - nowMs) / 60_000L).coerceAtLeast(0)
             val biometric = if (item.descriptor.actionClass.requiresBiometric) " · 지문 인증 필수" else ""
             val waited = if (item.createdAtEpochMs > 0) {
