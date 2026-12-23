@@ -1,6 +1,8 @@
 pub mod af_port;
+pub mod deployment_port;
 pub mod follow_ups;
 pub mod github_gh;
+pub mod health_port;
 pub mod loop_task;
 pub mod ports;
 pub mod revert_port;
@@ -128,6 +130,13 @@ pub(crate) fn limits_writer(actor: &str, supervisor: Option<&FactorySupervisor>)
         is_owner: crate::oncall_repro::is_owner_approval_actor(actor),
         watch_unavailable,
     }
+}
+
+pub(crate) fn refused_health_address(limits: Option<&Value>) -> Option<String> {
+    let address = limits?.pointer("/postMergeWatch/healthUrl")?.as_str()?;
+    health_port::health_address(address)
+        .err()
+        .map(|reason| format!("Invalid limits.postMergeWatch.healthUrl: {reason}"))
 }
 
 fn resolve_effective_limits(
@@ -463,6 +472,9 @@ async fn handle_project_autonomy_put(
             "invalid_request",
             "limits must be an object or null",
         );
+    }
+    if let Some(reason) = refused_health_address(limits.as_ref()) {
+        return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", &reason);
     }
 
     if body
