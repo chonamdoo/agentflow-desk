@@ -113,6 +113,11 @@ fn modal_view(fx: &mut FixtureCx, configure_fn: fn(&mut McpInstallModal)) -> Gal
                 display_name: "Codex".into(),
                 ..Default::default()
             },
+            ProviderDescriptorDto {
+                id: "agy".into(),
+                display_name: "Antigravity".into(),
+                ..Default::default()
+            },
         ]));
         configure_fn(&mut modal);
         modal
