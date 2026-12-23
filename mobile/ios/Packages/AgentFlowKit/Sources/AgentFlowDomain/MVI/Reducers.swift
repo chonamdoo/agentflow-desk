@@ -2924,6 +2924,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var messages: [ProjectSessionMessage]
     public var reportedTodoLists: [SessionReportedTodoList]
     public var observedSubagents: [SessionObservedSubagent]
+    public var completionChecks: [CompletionCheck]
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
     public var isRealtimeConnected: Bool
@@ -2963,6 +2964,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         messages: [ProjectSessionMessage] = [],
         reportedTodoLists: [SessionReportedTodoList] = [],
         observedSubagents: [SessionObservedSubagent] = [],
+        completionChecks: [CompletionCheck] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         expiredSubagentControlIds: Set<String> = [],
         isRealtimeConnected: Bool = true,
@@ -3000,6 +3002,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.messages = messages
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
+        self.completionChecks = completionChecks
         self.subagentStopPhases = subagentStopPhases
         self.expiredSubagentControlIds = expiredSubagentControlIds
         self.isRealtimeConnected = isRealtimeConnected
@@ -3215,6 +3218,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.messages = []
                 next.reportedTodoLists = []
                 next.observedSubagents = []
+                next.completionChecks = []
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.isRealtimeConnected = true
@@ -3307,6 +3311,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
+            next.completionChecks = detail.completionChecks
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false

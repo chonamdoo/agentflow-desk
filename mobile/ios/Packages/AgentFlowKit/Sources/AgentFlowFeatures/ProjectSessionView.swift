@@ -181,6 +181,12 @@ public struct ProjectSessionView: View {
                 let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+                let completionChecks = CompletionCheckPlacement(
+                    checks: state.completionChecks,
+                    messageIds: state.messages.map(\.id),
+                    isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+                )
+                CompletionCheckList(checks: completionChecks.leading)
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
                     messageCard(
@@ -188,7 +194,9 @@ public struct ProjectSessionView: View {
                         palette: palette,
                         canChoose: isLatest && canCompose && !choiceBlocked
                     )
+                    CompletionCheckList(checks: completionChecks.after(message.id))
                 }
+                CompletionCheckList(checks: completionChecks.trailing)
 
                 let isTurnInFlight = state.isTurnInFlight
                     || (state.session == nil && cachedSession?.isActiveTurn == true)

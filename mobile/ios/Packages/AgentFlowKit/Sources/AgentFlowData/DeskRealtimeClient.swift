@@ -290,6 +290,10 @@ public enum DeskRealtimeFrameParser {
                     signals.append(.sessionNonActiveTerminal)
                 }
             case "agent.item.started", "agent.item.updated":
+                if CompletionCheckMapper.isChangeEvent(envelope.payload?.objectValue, sessionId: sessionId) {
+                    if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
+                    continue
+                }
                 guard let obj = envelope.payload?.objectValue,
                       obj["sessionId"]?.stringValue == sessionId,
                       let itemObj = obj["item"]?.objectValue,

@@ -505,9 +505,15 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct SessionTurnDTO: Decodable, Sendable {
+    public let id: String?
+    public let kind: String?
+}
+
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+    public let turns: [SessionTurnDTO]?
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -520,7 +526,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items)
+        return SessionDetailResponseDTO(session: session, items: items, turns: turns)
     }
 }
 
@@ -2002,7 +2008,11 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = sortedItems.compactMap(mapSessionItem)
+        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(items: sortedItems, turns: dto.turns ?? [])
+        let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
+            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+        }
+        let messages = mappedMessages.compactMap { $0 }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2012,7 +2022,12 @@ extension DtoMapper {
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
-            observedSubagents: observedSubagents
+            observedSubagents: observedSubagents,
+            completionChecks: CompletionCheckMapper.map(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                sessionId: session.id
+            )
         )
     }
 
