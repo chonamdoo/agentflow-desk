@@ -23,20 +23,27 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OutboundSendCard
 import com.agentflow.mobile.core.model.OutboundSendPhase
 import com.agentflow.mobile.core.model.OutboundSendResult
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.approvalCard
 import com.agentflow.mobile.ui.screens.botApprovalCards
 import com.agentflow.mobile.ui.screens.outboundSendReadState
+import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -57,6 +64,7 @@ class OutboundSendCardTest {
     private var item by mutableStateOf<BotApprovalItem?>(pending)
     private var inbox by mutableStateOf(InboxUiState())
     private var scope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+    private var estop by mutableStateOf(false)
     private val intents = mutableListOf<InboxUiIntent>()
 
     private fun show() = compose.setContent {
@@ -71,6 +79,7 @@ class OutboundSendCardTest {
                         dispatch = { intents += it },
                         onBack = {},
                         scope = scope,
+                        estopActive = estop,
                     )
                 }
             }
@@ -191,6 +200,65 @@ class OutboundSendCardTest {
         compose.onNodeWithText("보내기").performScrollTo().assertIsNotEnabled()
         shows("보기만 권한에서는 승인·거절할 수 없습니다.")
         assertTrue(intents.isEmpty())
+    }
+
+    @Test
+    fun duringAGlobalStopTheResultCanBeCheckedButNothingNewIsSent() {
+        estop = true
+        show()
+        settled(OutboundSendResult.Unanswered)
+        hides("실행 잠김", "보내기", "승인")
+        compose.onNodeWithText("결과 확인").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf<InboxUiIntent>(InboxUiIntent.CheckOutboundSend("send-1")), intents.toList())
+
+        settled(OutboundSendResult.Refused("막혔습니다."))
+        compose.onNodeWithText("보내기").performScrollTo().assertIsNotEnabled()
+        shows("전체 봇 멈춤이 켜져 있어")
+
+        compose.runOnIdle { scope = MobileScope.MOBILE_READONLY.wire }
+        settled(OutboundSendResult.Unanswered)
+        compose.onNodeWithText("결과 확인").performScrollTo().assertIsNotEnabled()
+        shows("실행 잠김")
+    }
+
+    @Test
+    fun theBotChatKeepsTheSendCardWhenTheListCannotBeRead() {
+        val state = InboxUiState(
+            readState = ApprovalScreenReadState.Error(ApprovalReadFailureKind.OFFLINE, "offline"),
+            outboundSends = mapOf(
+                "send-1" to OutboundSendCard(pending, true, OutboundSendPhase.Settled(OutboundSendResult.Unanswered)),
+            ),
+        )
+        val other = outboundSendItem("send-9")
+        compose.setContent {
+            AgentFlowTheme {
+                BotThreadScreen(
+                    bot = BotSummary(
+                        botId = "bot-1",
+                        slug = "bot-1",
+                        displayName = "알림 봇",
+                        role = "worker",
+                        cardState = CardState.IDLE,
+                        characterState = BotCharacterState.IDLE,
+                        hueSlot = AgentHueSlot.SLOT_1,
+                        policyEpoch = 3,
+                    ),
+                    live = BotLiveUiState(),
+                    approvals = botApprovalCards(listOf(other), state, "bot-1"),
+                    inbox = state,
+                    nowMs = pending.createdAtEpochMs,
+                    dispatchInbox = { intents += it },
+                    formStates = persistentMapOf(),
+                    onSubmitForm = { _, _ -> },
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onOpenApproval = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNodeWithText("결과 확인").performScrollTo().assertIsDisplayed()
+        hides("승인")
     }
 
     @Test

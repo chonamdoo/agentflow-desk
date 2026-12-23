@@ -152,8 +152,42 @@ class OutboundSendRepositoryTest {
         issue = json(409, """{"error":{"code":"approval_not_pending","message":"Bot approval is already approved"}}""")
         sends += json(200, sentBody)
         val device = Device()
-        assertTrue(device.send(device.item()) is OutboundSendResult.Sent)
+        val item = device.item()
+        approvals = approvalsBody("approved")
+        assertTrue(device.send(item) is OutboundSendResult.Sent)
         assertEquals(listOf("/api/bots/tickets/issue", "/api/connectors/team-chat/send-execute"), paths())
+    }
+
+    @Test
+    fun aRequestThatWasRefusedElsewhereNeverReachesTheSend() {
+        issue = json(409, """{"error":{"code":"approval_not_pending","message":"Bot approval is already denied"}}""")
+        val device = Device()
+        val item = device.item()
+        approvals = json(200, """{"approvals":[],"cards":[]}""")
+        val result = device.send(item)
+        assertEquals("approval_not_pending", (result as OutboundSendResult.ApprovalRefused).outcome.errorCode)
+        assertNull(device.approvedAt)
+        assertTrue(sendBodies().isEmpty())
+    }
+
+    @Test
+    fun aListThatCannotBeReadAgainNeverSends() {
+        issue = json(409, """{"error":{"code":"approval_not_pending","message":"Bot approval is already approved"}}""")
+        val device = Device()
+        val item = device.item()
+        approvals = json(500, "{}")
+        assertTrue(device.send(item) is OutboundSendResult.Refused)
+        assertNull(device.approvedAt)
+        assertTrue(sendBodies().isEmpty())
+    }
+
+    @Test
+    fun aRefusalAfterALostAnswerDoesNotSayItWasNotSent() {
+        sends += MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+        sends += json(403, """{"error":{"code":"forbidden","message":"Forbidden"}}""")
+        val device = Device()
+        assertEquals(OutboundSendResult.Unanswered, device.send(device.item()))
+        assertEquals(listOf(executeBody, executeBody), sendBodies())
     }
 
     @Test
@@ -341,8 +375,9 @@ class OutboundSendRepositoryTest {
     fun answersWithoutADeliveryAreReadFromTheCode() {
         listOf("delivery_failed" to 502, "upstream_timeout" to 502, "internal_error" to 500)
             .forEach { (code, status) ->
-                assertTrue(code, answer(status, """{"error":{"code":"$code","message":"m"}}""") is OutboundSendResult.Unknown)
+                assertEquals(code, OutboundSendResult.Unanswered, answer(status, """{"error":{"code":"$code","message":"m"}}"""))
             }
+        assertEquals(OutboundSendResult.Unanswered, answer(502, ""))
         listOf("upstream_resolve_failed", "ssrf_blocked", "egress_denied").forEach { code ->
             assertNull((answer(502, """{"error":{"code":"$code","message":"m"}}""") as OutboundSendResult.NotSent).retryApprovalId)
         }
