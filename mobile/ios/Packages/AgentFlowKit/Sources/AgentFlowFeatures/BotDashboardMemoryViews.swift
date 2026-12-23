@@ -99,6 +99,7 @@ public final class BotDashboardMemoryViewModel {
     private var memoryLoadGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
     private var pageBundleGeneration: UInt64 = 0
+    private var pageCheckSequence: UInt64 = 0
     private var confirmRequestIdByPreviewSha: [String: String] = [:]
 
     public init() {}
@@ -903,8 +904,23 @@ public final class BotDashboardMemoryViewModel {
         }
     }
 
-    func refreshPageBundle(_ bundle: BotPageBundleResponse) {
-        guard selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
+    struct PageCheck {
+        let opening: UInt64
+        let sequence: UInt64
+    }
+
+    func beginPageCheck() -> PageCheck {
+        pageCheckSequence &+= 1
+        return PageCheck(opening: pageBundleGeneration, sequence: pageCheckSequence)
+    }
+
+    func isSameOpening(_ check: PageCheck) -> Bool {
+        check.opening == pageBundleGeneration
+    }
+
+    func refreshPageBundle(_ bundle: BotPageBundleResponse, for check: PageCheck) {
+        guard isSameOpening(check), check.sequence == pageCheckSequence,
+              selectedPageBundle?.page.pageId == bundle.page.pageId else { return }
         selectedPageBundle = bundle
     }
 

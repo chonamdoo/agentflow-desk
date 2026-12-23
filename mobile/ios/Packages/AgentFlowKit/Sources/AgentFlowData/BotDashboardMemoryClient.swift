@@ -5,7 +5,7 @@ import Foundation
 public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtocol, Sendable {
     private let api: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
-    private let boundHost: RemoteHostProfile?
+    let boundHost: RemoteHostProfile?
     let realtime: LiveDeskRoomRealtimeClient
     private static let pageSignalSession = URLSessionAgUiStreamClient.makeStreamSession()
 
