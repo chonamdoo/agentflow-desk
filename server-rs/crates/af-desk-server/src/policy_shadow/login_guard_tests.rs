@@ -188,6 +188,86 @@ async fn probe_config_api(port: u16, repo: &Path) {
     }
 }
 
+async fn start_session_status(port: u16, cwd: &Path) -> (StatusCode, Value) {
+    let (status, body) = call(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "text": "login guard",
+            "cwd": cwd
+        })),
+    )
+    .await;
+    let code = serde_json::from_str::<Value>(&body)
+        .map(|value| value["error"]["code"].clone())
+        .unwrap_or_default();
+    (status, code)
+}
+
+async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
+    let home = fs::canonicalize(home).expect("canonicalize home");
+    let root = fs::canonicalize(root).expect("canonicalize root");
+    let home_rel = home.strip_prefix(&root).expect("home under root");
+    for rel in [".claude", ".codex", ".synthetic"] {
+        fs::create_dir_all(home.join(rel)).expect("mkdir login dir");
+        for cwd in every_spelling(&home.join(rel)) {
+            assert_eq!(
+                start_session_status(port, &cwd).await,
+                (StatusCode::FORBIDDEN, json!("protected_path")),
+                "{}",
+                cwd.display()
+            );
+        }
+    }
+    for (index, spelled_root) in every_spelling(&root).iter().enumerate() {
+        let id = format!("spelled-{index}");
+        let (status, project) = call(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "id": id, "name": id, "path": spelled_root })),
+        )
+        .await;
+        assert!(status.is_success(), "{project}");
+        let project: Value = serde_json::from_str(&project).expect("project json");
+        let project_id = project["project"]["id"].as_str().expect("project id");
+        let plain = if fs::canonicalize(spelled_root).is_ok() {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        for (rel, expected) in [
+            (PathBuf::from("repo/notes.md"), plain),
+            (PathBuf::from("data/vault/a.md"), StatusCode::FORBIDDEN),
+            (home_rel.join(".codex/a.md"), StatusCode::FORBIDDEN),
+            (home_rel.join(".synthetic/a.md"), StatusCode::FORBIDDEN),
+        ] {
+            let (status, written) = call(
+                port,
+                Method::PUT,
+                "/api/agent-config/file",
+                Some(json!({
+                    "root": "project",
+                    "projectId": project_id,
+                    "path": rel,
+                    "content": "spelled"
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                expected,
+                "{} {}: {written}",
+                spelled_root.display(),
+                rel.display()
+            );
+        }
+    }
+}
+
 async fn probe_running_server(root: &Path) {
     let home = Path::new(&std::env::var("HOME").expect("HOME")).to_path_buf();
     let repo = root.join("repo");
@@ -243,6 +323,7 @@ async fn probe_running_server(root: &Path) {
     }
 
     probe_config_api(port, &repo).await;
+    probe_spelled_folders(port, &home, root).await;
     server.shutdown().await;
 }
 
@@ -267,6 +348,7 @@ fn running_server_guards_every_provider_login_path() {
             "--nocapture",
         ])
         .env(CHILD_ROOT_ENV, &root)
+        .env("AFDESK_TEST_PROVIDER_BIN", "/usr/bin/true")
         .env("HOME", &home);
     for (key, _) in registered_provider_home_env_vars() {
         child.env_remove(key);
@@ -645,6 +727,135 @@ fn with_linked_home(run: impl FnOnce(&Path)) {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "macos")]
+fn other_spellings(path: &Path) -> Vec<PathBuf> {
+    [
+        "/System/Volumes/Data",
+        "/system/volumes/data",
+        "/.nofollow",
+        "/.resolve/1",
+        "/.nofollow/System/Volumes/Data",
+    ]
+    .map(|prefix| PathBuf::from(format!("{prefix}{}", path.display())))
+    .to_vec()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn other_spellings(_path: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn every_spelling(path: &Path) -> Vec<PathBuf> {
+    let mut names = other_spellings(path);
+    names.push(path.to_path_buf());
+    names
+}
+
+#[cfg(target_os = "macos")]
+fn spelled_by_inode(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).expect("metadata");
+    PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
+}
+
+fn with_plain_home(run: impl FnOnce(&Path)) {
+    let root = std::env::temp_dir().join(format!("af-spelled-home-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("home/repo")).expect("mkdir home");
+    let resolved = fs::canonicalize(&root).expect("canonicalize root");
+    run(&resolved);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_spelling_of_a_folder_gets_the_same_verdict() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        for spelled_home in every_spelling(&home) {
+            let home_name = spelled_home.to_str().expect("utf-8 home");
+            for (rels, blocked) in [
+                (DENIED_LOGIN_PATHS, true),
+                (ALLOWED_PATHS, false),
+                (&["repo/notes.md"][..], false),
+            ] {
+                for rel in rels {
+                    for target in every_spelling(&home.join(rel)) {
+                        assert_eq!(
+                            blocked_by_every_guard(&target, root, home_name),
+                            blocked,
+                            "HOME={home_name} {}",
+                            target.display()
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn every_spelling_of_a_profile_dir_gets_the_same_verdict() {
+    with_plain_home(|root| {
+        let profile = root.join("profile");
+        let sibling = root.join("profile-notes");
+        for spelled_profile in every_spelling(&profile) {
+            let value = spelled_profile.to_str().expect("utf-8 profile");
+            for follows_links in [true, false] {
+                let guard = || LoginGuard::for_home_and_env(root, None, &[(value, follows_links)]);
+                for target in every_spelling(&profile.join("token")) {
+                    let resolved = af_protocol::policy::resolve_path_for_policy(&target);
+                    assert!(
+                        af_protocol::policy::is_protected_write_target(
+                            &resolved,
+                            &guard().into_dirs()
+                        ),
+                        "{value} {}",
+                        target.display()
+                    );
+                    assert!(
+                        follows_links || guard().blocks_by_name(&target),
+                        "{value} {}",
+                        target.display()
+                    );
+                }
+                for target in every_spelling(&sibling.join("a.md")) {
+                    let resolved = af_protocol::policy::resolve_path_for_policy(&target);
+                    assert!(
+                        !guard().blocks_by_name(&target)
+                            && !af_protocol::policy::is_protected_write_target(
+                                &resolved,
+                                &guard().into_dirs()
+                            ),
+                        "{value} {}",
+                        target.display()
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_path_that_hides_its_folder_is_blocked_like_any_unresolved_path() {
+    with_plain_home(|root| {
+        let home = root.join("home");
+        let home_name = home.to_str().expect("utf-8 home");
+        let hidden = spelled_by_inode(&home);
+        for target in [hidden.clone(), hidden.join("repo/notes.md")] {
+            assert!(
+                blocked_by_every_guard(&target, root, home_name),
+                "{}",
+                target.display()
+            );
+            assert!(
+                LoginGuard::for_home(root, Some(home_name)).blocks_by_name(&target),
+                "{}",
+                target.display()
+            );
+        }
+    });
+}
+
 const DEFAULT_LOGIN_DIR: &str = ".gemini/antigravity-cli";
 
 #[test]
@@ -683,7 +894,21 @@ fn default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_
             ("/private/tmp/af-default-login", "/TMP/AF-Default-Login"),
         ]
         .map(|(home, repeated_home)| (PathBuf::from(home), PathBuf::from(repeated_home)));
-        for (home, repeated_home) in linked_homes.iter().chain(&named_homes) {
+        let resolved_home = fs::canonicalize(root.join("Home")).expect("canonicalize home");
+        let spelled_homes: Vec<_> = other_spellings(&resolved_home)
+            .into_iter()
+            .flat_map(|spelled| {
+                [
+                    (spelled.clone(), resolved_home.clone()),
+                    (resolved_home.clone(), spelled),
+                ]
+            })
+            .collect();
+        for (home, repeated_home) in linked_homes
+            .iter()
+            .chain(&named_homes)
+            .chain(&spelled_homes)
+        {
             for (key, _) in registered_provider_home_env_vars() {
                 run_profile_env_child(
                     "default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_dir",

@@ -1077,6 +1077,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_spelling_of_the_data_dir_is_refused_by_the_folder_list() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-fs-list-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        for dir in ["home/repo", "data/vault"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        let home = root.join("home").display().to_string();
+        let list = |path: String| {
+            super::list_fs_directories_payload(Some(&path), true, &home, &root.join("data"))
+        };
+        for prefix in ["", "/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+            for refused in ["data", "data/vault"] {
+                let path = format!("{prefix}{}/{refused}", root.display());
+                assert!(
+                    list(path.clone()).is_err_and(|(status, _, _)| status == StatusCode::FORBIDDEN),
+                    "{path}"
+                );
+            }
+            let path = format!("{prefix}{home}");
+            let listed = list(path.clone()).expect("list home");
+            assert_eq!(listed["path"], json!(home), "{path}");
+            assert_eq!(listed["entries"][0]["name"], json!("repo"), "{path}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_guards_preserve_main_behavior_and_reject_symlink_loops() {

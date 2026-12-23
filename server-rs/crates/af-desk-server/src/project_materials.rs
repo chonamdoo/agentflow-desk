@@ -2368,6 +2368,32 @@ mod tests {
                 rejected.display()
             );
         }
+        #[cfg(target_os = "macos")]
+        for prefix in ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+            let spelled = |dir: &str| {
+                std::path::PathBuf::from(format!("{prefix}{}/{dir}", resolved_home.display()))
+            };
+            fs::create_dir_all(resolved_home.join("notes")).expect("create notes dir");
+            for (dir, protected) in [
+                (".synthetic", true),
+                (".synthetic-store", true),
+                ("notes", false),
+            ] {
+                assert_eq!(
+                    pin_project_root(&spelled(dir), &scope).err()
+                        == Some(MaterialFsError::PermissionDenied),
+                    protected,
+                    "{}",
+                    spelled(dir).display()
+                );
+                assert_eq!(
+                    scope.is_abs_target_protected(&spelled(dir).join("a.md")),
+                    protected,
+                    "{}",
+                    spelled(dir).display()
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
