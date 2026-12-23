@@ -142,6 +142,9 @@ pub enum RealtimeNotice {
     SessionTranscriptChanged {
         session_id: String,
     },
+    ToolApprovalsChanged {
+        session_id: String,
+    },
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1300,6 +1303,13 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             .map(RealtimeNotice::ProviderLimitReached)
             .into_iter()
             .collect(),
+        "session.tool_approval.requested" | "session.tool_approval.resolved" => {
+            extract_non_empty_str(payload, &["sessionId", "session_id"])
+                .or_else(|| raw.session_id.clone())
+                .map(|session_id| RealtimeNotice::ToolApprovalsChanged { session_id })
+                .into_iter()
+                .collect()
+        }
         "personal_assist.style_changed" => vec![RealtimeNotice::PersonalStyleChanged],
         "personal_assist.access_revoked" => vec![RealtimeNotice::PersonalAccessRevoked],
         "personal_assist.capability_changed" => vec![RealtimeNotice::PersonalCapabilityChanged],

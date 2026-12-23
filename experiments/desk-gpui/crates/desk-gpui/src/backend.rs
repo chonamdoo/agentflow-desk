@@ -40,7 +40,7 @@ use desk_protocol::{
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
+    SessionSnapshot, SessionStatus, SessionToolApproval, SessionTranscriptExport, SessionWorkItem,
     SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
     SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
     StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
@@ -75,6 +75,7 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
+use crate::thread_pane::session_tool_approvals::{ToolApprovalFailure, ToolApprovalLoad};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,6 +493,15 @@ pub enum BackendMsg {
         session_id: String,
         request_seq: u64,
         result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
+    },
+    ToolApprovalsChanged(String),
+    ToolApprovalsLoaded {
+        load: ToolApprovalLoad,
+        result: Result<Vec<SessionToolApproval>, ToolApprovalFailure>,
+    },
+    ToolApprovalDecided {
+        approval: Box<SessionToolApproval>,
+        result: Result<Box<SessionToolApproval>, ToolApprovalFailure>,
     },
     ChatSendFinished {
         request: u64,
@@ -1238,6 +1248,8 @@ impl BackendMsg {
             self,
             Self::ThreadLoaded { .. }
                 | Self::SubagentStopFailed(_)
+                | Self::ToolApprovalsLoaded { .. }
+                | Self::ToolApprovalDecided { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
@@ -3162,6 +3174,42 @@ impl BackendController {
                     session_id,
                     request_seq,
                     result: res,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_tool_approvals(&self, connection: u64, load: ToolApprovalLoad) {
+        let tx = self.scoped_tx(connection);
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_tool_approvals(&load.session_id)
+                .await
+                .map_err(|error| ToolApprovalFailure::from(&error));
+            let _ = tx
+                .send(BackendMsg::ToolApprovalsLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn decide_tool_approval(&self, approval: SessionToolApproval, approve: bool) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .decide_session_tool_approval(&approval, approve)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| ToolApprovalFailure::from(&error)),
+                None => Err(ToolApprovalFailure::Unreachable),
+            };
+            let _ = tx
+                .send(BackendMsg::ToolApprovalDecided {
+                    approval: Box::new(approval),
+                    result,
                 })
                 .await;
         });
@@ -12351,6 +12399,9 @@ pub fn map_realtime_notice_to_backend_msg(
             phase,
             heartbeat,
         }),
+        RealtimeNotice::ToolApprovalsChanged { session_id } => {
+            Some(BackendMsg::ToolApprovalsChanged(session_id))
+        }
         RealtimeNotice::SessionTurnFailed {
             session_id,
             error_code,

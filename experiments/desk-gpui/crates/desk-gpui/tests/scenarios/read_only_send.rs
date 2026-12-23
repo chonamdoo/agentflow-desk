@@ -92,8 +92,8 @@ impl HostRewrite {
     }
 }
 
-struct Relay {
-    url: String,
+pub(crate) struct Relay {
+    pub(crate) url: String,
     address: String,
     wire: Arc<Mutex<Wire>>,
     accept: Option<std::thread::JoinHandle<()>>,
@@ -112,7 +112,7 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    fn start(target: &str) -> Result<Self, String> {
+    pub(crate) fn start(target: &str) -> Result<Self, String> {
         let target = target
             .trim_start_matches("http://")
             .trim_end_matches('/')
@@ -198,7 +198,7 @@ impl Relay {
         });
     }
 
-    fn set_cut(&self, cut: bool) {
+    pub(crate) fn set_cut(&self, cut: bool) {
         let mut wire = self.wire.lock().expect("wire");
         wire.cut = cut;
         if cut {
@@ -208,7 +208,7 @@ impl Relay {
         }
     }
 
-    fn posts(&self, path: &str) -> usize {
+    pub(crate) fn posts(&self, path: &str) -> usize {
         let needle = format!("POST {path}");
         let wire = self.wire.lock().expect("wire");
         wire.sent

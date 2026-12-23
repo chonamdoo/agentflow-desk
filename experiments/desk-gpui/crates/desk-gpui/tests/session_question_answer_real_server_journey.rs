@@ -28,6 +28,9 @@ use crate::session_question_card::{
 };
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/tool_approval_journey.rs"]
+mod tool_approval_journey;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const HOST_TOKEN: &str = "session-question-journey-token-0123456789abcdef";
@@ -69,7 +72,7 @@ fn write_fake_claude_question_script(bin_dir: &Path, logs_dir: &Path) -> PathBuf
     fs::create_dir_all(logs_dir).expect("mkdir logs_dir");
     let claude_path = bin_dir.join("claude");
     let script = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 
 argv = sys.argv[1:]
 if len(argv) >= 2 and argv[0] == "auth" and argv[1] == "status":
@@ -218,6 +221,23 @@ scenarios = {
     ),
 }
 
+tool_case = re.search(r"SCENARIO:TOOL:(\w+)", init_line)
+if tool_case:
+    case = tool_case.group(1)
+    scenarios = {
+        "SCENARIO:TOOL:": (
+            "reply_tool_" + case + ".json",
+            [
+                {
+                    "request_id": "req-tool-" + case,
+                    "tool_name": "Bash",
+                    "input": {"command": "touch done-" + case},
+                    "marker": os.path.join(logs_dir, "ran-" + case),
+                }
+            ],
+        ),
+    }
+
 log_name = "reply_unknown.json"
 steps = []
 for marker, pair in scenarios.items():
@@ -245,6 +265,9 @@ for step in steps:
         continue
     resp = json.loads(resp_line)
     inner = resp.get("response", {}).get("response", {})
+    if step.get("marker") and inner.get("behavior") == "allow":
+        with open(step["marker"], "a", encoding="utf-8") as f:
+            f.write("ran\n")
     recorded.append({
         "request_id": step["request_id"],
         "behavior": inner.get("behavior"),
@@ -2640,6 +2663,23 @@ pub fn run() {
                     &logs_dir,
                 )
                 .await;
+                let outcome = match outcome {
+                    Ok(()) => {
+                        tool_approval_journey::verify(tool_approval_journey::Screen {
+                            cx,
+                            window,
+                            app: &app_entity,
+                            backend: &backend_task,
+                            base_url: &base_url,
+                            project_id: &project_id,
+                            workspace_dir: &workspace_dir,
+                            logs_dir: &logs_dir,
+                            db: &journey_app.root.join("data").join("agentflow.db"),
+                        })
+                        .await
+                    }
+                    failed => failed,
+                };
                 if let Err(err) = outcome {
                     eprintln!("session_question_answer_real_server_journey failed: {err}");
                     journey_app.cleanup();
