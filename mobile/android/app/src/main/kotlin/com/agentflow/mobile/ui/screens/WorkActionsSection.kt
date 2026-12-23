@@ -1,0 +1,116 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import com.agentflow.mobile.core.designsystem.components.ButtonPhase
+import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AfActionAnswer
+import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.domain.mvi.ActionButtonState
+
+internal fun workActionsBlockedReason(scope: String, offline: Boolean): String? = when {
+    offline -> "연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요."
+    !MobileScope.isMobileOwner(scope) -> "이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요."
+    else -> null
+}
+
+internal fun LazyListScope.workActions(
+    actions: List<AfActionRef>,
+    state: ActionButtonState,
+    blockedReason: String?,
+    onAct: (AfActionRef, AfActionAnswer) -> Unit,
+) {
+    if (actions.isEmpty()) return
+    items(actions, key = { "work-action-${it.index}" }) { action ->
+        WorkAction(action, state, blockedReason == null, onAct)
+    }
+    item(key = "work-actions-status") {
+        val tokens = AgentFlowTokens.colors
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            (state as? ActionButtonState.Refused)?.let { StatusPill(it.detail, StatusTone.REFUSAL) }
+            Text(
+                blockedReason ?: "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkAction(
+    action: AfActionRef,
+    state: ActionButtonState,
+    allowed: Boolean,
+    onAct: (AfActionRef, AfActionAnswer) -> Unit,
+) {
+    val ready = allowed && state !is ActionButtonState.Submitting && state !is ActionButtonState.Accepted
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("work-action-${action.index}"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        action.question?.let {
+            Text(it, style = MaterialTheme.typography.bodyLarge, color = AgentFlowTokens.colors.fg)
+        }
+        when {
+            action.takesText -> TextAnswer(action, ready) { onAct(action, AfActionAnswer(text = it)) }
+            action.op == "decide" -> action.choices.forEach { choice ->
+                SecondaryActionButton(
+                    label = choice.label,
+                    onClick = { onAct(action, AfActionAnswer(choice = choice)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = ready,
+                )
+            }
+            !allowed -> PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
+            else -> PhasedActionButton(
+                label = action.label,
+                phase = when (state) {
+                    ActionButtonState.Submitting -> ButtonPhase.SUBMITTING
+                    is ActionButtonState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
+                    else -> ButtonPhase.IDLE
+                },
+                onClick = { onAct(action, AfActionAnswer()) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TextAnswer(action: AfActionRef, ready: Boolean, onSend: (String) -> Unit) {
+    var text by rememberSaveable(action.actionKey) { mutableStateOf("") }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        label = { Text("답변 입력") },
+        enabled = ready,
+        modifier = Modifier.fillMaxWidth().testTag("work-action-text-${action.index}"),
+    )
+    PrimaryActionButton(
+        label = "답변 보내기",
+        onClick = { onSend(text) },
+        modifier = Modifier.fillMaxWidth(),
+        enabled = ready && text.isNotBlank(),
+    )
+}

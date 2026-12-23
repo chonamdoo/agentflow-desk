@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
@@ -2567,13 +2568,13 @@ class EvidenceViewModel @Inject constructor(
         mutableState.value = mutableState.value.copy(action = ActionButtonReducer.onSnapshot(mutableState.value.action))
     }
 
-    fun act(target: EvidenceTarget, action: AfActionRef) {
+    fun act(target: EvidenceTarget, action: AfActionRef, answer: AfActionAnswer) {
         val current = mutableState.value.action
         val next = ActionButtonReducer.submit(current)
         if (next == current && current !is ActionButtonState.Idle) return
         mutableState.value = mutableState.value.copy(action = next)
         viewModelScope.launch {
-            afActionRepository.act(target, action)
+            afActionRepository.act(target, action, answer)
                 .onSuccess { outcome ->
                     mutableState.value = mutableState.value.copy(action = ActionButtonReducer.outcome(outcome))
                     effectChannel.trySend(if (outcome.accepted) "접수했습니다" else outcome.detail)
