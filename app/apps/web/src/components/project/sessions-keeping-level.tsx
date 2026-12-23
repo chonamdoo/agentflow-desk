@@ -1,4 +1,4 @@
-import type { AutonomyLevel, Session, Snapshot } from "@codeden/contracts";
+import type { AutonomyLevel, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { applyLevels } from "@/lib/apply-level";
 import { useI18n } from "@/lib/i18n";
 import {
   appliedNote,
@@ -22,7 +23,7 @@ import {
   planLevelChanges,
   sessionsKeepingLevel,
 } from "@/lib/project-permissions";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 
 /** How many sessions on another permission level are named before "and N more". */
 const SHOWN = 3;
@@ -33,12 +34,6 @@ const WHEN = {
   next_tool_call: "from its next tool call",
   next_turn: "from its next turn",
 } as const;
-
-interface Outcome {
-  change: LevelChange;
-  updated?: Session;
-  error?: string;
-}
 
 /** The sessions the last apply couldn't change, by id with the server's reason, and its level. */
 interface Failures {
@@ -56,22 +51,8 @@ function useApplyLevel(onFailed: (failed: Failures) => void) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (changes: LevelChange[]): Promise<Outcome[]> =>
-      Promise.all(
-        changes.map((change) =>
-          client.updateSession(change.session.id, { autonomy: change.to }).then(
-            (updated) => ({ change, updated }),
-            (e: unknown) => ({ change, error: e instanceof Error ? e.message : String(e) }),
-          ),
-        ),
-      ),
+    mutationFn: (changes: LevelChange[]) => applyLevels(client, queryClient, changes),
     onSuccess: (outcomes) => {
-      const updated = new Map(
-        outcomes.flatMap((o) => (o.updated ? [[o.updated.id, o.updated]] : [])),
-      );
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? { ...s, sessions: s.sessions.map((x) => updated.get(x.id) ?? x) } : s,
-      );
       const to = outcomes[0]?.change.to;
       if (!to) return;
       const failed = outcomes.filter((o) => o.error !== undefined);

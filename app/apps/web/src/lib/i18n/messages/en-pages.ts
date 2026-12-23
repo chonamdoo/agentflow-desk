@@ -455,6 +455,8 @@ export const enPages = {
   "composer.levelFullUnattended":
     "Runs everything without asking, even while nobody is watching. Use it only for work you trust.",
   "composer.levelFullImport": "Check the prompt before you switch it on.",
+  "composer.capLowers": "Lowered to {level} when it runs.",
+  "composer.capNote": "The limit is {level}. Change it in Settings, Autonomy.",
   "composer.noReadOnly": "This provider can't enforce read-only.",
   "composer.plan": "Plan",
   "composer.planMode": "Plan mode",
