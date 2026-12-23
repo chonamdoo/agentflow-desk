@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use af_desk_db::bot_home_skills::SkillActivation;
 use af_desk_db::skill_script_approvals::is_skill_script_action;
 use af_desk_db::{DbError, DeskDb};
@@ -11,6 +14,7 @@ use crate::approved_recall::{RecallProjectScope, recall_scope_for_request};
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch2::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
@@ -146,6 +150,39 @@ pub(super) fn visible_approvals(
         }
     }
     Ok(visible)
+}
+
+pub(super) async fn phones_in_scope(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    approval_id: &str,
+) -> HashSet<String> {
+    let live = b2.live_mobile_device_ids();
+    let approval_id = approval_id.to_string();
+    let phones: Vec<(String, RecallProjectScope)> = live
+        .iter()
+        .filter_map(|id| b2.verified_mobile_session_by_id(id))
+        .map(|phone| {
+            (
+                phone.session_id,
+                RecallProjectScope::from_allowed(Some(phone.allowed_project_ids)),
+            )
+        })
+        .collect();
+    run_db(db, move |db| {
+        let Some(bot_id) = db.skill_script_approval_bot_id(&approval_id)? else {
+            return Ok(live);
+        };
+        let mut reached = HashSet::new();
+        for (session_id, scope) in phones {
+            if scripts_in_scope(db, scope, &bot_id)? {
+                reached.insert(session_id);
+            }
+        }
+        Ok(reached)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(super) async fn activation_response(

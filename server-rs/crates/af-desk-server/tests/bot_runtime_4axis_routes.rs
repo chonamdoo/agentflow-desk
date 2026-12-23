@@ -1627,10 +1627,10 @@ impl ScriptRig {
     }
 }
 
-fn ticket_request(approval: &Value) -> Value {
+fn ticket_request(approval: &Value, action: &str) -> Value {
     json!({
         "approvalId": approval["approvalId"],
-        "action": "approve",
+        "action": action,
         "payloadSha256": approval["payloadSha256"],
         "policyEpoch": approval["policyEpoch"],
         "channel": "mobile"
@@ -1710,7 +1710,7 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
         rig.assert_refused(
             &limited,
             "/api/bots/tickets/issue",
-            ticket_request(approval),
+            ticket_request(approval, "approve"),
             "project_forbidden",
         )
         .await;
@@ -1738,7 +1738,7 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
         .ok(
             Method::POST,
             "/api/bots/tickets/issue",
-            ticket_request(&for_free),
+            ticket_request(&for_free, "approve"),
             StatusCode::CREATED,
         )
         .await["ticket"]
@@ -1852,6 +1852,76 @@ async fn skill_script_approvals_are_the_same_for_every_provider() {
         }
     }
 
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn denying_a_script_leaves_the_run_waiting_for_its_other_approval() {
+    let temp = unique_temp_dir("script-deny");
+    let (srv, rig) = ScriptRig::start(&temp).await;
+    let db = af_desk_db::DeskDb::open(&temp.join("data/agentflow.db"), None).expect("open db");
+    rig.bind("bind-deny", "codex", "host_cli_login").await;
+    for route in ["deny", "ticket"] {
+        let bot = format!("bot-{route}");
+        rig.bot(&bot, "bind-deny", None).await;
+        let asked = rig.asked(SCRIPT_TOKEN, &bot).await;
+        let run_id = asked["runId"].as_str().expect("runId").to_string();
+        db.with_conn(|conn| {
+            let waiting = conn.execute(
+                "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+                [&run_id],
+            )?;
+            assert_eq!(waiting, 1);
+            Ok(())
+        })
+        .expect("the run waits for another approval");
+        if route == "ticket" {
+            let ticket = rig
+                .ok(
+                    Method::POST,
+                    "/api/bots/tickets/issue",
+                    ticket_request(&asked, "deny"),
+                    StatusCode::CREATED,
+                )
+                .await["ticket"]
+                .clone();
+            let dispatched = rig
+                .ok(
+                    Method::POST,
+                    "/api/bots/tickets/dispatch",
+                    json!({ "kind": "ticket", "ticket": ticket }),
+                    StatusCode::OK,
+                )
+                .await;
+            assert_eq!(dispatched["status"], "denied", "{dispatched}");
+        } else {
+            let id = asked["approvalId"].as_str().expect("approvalId");
+            rig.ok(
+                Method::POST,
+                &format!("/api/bots/{bot}/approvals/{id}/deny"),
+                json!({}),
+                StatusCode::OK,
+            )
+            .await;
+        }
+        let (run, approval): (String, String) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT r.state, a.status FROM bot_runs r \
+                     JOIN bot_approvals a ON a.run_id = r.run_id WHERE r.run_id = ?1",
+                    [&run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("run and approval");
+        assert_eq!(
+            (run.as_str(), approval.as_str()),
+            ("WAITING_APPROVAL", "denied"),
+            "{route}"
+        );
+    }
+    drop(db);
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
