@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardConfirmed
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardDecisionList
 import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardLayout
@@ -100,8 +101,12 @@ class BotParityViewModelTest {
             error("unused")
         override suspend fun confirmDashboard(host: HostProfile, botId: String, previewSha256: String, requestId: String?, milestones: List<BotDashboardMilestoneDraft>?): Result<BotDashboardConfirmReceipt> =
             error("unused")
-        override suspend fun updateDecisions(host: HostProfile, botId: String, items: List<BotDashboardDecisionDraft>): Result<List<BotDashboardDecisionItem>> =
-            error("unused")
+        override suspend fun updateDecisions(
+            host: HostProfile,
+            botId: String,
+            items: List<BotDashboardDecisionDraft>,
+            expectedVersion: String?,
+        ): Result<BotDashboardDecisionList> = error("unused")
         override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
             Result.success(emptyList())
         override suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> =
@@ -355,6 +360,9 @@ class BotParityViewModelTest {
         var writeFailure: Throwable? = null
         var slowRead: CompletableDeferred<Unit>? = null
         val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
+        val versions = mutableListOf<String?>()
+        var version: String? = null
+        var savedElsewhere: (() -> Unit)? = null
 
         override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
             loadFailure?.let { return Result.failure(it) }
@@ -364,7 +372,7 @@ class BotParityViewModelTest {
                 it.await()
             }
             return super.loadDashboard(host, botId).map {
-                (it as BotDashboardSnapshot.Active).copy(decisionItems = read)
+                (it as BotDashboardSnapshot.Active).copy(decisionItems = read, decisionsVersion = version)
             }
         }
 
@@ -372,13 +380,20 @@ class BotParityViewModelTest {
             host: HostProfile,
             botId: String,
             items: List<BotDashboardDecisionDraft>,
-        ): Result<List<BotDashboardDecisionItem>> {
+            expectedVersion: String?,
+        ): Result<BotDashboardDecisionList> {
             writes += items
+            versions += expectedVersion
+            savedElsewhere?.let {
+                savedElsewhere = null
+                it()
+                return Result.failure(ParityFailureException("dashboard_decisions_conflict", "changed", httpStatus = 409, isConflict = true))
+            }
             writeFailure?.let { return Result.failure(it) }
             stored = items.map {
                 BotDashboardDecisionItem(requireNotNull(it.itemId), it.title, it.reason, it.status, it.evidenceLinks, 2L)
             }
-            return Result.success(stored)
+            return Result.success(BotDashboardDecisionList(stored, "after-save"))
         }
     }
 
@@ -513,6 +528,53 @@ class BotParityViewModelTest {
             assertEquals(failure, vm.state.value.dashboardError)
             assertFalse(vm.state.value.loading)
         }
+    }
+
+    @Test
+    fun aListChangedBetweenReadingAndSavingIsShownAgainAndNotSentTwice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        repo.version = "v1"
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.stored = listOf(decision("a"), decision("b"))
+            repo.version = "v2"
+        }
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertEquals(1, repo.writes.size)
+        assertEquals(listOf("a" to "open", "b" to "open"), shownDecisions(vm).map { it.itemId to it.status })
+        assertEquals("그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
+        assertFalse(vm.state.value.mutatingDashboard)
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertEquals(listOf<String?>("v1", "v2"), repo.versions)
+        assertEquals(listOf("resolved", "open"), shownDecisions(vm).map { it.status })
+        assertEquals("after-save", (vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionsVersion)
+    }
+
+    @Test
+    fun aConflictWhoseNewListCannotBeReadKeepsTheShownList() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = { repo.loadFailure = IllegalArgumentException("offline") }
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
     }
 
     @Test

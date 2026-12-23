@@ -3,7 +3,7 @@ package com.agentflow.mobile.domain.repository
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
-import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardDecisionList
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -65,7 +65,8 @@ interface BotParityRepository {
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
-    ): Result<List<BotDashboardDecisionItem>>
+        expectedVersion: String? = null,
+    ): Result<BotDashboardDecisionList>
     suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>>
     suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>
     suspend fun updateMemory(host: HostProfile, botId: String, noteId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>

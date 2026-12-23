@@ -35,7 +35,7 @@ class BotDecisionServerTest : WiringServerCase() {
             """{"slug":"decision-bot","displayName":"결정 봇","kind":"specialist","role":"ops"}""",
         ).getValue("bot").jsonObject.text("botId")
         fun save(vararg drafts: BotDashboardDecisionDraft) = runBlocking {
-            owner.bots.updateDecisions(owner.host, botId, drafts.toList()).getOrThrow()
+            owner.bots.updateDecisions(owner.host, botId, drafts.toList()).getOrThrow().items
         }
         fun stored() = (runBlocking { owner.bots.loadDashboard(owner.host, botId).getOrThrow() } as BotDashboardSnapshot.Active)
             .decisionItems.sortedBy { it.title }

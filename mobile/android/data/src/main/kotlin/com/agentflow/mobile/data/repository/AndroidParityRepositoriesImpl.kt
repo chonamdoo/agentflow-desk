@@ -3,7 +3,7 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
-import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardDecisionList
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -399,13 +399,15 @@ class BotParityRepositoryImpl @Inject constructor(
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
-    ): Result<List<BotDashboardDecisionItem>> = guard.execute(host, write = true) { binding ->
+        expectedVersion: String?,
+    ): Result<BotDashboardDecisionList> = guard.execute(host, write = true) { binding ->
         val cleanBot = requireCleanId(botId, "봇")
         val body = guard.unwrap(
             api.updateDecisions(
                 binding,
                 cleanBot,
                 DashboardDecisionsRequestDto(
+                    expectedDecisionsVersion = expectedVersion,
                     decisionItems = items.map {
                         DashboardDecisionInputDto(
                             itemId = it.itemId?.trim()?.takeIf { id -> id.isNotEmpty() },
@@ -427,7 +429,7 @@ class BotParityRepositoryImpl @Inject constructor(
         }
         val rawItems = body.decisionItems
             ?: throw ParityFailureException("invalid_response", "응답에 decisionItems가 없습니다.")
-        rawItems.map(AndroidParityMappers::mapDecision)
+        BotDashboardDecisionList(rawItems.map(AndroidParityMappers::mapDecision), body.decisionsVersion)
     }
 
     override suspend fun loadMemory(
