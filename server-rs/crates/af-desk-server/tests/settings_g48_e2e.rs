@@ -869,6 +869,22 @@ mod updates_boundary_e2e {
                 "other target",
                 deployment_record(json!({ "target": OLD_RELEASE })).to_string(),
             ),
+            (
+                "confirmed without a check",
+                deployment_record(json!({ "verified": false })).to_string(),
+            ),
+            (
+                "confirmed rollback",
+                deployment_record(json!({ "kind": "rollback" })).to_string(),
+            ),
+            (
+                "returned to another release",
+                deployment_record(json!({ "result": "rolled_back" })).to_string(),
+            ),
+            (
+                "returned to nothing",
+                deployment_record(json!({ "result": "rolled_back", "fallback": null })).to_string(),
+            ),
         ] {
             fs::write(&record_path, raw).expect("write record");
             let (st, body) = api_req(srv.port, Method::GET, path, None).await;
@@ -891,8 +907,9 @@ mod updates_boundary_e2e {
                     "finishedAt": ended }),
             ),
             (
-                json!({ "kind": "rollback", "result": "rolled_back" }),
-                json!({ "state": "rolled_back", "kind": "rollback", "previousRelease": OLD_RELEASE,
+                json!({ "kind": "rollback", "result": "rolled_back",
+                    "fallback": { "release": NEW_RELEASE } }),
+                json!({ "state": "rolled_back", "kind": "rollback", "previousRelease": null,
                     "targetRelease": NEW_RELEASE, "reason": null, "verified": true, "finishedAt": ended }),
             ),
             (

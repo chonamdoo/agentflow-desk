@@ -188,10 +188,13 @@ fn describe(
     let state = match (record.phase, record.result) {
         (Phase::Settled, Some(outcome)) => {
             let chosen = running.is_some() && running.as_deref() == selected;
-            let deployed = record.target == running;
+            let deployed = record.target == running
+                && record.kind == DeploymentKind::Deploy
+                && record.verified;
+            let returned = record.fallback.as_ref().map(|to| &to.release) == running.as_ref();
             match outcome {
                 Outcome::Confirmed if chosen && deployed => DeploymentState::Confirmed,
-                Outcome::RolledBack if chosen => DeploymentState::RolledBack,
+                Outcome::RolledBack if chosen && returned => DeploymentState::RolledBack,
                 Outcome::Cancelled if chosen => DeploymentState::Cancelled,
                 _ => return ServerDeployment::unknown(running),
             }
