@@ -1204,7 +1204,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 ```
 
 - **`cards[]`.** origin마다 가장 최근 요청으로 §8을 계산한 것에, **origin 없이 시작한 run**(터미널에서 `af start`만 친 것)을 `key: "run:<run>"`, `origin: null`로 더한다. 터미널에서 시작한 일도 앱에 카드로 보인다(§7.5의 P2).
-- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·소유자 권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
+- **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3). 서버(`POST /api/af/act`)는 실행 직전 신뢰된 최신 보드의 `actions[]`에서 프로젝트·run·동작(`op`·`index`·`action_key`)·선택지(`choice`/`choice_key` 또는 `input: "text"`의 `text`)·권한을 재검증하고, 유일하게 일치한 원본 `argv`만 허용된 고정 `af`로 `AF_HUMAN_SURFACE=1`(`human: true`)을 붙여 실행한다. 임의 사용자 입력 명령·`body.argv` 전달·셸 호출·미지원 `af act` 합성은 금지한다. 소유자 연결과 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 보기 전용 휴대폰(`mobile:readonly`)과 다른 연결은 `403`으로 거절한다. 불일치·철회·모호·비허용 선택지 형식(예: `--if-unanswered` 없는 선택지)·stale 상태에서는 `403`/`409`로 거절하며 CLI 호출은 `0`건이어야 한다.
 - **`review`(`afdesk/6`).** 전부 그 run의 원장과, 원장의 `bundle.pinned`가 `digest`로 고정한 프로필 사본(§4.5)에서 계산한다. 체크아웃의 설정 파일이나 호스트의 구독 판정에서 읽지 않는다. 화면의 "이 run에 쓰인 리뷰어"는 이 필드만 읽는다.
   - `floor`: genesis에 고정된 `review_floor`(없으면 `"cross_provider"`, §15.2). `required`: 필요한 승인 수(§15.2). `max_parallel`: 고정된 프로필 사본의 `review.max_parallel`(없으면 1).
   - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
@@ -4234,6 +4234,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2878 읽지 못한 비밀 값 파일 보존
 
 `§26.4`에 읽지 못한 `vault.enc.json`을 바꾸지 않고 저장을 `500 vault_write_failed`로 거절하는 규칙을 더했다. 읽지 못한 파일 위에 새로 쓰면 전에 기억한 다른 비밀 값이 사라진다.
+
+### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
+
+`§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다: "병렬도 왜 맥에서만 승인야 폰 사용자는?"
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

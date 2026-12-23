@@ -24,8 +24,7 @@ export interface RoutineEditorItem {
   readonly routineId: string;
   readonly name: string;
   readonly triggerKind: string;
-  readonly precheckStatus: "ok" | "quiet" | "failed" | "paused";
-  readonly lastTickResult: string;
+  readonly paused: boolean;
   readonly promptMd?: string;
   readonly scheduleMode?: RoutineScheduleMode;
   readonly timezone?: string;
@@ -788,7 +787,7 @@ export function RoutineEditor({
       ) : null}
 
       {routines.map((routine) => {
-        const isPaused = routine.precheckStatus === "paused";
+        const isPaused = routine.paused;
         const isEditing = editingId === routine.routineId;
         const dryRun = dryRunResultById[routine.routineId];
         const isDryRunning = busyKeys.has(`dry:${routine.routineId}`);
@@ -800,7 +799,7 @@ export function RoutineEditor({
             className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
+              <div className="min-w-40 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate font-semibold text-foreground">{routine.name}</span>
                   <ToneBadge
@@ -810,10 +809,11 @@ export function RoutineEditor({
                     {isPaused ? "멈춤" : "활성"}
                   </ToneBadge>
                 </div>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  {routine.triggerKind} · {routine.lastTickResult}
-                  {routine.cron ? ` · ${routine.cron}` : ""}
-                </p>
+                {routine.cron ? (
+                  <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                    {routine.cron}
+                  </p>
+                ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
