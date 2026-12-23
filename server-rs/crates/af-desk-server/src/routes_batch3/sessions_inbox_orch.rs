@@ -929,14 +929,15 @@ async fn dispatch_session_turn_action_locked(
             let host_login_picked = selection
                 .as_ref()
                 .is_some_and(|s| s.account_id.is_none() && !s.preserve_account_if_same_provider);
-            if act != "respond"
-                && !host_login_picked
+            if !host_login_picked
                 && crate::session_runner::chat_account_is_unavailable(
                     db,
                     &sid_c,
                     req_provider,
                     req_account,
                 )?
+                && !db.session_has_client_message(&sid_c, &body)?
+                && !crate::session_runner::calls_a_bot(db, &body)?
             {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",

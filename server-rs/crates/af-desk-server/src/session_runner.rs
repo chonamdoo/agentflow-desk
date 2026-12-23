@@ -3377,6 +3377,15 @@ fn usable_account<'a>(
     })
 }
 
+pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
+    let text = af_desk_db::write_sessions::extract_message_text(message);
+    if !text.contains('@') {
+        return Ok(false);
+    }
+    let bots = db.list_bots()?;
+    Ok(resolve_mentioned_bot(&text, &bots).is_some() || mentions_estopped_bot(&text, &bots))
+}
+
 pub(crate) const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 

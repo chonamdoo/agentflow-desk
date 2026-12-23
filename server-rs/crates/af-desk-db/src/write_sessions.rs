@@ -996,6 +996,10 @@ impl ChatTurnModel {
                 forget_session_login_on_conn(conn, session_id, &self.provider)?;
             }
         }
+        let picks_host_login = self.account_id.is_none() && !self.preserve_account_if_same_provider;
+        if picks_host_login {
+            use_session_login_on_conn(conn, session_id, &self.provider, None)?;
+        }
         Ok(())
     }
 }
@@ -1026,6 +1030,39 @@ fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Res
         params![key, login, now_iso()],
     )?;
     Ok(())
+}
+
+fn use_session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<(), DbError> {
+    let key = session_login_key(session_id, provider);
+    let known: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let answered = match known.map(|raw| serde_json::from_str::<Value>(&raw)) {
+        Some(login) => login.is_ok_and(|login| {
+            login["answered"] == true && login["accountId"].as_str() == account_id
+        }),
+        None => {
+            session_login_on_conn(conn, session_id, provider)?
+                .is_some_and(|used| used.as_deref() == account_id)
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns \
+                     WHERE session_id = ?1 AND status = 'completed')",
+                    [session_id],
+                    |row| row.get(0),
+                )?
+        }
+    };
+    let login = json!({ "accountId": account_id, "answered": answered });
+    write_session_login_on_conn(conn, &key, &login.to_string())
 }
 
 fn session_login_on_conn(
@@ -1587,7 +1624,7 @@ fn derive_first_line_title(text: &str) -> Option<String> {
     (!truncated.is_empty()).then(|| truncated.to_string())
 }
 
-fn extract_message_text(body: &Value) -> String {
+pub fn extract_message_text(body: &Value) -> String {
     body.get("input")
         .and_then(|v| v.get("text"))
         .or_else(|| body.get("text"))
@@ -4839,32 +4876,20 @@ impl DeskDb {
         provider: &str,
         account_id: Option<&str>,
     ) -> Result<(), DbError> {
-        let key = session_login_key(session_id, provider);
-        self.with_write_tx(|tx| {
-            let known: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM desk_flags WHERE key = ?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let answered = match known.map(|raw| serde_json::from_str::<Value>(&raw)) {
-                Some(login) => login.is_ok_and(|login| {
-                    login["answered"] == true && login["accountId"].as_str() == account_id
-                }),
-                None => {
-                    session_login_on_conn(tx, session_id, provider)?
-                        .is_some_and(|used| used.as_deref() == account_id)
-                        && tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns \
-                             WHERE session_id = ?1 AND status = 'completed')",
-                            [session_id],
-                            |row| row.get(0),
-                        )?
-                }
-            };
-            let login = json!({ "accountId": account_id, "answered": answered });
-            write_session_login_on_conn(tx, &key, &login.to_string())
+        self.with_write_tx(|tx| use_session_login_on_conn(tx, session_id, provider, account_id))
+    }
+
+    pub fn session_has_client_message(
+        &self,
+        session_id: &str,
+        body: &Value,
+    ) -> Result<bool, DbError> {
+        let Some(client_message_id) = extract_client_message_id(body)? else {
+            return Ok(false);
+        };
+        self.with_conn(|conn| {
+            find_turn_by_client_message_id_on_conn(conn, session_id, &client_message_id)
+                .map(|found| found.is_some())
         })
     }
 
@@ -7859,6 +7884,38 @@ mod tests {
                 .unwrap();
             assert_eq!(db.session_login_in_use(sid, "claude").unwrap(), Some(None));
         }
+    }
+
+    #[test]
+    fn the_default_login_picked_with_a_message_is_kept_before_the_first_answer() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let sid = session.id.as_str();
+        db.set_session_login_in_use(sid, "codex", Some("acc-used"))
+            .unwrap();
+        db.confirm_session_login(sid, "codex").unwrap();
+        let mut selection = super::ChatTurnModel {
+            provider: "codex".to_string(),
+            model: "default".to_string(),
+            account_id: None,
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: true,
+        };
+        db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
+        assert_eq!(
+            db.session_login_in_use(sid, "codex").unwrap(),
+            Some(Some("acc-used".to_string()))
+        );
+        selection.preserve_account_if_same_provider = false;
+        db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
+        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
     }
 
     #[test]
