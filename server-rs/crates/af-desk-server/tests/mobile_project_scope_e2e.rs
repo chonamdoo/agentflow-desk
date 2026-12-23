@@ -1208,23 +1208,23 @@ async fn project_scoped_mobile_cannot_leak_projects_snapshot_transcripts_prs_qa_
             assert_eq!(pr_b99["title"], "Bravo Secret PR 99", "{label}");
         }
 
-        for denied_qa in [
-            "/api/qa/browser/sessions",
-            "/api/qa/browser/sessions/nonexistent/screenshot",
-            "/api/qa/mobile/devices",
-            "/api/qa/mobile/devices/android/emu-1/screenshot",
+        for (qa_path, shows_a_whole_screen) in [
+            ("/api/qa/browser/sessions", false),
+            ("/api/qa/browser/sessions/nonexistent/screenshot", false),
+            ("/api/qa/mobile/devices", false),
+            ("/api/qa/mobile/devices/android/emu-1/screenshot", true),
         ] {
-            let (st_qa, body_qa, _) = send_json(port, token, "GET", denied_qa, None).await;
-            if limited {
+            let (st_qa, body_qa, _) = send_json(port, token, "GET", qa_path, None).await;
+            if limited && shows_a_whole_screen {
                 assert_eq!(
                     st_qa,
                     StatusCode::FORBIDDEN,
-                    "{label} {denied_qa} must be denied for a limited phone: {body_qa}"
+                    "{label} {qa_path} must be denied for a limited phone: {body_qa}"
                 );
                 assert_eq!(body_qa["error"]["code"], "forbidden");
             } else {
-                let (st_owner, _, _) = send_json(port, TEST_TOKEN, "GET", denied_qa, None).await;
-                assert_eq!(st_qa, st_owner, "{label} {denied_qa}: {body_qa}");
+                let (st_owner, _, _) = send_json(port, TEST_TOKEN, "GET", qa_path, None).await;
+                assert_eq!(st_qa, st_owner, "{label} {qa_path}: {body_qa}");
             }
         }
 
@@ -1232,7 +1232,7 @@ async fn project_scoped_mobile_cannot_leak_projects_snapshot_transcripts_prs_qa_
         assert_eq!(st_bots, StatusCode::OK, "{label}");
         assert!(bots_raw.contains(bot_alpha_id), "{label}");
         assert_eq!(bots_raw.contains(bot_bravo_id), !limited, "{label}");
-        assert_eq!(bots_raw.contains(bot_global_id), !limited, "{label}");
+        assert!(bots_raw.contains(bot_global_id), "{label}");
 
         if limited {
             let (st_unreg, body_unreg, _) = send_json(
@@ -1631,21 +1631,6 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
             "{name} replay leaked unclassified: {replay}"
         );
     }
-
-    let pty_req = format!("ws://127.0.0.1:{port}/ws/pty?cols=80&rows=24");
-    let mut req = pty_req.into_client_request().expect("pty req");
-    req.headers_mut().insert(
-        "Authorization",
-        "Bearer cds_2616_alpha_std".parse().expect("auth"),
-    );
-    let pty_err = tokio_tungstenite::connect_async(req)
-        .await
-        .expect_err("project-scoped mobile must not open /ws/pty");
-    let err_str = format!("{pty_err:?}");
-    assert!(
-        err_str.contains("403"),
-        "expected 403 rejecting project-scoped /ws/pty, got {err_str}"
-    );
 
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
@@ -2380,6 +2365,8 @@ async fn scoped_phone_client_reads_never_return_foreign_data_or_reveal_existence
             "/api/usage/export.csv?from=2026-12-01&to=2026-12-31",
             "/api/schedules/calendar?start=1797897600000&end=1798502400000",
             "/api/providers/claude/history",
+            "/api/providers/codex/history/hide",
+            "/api/orchestration/orchestrator/messages",
         ]
         .map(str::to_string),
     );
@@ -2556,7 +2543,7 @@ async fn scoped_phone_usage_adds_every_allowed_project_and_id_form() {
 #[tokio::test]
 async fn unrestricted_phone_keeps_qa_and_provider_history_reads() {
     let fx = start_scope_fixture("unrestricted").await;
-    for path in [
+    let reopened = [
         "/api/qa/browser/sessions",
         "/api/qa/mobile/devices",
         "/api/providers/claude/history",
@@ -2564,13 +2551,20 @@ async fn unrestricted_phone_keeps_qa_and_provider_history_reads() {
         "/api/decision-metrics/summary",
         "/api/af/incidents",
         "/api/mobile/devices",
-    ] {
+    ];
+    for path in reopened {
         let (owner_status, _, _) = fx.get(TEST_TOKEN, path).await;
         let (status, _, raw) = fx.get(UNRESTRICTED_PHONE, path).await;
         assert_eq!(status, owner_status, "{path}: {raw}");
         assert_ne!(status, StatusCode::FORBIDDEN, "{path}: {raw}");
     }
     for (token, scope, projects) in restricted_phones() {
+        for path in reopened {
+            let (owner_status, _, _) = fx.get(TEST_TOKEN, path).await;
+            let (status, _, raw) = fx.get(token, path).await;
+            assert_eq!(status, owner_status, "{scope} {projects:?} {path}: {raw}");
+            fx.assert_no_foreign_data(&format!("{scope} {projects:?} {path}"), &raw);
+        }
         for path in MOBILE_READ_ROUTE_POLICIES
             .iter()
             .filter(|entry| entry.policy == MobileReadScopePolicy::DeniedWhenProjectScoped)
@@ -2696,15 +2690,6 @@ async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
             assert!(!status.is_success(), "{context}: {raw}");
             assert_eq!(status, missing_status, "{context}: {raw} / {missing_raw}");
         }
-        let (status, _, raw) = send_json(
-            fx.port,
-            token,
-            "GET",
-            "/api/orchestration/orchestrator",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{scope} {projects:?}: {raw}");
         for encoded in [
             "/api/projects/proj%2Dbravosecret",
             "/api/projects/proj%252Dbravosecret",
@@ -3219,11 +3204,7 @@ async fn scoped_phone_lists_keep_allowed_rows_and_drop_foreign_rows() {
         for path in orchestrator_paths {
             let (status, _, raw) = fx.get(token, path).await;
             assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
-            assert_eq!(
-                raw.contains(&orchestrator),
-                !restricted,
-                "{token} {path}: {raw}"
-            );
+            assert!(raw.contains(&orchestrator), "{token} {path}: {raw}");
             if restricted {
                 fx.assert_no_foreign_data(&format!("{token} {path}"), &raw);
             }
@@ -3252,11 +3233,7 @@ async fn scoped_phone_lists_keep_allowed_rows_and_drop_foreign_rows() {
             .iter()
             .filter_map(|device| device["id"].as_str())
             .collect();
-        if restricted {
-            assert_eq!(ids, [format!("dev-{token}")], "{token}: {raw}");
-        } else {
-            assert_eq!(ids.len(), PHONES.len() + 1, "{token}: {raw}");
-        }
+        assert_eq!(ids.len(), PHONES.len() + 1, "{token}: {raw}");
     }
     assert_eq!(seen[0], seen[1], "an unlimited phone must match the owner");
     for (restricted, row) in &seen {
@@ -3878,7 +3855,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             ("autorun-only-alpha", true),
             ("autorun-only-bravo", false),
             ("autorun-split", false),
-            ("autorun-none", false),
+            ("autorun-none", true),
         ] {
             let context = format!("{scope} {projects:?} {run}");
             if list.contains(&format!("\"{run}\"")) != visible {
@@ -3910,7 +3887,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             "room.message",
             None,
             json!({"roomId": "room-partly", "botId": "bot-alpha"}),
-            false,
+            true,
         ),
         (
             "room.message",
@@ -3976,7 +3953,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             "bot.chat.message",
             None,
             json!({"botId": "bot-free", "sessionId": alpha}),
-            false,
+            true,
         ),
         (
             "bot.chat.message",
@@ -4024,7 +4001,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             "automation.run.updated",
             None,
             json!({"runId": "autorun-none"}),
-            false,
+            true,
         ),
         (
             "automation.run.started",
@@ -4048,7 +4025,7 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             "automation.guard.decision",
             None,
             json!({"automationId": shared}),
-            false,
+            true,
         ),
         (
             "automation.guard.decision",
@@ -4058,6 +4035,91 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         ),
     ];
     let mut events = events;
+    db.with_conn(|conn| {
+        for (id, project) in [
+            ("conflict-alpha", Some("proj-alpha")),
+            ("conflict-bravosecret", Some("proj-bravosecret")),
+        ] {
+            conn.execute(
+                "INSERT INTO conflicts (id, project_id, record, created_at) VALUES (?1, ?2, '{}', ?3)",
+                af_desk_db::rusqlite::params![id, project, SEED_NOW],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed conflicts");
+    let free = free_session.as_str();
+    events.extend([
+        (
+            "connector.created",
+            None,
+            json!({"connectorId": "connector-shared", "kind": "telegram"}),
+            true,
+        ),
+        ("inbox.updated", None, json!({"id": "inbox-free"}), true),
+        (
+            "session.updated",
+            Some(free),
+            json!({"sessionId": free}),
+            true,
+        ),
+        (
+            "session.updated",
+            Some(free),
+            json!({"sessionId": free, "projectId": "proj-bravosecret"}),
+            false,
+        ),
+        (
+            "bot.chat.message",
+            None,
+            json!({"botId": "bot-free", "linkedProjectId": "proj-bravosecret"}),
+            false,
+        ),
+        ("bot.chat.message", None, json!({"botId": "bot-free"}), true),
+    ]);
+    for (tag, visible) in [("alpha", true), ("bravosecret", false)] {
+        events.extend([
+            (
+                "personal_action.proposed",
+                None,
+                json!({"botId": format!("bot-{tag}")}),
+                visible,
+            ),
+            (
+                "runner.connected",
+                None,
+                json!({"id": format!("runner-{tag}"), "runnerId": null}),
+                visible,
+            ),
+            (
+                "channel_ticket.delivery_completed",
+                None,
+                json!({"actionId": format!("ticket-{tag}")}),
+                visible,
+            ),
+            (
+                "conflict.resolved",
+                None,
+                json!({"conflictId": format!("conflict-{tag}")}),
+                visible,
+            ),
+        ]);
+    }
+    let foreign_automation = automation("Bound bravo", json!({"projectId": "proj-bravosecret"}));
+    events.extend([
+        (
+            "automation.imported",
+            None,
+            json!({"ids": [bound, shared, foreign_automation], "count": 3}),
+            true,
+        ),
+        (
+            "automation.imported",
+            None,
+            json!({"ids": [foreign_automation], "count": 1}),
+            false,
+        ),
+    ]);
     events.extend([
         (
             "automation.run.updated",
@@ -4168,9 +4230,15 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         if !seen.contains("LIVE<end>") {
             seen.push_str(&read_ws_until(ws, "LIVE<end>").await.join("\n"));
         }
+        if seen.contains(&foreign_automation) != (*token == TEST_TOKEN) {
+            problems.push(format!(
+                "{token}: automation.imported named a foreign automation"
+            ));
+        }
         for (at, (event_type, _, payload, visible)) in events.iter().enumerate() {
             for kind in ["STORED", "LIVE"] {
-                let expected = *token == TEST_TOKEN || *visible;
+                let sent = *visible && (kind, *event_type) != ("LIVE", "automation.imported");
+                let expected = *token == TEST_TOKEN || sent;
                 if seen.contains(&format!("{kind}<{at}>")) != expected {
                     problems.push(format!(
                         "{token} {kind} {event_type} {payload}: expected {expected}"
@@ -4318,53 +4386,150 @@ async fn scoped_phone_project_filter_accepts_stored_and_public_ids_alike() {
     fx.stop().await;
 }
 
+fn seed_projectless_items(fx: &ScopeFixture) {
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, session_id, created_at, updated_at) \
+             VALUES ('inbox-loose-bravosecret', 'info', 'open', 'normal', 'needs_you', 'loose', ?1, ?2, ?2)",
+            [fx.bravo_session.as_str(), SEED_NOW],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+             VALUES ('conv-free', 'bot-free', 'free', 1, 1)",
+            [],
+        )?;
+        for (seq, tag, project) in [
+            (1, "free", None),
+            (2, "alpha", Some("proj-alpha")),
+            (3, "bravosecret", Some("proj-bravosecret")),
+        ] {
+            conn.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, created_at) \
+                 VALUES (?1, 'conv-free', 'bot-free', ?2, 'assistant', ?1, ?3, ?2)",
+                af_desk_db::rusqlite::params![format!("msg-{tag}"), seq, project],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed projectless items");
+}
+
 #[tokio::test]
-async fn scoped_phone_cannot_write_to_resources_without_a_project() {
+async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_items() {
     let fx = start_scope_fixture("unbound").await;
     let free = seed_unbound_rows(&fx).await;
+    seed_projectless_items(&fx);
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let reads = [
+        ("/api/bots".to_string(), "\"bot-free\""),
+        ("/api/bots/bot-free".to_string(), "\"bot-free\""),
+        ("/api/bots/bot-free/messages".to_string(), "\"msg-free\""),
+        ("/api/bots/bot-free/messages".to_string(), "\"msg-alpha\""),
+        ("/api/bots/rooms".to_string(), "\"room-free\""),
+        ("/api/bots/rooms".to_string(), "\"room-partly\""),
+        ("/api/bots/rooms/room-free".to_string(), "\"room-free\""),
+        ("/api/bots/rooms/room-partly".to_string(), "\"room-partly\""),
+        ("/api/sessions".to_string(), free.as_str()),
+        (format!("/api/sessions/{free}"), free.as_str()),
+        ("/api/snapshot".to_string(), free.as_str()),
+        ("/api/snapshot".to_string(), "\"inbox-free\""),
+        ("/api/inbox".to_string(), "\"inbox-free\""),
+        ("/api/inbox/inbox-free".to_string(), "\"inbox-free\""),
+    ];
+    let mut problems = Vec::new();
+    for token in restricted_phones()
+        .into_iter()
+        .map(|(token, _, _)| token)
+        .chain([UNRESTRICTED_PHONE])
+    {
+        let restricted = token != UNRESTRICTED_PHONE;
+        for (path, marker) in &reads {
+            let (status, _, raw) = fx.get(token, path).await;
+            if status != StatusCode::OK || !raw.contains(marker) {
+                problems.push(format!(
+                    "{token} {path} must show {marker}: {status} {raw:.300}"
+                ));
+            }
+            if restricted && (raw.contains("bravosecret") || raw.contains("room-mixed")) {
+                problems.push(format!("{token} {path} leaked: {raw:.300}"));
+            }
+        }
+        for (hidden, missing) in [
+            ("/api/bots/rooms/room-mixed", "/api/bots/rooms/missing-2616"),
+            (
+                "/api/inbox/inbox-loose-bravosecret",
+                "/api/inbox/missing-2616",
+            ),
+        ] {
+            let (status, _, raw) = fx.get(token, hidden).await;
+            let (missing_status, _, missing_raw) = fx.get(token, missing).await;
+            let id = hidden.rsplit('/').next().expect("id");
+            let same = status == missing_status
+                && raw.replace(id, "") == missing_raw.replace("missing-2616", "");
+            if same != restricted {
+                problems.push(format!("{token} {hidden}: {status} {raw:.300}"));
+            }
+        }
+        let (_, counts, raw) = fx.get(token, "/api/inbox/counts").await;
+        let (_, activity, _) = fx.get(token, "/api/activity").await;
+        let expected = if restricted { 2 } else { 4 };
+        if counts["open"] != expected || activity["inbox"] != expected {
+            problems.push(format!("{token} inbox counts: {raw} {activity}"));
+        }
+    }
+
     let writes = [
         (
-            "PATCH",
             format!("/api/sessions/{free}"),
             "/api/sessions/missing-2616",
-            "session_not_found",
-            json!({"title": "taken over"}),
+            "title",
         ),
         (
-            "PATCH",
             "/api/bots/bot-free".to_string(),
             "/api/bots/missing-2616",
-            "bot_not_found",
-            json!({"displayName": "taken over"}),
+            "displayName",
         ),
         (
-            "PATCH",
             "/api/bots/rooms/room-free".to_string(),
             "/api/bots/rooms/missing-2616",
-            "room_not_found",
-            json!({"name": "taken over"}),
+            "name",
         ),
         (
-            "PATCH",
             "/api/bots/rooms/room-partly".to_string(),
             "/api/bots/rooms/missing-2616",
-            "room_not_found",
-            json!({"name": "taken over"}),
+            "name",
         ),
     ];
     for (token, scope, projects) in restricted_phones() {
-        if scope != "mobile:standard" {
+        let body = |field: &str| json!({field: format!("renamed by {token}")});
+        for (path, missing, field) in &writes {
+            let context = format!("{scope} {projects:?} PATCH {path}");
+            let body = body(field);
+            let (status, _, raw) = send_json(fx.port, token, "PATCH", path, Some(&body)).await;
+            let (_, _, stored) = fx.get(TEST_TOKEN, path).await;
+            let renamed = stored.contains(&format!("renamed by {token}"));
+            if scope == "mobile:readonly" {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {raw}");
+                assert!(!renamed, "{context}: {stored}");
+                continue;
+            }
+            if status != StatusCode::OK || !renamed {
+                problems.push(format!("{context}: {status} {raw:.300}"));
+            }
+            let phone = send_json(fx.port, token, "PATCH", missing, Some(&body)).await;
+            let owner = send_json(fx.port, TEST_TOKEN, "PATCH", missing, Some(&body)).await;
+            assert_eq!(phone, owner, "{context}: a missing id keeps its answer");
+        }
+        if scope == "mobile:readonly" {
             continue;
         }
-        for (method, path, missing, code, body) in &writes {
-            let context = format!("{projects:?} {method} {path}");
-            let (status, reply, raw) = send_json(fx.port, token, method, path, Some(body)).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
-            assert_eq!(reply["error"]["code"], *code, "{context}: {raw}");
-            let phone = send_json(fx.port, token, method, missing, Some(body)).await;
-            let owner = send_json(fx.port, TEST_TOKEN, method, missing, Some(body)).await;
-            assert_eq!(phone, owner, "{context}: a missing id keeps its answer");
+        for room in ["room-mixed", "room-bravosecret"] {
+            let path = format!("/api/bots/rooms/{room}");
+            let body = body("name");
+            let (status, reply, raw) = send_json(fx.port, token, "PATCH", &path, Some(&body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{projects:?} {path}: {raw}");
+            assert_eq!(reply["error"]["code"], "room_not_found", "{raw}");
         }
         for (bot, expected) in [
             (
@@ -4391,26 +4556,502 @@ async fn scoped_phone_cannot_write_to_resources_without_a_project() {
             "{projects:?}: the checklist contract keeps projectless bots open: {raw}"
         );
     }
-    assert_eq!(
-        db.get_session(&free)
-            .expect("free session")
-            .title
-            .as_deref(),
-        Some("Free Session")
-    );
-    assert_eq!(
-        db.get_bot("bot-free").expect("free bot")["displayName"],
-        "bot-free"
-    );
-    for (method, path, _, _, body) in &writes[..2] {
-        for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
-            let (status, _, raw) = send_json(fx.port, token, method, path, Some(body)).await;
-            assert!(
-                status.is_success(),
-                "{token} {method} {path}: {status} {raw}"
-            );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    for room in ["room-mixed", "room-bravosecret"] {
+        let detail = db.room_detail(room, false).expect("room detail");
+        assert!(!detail.to_string().contains("renamed by"), "{detail}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_uses_the_whole_pm_conversation_like_an_unlimited_phone() {
+    let fx = start_scope_fixture("whole-pm").await;
+    const PATH: &str = "/api/orchestration/orchestrator";
+    let (status, opened, raw) = fx.get(UNRESTRICTED_PHONE, PATH).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let id = opened["session"]["id"].as_str().expect("orchestrator id");
+    let mut problems = Vec::new();
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let session = format!("/api/sessions/{id}");
+        for path in [
+            PATH,
+            &session,
+            "/api/orchestration/overview",
+            "/api/orchestration/roles",
+            "/api/snapshot",
+        ] {
+            let (status, _, raw) = fx.get(token, path).await;
+            if status != StatusCode::OK || !raw.contains(id) {
+                problems.push(format!("{context} GET {path}: {status} {raw:.300}"));
+            }
+            fx.assert_no_foreign_data(&format!("{context} GET {path}"), &raw);
+        }
+        for path in [PATH.to_string(), format!("{PATH}/messages")] {
+            let body = json!({});
+            let phone = send_json(fx.port, token, "POST", &path, Some(&body)).await;
+            let unlimited =
+                send_json(fx.port, UNRESTRICTED_PHONE, "POST", &path, Some(&body)).await;
+            if scope == "mobile:readonly" {
+                assert_eq!(phone.0, StatusCode::FORBIDDEN, "{context} {path}");
+            } else if (phone.0, &phone.1["error"], &phone.1["session"]["id"])
+                != (
+                    unlimited.0,
+                    &unlimited.1["error"],
+                    &unlimited.1["session"]["id"],
+                )
+            {
+                problems.push(format!("{context} POST {path}: {phone:?} != {unlimited:?}"));
+            }
+        }
+        for tag in ["proj-bravosecret", "pub-bravosecret"] {
+            let path = format!("/api/orchestration/projects/{tag}/pm");
+            let (status, _, raw) = fx.get(token, &path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{context} {path}: {raw}");
         }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    fx.stop().await;
+}
+
+fn write_incidents(fx: &ScopeFixture) {
+    let data_dir = fx.root.join("data");
+    let tags = [
+        ("alpha", json!("proj-alpha")),
+        ("free", Value::Null),
+        ("bravosecret", json!("proj-bravosecret")),
+    ];
+    let (mut drafts, mut approvals, mut tracking) = (json!({}), json!({}), json!({}));
+    let mut incidents = Vec::new();
+    let mut dispatches = Vec::new();
+    let mut keys = json!({});
+    for (tag, project) in tags {
+        let id = format!("inc-{tag}");
+        drafts[&id] = json!({
+            "status": "draft",
+            "contract_id": "desk_projection_parity",
+            "owner_repo": "desk",
+            "data": {"projectId": project, "symptom": format!("{tag} symptom"), "summary": format!("{tag} summary")}
+        });
+        incidents.push(json!({"draft_id": format!("old-{tag}"), "project": project, "summary": format!("{tag} old")}));
+        approvals[format!("approval-{tag}")] = json!({
+            "approval_id": format!("approval-{tag}"),
+            "draft_id": id,
+            "target_repo": "desk",
+            "action": "create",
+            "visibility": "shareable",
+            "body_sha256": sha256_lower_hex(tag.as_bytes()),
+            "approved_by": format!("owner of {tag}"),
+            "approved_at": SEED_NOW
+        });
+        tracking[&id] = json!({"status": "open", "summary": format!("{tag} tracking")});
+        let key = format!("key-{tag}");
+        dispatches.push(json!({
+            "request_marker": format!("marker-{tag}"),
+            "delivery_key": key,
+            "target_repo": "desk",
+            "draft_id": id,
+            "approval_id": format!("approval-{tag}"),
+            "action": "create",
+            "state": "pending",
+            "body_sha256": sha256_lower_hex(tag.as_bytes()),
+            "external_requests_sent": 0,
+            "created_at": SEED_NOW,
+            "updated_at": SEED_NOW
+        }));
+        keys[&key] = json!(id);
+    }
+    fs::write(
+        data_dir.join("af-incidents.json"),
+        json!({
+            "drafts": drafts,
+            "incidents": incidents,
+            "approvals": approvals,
+            "tracking": tracking,
+            "dispatchLedger": {"records": dispatches, "delivery_keys": keys}
+        })
+        .to_string(),
+    )
+    .expect("write incidents");
+    fs::write(
+        data_dir.join("af-incidents-tracking.json"),
+        tracking.to_string(),
+    )
+    .expect("write tracking");
+}
+
+#[tokio::test]
+async fn scoped_phone_incidents_and_repro_runs_keep_allowed_and_projectless_rows() {
+    let fx = start_scope_fixture("incidents").await;
+    write_incidents(&fx);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let mut plans = BTreeMap::new();
+    for (tag, project) in [
+        ("alpha", Some("proj-alpha")),
+        ("free", None),
+        ("bravosecret", Some("proj-bravosecret")),
+    ] {
+        let created = fx
+            .owner(
+                "POST",
+                "/api/oncall/repro-plan",
+                json!({"title": format!("Repro {tag}"), "incidentSummary": format!("{tag} broke"), "surface": "web"}),
+            )
+            .await;
+        let plan = created["plan"]["planId"]
+            .as_str()
+            .expect("plan id")
+            .to_string();
+        if let Some(project) = project {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO qa_requests (request_id, project_id, commit_sha, af_run, card_key, kind, suite_id, suite_version, required_platforms_json, payload_sha256, state, created_at, updated_at) \
+                     VALUES (?1, ?2, 'deadbeef', ?3, ?1, 'oncall_repro', 'repro', '1', '[\"web\"]', ?5, 'draft', ?4, ?4)",
+                    [
+                        format!("repro-{tag}").as_str(),
+                        project,
+                        format!("oncall-repro:{plan}").as_str(),
+                        SEED_NOW,
+                        sha256_lower_hex(tag.as_bytes()).as_str(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("bind repro plan");
+        }
+        plans.insert(tag, plan);
+    }
+    let lists = [
+        "/api/af/incidents",
+        "/api/af/retro/incidents",
+        "/api/oncall/repro-runs",
+    ];
+    let mut problems = Vec::new();
+    for token in restricted_phones()
+        .into_iter()
+        .map(|(token, _, _)| token)
+        .chain([UNRESTRICTED_PHONE, TEST_TOKEN])
+    {
+        let restricted = !matches!(token, UNRESTRICTED_PHONE | TEST_TOKEN);
+        for path in lists {
+            let (status, body, raw) = fx.get(token, path).await;
+            if status != StatusCode::OK {
+                problems.push(format!("{token} {path}: {status} {raw:.300}"));
+                continue;
+            }
+            let is_repro = path == "/api/oncall/repro-runs";
+            for (tag, plan) in &plans {
+                let marker = if is_repro {
+                    plan.clone()
+                } else {
+                    format!("inc-{tag}")
+                };
+                let visible = !restricted || *tag != "bravosecret";
+                if raw.contains(&marker) != visible {
+                    problems.push(format!("{token} {path} {tag}: {raw:.600}"));
+                }
+            }
+            if restricted && raw.contains("bravosecret") {
+                problems.push(format!("{token} {path} leaked: {raw:.600}"));
+            }
+            let expected = if restricted { 2 } else { 3 };
+            for key in ["total", "awaitingApproval", "trackedCount"] {
+                if body.get(key).is_some_and(|count| *count != expected) {
+                    problems.push(format!("{token} {path} {key}: {raw:.300}"));
+                }
+            }
+        }
+        for (tag, visible) in [
+            ("alpha", true),
+            ("free", true),
+            ("bravosecret", !restricted),
+        ] {
+            let path = format!("/api/af/incidents/drafts/inc-{tag}");
+            let (status, _, raw) = fx.get(token, &path).await;
+            let (missing_status, _, missing) =
+                fx.get(token, "/api/af/incidents/drafts/inc-missing").await;
+            assert_eq!(missing_status, StatusCode::NOT_FOUND, "{missing}");
+            let hidden =
+                status == missing_status && raw.replace(tag, "") == missing.replace("missing", "");
+            if (status == StatusCode::OK) != visible || hidden == visible {
+                problems.push(format!("{token} {path}: {status} {raw:.300}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    fx.stop().await;
+}
+
+async fn fake_qa_browser(listener: tokio::net::TcpListener) {
+    while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(text.as_str()).expect("cdp request");
+                let result = match request["method"].as_str().unwrap_or_default() {
+                    "Target.getTargets" => {
+                        json!({"targetInfos": [{"type": "page", "targetId": "page"}]})
+                    }
+                    "Target.attachToTarget" => json!({"sessionId": "target"}),
+                    "Browser.getVersion" => json!({"userAgent": "Fixture desktop"}),
+                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "frame"}}}),
+                    "Page.createIsolatedWorld" => json!({"executionContextId": 1}),
+                    "Runtime.evaluate" => {
+                        json!({"result": {"value": {"url": "about:blank", "title": ""}}})
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({"id": request["id"], "result": result}).to_string();
+                if socket.send(Message::Text(reply.into())).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+async fn install_fake_qa_browser(fx: &ScopeFixture) -> tokio::task::JoinHandle<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake browser");
+    let port = listener.local_addr().expect("addr").port();
+    let binary = fx.root.join("bin/qa-browser");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in --user-data-dir=*) profile=\"${{arg#*=}}\" ;; esac\ndone\nprintf '%s\\n' '{port}' '/devtools/browser/fixture' > \"$profile/DevToolsActivePort\"\nexec /bin/sleep 120\n"
+        ),
+    )
+    .expect("write fake browser");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).expect("chmod fake browser");
+    fx.state.set_test_qa_browser_bin(binary).await;
+    tokio::spawn(fake_qa_browser(listener))
+}
+
+#[tokio::test]
+async fn scoped_phone_qa_browser_sessions_stay_inside_the_allowed_projects() {
+    const SESSIONS: &str = "/api/qa/browser/sessions";
+    let fx = start_scope_fixture("qa-browser").await;
+    let browser = install_fake_qa_browser(&fx).await;
+    let mut ids = BTreeMap::new();
+    for (tag, body) in [
+        ("alpha", json!({"projectId": "proj-alpha"})),
+        ("free", json!({})),
+        ("bravosecret", json!({"projectId": "proj-bravosecret"})),
+    ] {
+        let created = fx.owner("POST", SESSIONS, body).await;
+        let id = created["session"]["sessionId"].as_str().expect("id");
+        ids.insert(tag, id.to_string());
+    }
+    let mut problems = Vec::new();
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, _, raw) = fx.get(token, SESSIONS).await;
+        for (tag, id) in &ids {
+            if status != StatusCode::OK || raw.contains(id) != (*tag != "bravosecret") {
+                problems.push(format!("{context} list {tag}: {status} {raw:.300}"));
+            }
+            let path = format!("{SESSIONS}/{id}/diagnostics");
+            let (status, _, raw) = fx.get(token, &path).await;
+            let missing = format!("{SESSIONS}/00000000-0000-4000-8000-000000002616/diagnostics");
+            let missing = fx.get(token, &missing).await;
+            let hidden = (status, &raw) == (missing.0, &missing.2);
+            if hidden != (*tag == "bravosecret") || (!hidden && status != StatusCode::OK) {
+                problems.push(format!("{context} {tag} diagnostics: {status} {raw:.300}"));
+            }
+        }
+        if scope == "mobile:readonly" {
+            continue;
+        }
+        let foreign = format!("{SESSIONS}/{}", ids["bravosecret"]);
+        let (status, _, raw) = send_json(fx.port, token, "DELETE", &foreign, None).await;
+        if status != StatusCode::NOT_FOUND {
+            problems.push(format!("{context} close foreign: {status} {raw}"));
+        }
+        for project in ["proj-bravosecret", "missing-2616"] {
+            let body = json!({"projectId": project});
+            let (status, reply, raw) =
+                send_json(fx.port, token, "POST", SESSIONS, Some(&body)).await;
+            if (status, reply["error"]["code"].as_str())
+                != (StatusCode::NOT_FOUND, Some("project_not_found"))
+            {
+                problems.push(format!("{context} create {project}: {status} {raw}"));
+            }
+        }
+        let body = json!({"projectId": projects[0]});
+        let (status, own, raw) = send_json(fx.port, token, "POST", SESSIONS, Some(&body)).await;
+        if status != StatusCode::CREATED {
+            problems.push(format!("{context} create own: {status} {raw}"));
+            continue;
+        }
+        let id = own["session"]["sessionId"].as_str().expect("own id");
+        let path = format!("{SESSIONS}/{id}");
+        let (status, _, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+        if status != StatusCode::OK {
+            problems.push(format!("{context} close own: {status} {raw}"));
+        }
+    }
+    let (_, owner, raw) = fx.get(TEST_TOKEN, SESSIONS).await;
+    if owner["sessions"].as_array().map(Vec::len) != Some(ids.len()) {
+        problems.push(format!("a restricted phone closed another session: {raw}"));
+    }
+    for id in ids.values() {
+        send_json(
+            fx.port,
+            TEST_TOKEN,
+            "DELETE",
+            &format!("{SESSIONS}/{id}"),
+            None,
+        )
+        .await;
+    }
+    browser.abort();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_shared_screens_drop_only_foreign_rows() {
+    let fx = start_scope_fixture("shared-screens").await;
+    seed_scoped_rows(&fx);
+    seed_unbound_rows(&fx).await;
+    seed_projectless_items(&fx);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        for session in [&fx.alpha_session, &fx.bravo_session] {
+            conn.execute(
+                "UPDATE sessions SET provider = 'codex', resume_token = id, status = 'running' WHERE id = ?1",
+                [session.as_str()],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, created_at, updated_at) VALUES ('bot-free', 'connector-shared', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed shared screens");
+    let mut blobs = BTreeMap::new();
+    for tag in ["free", "alpha", "bravosecret"] {
+        let blob = db
+            .store_tool_output_blob(
+                "bot_chat_message",
+                &format!("msg-{tag}"),
+                &format!("output {tag}"),
+            )
+            .expect("store output");
+        blobs.insert(tag, blob.blob_id);
+        fx.owner(
+            "POST",
+            &format!("/api/bots/bot-{tag}/computer/takeover"),
+            json!({"mode": "user_takeover"}),
+        )
+        .await;
+    }
+    fx.owner(
+        "POST",
+        "/api/af/diagnostics/render",
+        json!({"projectId": "proj-alpha", "note": "alpha trace"}),
+    )
+    .await;
+    let recorded = |raw: &Value| raw["recorded"].as_i64();
+    let mut problems = Vec::new();
+    for token in restricted_phones()
+        .into_iter()
+        .map(|(token, _, _)| token)
+        .chain([UNRESTRICTED_PHONE])
+    {
+        let restricted = token != UNRESTRICTED_PHONE;
+        for (path, visible) in [
+            ("/api/af/diagnostics", vec!["alpha trace"]),
+            ("/api/computer/status", vec!["bot-alpha", "bot-free"]),
+        ] {
+            let (status, _, raw) = fx.get(token, path).await;
+            if status != StatusCode::OK || !visible.iter().all(|marker| raw.contains(marker)) {
+                problems.push(format!("{token} {path}: {status} {raw:.400}"));
+            }
+            if raw.contains("bravosecret") == restricted {
+                problems.push(format!("{token} {path} foreign row: {raw:.400}"));
+            }
+        }
+        for (tag, blob) in &blobs {
+            let path = format!("/api/bots/tool-output/{blob}");
+            let (status, _, raw) = fx.get(token, &path).await;
+            let visible = !restricted || *tag != "bravosecret";
+            if status.is_success() != visible
+                || raw.contains("output bravosecret") == restricted && *tag == "bravosecret"
+            {
+                problems.push(format!("{token} {path} {tag}: {status} {raw:.300}"));
+            }
+        }
+        for path in ["/api/channels/status", "/api/channels/ingress"] {
+            let (status, body, raw) = fx.get(token, path).await;
+            let expected = if restricted { [1, 1, 2] } else { [2, 2, 3] };
+            let seen = [
+                body["pairedCount"].as_i64(),
+                body["activeTicketCount"].as_i64(),
+                body["channels"][0]["boundBotCount"].as_i64(),
+            ];
+            if status != StatusCode::OK || seen != expected.map(Some) {
+                problems.push(format!("{token} {path}: {status} {raw:.600}"));
+            }
+        }
+        let (_, history, raw) = fx.get(token, "/api/providers/codex/history").await;
+        if recorded(&history) != Some(if restricted { 1 } else { 2 }) {
+            problems.push(format!("{token} history: {raw:.300}"));
+        }
+        for provider in af_desk_server::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["provider-2616"])
+        {
+            let path = format!("/api/providers/{provider}/history");
+            let (status, _, raw) = fx.get(token, &path).await;
+            let (owner_status, _, _) = fx.get(TEST_TOKEN, &path).await;
+            if status != owner_status || (restricted && raw.contains("bravosecret")) {
+                problems.push(format!(
+                    "{token} {path}: {status} != {owner_status} {raw:.300}"
+                ));
+            }
+        }
+        let retro = "/api/af/retro/proposals";
+        let (own_status, _, own) = fx.get(token, &format!("{retro}?project=proj-alpha")).await;
+        let (owner_status, _, _) = fx
+            .get(TEST_TOKEN, &format!("{retro}?project=proj-alpha"))
+            .await;
+        if own_status != owner_status {
+            problems.push(format!("{token} own retro: {own_status} {own:.300}"));
+        }
+        let (foreign_status, _, foreign) = fx
+            .get(token, &format!("{retro}?project=proj-bravosecret"))
+            .await;
+        let (missing_status, _, missing) = fx
+            .get(token, &format!("{retro}?project=missing-2616"))
+            .await;
+        let hidden = foreign_status == missing_status
+            && foreign.replace("proj-bravosecret", "") == missing.replace("missing-2616", "");
+        if hidden != restricted {
+            problems.push(format!(
+                "{token} foreign retro: {foreign_status} {foreign:.300}"
+            ));
+        }
+        let (all_status, _, all) = fx.get(token, retro).await;
+        if (all_status == StatusCode::FORBIDDEN) != restricted {
+            problems.push(format!(
+                "{token} machine-wide retro: {all_status} {all:.300}"
+            ));
+        }
+        let (status, studios, raw) = fx.get(token, "/api/studios").await;
+        if status != StatusCode::OK || studios["studios"].is_null() {
+            problems.push(format!("{token} studios: {status} {raw:.300}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     fx.stop().await;
 }
 
@@ -4547,8 +5188,8 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         assert_eq!(item["status"], "open", "{raw}");
         assert_eq!(inbox_row(&db, "inbox-alpha")["attempts"], attempts + 1);
 
-        let (status, _, _) = fx.get(token, "/api/inbox/inbox-free").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, raw) = fx.get(token, "/api/inbox/inbox-free").await;
+        assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
         let (status, reply, raw) = post(
             token,
             "/api/inbox/dismiss".to_string(),

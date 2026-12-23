@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
+use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_trust_anchors};
 use af_skill_bundle::store::keys::VerifyingKey;
@@ -256,6 +257,16 @@ impl Drop for Env {
 }
 
 async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    http_as(port, TOKEN, method, path, body).await
+}
+
+async fn http_as(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -272,7 +283,7 @@ async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (St
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Full::new(bytes::Bytes::from(bytes)))
         .expect("request");
@@ -548,5 +559,101 @@ async fn proposals_name_bots_with_an_older_owner_pin_and_never_touch_the_pins() 
         "proposals never change a bot pin"
     );
     assert!(!env.calls_log().contains("pin"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
+    let env = Env::new("proposals-scope");
+    env.publish("alpha", "1.0.0", "a");
+    env.publish("alpha", "1.1.0", "a2");
+    env.activate("alpha@1.1.0", 0);
+    env.write_config();
+    let server = env.start().await;
+    let port = server.port();
+    wait_for_status(port, |body| body["state"] == "ok").await;
+    let devices: Vec<Value> = [
+        ("cds_skills_open", json!([])),
+        ("cds_skills_a", json!(["proj-a"])),
+    ]
+    .into_iter()
+    .map(|(token, projects)| {
+        json!({
+            "id": format!("dev-{token}"),
+            "tokenHash": sha256_lower_hex(token.as_bytes()),
+            "label": token,
+            "scope": "mobile:standard",
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "projectIds": projects,
+        })
+    })
+    .collect();
+    fs::write(
+        env.home.join("remote-access.json"),
+        json!({ "devices": devices }).to_string(),
+    )
+    .expect("remote-access.json");
+
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open(&env.home.join("agentflow.db"), Some(&migrations)).expect("open db");
+    let mut ids = Vec::new();
+    for (slug, project) in [
+        ("bot-of-a", Some("proj-a")),
+        ("bot-of-b", Some("proj-b")),
+        ("bot-of-none", None),
+    ] {
+        let (code, bot) = http(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({"slug": slug, "displayName": slug, "kind": "specialist", "role": "ops"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED);
+        let bot_id = bot["bot"]["botId"].as_str().expect("botId").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET current_project_id = ?2 WHERE bot_id = ?1",
+                params![bot_id, project],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_skill_catalog \
+                 (bot_id, skill_id, git_commit, tree_sha256, name, description, manifest_json, instructions_bytes, version, origin, pinned_by, pinned_at) \
+                 VALUES (?1, 'alpha', ?2, ?3, 'alpha', 'd', '{}', 10, '1.0.0', 'owner', 'owner', 1)",
+                params![bot_id, "0".repeat(40), "0".repeat(64)],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                 VALUES (?1, 'alpha', ?2, ?3, 'owner', 1)",
+                params![bot_id, "0".repeat(40), "0".repeat(64)],
+            )?;
+            Ok(())
+        })
+        .expect("seed bot");
+        ids.push(bot_id);
+    }
+
+    for (token, expected) in [
+        (TOKEN, vec![&ids[0], &ids[1], &ids[2]]),
+        ("cds_skills_open", vec![&ids[0], &ids[1], &ids[2]]),
+        ("cds_skills_a", vec![&ids[0], &ids[2]]),
+    ] {
+        let (code, body) =
+            http_as(port, token, Method::GET, "/api/skills/sync/proposals", None).await;
+        assert_eq!(code, StatusCode::OK, "{token}: {body}");
+        let mut seen: Vec<&str> = body["proposals"]
+            .as_array()
+            .expect("proposals")
+            .iter()
+            .filter_map(|row| row["botId"].as_str())
+            .collect();
+        seen.sort_unstable();
+        let mut expected: Vec<&str> = expected.into_iter().map(String::as_str).collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "{token}");
+        let (code, _) = http_as(port, token, Method::GET, "/api/skills/sync/status", None).await;
+        assert_eq!(code, StatusCode::OK, "{token}");
+    }
     server.shutdown().await;
 }

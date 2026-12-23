@@ -186,6 +186,12 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
+        if let Some(manager) = &self.qa_browser {
+            manager.set_test_binary(bin).await;
+        }
+    }
+
     pub fn ui_host(&self) -> &str {
         &self.auth.ui_host
     }
@@ -1739,9 +1745,7 @@ impl RunningServer {
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
-        if let Some(manager) = &self.state.qa_browser {
-            manager.set_test_binary(bin).await;
-        }
+        self.state.set_test_qa_browser_bin(bin).await;
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
