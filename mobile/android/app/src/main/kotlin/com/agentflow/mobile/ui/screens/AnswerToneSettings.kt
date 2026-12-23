@@ -58,7 +58,7 @@ internal fun AnswerToneSettings(host: HostProfile, workspace: WorkspaceViewModel
                         subtitle = "${current.preset.detail} 어떤 AI를 쓰든 똑같이 적용돼요.",
                         onClick = if (writable) ({ editing = true }) else null,
                     )
-                    if (!writable) SettingsRow("Mac에서 바꾸기", subtitle = "이 기기는 보기만 할 수 있어요. Mac의 설정에서 바꿔 주세요.")
+                    if (!writable) SettingsRow("보기 전용", subtitle = "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요.")
                 }
             }
         }
