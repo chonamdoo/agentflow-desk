@@ -97,7 +97,7 @@ final class AttachStopRealServerTests: XCTestCase {
         let server = try RealAfDeskServerHandle.start(
             serverBinPath: bin,
             migrationsDir: repoRoot().appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true),
-            environment: ["AFDESK_ISOLATED_BIN_DIR": isolated.path],
+            extraEnvironment: ["AFDESK_ISOLATED_BIN_DIR": isolated.path],
             prepare: { root, dataDir in
                 try AttachStopRealServerTests.installFakeAf(fixture: fixture, root: root, dataDir: dataDir)
             }
