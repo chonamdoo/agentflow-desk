@@ -1,11 +1,11 @@
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 test("bot usage shows a dash when the server sends none and keeps a real zero", async ({
   page,
 }) => {
   test.setTimeout(60_000);
-  const server = await startE2eServer({});
+  const server = await startProxiedServer({});
   try {
     const post = async (path: string, data: object) => {
       const response = await page.request.post(`${server.url}/api${path}`, {
@@ -43,16 +43,15 @@ test("bot usage shows a dash when the server sends none and keeps a real zero", 
       [{ costUsd24h: 0.25 }, "$0.25", "—"],
       [{ tokens24h: 4200, costUsd24h: 0.25 }, "$0.25", "4200"],
     ] as const) {
-      await page.route("**/api/bots/usage", async (route) => {
-        const response = await route.fetch();
-        const body = await response.json();
-        await route.fulfill({ response, json: { ...body, usageSummary } });
+      const restoreUsage = server.onPageRequest("/api/bots/usage", async (ctx) => {
+        const { status, headers, json } = await ctx.forward();
+        return { status, headers, json: { ...json<object>(), usageSummary } };
       });
       const known = await openUsage();
       expect(known.usageSummary).toEqual(usageSummary);
       await expect(known.panel.getByText(cost, { exact: true })).toHaveCount(2);
       await expect(known.panel.getByText(tokens, { exact: true })).toHaveCount(1);
-      await page.unroute("**/api/bots/usage");
+      restoreUsage();
     }
   } finally {
     await server.stop();

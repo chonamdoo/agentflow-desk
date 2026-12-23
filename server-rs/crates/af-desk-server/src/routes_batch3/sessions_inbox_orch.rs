@@ -841,7 +841,9 @@ async fn dispatch_session_turn_action_locked(
 
     if is_control {
         env.state.bump_session_limit_retry_epoch(&sid);
-        cancel_active_turn(env.state, &sid);
+    }
+    let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
+    if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
     let act = action.clone();
@@ -860,7 +862,7 @@ async fn dispatch_session_turn_action_locked(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
-        if is_control {
+        if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
         let (role_guard, turn_grant) = if is_control {
@@ -1294,6 +1296,16 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        if action == "compact" && stopped_a_turn {
+            crate::session_runner::drain_next_queued_turn(
+                env.db,
+                env.state,
+                env.realtime,
+                env.data_dir,
+                &sid,
+            )
+            .await;
+        }
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -1318,7 +1330,7 @@ async fn dispatch_session_turn_action_locked(
 
 fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
     match action {
-        "interrupt" | "stop" | "compact" | "message" | "send" | "respond" => true,
+        "interrupt" | "stop" | "message" | "send" | "respond" => true,
         "messages" => body
             .get("whenBusy")
             .and_then(Value::as_str)
@@ -5708,6 +5720,14 @@ mod tests {
         );
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
+        let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
+        *b3.test_provider_exec_env.lock().expect("exec env") =
+            Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: no_cli.clone(),
+                home_dir: no_cli,
+                child_env: std::collections::BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            });
         let empty_body = b"{}";
         let compact_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -5738,10 +5758,11 @@ mod tests {
         assert_eq!(compact_resp.status(), StatusCode::OK);
         let turns_after_compact = db.list_turns(&session.id).expect("turns after compact");
         assert!(
-            turns_after_compact
-                .iter()
-                .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
-            "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+            turns_after_compact.iter().all(|t| {
+                (t.id == running_id && t.status == "interrupted" && t.completed_at.is_some())
+                    || (t.id == queued_id && t.status != "interrupted")
+            }),
+            "compact must interrupt only the running turn, got: {turns_after_compact:?}"
         );
 
         let (mut idle_session, _) = db

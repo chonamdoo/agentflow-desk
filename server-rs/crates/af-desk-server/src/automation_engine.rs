@@ -5495,139 +5495,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn quiet_hours_respects_stop_hold_global_pause_and_skip_next() {
-        let (root, runtime, pid) = test_db_runtime("quiet-stop-policy");
-        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
-        let t_before = Utc
-            .with_ymd_and_hms(2026, 6, 10, 2, 59, 0)
+    fn june_10_ms(hour: u32, minute: u32, second: u32) -> i64 {
+        Utc.with_ymd_and_hms(2026, 6, 10, hour, minute, second)
             .unwrap()
-            .timestamp_millis();
-        let t_quiet = Utc
-            .with_ymd_and_hms(2026, 6, 10, 3, 0, 30)
-            .unwrap()
-            .timestamp_millis();
+            .timestamp_millis()
+    }
 
-        let auto_skip = runtime
-            .db
-            .create_automation(&json!({
-                "name": "Quiet Skip Stop",
-                "enabled": true,
-                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
-                "action": { "type": "start_session", "prompt": "run" },
-                "guards": {
-                    "overlapPolicy": "skip-if-running",
-                    "maxConcurrent": 1,
-                    "catchUpMissed": false,
-                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
-                },
-                "target": { "type": "project", "projectId": pid }
-            }))
-            .expect("create auto_skip");
-        let auto_catch = runtime
-            .db
-            .create_automation(&json!({
-                "name": "Quiet CatchUp Stop",
-                "enabled": true,
-                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
-                "action": { "type": "start_session", "prompt": "run" },
-                "guards": {
-                    "overlapPolicy": "skip-if-running",
-                    "maxConcurrent": 1,
-                    "catchUpMissed": true,
-                    "quietHours": { "start": "02:00", "end": "05:00", "timezone": "UTC" }
-                },
-                "target": { "type": "project", "projectId": pid }
-            }))
-            .expect("create auto_catch");
+    async fn assert_stop_keeps_due_slot_and_skip_next(
+        label: &str,
+        set_stopped: fn(&AutomationRuntime, bool),
+    ) {
+        let (root, runtime, pid) = test_db_runtime(label);
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let create = |name: &str, catch_up_missed: bool| {
+            runtime
+                .db
+                .create_automation(&json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                    "action": { "type": "start_session", "prompt": "run" },
+                    "guards": {
+                        "overlapPolicy": "skip-if-running",
+                        "maxConcurrent": 1,
+                        "catchUpMissed": catch_up_missed,
+                        "quietHours": { "start": "02:00", "end": "06:00", "timezone": "UTC" }
+                    },
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation")
+        };
+        let auto_skip = create("Quiet Skip Stop", false);
+        let auto_catch = create("Quiet CatchUp Stop", true);
         runtime
             .db
             .set_automation_schedule_flag(&auto_skip.id, &pid, None, Some(true), false)
             .expect("set skip_next");
+        let has_skip = || {
+            let snap = runtime.db.load_automation_schedule_snapshot().unwrap();
+            resolve_project_schedule_state(&auto_skip, Some(&pid), &snap).has_skip
+        };
+        let catch_up_pending =
+            || read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3);
+        let count_runs = |filter: &str| -> i64 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        &format!("SELECT COUNT(*) FROM automation_runs WHERE {filter}"),
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("count runs")
+        };
 
-        runtime.db.set_estop(true).expect("estop on");
-        let mut sched = AutomationSchedulerState::new(t_before);
-        let estop_runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, t_quiet).await;
-        assert!(estop_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        let snap_estop = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_estop).has_skip);
-        runtime.db.set_estop(false).expect("estop off");
+        set_stopped(&runtime, true);
+        let mut sched = AutomationSchedulerState::new(june_10_ms(2, 59, 0));
+        let stopped_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(3, 0, 30)).await;
+        assert!(stopped_runs.is_empty(), "{label}");
+        assert_eq!(count_runs("1 = 1"), 0, "{label}");
+        assert_eq!(catch_up_pending(), None, "{label}");
+        assert!(has_skip(), "{label}");
 
-        runtime.state.set_host_mode(Some(
-            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::BootHold)
-                .mode_handle(),
-        ));
-        let mut sched_hold = AutomationSchedulerState::new(t_quiet);
-        let hold_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_hold, t_quiet + 60_000).await;
-        assert!(hold_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        runtime.state.set_host_mode(Some(
-            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::Normal)
-                .mode_handle(),
-        ));
-
-        std::fs::write(
-            runtime.data_dir.join("settings.json"),
-            serde_json::to_string(&json!({ "automations": { "enabled": false } })).unwrap(),
-        )
-        .expect("global pause");
-        let mut sched_pause = AutomationSchedulerState::new(t_quiet + 60_000);
-        let pause_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_pause, t_quiet + 120_000)
-                .await;
-        assert!(pause_runs.is_empty());
-        assert_eq!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid).and_then(|c| c.3),
-            None
-        );
-        let written_runs: i64 = runtime
-            .db
-            .with_conn(|conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM automation_runs", [], |row| row.get(0))?)
-            })
-            .expect("count runs");
-        assert_eq!(written_runs, 0);
-        let snap_pause = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_pause).has_skip);
-
-        std::fs::write(
-            runtime.data_dir.join("settings.json"),
-            serde_json::to_string(&json!({ "automations": { "enabled": true } })).unwrap(),
-        )
-        .expect("global resume");
-        let t_next_hour_before = Utc
-            .with_ymd_and_hms(2026, 6, 10, 3, 59, 0)
-            .unwrap()
-            .timestamp_millis();
-        let t_next_hour = Utc
-            .with_ymd_and_hms(2026, 6, 10, 4, 0, 30)
-            .unwrap()
-            .timestamp_millis();
-        let mut sched_active = AutomationSchedulerState::new(t_next_hour_before);
+        set_stopped(&runtime, false);
+        let mut sched = AutomationSchedulerState::new(june_10_ms(3, 59, 0));
         let active_runs =
-            run_automation_scheduler_tick(&runtime, &gate, &mut sched_active, t_next_hour).await;
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(4, 0, 30)).await;
         let skip_row = active_runs
             .iter()
             .find(|r| r.automation_id == auto_skip.id)
-            .expect("skip_next consumed during quiet hours");
-        assert_eq!(skip_row.status, "skipped");
-        assert_eq!(skip_row.skip_reason.as_deref(), Some("skip_next"));
-        let snap_after = runtime.db.load_automation_schedule_snapshot().unwrap();
-        assert!(!resolve_project_schedule_state(&auto_skip, Some(&pid), &snap_after).has_skip);
-        assert!(
-            read_cursor_snapshot(&runtime.db, &auto_catch.id, &pid)
-                .and_then(|c| c.3)
-                .is_some()
+            .expect("skip_next consumed after release");
+        assert_eq!(skip_row.status, "skipped", "{label}");
+        assert_eq!(
+            skip_row.skip_reason.as_deref(),
+            Some("skip_next"),
+            "{label}"
         );
+        assert!(!has_skip(), "{label}");
+        assert!(catch_up_pending().is_some(), "{label}");
+
+        let mut sched = AutomationSchedulerState::new(june_10_ms(4, 59, 0));
+        let later_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(5, 0, 30)).await;
+        let later_row = later_runs
+            .iter()
+            .find(|r| r.automation_id == auto_skip.id)
+            .expect("next slot recorded");
+        assert_eq!(
+            later_row.skip_reason.as_deref(),
+            Some("quiet_hours"),
+            "{label}"
+        );
+        assert_eq!(count_runs("skip_reason = 'skip_next'"), 1, "{label}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn estop_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-estop", |runtime, stopped| {
+            runtime.db.set_estop(stopped).expect("set estop");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn boot_hold_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-boot-hold", |runtime, stopped| {
+            let mode = if stopped {
+                af_protocol::host_mode::HostMode::BootHold
+            } else {
+                af_protocol::host_mode::HostMode::Normal
+            };
+            runtime.state.set_host_mode(Some(
+                crate::routes_wave0::HostRuntimeState::new(mode).mode_handle(),
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn global_pause_keeps_due_slot_and_skip_next_until_released() {
+        assert_stop_keeps_due_slot_and_skip_next("stop-global-pause", |runtime, stopped| {
+            std::fs::write(
+                runtime.data_dir.join("settings.json"),
+                json!({ "automations": { "enabled": !stopped } }).to_string(),
+            )
+            .expect("write automations setting");
+        })
+        .await;
     }
 
     #[tokio::test]

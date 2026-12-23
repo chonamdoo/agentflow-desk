@@ -588,11 +588,32 @@ describe("Bot Platform realtime WS event contracts", () => {
         ts: NOW_ISO,
       });
     const { actor: _actor, ...kept } = { actor: undefined, ...extra };
-    expect(read({ ...base, ...extra }).data).toMatchObject({
-      type: "bot.approval_created",
-      payload: { ...base, ...kept },
-    });
+    const { actionId: _actionId, ...shown } = base;
+    for (const actionId of [base.actionId, "a".repeat(300)]) {
+      const event = read({ ...base, ...extra, actionId }).data;
+      expect(event?.type).toBe("bot.approval_created");
+      expect(event?.payload).toEqual({ ...shown, ...kept });
+    }
     expect(read({ ...base, ...extra, secretToken: "sk-must-reject" }).success).toBe(false);
+  });
+
+  it.each([
+    ["with a reason", "too risky"],
+    ["without a reason", null],
+  ])("reads bot.approval.denied from server-rs %s", (_name, reason) => {
+    const shown = { approvalId: "appr-1", botId: "bot-1", runId: "run-1" };
+    const read = (extra: object) =>
+      EventEnvelope.safeParse({
+        seq: 109,
+        sessionId: null,
+        type: "bot.approval.denied",
+        payload: { ...shown, actionId: "a".repeat(300), actor: "owner", reason, ...extra },
+        ts: NOW_ISO,
+      });
+    const event = read({}).data;
+    expect(event?.type).toBe("bot.approval_resolved");
+    expect(event?.payload).toEqual({ ...shown, status: "denied", resolvedBy: "owner" });
+    expect(read({ secretToken: "sk-must-reject" }).success).toBe(false);
   });
 
   it("normalizes server-rs agent.* event envelopes when payload.type or turnId is omitted", () => {
