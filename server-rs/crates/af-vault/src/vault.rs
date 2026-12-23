@@ -81,6 +81,13 @@ impl VaultLoadReport {
     }
 }
 
+pub struct ForgottenSecret {
+    key: String,
+    value: Zeroizing<String>,
+    file_before: Option<Vec<u8>>,
+    file_after: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct VaultState {
     memory: BTreeMap<String, Zeroizing<String>>,
@@ -251,6 +258,91 @@ impl SecretVault {
                     warning: None,
                 })
             }
+        }
+    }
+
+    pub fn is_persisted(&self, key: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.persisted.contains_key(key)
+    }
+
+    pub fn update_persisted(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let path = self
+            .vault_path
+            .as_ref()
+            .ok_or_else(|| VaultError::ProtectedStorageUnavailable("Missing directory".into()))?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted.contains_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let (master_key, _) = self.resolver.load_existing()?;
+        let value = Zeroizing::new(trimmed.to_string());
+        let mut next = guard.persisted.clone();
+        next.insert(key.to_string(), value.clone());
+        write_encrypted_map(path, &master_key, &next)?;
+        guard.persisted = next;
+        guard.memory.insert(key.to_string(), value);
+        Ok(())
+    }
+
+    pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .memory
+            .insert(key.to_string(), Zeroizing::new(trimmed.to_string()));
+        Ok(())
+    }
+
+    pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.persisted.clone();
+        let Some(value) = next.remove(key) else {
+            return Ok(None);
+        };
+        let mut file_before = None;
+        let mut file_after = None;
+        if let Some(ref path) = self.vault_path {
+            file_before = read_file_no_symlink(path)?;
+            self.flush_persisted_map(path, &next)?;
+            file_after = read_file_no_symlink(path).ok().flatten();
+        }
+        guard.persisted = next;
+        Ok(Some(ForgottenSecret {
+            key: key.to_string(),
+            value,
+            file_before,
+            file_after,
+        }))
+    }
+
+    pub fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.persisted.contains_key(&forgotten.key) {
+            return Ok(());
+        }
+        guard.persisted.insert(forgotten.key, forgotten.value);
+        let Some(ref path) = self.vault_path else {
+            return Ok(());
+        };
+        match forgotten.file_before {
+            Some(before) if read_file_no_symlink(path)? == forgotten.file_after => {
+                write_file_atomic_0600(path, &before)
+            }
+            _ => self.flush_persisted_map(path, &guard.persisted),
         }
     }
 
