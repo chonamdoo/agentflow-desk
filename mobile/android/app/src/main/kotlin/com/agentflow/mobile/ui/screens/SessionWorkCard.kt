@@ -29,16 +29,25 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.SessionWorkRow
+import com.agentflow.mobile.domain.mvi.HomeChatMessage
 
 @Composable
-internal fun SessionWorkMessage(message: ProjectSessionMessage, content: @Composable () -> Unit) {
-    if (message.work.isEmpty()) {
+internal fun SessionWorkMessage(message: ProjectSessionMessage, content: @Composable () -> Unit) =
+    SessionWorkBlock(message.work, message.content.isNotBlank(), content)
+
+@Composable
+internal fun SessionWorkMessage(message: HomeChatMessage, content: @Composable () -> Unit) =
+    SessionWorkBlock(message.work, message.hasProse, content)
+
+@Composable
+private fun SessionWorkBlock(work: List<SessionWorkRow>, hasProse: Boolean, content: @Composable () -> Unit) {
+    if (work.isEmpty()) {
         content()
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-        SessionWorkCard(message.work)
-        if (message.content.isNotBlank()) content()
+        SessionWorkCard(work)
+        if (hasProse) content()
     }
 }
 
@@ -47,7 +56,12 @@ private fun SessionWorkCard(rows: List<SessionWorkRow>) {
     val tokens = AgentFlowTokens.colors
     var open by rememberSaveable(rows.first().rowId) { mutableStateOf(false) }
     val failed = rows.count { it.isFailed }
-    val headline = "작업 ${rows.count { !it.isNote }}건" + if (failed > 0) " · 실패 ${failed}건" else ""
+    val count = rows.count { !it.isNote }
+    val headline = if (count == 0) {
+        "파일 기록이 일부 빠졌습니다"
+    } else {
+        "작업 ${count}건" + if (failed > 0) " · 실패 ${failed}건" else ""
+    }
     DsCard(modifier = Modifier.testTag("session_work_card"), contentPadding = 12) {
         Row(
             modifier = Modifier.fillMaxWidth(),

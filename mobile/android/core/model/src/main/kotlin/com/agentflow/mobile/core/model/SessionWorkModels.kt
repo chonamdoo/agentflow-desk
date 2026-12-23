@@ -52,7 +52,7 @@ object SessionWorkJsonParser {
         return SessionWorkRow(
             rowId = rowId,
             title = title,
-            status = if (exitCode != null && rawStatus == "completed") statusLabel("failed") else statusLabel(rawStatus),
+            status = statusLabel(if (failed && (rawStatus == "completed" || rawStatus.isEmpty())) "failed" else rawStatus),
             summary = summary,
             detail = detail,
             isFailed = failed,
@@ -61,24 +61,25 @@ object SessionWorkJsonParser {
 
     fun parseFileEvidence(item: JsonObject, itemId: String): List<SessionWorkRow> {
         val evidence = item["fileEvidence"] as? JsonObject ?: return emptyList()
-        val rows = (evidence["files"] as? JsonArray).orEmpty().mapIndexedNotNull { index, element ->
-            val file = element as? JsonObject ?: return@mapIndexedNotNull null
-            val path = file.text("path")?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+        val shown = LinkedHashMap<List<String>, SessionWorkRow>()
+        (evidence["files"] as? JsonArray).orEmpty().forEachIndexed { index, element ->
+            val file = element as? JsonObject ?: return@forEachIndexed
+            val path = file.text("path")?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val action = file.text("action").orEmpty()
             val state = file.text("state").orEmpty()
-            val patch = listOf(
-                path,
-                file.text("patch").orEmpty(),
-                if (file.flag("patchTruncated")) "… 변경 내용 일부만 표시" else "",
-            ).filter { it.isNotBlank() }.joinToString("\n\n")
-            SessionWorkRow(
-                rowId = "$itemId:file:$index",
-                title = actionLabel(file.text("action").orEmpty()),
+            val patch = file.text("patch").orEmpty()
+            val cut = if (file.flag("patchTruncated")) "… 변경 내용 일부만 표시" else ""
+            val key = listOf(path, action, patch, cut)
+            shown[key] = SessionWorkRow(
+                rowId = shown[key]?.rowId ?: "$itemId:file:$index",
+                title = actionLabel(action),
                 status = fileStateLabel(state),
                 summary = path,
-                detail = patch,
+                detail = listOf(path, patch, cut).filter { it.isNotBlank() }.joinToString("\n\n"),
                 isFailed = state == "failed",
             )
         }
+        val rows = shown.values.toList()
         if (!evidence.flag("truncated")) return rows
         return rows + SessionWorkRow(rowId = "$itemId:file:more", title = "파일 기록 일부만 표시", isNote = true)
     }

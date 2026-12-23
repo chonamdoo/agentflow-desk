@@ -24,6 +24,9 @@ class SessionWorkMapperTest {
             "s1",
         ).messages
 
+    private val providers = listOf("claude", "codex", "agy", "never-seen-provider", null)
+    private val stoppedAnswer =
+        """{"kind":"assistant_message","id":"interrupted-files:t1","status":"cancelled","text":"","fileEvidence":{"truncated":false,"files":[{"path":"a.kt","action":"add","state":"applied"}]}}"""
     private val question = """{"kind":"user_message","id":"u1","input":{"text":"해 줘"}}"""
     private val answer = """{"kind":"assistant_message","id":"a1","text":"끝"}"""
 
@@ -32,7 +35,7 @@ class SessionWorkMapperTest {
 
     @Test
     fun toolCallsBecomeOneGroupOnTheFollowingAnswerForEveryProvider() {
-        listOf("claude", "codex", "agy", "never-seen-provider", null).forEach { provider ->
+        providers.forEach { provider ->
             val mapped = messages(
                 item(question, 1),
                 item(command("completed", ""","exitCode":2,"output":{"text":"없음","truncated":true}"""), 2),
@@ -57,35 +60,79 @@ class SessionWorkMapperTest {
 
     @Test
     fun storedFileChangesAreShownOnAnswersAndErrors() {
-        val mapped = messages(
-            item(question, 1),
-            item(
-                """{"kind":"assistant_message","id":"a1","text":"고쳤어요","fileEvidence":{"truncated":true,"files":[
-                  {"path":"a.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":true},
-                  {"path":"b.kt","action":"teleport","state":"humming","patchTruncated":false}]}}""",
-                2,
-            ),
-            item("""{"kind":"error","id":"e1","error":{"message":"멈춤"},"fileEvidence":{"truncated":false,"files":[{"path":"c.kt","action":"read","state":"failed"}]}}""", 3, "t2"),
-        )
-        assertEquals(listOf("u1", "a1", "e1"), mapped.map { it.messageId })
-        assertEquals(listOf("파일 수정", "teleport", "파일 기록 일부만 표시"), mapped[1].work.map { it.title })
-        assertEquals(listOf("적용됨", "humming", ""), mapped[1].work.map { it.status })
-        assertEquals("a.kt\n\n+one\n\n… 변경 내용 일부만 표시", mapped[1].work.first().detail)
-        assertEquals(listOf("a1:file:0", "a1:file:1", "a1:file:more"), mapped[1].work.map { it.rowId })
-        assertEquals(listOf("파일 읽기"), mapped[2].work.map { it.title })
-        assertTrue(mapped[2].work.single().isFailed)
+        providers.forEach { provider ->
+            val mapped = messages(
+                item(question, 1),
+                item(
+                    """{"kind":"assistant_message","id":"a1","text":"고쳤어요","fileEvidence":{"truncated":true,"files":[
+                      {"path":"a.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":true},
+                      {"path":"b.kt","action":"teleport","state":"humming","patchTruncated":false}]}}""",
+                    2,
+                ),
+                item("""{"kind":"error","id":"e1","error":{"message":"멈춤"},"fileEvidence":{"truncated":false,"files":[{"path":"c.kt","action":"read","state":"failed"}]}}""", 3, "t2"),
+                provider = provider,
+            )
+            assertEquals(provider, listOf("u1", "a1", "e1"), mapped.map { it.messageId })
+            assertEquals(provider, listOf("파일 수정", "teleport", "파일 기록 일부만 표시"), mapped[1].work.map { it.title })
+            assertEquals(provider, listOf("적용됨", "humming", ""), mapped[1].work.map { it.status })
+            assertEquals(provider, "a.kt\n\n+one\n\n… 변경 내용 일부만 표시", mapped[1].work.first().detail)
+            assertEquals(provider, listOf("a1:file:0", "a1:file:1", "a1:file:more"), mapped[1].work.map { it.rowId })
+            assertEquals(provider, listOf("파일 읽기"), mapped[2].work.map { it.title })
+            assertTrue(provider, mapped[2].work.single().isFailed)
+        }
     }
 
     @Test
     fun aStoppedAnswerWithOnlyFileChangesStillShowsThem() {
-        val mapped = messages(
-            item(question, 1),
-            item("""{"kind":"assistant_message","id":"interrupted-files:t1","status":"cancelled","text":"","fileEvidence":{"truncated":false,"files":[{"path":"a.kt","action":"add","state":"applied"}]}}""", 2),
-        )
-        assertEquals(2, mapped.size)
-        assertEquals(BotChatRole.SYSTEM, mapped.last().role)
-        assertEquals("", mapped.last().content)
-        assertEquals(listOf("파일 추가"), mapped.last().work.map { it.title })
+        providers.forEach { provider ->
+            val mapped = messages(item(question, 1), item(stoppedAnswer, 2), provider = provider)
+            assertEquals(provider, 2, mapped.size)
+            assertEquals(provider, BotChatRole.SYSTEM, mapped.last().role)
+            assertEquals(provider, "", mapped.last().content)
+            assertEquals(provider, listOf("파일 추가"), mapped.last().work.map { it.title })
+        }
+    }
+
+    @Test
+    fun aStoppedTurnsFilesStayBeforeTheNextQuestion() {
+        val next = """{"kind":"user_message","id":"u2","input":{"text":"그만하고 이거"}}"""
+        val mapped = messages(item(question, 1), item(next, 2, "t2"), item(stoppedAnswer, 3))
+        assertEquals(listOf("u1", "work-interrupted-files:t1:file:0", "u2"), mapped.map { it.messageId })
+    }
+
+    @Test
+    fun oneEditStoredAsProposedAndAppliedIsOneRow() {
+        providers.forEach { provider ->
+            val mapped = messages(
+                item(question, 1),
+                item(
+                    """{"kind":"assistant_message","id":"a1","text":"끝","fileEvidence":{"truncated":false,"files":[
+                      {"path":"a.kt","action":"edit","state":"proposed","patch":"+one","patchTruncated":false},
+                      {"path":"b.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":false},
+                      {"path":"a.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":false},
+                      {"path":"a.kt","action":"edit","state":"applied","patch":"+two","patchTruncated":false}]}}""",
+                    2,
+                ),
+                provider = provider,
+            )
+            val work = mapped.last().work
+            assertEquals(provider, listOf("a1:file:0", "a1:file:1", "a1:file:3"), work.map { it.rowId })
+            assertEquals(provider, listOf("적용됨", "적용됨", "적용됨"), work.map { it.status })
+        }
+    }
+
+    @Test
+    fun aCompletedCallWithAnErrorReadsAsFailed() {
+        providers.forEach { provider ->
+            val mapped = messages(
+                item(question, 1),
+                item(command("completed", ""","error":{"message":"권한 없음"}"""), 2),
+                item(answer, 3),
+                provider = provider,
+            )
+            assertEquals(provider, "실패", mapped.last().work.single().status)
+            assertTrue(provider, mapped.last().work.single().isFailed)
+        }
     }
 
     @Test

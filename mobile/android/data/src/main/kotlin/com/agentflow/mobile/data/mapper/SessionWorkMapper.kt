@@ -16,20 +16,21 @@ internal object SessionWorkMapper {
         items: List<SessionItemDto>,
         message: (SessionItemDto) -> ProjectSessionMessage?,
     ): List<ProjectSessionMessage> {
-        val woven = ArrayList<ProjectSessionMessage>(items.size)
+        val woven = ArrayList<Pair<String, ProjectSessionMessage>>(items.size)
         val pending = LinkedHashMap<String, SessionWorkRow>()
         var pendingTurn = ""
         var pendingAt = 0L
 
         fun flush() {
             val first = pending.keys.firstOrNull() ?: return
-            woven += ProjectSessionMessage(
+            val block = ProjectSessionMessage(
                 messageId = "work-$first",
                 role = BotChatRole.SYSTEM,
                 content = "",
                 createdAtEpochMs = pendingAt,
                 work = pending.values.toList().toImmutableList(),
             )
+            woven.add(endOfTurn(woven, pendingTurn), pendingTurn to block)
             pending.clear()
         }
 
@@ -57,7 +58,7 @@ internal object SessionWorkMapper {
             if (kind !in ANSWER_KINDS) {
                 if (mapped != null) {
                     flush()
-                    woven += mapped
+                    woven += entry.turnId to mapped
                 }
                 continue
             }
@@ -65,13 +66,20 @@ internal object SessionWorkMapper {
             val files = SessionWorkJsonParser.parseFileEvidence(obj, itemId)
             if (files.isNotEmpty()) hold(entry, files)
             if (mapped != null) {
-                woven += mapped.copy(work = pending.values.toList().toImmutableList())
+                woven += entry.turnId to mapped.copy(work = pending.values.toList().toImmutableList())
                 pending.clear()
             } else if (files.isNotEmpty()) {
                 flush()
             }
         }
         flush()
-        return woven
+        return woven.map { it.second }
+    }
+
+    private fun endOfTurn(woven: List<Pair<String, ProjectSessionMessage>>, turnId: String): Int {
+        val own = woven.indexOfLast { it.first == turnId }
+        if (turnId.isBlank() || own < 0) return woven.size
+        val next = (own + 1 until woven.size).firstOrNull { woven[it].first.isNotBlank() && woven[it].first != turnId }
+        return next ?: woven.size
     }
 }
