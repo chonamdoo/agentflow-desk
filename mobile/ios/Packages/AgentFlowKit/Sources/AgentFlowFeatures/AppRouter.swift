@@ -137,6 +137,12 @@ public final class AppRouter {
         return LastChat(projectId: projectId, sessionId: sessionId)
     }
 
+    var openedWorkTask: LastChat? {
+        guard case .workTask(let projectId, let sessionId, _, _) = self[keyPath: selectedPath].last,
+              !projectId.isEmpty else { return nil }
+        return LastChat(projectId: projectId, sessionId: sessionId)
+    }
+
     func showChat(_ next: ChatRoot) {
         chat = next
         homePath = []
@@ -360,9 +366,9 @@ public final class AppRouter {
         title: String = "대화",
         projects: [ProjectSummary]
     ) -> AppRoute {
-        let project = projects.first { project in project.sessions.contains { $0.id == id } }
+        let project = projects.first { project in project.openableSessions.contains { $0.id == id } }
             ?? projects.first { $0.id == projectId }
-        let session = project?.sessions.first { $0.id == id }
+        let session = project?.openableSessions.first { $0.id == id }
         return .projectSession(
             projectId: project?.id ?? "",
             sessionId: id,

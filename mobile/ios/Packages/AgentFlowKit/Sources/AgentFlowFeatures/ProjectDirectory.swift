@@ -22,7 +22,7 @@ struct ProjectDirectory {
     var activeSessions: [String: ProjectSessionSummary] {
         var result = [String: ProjectSessionSummary]()
         for project in projects {
-            for session in project.sessions where !session.isArchived && session.projectId == project.id {
+            for session in project.openableSessions where !session.isArchived && session.projectId == project.id {
                 result[session.id] = session
             }
         }

@@ -1923,9 +1923,20 @@ extension DtoMapper {
         let activeSessions = (snapshot.sessions ?? []).filter { session in
             let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty && !session.isWorkTask
+            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
         }
-        let sessionsByProject = Dictionary(grouping: activeSessions) {
+        let activeProjectIds = Set(activeProjects.map(\.id))
+        let pmSessionIds = Set(activeSessions.filter {
+            $0.role == "pm" && activeProjectIds.contains(($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }.map(\.id))
+        let offersTasks = mapPhaseBCapabilities(snapshot.capabilities).supportsWorkTasks
+        func isReachedThroughPm(_ session: SnapshotResponseDTO.SessionDTO) -> Bool {
+            offersTasks && session.isWorkTask && session.parentSessionId.map(pmSessionIds.contains) == true
+        }
+        let sessionsByProject = Dictionary(grouping: activeSessions.filter { !isReachedThroughPm($0) }) {
+            ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let tasksByProject = Dictionary(grouping: activeSessions.filter(isReachedThroughPm)) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return activeProjects.map { project in
@@ -1969,6 +1980,9 @@ extension DtoMapper {
             summary.defaultBranch = project.defaultBranch
             summary.defaultEffort = project.defaultEffort
             summary.autonomy = project.autonomy
+            let tasks = (tasksByProject[project.id] ?? [])
+                .map { mapProjectSession($0, projectName: displayName, afRunCardStates: afRunCardStates) }
+            summary.taskSessions = tasks.isEmpty ? nil : tasks
             if let github = project.github?.objectValue,
                let owner = github["owner"]?.stringValue,
                let repo = github["repo"]?.stringValue {

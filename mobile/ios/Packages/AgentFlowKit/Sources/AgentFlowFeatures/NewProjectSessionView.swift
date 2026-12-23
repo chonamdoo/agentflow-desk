@@ -164,11 +164,13 @@ struct LiveNewProjectSessionClient: NewProjectSessionClient {
 public enum HomeRecentSessionResolver {
     public static func latestNonArchived(
         in projects: [ProjectSummary],
-        selectedProjectId: String?
+        selectedProjectId: String?,
+        skippingWorkTasks: Bool = false
     ) -> (project: ProjectSummary, session: ProjectSessionSummary)? {
         var best: (project: ProjectSummary, session: ProjectSessionSummary)?
         for project in projects where selectedProjectId == nil || project.id == selectedProjectId {
             for session in project.sessions where !session.isArchived && session.projectId == project.id {
+                if skippingWorkTasks && session.parentSessionId != nil { continue }
                 if let current = best {
                     let currentDate = current.session.updatedAt ?? .distantPast
                     let nextDate = session.updatedAt ?? .distantPast

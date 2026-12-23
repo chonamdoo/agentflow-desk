@@ -608,6 +608,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
     package var autonomy: String?
     package var githubRepository: String?
     package var isGitRepo: Bool?
+    package var taskSessions: [ProjectSessionSummary]?
+
+    package var openableSessions: [ProjectSessionSummary] { sessions + (taskSessions ?? []) }
 
     public init(
         id: String,

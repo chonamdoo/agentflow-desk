@@ -590,12 +590,17 @@ final class WorkTasksTests: XCTestCase {
         for capability in ["disabled", "available"] {
             let (desk, stores, router, screen) = try await openApp(capability: capability)
             await waitForScreen("PM 대화") { stores.projectSession.state.session?.id == "s-pm" }
-            XCTAssertEqual(stores.projects.state.projects.first?.sessions.map(\.id), ["s-pm"])
+            XCTAssertEqual(
+                stores.projects.state.projects.first?.sessions.map(\.id),
+                capability == "available" ? ["s-pm"] : ["s-copy", "s-poster", "s-pm"]
+            )
             if capability == "available" {
                 await appeared("work-tasks-strip", on: screen)
                 router.openWorkTask(.workTask(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", title: "모집 문구"))
-                screen.settle()
-                XCTAssertEqual(LastChatStore().chat(on: desk.profile.id), LastChat(projectId: "p", sessionId: "s-pm"))
+                await waitForScreen("작업 대화를 마지막 대화로 저장") {
+                    screen.settle()
+                    return LastChatStore().chat(on: desk.profile.id) == LastChat(projectId: "p", sessionId: "s-copy")
+                }
             } else {
                 screen.settle()
                 XCTAssertNil(screen.element("work-tasks-strip"))
@@ -603,6 +608,68 @@ final class WorkTasksTests: XCTestCase {
             }
             screen.close()
         }
+    }
+
+    private func mapped(_ sessions: [String], capability: String = "available") throws -> ProjectSummary {
+        let json = #"""
+        {"projects":[{"id":"p","name":"독서 모임","path":"/p"}],"sessions":[\#(sessions.joined(separator: ","))],
+         "capabilities":{"schema":1,"items":{"sessions.pm_work_tasks":{"state":"\#(capability)"}}}}
+        """#
+        let snapshot = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(json.utf8))
+        return try XCTUnwrap(DtoMapper.mapRegisteredProjects(snapshot).first)
+    }
+
+    func testATaskConversationLeavesTheListButSearchStillFindsIt() throws {
+        let project = try mapped([sessionJSON("s-pm", "봄 모집 준비"), sessionJSON("s-copy", "모집 문구")])
+        XCTAssertEqual(project.sessions.map(\.id), ["s-pm"])
+        XCTAssertEqual(project.taskSessions?.map(\.id), ["s-copy"])
+        XCTAssertEqual(Set(ProjectDirectory([project]).activeSessions.keys), ["s-pm", "s-copy"])
+    }
+
+    func testATaskConversationStaysListedWhenTheServerHasNoTaskList() throws {
+        let project = try mapped([sessionJSON("s-pm", "봄 모집 준비"), sessionJSON("s-copy", "모집 문구")], capability: "disabled")
+        XCTAssertEqual(Set(project.sessions.map(\.id)), ["s-pm", "s-copy"])
+        XCTAssertNil(project.taskSessions)
+    }
+
+    func testATaskConversationWithoutAReachablePmConversationStaysListed() throws {
+        let pm = sessionJSON("s-pm", "봄 모집 준비")
+        let task = sessionJSON("s-copy", "모집 문구")
+        let orphan = task.replacingOccurrences(of: #","parentSessionId":"s-pm""#, with: "")
+        XCTAssertNotEqual(orphan, task)
+        let cases: [([String], Set<String>)] = [
+            ([pm, orphan], ["s-pm", "s-copy"]),
+            ([task], ["s-copy"]),
+            ([pm.replacingOccurrences(of: #""status":"idle""#, with: #""status":"archived""#), task], ["s-copy"]),
+            ([pm.replacingOccurrences(of: #""role":"pm""#, with: #""role":"pm","archivedAt":"2026-12-23T00:00:00Z""#), task], ["s-copy"]),
+            ([pm.replacingOccurrences(of: #""role":"pm""#, with: #""role":"agent""#), task], ["s-pm", "s-copy"])
+        ]
+        for (sessions, expected) in cases {
+            XCTAssertEqual(Set(try mapped(sessions).sessions.map(\.id)), expected, sessions.joined())
+        }
+    }
+
+    func testTheLastTaskConversationOpensAgain() async throws {
+        LastChatStore().remember(LastChat(projectId: "p", sessionId: "s-copy"), on: "https://desk.tail.ts.net")
+        let (_, stores, router, screen) = try await openApp(capability: "available")
+        defer { screen.close() }
+        await waitForScreen("마지막 작업 대화") { stores.projectSession.state.session?.id == "s-copy" }
+        await appeared("assigned-work-task", on: screen)
+        guard case .session(_, let opened, _, _) = router.chat else { return XCTFail("대화가 열리지 않았습니다") }
+        XCTAssertEqual(opened, "s-copy")
+    }
+
+    func testALinkToATaskConversationOpensIt() async throws {
+        let (_, stores, router, screen) = try await openApp(capability: "available")
+        defer { screen.close() }
+        await waitForScreen("PM 대화") { stores.projectSession.state.session?.id == "s-pm" }
+        router.receive(AppLink(target: .session(id: "s-copy", projectName: "")))
+        router.openPendingAppLink(connection: stores.connection.state, bots: [], projects: stores.projects.state.projects)
+        XCTAssertEqual(
+            router.homePath,
+            [.projectSession(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", initialTitle: "모집 문구")]
+        )
+        await appeared("assigned-work-task", on: screen)
     }
 
     func testTheTaskStripLeavesWithAConversationThePhoneMayNoLongerSee() async throws {

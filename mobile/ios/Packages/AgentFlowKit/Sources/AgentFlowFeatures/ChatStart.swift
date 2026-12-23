@@ -39,10 +39,12 @@ struct ChatStart {
 
     static func resolve(_ projects: [ProjectSummary], last: LastChat?) -> ChatStart? {
         let lastProject = projects.first { $0.id == last?.projectId }
-        if let lastProject, let session = lastProject.sessions.first(where: { $0.id == last?.sessionId && !$0.isArchived }) {
+        if let lastProject, let session = lastProject.openableSessions.first(where: { $0.id == last?.sessionId && !$0.isArchived }) {
             return ChatStart(project: lastProject, session: session)
         }
-        if let latest = HomeRecentSessionResolver.latestNonArchived(in: projects, selectedProjectId: lastProject?.id) {
+        if let latest = HomeRecentSessionResolver.latestNonArchived(
+            in: projects, selectedProjectId: lastProject?.id, skippingWorkTasks: true
+        ) {
             return ChatStart(project: latest.project, session: latest.session)
         }
         return (lastProject ?? projects.first).map { ChatStart(project: $0, session: nil) }

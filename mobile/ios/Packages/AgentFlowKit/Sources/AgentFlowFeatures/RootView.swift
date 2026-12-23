@@ -136,7 +136,7 @@ public struct RootView: View {
 
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
         let project = stores.projects.state.projects.first { $0.id == projectId }
-        let title = project?.sessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
+        let title = project?.openableSessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
         if router.selectedTab == .home {
             router.showChat(.session(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title))
         } else {
@@ -152,7 +152,7 @@ public struct RootView: View {
     }
 
     private var currentChat: LastChat? {
-        if let opened = router.openedSession { return opened }
+        if let opened = router.openedSession ?? router.openedWorkTask { return opened }
         switch router.chat {
         case .unopened: return nil
         case .overall: return nil
@@ -297,7 +297,7 @@ public struct RootView: View {
     }
 
     private func cachedSession(_ sessionId: String) -> ProjectSessionSummary? {
-        stores.projects.state.projects.flatMap(\.sessions).first { $0.id == sessionId }
+        stores.projects.state.projects.flatMap(\.openableSessions).first { $0.id == sessionId }
     }
 
     private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> some View {
@@ -311,7 +311,7 @@ public struct RootView: View {
             realtimeClient: stores.roomRealtimeClient,
             cachedSession: stores.projects.state.projects
                 .filter { projectId.isEmpty || $0.id == projectId }
-                .flatMap(\.sessions)
+                .flatMap(\.openableSessions)
                 .first { $0.id == sessionId },
             sessionScope: connection.activeProfile?.scope,
             estopActive: stores.halt.state.estop.active,
@@ -883,7 +883,7 @@ public struct RootView: View {
                 },
                 onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in
                     let project = stores.projects.state.projects.first { $0.id == existingProjectId }
-                    let session = project?.sessions.first { $0.id == sessionId }
+                    let session = project?.openableSessions.first { $0.id == sessionId }
                     router.push(
                         .projectSession(
                             projectId: existingProjectId,

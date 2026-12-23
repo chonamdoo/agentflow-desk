@@ -61,6 +61,21 @@ final class ChatStartTests: XCTestCase {
         XCTAssertNil(ChatStart.resolve([], last: LastChat(projectId: "a", sessionId: "a1")))
     }
 
+    func testASavedTaskConversationOpensAgainButIsNotPickedByItself() {
+        let task = ProjectSessionSummary(
+            id: "t", projectId: "a", title: "작업 대화", status: "idle",
+            updatedAt: Date(timeIntervalSince1970: 20), parentSessionId: "a1"
+        )
+        let pm = session("a1", in: "a", at: 10)
+        var apart = project("a", [pm])
+        apart.taskSessions = [task]
+        for projects in [[apart], [project("a", [pm, task])]] {
+            XCTAssertEqual(resolved(projects, "a", "t"), ["a", "t"])
+            XCTAssertEqual(resolved(projects, "a"), ["a", "a1"])
+            XCTAssertEqual(resolved(projects, nil), ["a", "a1"])
+        }
+    }
+
     func testEachComputerKeepsItsOwnLastChat() throws {
         let suite = "chat-start-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
