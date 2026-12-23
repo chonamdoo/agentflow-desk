@@ -1611,7 +1611,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "eggbot",
         canonical_role: "ops_doctor",
         title: "루틴·사용량 자동 점검 봇",
-        summary: "모델 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
+        summary: "모델 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
         starters: [
             "모델 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
             "최근 토큰 사용량과 큰 CSV 처리 기록을 분석해 절감 방안을 정리해 주세요.",
