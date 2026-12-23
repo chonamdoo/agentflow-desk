@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::approved_recall::RecallProjectScope;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
@@ -209,9 +210,14 @@ fn skill_key(name: &str, skill_id: &str) -> String {
     if is_identifier { name } else { skill_id }.to_string()
 }
 
-fn pins_of(db: &af_desk_db::DeskDb) -> Result<Vec<BotSkillPin>, af_desk_db::DbError> {
+fn pins_of(
+    db: &af_desk_db::DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<Vec<BotSkillPin>, af_desk_db::DbError> {
     let mut pins = Vec::new();
-    for bot in db.list_bots()? {
+    let mut bots = db.list_bots()?;
+    crate::mobile_project_scope::retain_rows_in_scope(db, scope, &mut bots)?;
+    for bot in bots {
         let Some(bot_id) = bot["botId"].as_str() else {
             continue;
         };
@@ -235,7 +241,8 @@ fn pins_of(db: &af_desk_db::DeskDb) -> Result<Vec<BotSkillPin>, af_desk_db::DbEr
 }
 
 async fn proposals(sync: Arc<SkillsSync>, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let pins = match run_db(ctx.db, pins_of).await {
+    let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+    let pins = match run_db(ctx.db, move |db| pins_of(db, &scope)).await {
         Ok(pins) => pins,
         Err(err) => {
             return refuse(
