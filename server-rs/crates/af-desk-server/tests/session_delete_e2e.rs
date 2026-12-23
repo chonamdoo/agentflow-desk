@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::Connection;
@@ -359,5 +362,108 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+struct SwitchedOffServer {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for SwitchedOffServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start_with_delete_off(root: &Path) -> SwitchedOffServer {
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, TOKEN).expect("token file");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+    let mut child =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
+            .env(
+                "AFDESK_MIGRATIONS_DIR",
+                af_desk_db::test_support::migrations_dir(),
+            )
+            .env("AFDESK_SESSION_DELETE_OFF", "1")
+            .env("HOME", root.join("home"))
+            .env_remove("AFDESK_TEST_PROVIDER_BIN")
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .arg("--token-file")
+            .arg(&token_path)
+            .arg("--lock-home")
+            .arg(root.join("home"))
+            .arg("--data-dir")
+            .arg(root.join("data"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut server = SwitchedOffServer { child, port: 0 };
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    server.port = u16::try_from(ready["port"].as_u64().expect("port")).expect("port range");
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while http(server.port, Method::GET, "/api/health", None).await.0 != StatusCode::OK {
+        assert!(Instant::now() < deadline, "server did not become healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn switching_delete_off_refuses_new_deletes_and_still_finishes_accepted_ones() {
+    let root = temp_root("delete-off");
+    let server = start(&root).await;
+    seed_conversation(&root, "s-accepted");
+    seed_conversation(&root, "s-kept");
+    let (status, body) = http(
+        server.port(),
+        Method::DELETE,
+        "/api/sessions/s-accepted",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.shutdown().await;
+    let unfinished =
+        "SELECT COUNT(*) FROM history_purge WHERE owner_id = 's-accepted' AND done = 0";
+    assert_eq!(count(&root, unfinished), 1);
+
+    let off = start_with_delete_off(&root).await;
+    let (status, body) = http(off.port, Method::GET, "/api/capabilities", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"]["sessions.delete"],
+        json!({ "state": "unavailable", "reason": "disabled" }),
+        "{body}"
+    );
+    let (status, body) = http(off.port, Method::DELETE, "/api/sessions/s-kept", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "capability_unavailable", "{body}");
+    assert_eq!(body["error"]["capability"], "sessions.delete", "{body}");
+    assert_eq!(body["error"]["reason"], "disabled", "{body}");
+    for sql in [
+        "SELECT COUNT(*) FROM sessions WHERE id = 's-kept' AND deleted_at IS NULL",
+        "SELECT COUNT(*) FROM items WHERE session_id = 's-kept'",
+    ] {
+        assert_eq!(count(&root, sql), 1, "{sql}");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while count(&root, unfinished) != 0 {
+        assert!(Instant::now() < deadline, "accepted delete did not finish");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_content_purged(&root, "s-accepted");
+    drop(off);
     let _ = fs::remove_dir_all(root);
 }

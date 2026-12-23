@@ -55,6 +55,14 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn session_delete_state(_: &ProbeCtx<'_>) -> State {
+    if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsSideChat,
@@ -83,6 +91,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/sessions/*/restore"),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::SessionsDelete,
+        routes: &[route(Verb::Delete, "/api/sessions/*")],
+        state: session_delete_state,
     },
     Row {
         capability: Capability::SessionsPrFeedback,
