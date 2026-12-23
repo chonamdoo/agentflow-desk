@@ -311,7 +311,14 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         });
         return delay({ session: ensure(role, projectId), archivedSessionId: current.id });
       },
-      projectStatus: (id) => delay(projectStatus(id)),
+      projectStatus: (id) => {
+        const project = world.snapshot.projects.find((p) => p.id === id);
+        if (!project) return Promise.reject(new Error("Project not found"));
+        return delay({
+          project,
+          sessions: world.snapshot.sessions.filter((s) => s.projectId === id),
+        });
+      },
       overview: () =>
         delay({
           generatedAt: new Date().toISOString(),
