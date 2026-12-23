@@ -68,8 +68,10 @@ pub use crate::providers::drivers::{
     is_safe_child_pgid,
 };
 
+mod known_secrets;
 mod live_tool_calls;
 
+use known_secrets::KnownSecrets;
 use live_tool_calls::LiveToolCalls;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
@@ -7255,7 +7257,10 @@ async fn run_gated_session_turn_attempt(
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
-        cli.cwd.clone(),
+        LiveToolCalls::new(
+            cli.cwd.clone(),
+            KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport),
+        ),
         live_subagent_control,
     );
     let outcome = {
@@ -7722,14 +7727,15 @@ struct LiveTurnProgressProjector {
 impl LiveTurnProgressProjector {
     #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
-        Self::with_control(session_id, root_thread_id, turn_id, PathBuf::new(), None)
+        let tool_calls = LiveToolCalls::new(PathBuf::new(), KnownSecrets::default());
+        Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None)
     }
 
     fn with_control(
         session_id: String,
         root_thread_id: String,
         turn_id: String,
-        cwd: PathBuf,
+        tool_calls: LiveToolCalls,
         live_control: Option<LiveSubagentControlConfig>,
     ) -> Self {
         Self {
@@ -7737,7 +7743,7 @@ impl LiveTurnProgressProjector {
             root_thread_id,
             turn_id,
             todo_items: HashMap::new(),
-            tool_calls: LiveToolCalls::new(cwd),
+            tool_calls,
             subagents: HashMap::new(),
             live_control,
             claude_version_supported: None,
@@ -8402,7 +8408,7 @@ fn spawn_live_progress_consumer(
     session_id: String,
     root_thread_id: String,
     turn_id: String,
-    cwd: PathBuf,
+    tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
@@ -8417,7 +8423,7 @@ fn spawn_live_progress_consumer(
             session_id,
             root_thread_id,
             turn_id,
-            cwd,
+            tool_calls,
             live_control,
         );
         let mut report = LiveProgressDrainReport::default();
@@ -12056,7 +12062,10 @@ async fn execute_session_failover_attempt(
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
-            fut_cli.cwd.clone(),
+            LiveToolCalls::new(
+                fut_cli.cwd.clone(),
+                KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport),
+            ),
             fo_subagent_control,
         );
         let outcome = {

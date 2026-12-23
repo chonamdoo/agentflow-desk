@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::rusqlite::{Connection, OpenFlags};
 use af_desk_server::providers::SupportedProvider;
+use af_desk_server::vault::{PersistenceMode, ServerVault};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -647,6 +649,17 @@ fn split_secret_scripts(sample: &SplitSecret) -> SignalScripts {
 #[tokio::test]
 async fn a_secret_split_in_two_pieces_reaches_nobody_and_the_text_around_it_stays() {
     let secret = ["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].concat();
+    assert_a_split_secret_reaches_nobody("shape", &secret, None).await;
+}
+
+#[tokio::test]
+async fn a_secret_the_server_knows_reaches_nobody_even_when_it_looks_like_a_word() {
+    let secret = "violetharborlanternbreeze";
+    let stored = json!({ "botToken": secret }).to_string();
+    assert_a_split_secret_reaches_nobody("known", secret, Some(&stored)).await;
+}
+
+async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: Option<&str>) {
     let (half, other_half) = secret.split_at(16);
     let sample = SplitSecret {
         command: format!("./deploy.sh {secret} --verbose"),
@@ -659,7 +672,14 @@ async fn a_secret_split_in_two_pieces_reaches_nobody_and_the_text_around_it_stay
     let after = " after-visible\nlast line";
     for provider in SupportedProvider::ALL {
         let label = provider.id();
-        let harness = SandboxHarness::start(&format!("tool-secret-{label}")).await;
+        let harness = SandboxHarness::start(&format!("tool-{name}-{label}")).await;
+        if let Some(stored) = stored {
+            let vault = ServerVault::new_for_runtime(None);
+            vault
+                .set_secret("connector.known", stored, PersistenceMode::MemoryOnly)
+                .expect("store secret");
+            harness.server().replace_test_vault(Arc::new(vault));
+        }
         install_fake_cli_scripts(&harness, provider, &split_secret_scripts(&sample));
         let port = harness.server().port();
         let phone = pair_phone(port).await;

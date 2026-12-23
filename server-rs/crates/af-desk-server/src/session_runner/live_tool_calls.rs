@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::providers::live_progress::NormalizedItemStatus;
 use crate::providers::tool_calls::{FileChange, NormalizedToolCall, ToolAction};
 use crate::routes_batch1::run_db;
 
+use super::known_secrets::KnownSecrets;
 use super::{
     LivePersistOutcome, LiveProgressDrainReport, LiveTurnProgressProjector,
     is_terminal_item_status_str,
@@ -35,6 +37,7 @@ const MAX_ROWS_PER_NOTICE: usize = 32;
 
 pub(super) struct LiveToolCalls {
     cwd: PathBuf,
+    known_secrets: Arc<KnownSecrets>,
     rows: HashMap<String, ToolCallRow>,
     turn_closed: bool,
     rows_to_announce: usize,
@@ -51,9 +54,10 @@ struct ToolCallRow {
 }
 
 impl LiveToolCalls {
-    pub(super) fn new(cwd: PathBuf) -> Self {
+    pub(super) fn new(cwd: PathBuf, known_secrets: KnownSecrets) -> Self {
         Self {
             cwd,
+            known_secrets: Arc::new(known_secrets),
             rows: HashMap::new(),
             turn_closed: false,
             rows_to_announce: 0,
@@ -134,11 +138,12 @@ impl LiveTurnProgressProjector {
                 .and_then(|millis| u64::try_from(millis).ok());
         }
         let cwd = self.tool_calls.cwd.clone();
+        let known_secrets = Arc::clone(&self.tool_calls.known_secrets);
         let session_id = self.session_id.clone();
         let turn_id = self.turn_id.clone();
         let row_thread_id = thread_id.clone();
         let written = run_db(db, move |d| {
-            let item = tool_call_item(&call, &cwd);
+            let item = tool_call_item(&call, &cwd, &known_secrets);
             let (outcome, item_id) = persist_tool_call_on_db(
                 d,
                 &ToolCallWrite {
@@ -205,7 +210,9 @@ impl LiveTurnProgressProjector {
     }
 }
 
-fn redact_text(raw: &str) -> String {
+fn redact_text(known: &KnownSecrets, raw: &str) -> String {
+    let without_known = known.hide(raw);
+    let raw: &str = &without_known;
     let redacted = RedactedText::redact(raw).into_inner();
     if redacted != redacted_marker(raw) {
         return redacted;
@@ -220,25 +227,23 @@ fn redact_text(raw: &str) -> String {
         }
     }
     masked.push_str(&raw[copied..]);
-    let only_looks_like_broken_json = match inspect_chat_markdown_for_persistence(&masked) {
+    let brackets_can_explain_it = match inspect_chat_markdown_for_persistence(&masked) {
         SecretVerdict::Clean => true,
-        SecretVerdict::Indeterminate { reason } => {
-            let without_openers = masked
-                .replace(['{', '['], " ")
-                .replace(" REDACTED sha256:", "[REDACTED sha256:");
-            reason == "json_parse_error"
-                && RedactedText::redact(&without_openers).as_str() == without_openers
-        }
+        SecretVerdict::Indeterminate { reason } => reason == "json_parse_error",
         SecretVerdict::Sensitive { .. } => false,
     };
-    if only_looks_like_broken_json {
+    let without_openers = masked
+        .replace(['{', '['], " ")
+        .replace(" REDACTED sha256:", "[REDACTED sha256:");
+    if brackets_can_explain_it && RedactedText::redact(&without_openers).as_str() == without_openers
+    {
         masked
     } else {
         redacted
     }
 }
 
-fn redact_value(key: &str, value: &Value) -> Value {
+fn redact_value(known: &KnownSecrets, key: &str, value: &Value) -> Value {
     let named_secret = is_sensitive_key(key);
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
@@ -246,23 +251,33 @@ fn redact_value(key: &str, value: &Value) -> Value {
         Value::Number(_) | Value::Array(_) | Value::Object(_) if named_secret => {
             Value::String(redacted_marker(&value.to_string()))
         }
-        Value::String(text) => Value::String(redact_text(text)),
-        Value::Number(_) => value.clone(),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|item| redact_value("", item)).collect())
-        }
-        Value::Object(fields) => Value::Object(redact_fields(fields)),
+        Value::String(text) => Value::String(redact_text(known, text)),
+        Value::Number(number) => match known.hide(&number.to_string()) {
+            Cow::Borrowed(_) => value.clone(),
+            Cow::Owned(hidden) => Value::String(hidden),
+        },
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_value(known, "", item))
+                .collect(),
+        ),
+        Value::Object(fields) => Value::Object(redact_fields(known, fields)),
     }
 }
 
-fn redact_fields(fields: &Map<String, Value>) -> Map<String, Value> {
+fn redact_fields(known: &KnownSecrets, fields: &Map<String, Value>) -> Map<String, Value> {
     fields
         .iter()
-        .map(|(key, value)| (redact_text(key), redact_value(key, value)))
+        .map(|(key, value)| (redact_text(known, key), redact_value(known, key, value)))
         .collect()
 }
 
-fn tool_call_item(call: &NormalizedToolCall, cwd: &Path) -> Map<String, Value> {
+fn tool_call_item(
+    call: &NormalizedToolCall,
+    cwd: &Path,
+    known: &KnownSecrets,
+) -> Map<String, Value> {
     let running = !call.status.is_terminal();
     let from_end = running || call.dropped_output_bytes > 0;
     let limit = if running {
@@ -278,7 +293,7 @@ fn tool_call_item(call: &NormalizedToolCall, cwd: &Path) -> Map<String, Value> {
         }
     });
     let window = shown_output.map(|output| redaction_window(output, from_end));
-    let mut item = redact_fields(&raw_fields(call, cwd, window));
+    let mut item = redact_fields(known, &raw_fields(call, cwd, window));
 
     let title = shorten(text_of(&item, "title"), TITLE_CHARS);
     item.insert("title".to_string(), Value::String(title));
@@ -664,7 +679,11 @@ mod tests {
         });
         call.status = status;
         call.output = Some(output.to_string());
-        Value::Object(tool_call_item(&call, Path::new("/w")))
+        Value::Object(tool_call_item(
+            &call,
+            Path::new("/w"),
+            &KnownSecrets::default(),
+        ))
     }
 
     #[test]
@@ -723,7 +742,11 @@ mod tests {
             call.output = Some(with_secret("output"));
             call.error = Some(with_secret("error"));
             let raw = Value::Object(raw_fields(&call, Path::new("/w"), call.output.as_deref()));
-            let item = Value::Object(tool_call_item(&call, Path::new("/w")));
+            let item = Value::Object(tool_call_item(
+                &call,
+                Path::new("/w"),
+                &KnownSecrets::default(),
+            ));
             let stored = item.to_string();
             assert!(!stored.contains(&secret), "{kind}: {stored}");
             for word in raw.to_string().split([' ', '"', '/', '\\']) {
@@ -740,7 +763,11 @@ mod tests {
     fn a_named_secret_in_the_input_is_hidden_whatever_its_type() {
         let mut call = call(ToolAction::Other);
         call.input = Some(json!({ "password": "plain-words", "token": 12345, "name": "kept" }));
-        let item = Value::Object(tool_call_item(&call, Path::new("/w")));
+        let item = Value::Object(tool_call_item(
+            &call,
+            Path::new("/w"),
+            &KnownSecrets::default(),
+        ));
         assert_eq!(item["input"]["name"], "kept");
         for key in ["password", "token"] {
             assert!(
@@ -760,12 +787,87 @@ mod tests {
             "[1/3] Resolving\n[2/3] Linking {\n한글 출력\n",
             "",
         ] {
-            assert_eq!(redact_text(output), output);
+            assert_eq!(redact_text(&KnownSecrets::default(), output), output);
         }
         let secret = secret();
         let mixed = format!("Err(\"a\") => {{\n  key {secret}\n  next line\n");
-        let shown = redact_text(&mixed);
+        let shown = redact_text(&KnownSecrets::default(), &mixed);
         assert!(!shown.contains(&secret), "{shown}");
+    }
+
+    #[test]
+    fn secrets_in_everyday_output_are_hidden_and_the_lines_around_them_stay() {
+        let label = ["RSA PRIVATE", " KEY-----\n"].concat();
+        let key: String = (0..12)
+            .map(|line| format!("NOTAREALKEY{line:02}{}\n", "x".repeat(51)))
+            .collect();
+        let value = ["not", "A", "real", "1", "value", "2", "Qz"].concat();
+        for (text, hidden, visible) in [
+            (
+                format!("before the key\n-----BEGIN {label}{key}-----END {label}after the key\n"),
+                vec!["NOTAREALKEY", "xxxxx"],
+                vec!["before the key\n", "after the key\n"],
+            ),
+            (
+                format!(
+                    "APP_NAME=demo\nDB_PASSWORD={value}\nexport API_TOKEN=\"{value}b\"\nPORT=3000\n"
+                ),
+                vec![value.as_str()],
+                vec![
+                    "APP_NAME=demo\n",
+                    "DB_PASSWORD=",
+                    "API_TOKEN=",
+                    "PORT=3000\n",
+                ],
+            ),
+            (
+                format!(
+                    "{{\n  \"name\": \"demo\",\n  \"access_token\": \"{value}\",\n  \"next\": {{\n"
+                ),
+                vec![value.as_str()],
+                vec!["\"name\": \"demo\"", "\"access_token\"", "\"next\": {\n"],
+            ),
+            (
+                format!("connecting to postgres://demo:{value}@db.invalid:5432/app\nready\n"),
+                vec![value.as_str()],
+                vec!["connecting to postgres://", "@db.invalid:5432/app\nready\n"],
+            ),
+        ] {
+            let shown = redact_text(&KnownSecrets::default(), &text);
+            for piece in hidden {
+                assert!(!shown.contains(piece), "{shown}");
+            }
+            for piece in visible {
+                assert!(shown.contains(piece), "lost {piece:?} in {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_hidden_whole_when_more_than_a_bracket_is_wrong() {
+        let split = secret().replacen('_', "_\u{200b}", 1);
+        for (reason, text) in [
+            (
+                "lone surrogate",
+                "{ \"a\": \"\\ud800\", \"b\": {\n".to_string(),
+            ),
+            ("nesting", "{\"a\":".repeat(200)),
+            (
+                "size",
+                format!("{{ \"a\": {{\n{}", "word\n".repeat(220_000)),
+            ),
+            (
+                "obfuscated secret",
+                format!("{{ \"a\": \"{split}\", \"b\": {{\n"),
+            ),
+        ] {
+            let shown = redact_text(&KnownSecrets::default(), &text);
+            assert!(
+                shown == redacted_marker(&text),
+                "{reason}: {}",
+                shown.chars().take(200).collect::<String>()
+            );
+        }
     }
 
     #[test]
