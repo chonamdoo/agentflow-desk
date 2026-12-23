@@ -441,18 +441,73 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
     }
 
     @MainActor
-    func testTwoItemsWithTheSameNumberAreNotChangedTogether() async {
+    func testOnlyTheShownItemIsChangedWhenAnotherHasTheSameNumber() async {
+        let link = BotDashboardEvidenceLink(kind: .botPage, targetId: "pg-1", label: "리포트")
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", evidenceLinks: [link])
+        let others = [
+            BotDashboardDecisionItem(itemId: "d1", title: "못 본 항목", reason: "소유자 확인", evidenceLinks: [link]),
+            BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "다른 이유", evidenceLinks: [link]),
+            BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인"),
+            BotDashboardDecisionItem(
+                itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .dismissed, evidenceLinks: [link]
+            )
+        ]
+        for other in others {
+            for shownFirst in [true, false] {
+                let (vm, client) = await decisionScreen([shown])
+                await client.setDashboard(.success(decisionBoard(shownFirst ? [shown, other] : [other, shown])))
+
+                let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+                XCTAssertTrue(saved, vm.mutationError ?? "")
+                let done = BotDashboardDecisionItem(
+                    itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .resolved, evidenceLinks: [link]
+                )
+                let sent = await client.sentDecisions
+                XCTAssertEqual(sent, [shownFirst ? [done, other] : [other, done]])
+            }
+        }
+    }
+
+    @MainActor
+    func testItemsThatLookExactlyTheSameAreNotChangedAndSayWhatToDo() async {
         let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
-        let unseen = BotDashboardDecisionItem(itemId: "d1", title: "못 본 항목")
-        let (vm, client) = await decisionScreen([shown])
-        await client.setDashboard(.success(decisionBoard([shown, unseen])))
+        let (vm, client) = await decisionScreen([shown, shown])
 
         let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
 
         XCTAssertFalse(saved)
-        XCTAssertEqual(vm.mutationError, "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요.")
+        XCTAssertEqual(
+            vm.mutationError,
+            "내용까지 똑같은 항목이 둘 이상이라 어느 것인지 알 수 없어 바꾸지 않았어요. 컴퓨터에서 제목을 다르게 적어 새로 더하면 그 항목은 정할 수 있어요."
+        )
+        XCTAssertEqual(vm.dashboard?.decisionItems, [shown, shown])
         let writes = await client.writeCallCount
         XCTAssertEqual(writes, 0)
+    }
+
+    @MainActor
+    func testAChangedItemIsNotMistakenForAnotherWithTheSameNumber() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let other = BotDashboardDecisionItem(itemId: "d1", title: "다른 항목")
+        let cases = [
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", status: .resolved),
+             "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."),
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 시각"),
+             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
+        ]
+        for (latest, message) in cases {
+            let (vm, client) = await decisionScreen([shown, other])
+            await client.setDashboard(.success(decisionBoard([latest, other])))
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, message)
+            XCTAssertEqual(vm.dashboard?.decisionItems, [latest, other])
+            let writes = await client.writeCallCount
+            XCTAssertEqual(writes, 0)
+        }
     }
 
     @MainActor

@@ -52,6 +52,15 @@ final class BotDecisionRealServerTests: XCTestCase {
             XCTAssertTrue(confirmed)
             let after = try await stored()
             XCTAssertEqual(after, ["가격 resolved", "날짜 open", "장소 open"])
+
+            let sameNumber = ["가격", "날짜"].map { item($0).merging(["itemId": "dec-1"]) { _, new in new } }
+            try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": sameNumber])
+            let (twins, _) = await screen(phone)
+            let date = try XCTUnwrap(twins.dashboard?.decisionItems.first { $0.title == "날짜" })
+            let closed = await twins.updateDecisionStatus(item: date, to: .dismissed, client: client)
+            XCTAssertTrue(closed, twins.mutationError ?? "")
+            let afterTwins = try await stored()
+            XCTAssertEqual(afterTwins, ["가격 open", "날짜 dismissed"])
         }
     }
 }
