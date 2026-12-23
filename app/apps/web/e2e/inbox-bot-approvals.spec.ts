@@ -5,8 +5,6 @@ import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
-const APPROVALS = /\/api\/bots\/approvals$/;
-
 function apiFor(page: Page, server: E2eServer) {
   return async (method: string, path: string, data?: object) => {
     const response = await page.request.fetch(`${server.url}/api${path}`, {
@@ -81,14 +79,23 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await ask("third");
     expect((await api("GET", "/bots/approvals")).cards).toHaveLength(3);
 
-    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/inbox`);
+    for (const theme of ["dark", "light"]) {
+      await api("PATCH", "/settings", { appearance: { theme } });
+      for (const width of [390, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(`${server.url}/inbox`);
+        await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+        await expect(page.locator("#inbox-item-wait-1")).toBeVisible();
+        const count = width < 768 ? "mobile-tab-inbox-count" : "sidebar-inbox-total-badge";
+        await expect(page.getByTestId(count)).toHaveText("4");
+        const name = `inbox-ko-${theme}-${width}.png`;
+        await page.screenshot({ path: info.outputPath(name), fullPage: true });
+      }
+    }
+
     const badge = page.getByTestId("app-sidebar").getByTestId("sidebar-inbox-total-badge");
     const cards = page.getByTestId("inbox-bot-approvals").getByRole("article");
-    await expect(badge).toHaveText("4");
-    await expect(page.locator("#inbox-item-wait-1")).toBeVisible();
-    await page.screenshot({ path: info.outputPath("inbox-ko-light-1440.png"), fullPage: true });
     await expect(cards).toHaveCount(3);
     for (const step of ["first", "second", "third"]) {
       await expect(cards.filter({ hasText: `post ${step}` })).toHaveCount(1);
@@ -106,14 +113,14 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await expect(badge).toHaveText("3");
 
     const first = cards.filter({ hasText: "post first" });
-    await page.route("**/api/bots/*/approvals/*/execute", (route) =>
-      route.fulfill({ status: 409, json: { error: { message: "This request changed" } } }),
-    );
+    writeDb(server, (db) => db.exec("UPDATE bots SET state = 'paused' WHERE slug = 'copy-editor'"));
     await first.getByRole("button", { name: "Approve", exact: true }).click();
-    await expect(first.getByRole("alert")).toHaveText("This request changed");
+    await expect(first.getByRole("alert")).toContainText("is not active");
     await expect(cards.getByRole("alert")).toHaveCount(1);
     await expect(cards).toHaveCount(2);
+    await page.screenshot({ path: info.outputPath("inbox-ko-decision-error.png"), fullPage: true });
 
+    writeDb(server, (db) => db.exec("UPDATE bots SET state = 'active' WHERE slug = 'copy-editor'"));
     await first.getByRole("button", { name: "Deny", exact: true }).click();
     await expect(first).toHaveCount(0);
     await expect(cards).toHaveCount(1);
@@ -123,15 +130,6 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await expect(page.getByTestId("mobile-tab-inbox-count")).toHaveText("2");
     await expect(cards).toBeVisible();
     expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
-    await page.screenshot({ path: info.outputPath("inbox-ko-light-390.png"), fullPage: true });
-    await api("PATCH", "/settings", { appearance: { theme: "dark" } });
-    await page.reload();
-    await expect(cards).toBeVisible();
-    await expect(page.locator("html")).toHaveClass(/dark/);
-    await page.screenshot({ path: info.outputPath("inbox-ko-dark-390.png"), fullPage: true });
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(cards).toBeVisible();
-    await page.screenshot({ path: info.outputPath("inbox-ko-dark-1440.png"), fullPage: true });
   } finally {
     await server.stop();
   }
@@ -148,7 +146,11 @@ test("the confirm list does not look empty when bot approvals fail to load", asy
     const ask = await botWithRun(server, api);
     await ask("first");
     await page.goto(server.launchUrl);
-    await page.route(APPROVALS, (route) => route.fulfill({ status: 503, body: "" }));
+    writeDb(server, (db) => db.exec("UPDATE bot_approvals SET approved_at = 'unreadable'"));
+    const broken = await page.request.get(`${server.url}/api/bots/approvals`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(broken.ok()).toBe(false);
     await page.goto(`${server.url}/inbox`);
     const alert = page.getByTestId("inbox-approvals-error");
     await expect(alert).toBeVisible();
@@ -156,7 +158,7 @@ test("the confirm list does not look empty when bot approvals fail to load", asy
     await expect(page.getByText("확인이 필요한 항목이 없습니다")).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("inbox-ko-load-error.png"), fullPage: true });
 
-    await page.unroute(APPROVALS);
+    writeDb(server, (db) => db.exec("UPDATE bot_approvals SET approved_at = NULL"));
     await page.getByTestId("inbox-approvals-error-retry").click();
     await expect(page.getByTestId("inbox-bot-approvals").getByRole("article")).toHaveCount(1);
     await expect(alert).toHaveCount(0);
