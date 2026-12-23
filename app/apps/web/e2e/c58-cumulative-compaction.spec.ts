@@ -249,11 +249,17 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
   const tmp = mkdtempSync(join(tmpdir(), "af-860-e2e-"));
   const callLog = join(tmp, "provider-calls.jsonl");
   const server: E2eServer = await startE2eServer({
-    env: (base, env) => ({
-      ...env,
-      AFDESK_TEST_PROVIDER_BIN: writeDeterministicUsageStub(join(base, "stub"), callLog),
-      AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
-    }),
+    env: (base, env) => {
+      const stub = writeDeterministicUsageStub(join(base, "stub"), callLog);
+      return {
+        ...env,
+        AFDESK_TEST_PROVIDER_BIN: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: stub,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: stub,
+        AFDESK_TEST_DISCOVERY_BIN_AGY: stub,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+      };
+    },
   });
 
   try {
@@ -264,6 +270,9 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     const snapInit = await fetchJson<{
       runner?: { providers?: Array<{ id: string; capabilities?: { compact?: boolean } }> };
     }>(server.url, "GET", "/snapshot", server.token);
+    expect(snapInit.runner?.providers?.map((provider) => provider.id)).toEqual(
+      expect.arrayContaining(["claude", "codex", "agy"]),
+    );
     for (const provider of snapInit.runner?.providers ?? []) {
       expect(provider.capabilities?.compact).toBe(true);
     }
