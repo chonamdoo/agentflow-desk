@@ -1003,7 +1003,8 @@ export const enPages = {
   "bots.helpers.ownerOnly":
     "Other people can message this bot in a connected channel. Limit the channel to yourself, then save again.",
   "bots.helpers.corrupt": "The saved helper settings can't be read. Reset them to choose again.",
-  "bots.helpers.providerUnverified": "This screen cannot check this provider. The saved setting stays as it is",
+  "bots.helpers.providerUnverified":
+    "This screen cannot check this provider. The saved setting stays as it is",
   "bots.helpers.accountsFailed": "Could not load your accounts.",
   "bots.helpers.reset": "Reset",
   "bots.routing.title": "Provider bindings & route steps",
