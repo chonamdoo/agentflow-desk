@@ -36,7 +36,7 @@ class ApprovalAlertWordingTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val pushOff = "승인이 필요할 때만 알립니다. 앱이 꺼져 있으면 알림이 오지 않습니다"
+    private val pushOff = "승인이 필요할 때만 알립니다. 앱이 화면에 떠 있지 않으면 알림이 오지 않습니다"
 
     @Test
     fun aBuildWithPushKeepsTheOldSentenceAndThisBuildTellsTheTruth() {

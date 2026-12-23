@@ -388,7 +388,7 @@ class UpdatesSettingsViewModelAndUiTest {
 
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("알림 · 음성"))
         composeRule.onNodeWithText("알림 · 음성").performClick()
-        val pushOff = "승인이 필요할 때만 알립니다. 앱이 꺼져 있으면 알림이 오지 않습니다"
+        val pushOff = "승인이 필요할 때만 알립니다. 앱이 화면에 떠 있지 않으면 알림이 오지 않습니다"
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(pushOff))
         composeRule.onNodeWithText(pushOff).assertIsDisplayed()
     }
