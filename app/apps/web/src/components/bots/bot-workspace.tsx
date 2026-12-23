@@ -355,8 +355,7 @@ export interface BotRosterItem {
     routineId: string;
     name: string;
     triggerKind: string;
-    precheckStatus: "ok" | "quiet" | "failed" | "paused";
-    lastTickResult: string;
+    paused: boolean;
     promptMd?: string;
     scheduleMode?: RoutineScheduleMode;
     timezone?: string;
@@ -3900,7 +3899,7 @@ export function BotWorkspace({
 
             {activeBot.autonomyLevel === 0 ||
             activeBot.status === "paused" ||
-            activeBot.routines.some((r) => r.precheckStatus === "paused") ? (
+            activeBot.routines.some((r) => r.paused) ? (
               <div
                 data-testid="bot-setup-guidance"
                 style={toneSurfaceStyle("needs")}
@@ -7208,31 +7207,22 @@ export function BotWorkspace({
                 {activeBot.routines.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
                     <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                      예약 실행 기록 ({activeBot.routines.length})
+                      예약된 반복 작업 ({activeBot.routines.length})
                     </p>
                     <ul className="flex flex-col gap-1.5">
-                      {activeBot.routines.map((rt) => {
-                        const skipTone: ToneKey =
-                          rt.precheckStatus === "quiet" || rt.precheckStatus === "paused"
-                            ? "refusal"
-                            : rt.precheckStatus === "failed"
-                              ? "failed"
-                              : "done";
-                        return (
-                          <li
-                            key={rt.routineId}
-                            className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium text-foreground">{rt.name}</div>
-                              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                                {rt.triggerKind} · {rt.lastTickResult}
-                              </div>
-                            </div>
-                            <ToneBadge tone={skipTone}>{rt.precheckStatus}</ToneBadge>
-                          </li>
-                        );
-                      })}
+                      {activeBot.routines.map((rt) => (
+                        <li
+                          key={rt.routineId}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 truncate font-medium text-foreground">
+                            {rt.name}
+                          </div>
+                          <ToneBadge tone={rt.paused ? "refusal" : "done"}>
+                            {rt.paused ? "멈춤" : "활성"}
+                          </ToneBadge>
+                        </li>
+                      ))}
                     </ul>
                   </div>
                 ) : null}

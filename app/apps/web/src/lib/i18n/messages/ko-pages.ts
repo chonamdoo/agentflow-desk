@@ -204,6 +204,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.viewChanges": "변경 사항 보기",
   "inbox.noChanges": "변경 사항을 확인할 수 있는 세션이 없습니다",
   "inbox.reportIncident": "장애 접수",
+  "inbox.routine.runNow": "지금 실행",
+  "inbox.routine.starting": "시작하는 중…",
+  "inbox.routine.botLink": "봇 열기",
+  "inbox.routine.started": "반복 작업을 시작했습니다",
+  "inbox.routine.startedHint": "결과는 봇의 실행 기록에서 볼 수 있습니다.",
+  "inbox.routine.failed": "반복 작업을 시작하지 못했습니다",
   "inbox.caughtUpTitle": "확인이 필요한 항목이 없습니다",
   "inbox.caughtUpBody": "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다.",
   "inbox.conflictsSection": "충돌 · {count}",
@@ -1063,7 +1069,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "제안된 HTTP 도구 명세의 입력·출력 스키마와 필요한 시크릿 항목을 점검해 주세요.",
   "bots.pack.eggbot.title": "루틴·사용량 자동 점검 봇",
   "bots.pack.eggbot.summary":
-    "LLM 호출 0회로 사용량과 루틴 실행 기록을 점검합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
+    "LLM 호출 0회로 사용량과 루틴 실행 기록을 점검합니다. SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
   "bots.pack.eggbot.starter1":
     "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
   "bots.pack.eggbot.starter2":
