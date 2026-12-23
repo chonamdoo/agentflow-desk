@@ -2431,36 +2431,49 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
-    if op == "merge" {
-        if let Some(expect) = body.get("expect") {
-            args.push("--expect".to_string());
-            args.push(expect.as_str().unwrap_or_default().trim().to_string());
-        }
-        require_confirmed_commit(&args)?;
+    if op == "merge"
+        && let Some(sha) = confirmed_merge_commit(body)?
+    {
+        args.push("--expect".to_string());
+        args.push(sha.to_string());
     }
     Ok(Some((args, needs_project)))
 }
 
-fn require_confirmed_commit(args: &[String]) -> Result<(), ScreenAfOpError> {
-    let observes = args.iter().any(|arg| arg == "--observed");
-    let expected: Vec<Option<&String>> = args
+fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError> {
+    use crate::factory::af_port::is_valid_commit_sha;
+
+    let extra: Vec<&str> = body
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let named: Vec<usize> = extra
         .iter()
         .enumerate()
-        .filter(|(_, arg)| *arg == "--expect")
-        .map(|(index, _)| args.get(index + 1))
+        .filter(|(_, arg)| **arg == "--expect" || arg.starts_with("--expect="))
+        .map(|(index, _)| index)
         .collect();
-    let confirmed = match expected.as_slice() {
-        [] => observes,
-        [Some(sha)] => !observes && crate::factory::af_port::is_valid_commit_sha(sha),
-        _ => false,
-    };
-    if confirmed {
-        return Ok(());
-    }
-    Err((
+    let conflicts = extra.iter().any(|arg| matches!(*arg, "--observed" | "--"));
+    let refusal = (
         "invalid_request",
         "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
-    ))
+    );
+    match (body.get("expect"), named.as_slice()) {
+        (Some(expect), []) if !conflicts => expect
+            .as_str()
+            .map(str::trim)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .map(Some)
+            .ok_or(refusal),
+        (None, [index]) if !conflicts && extra[*index] == "--expect" => extra
+            .get(index + 1)
+            .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
+            .map(|_| None)
+            .ok_or(refusal),
+        (None, []) if extra == ["--observed"] => Ok(None),
+        _ => Err(refusal),
+    }
 }
 
 fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {

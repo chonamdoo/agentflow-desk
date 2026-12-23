@@ -1677,6 +1677,11 @@ async fn merge_without_a_confirmed_commit_never_reaches_af() {
         body["expect"] = expect;
         bodies.push(body);
     }
+    for field in ["reason", "card", "decision", "run"] {
+        let mut body = base.clone();
+        body[field] = json!("--observed");
+        bodies.push(body);
+    }
     for caller in [owner(), phone] {
         for body in &bodies {
             let response = h.af(&caller, "merge", body.clone()).await;
@@ -1693,6 +1698,13 @@ async fn merge_without_a_confirmed_commit_never_reaches_af() {
         json!(["--expect", "deadbeef"]),
         json!(["--expect", PR_HEAD, "--expect", NEW_PR_HEAD]),
         json!(["--observed", "--expect", PR_HEAD]),
+        json!(["--observed", "--expect=deadbeef"]),
+        json!([format!("--expect={PR_HEAD}")]),
+        json!(["--expect", format!(" {PR_HEAD} ")]),
+        json!(["--", "--observed"]),
+        json!(["--", "--expect", PR_HEAD]),
+        json!(["--extra", "--observed"]),
+        json!(["--observed", "--observed"]),
     ] {
         let mut body = base.clone();
         body["argv"] = argv;
@@ -1704,16 +1716,22 @@ async fn merge_without_a_confirmed_commit_never_reaches_af() {
             "invalid_request",
         );
     }
-    let mut twice = base;
-    twice["expect"] = json!(PR_HEAD);
-    twice["argv"] = json!(["--expect", NEW_PR_HEAD]);
-    let response = h.af(&owner(), "merge", twice).await;
-    assert_refused(
-        "two commits",
-        &response,
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-    );
+    for argv in [
+        json!(["--expect", NEW_PR_HEAD]),
+        json!(["--expect=deadbeef"]),
+        json!(["--observed"]),
+    ] {
+        let mut twice = base.clone();
+        twice["expect"] = json!(PR_HEAD);
+        twice["argv"] = argv;
+        let response = h.af(&owner(), "merge", twice.clone()).await;
+        assert_refused(
+            &twice.to_string(),
+            &response,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+    }
     assert_eq!(h.calls(), Vec::<String>::new());
     h.stop().await;
 }
