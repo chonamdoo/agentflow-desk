@@ -587,7 +587,7 @@ private struct SettingsThisDeviceSectionContent: View {
                     .disabled(!quietEnabled)
                 DatePicker("끝", selection: timeBinding($quietEnd), displayedComponents: .hourAndMinute)
                     .disabled(!quietEnabled)
-                Section(footer: Text("이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.")) { EmptyView() }
+                Section(footer: QuietHoursFootnote()) { EmptyView() }
             }
             .contentMargins(.bottom, AgentFlowSpace.u6, for: .scrollContent)
             .navigationTitle("조용한 시간")
