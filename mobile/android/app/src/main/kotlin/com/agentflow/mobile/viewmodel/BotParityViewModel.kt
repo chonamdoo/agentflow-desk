@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
+import com.agentflow.mobile.core.model.BotDashboardDecisionItem
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -73,6 +74,7 @@ class BotParityViewModel @Inject constructor(
     private var boundBotId: String? = null
     private var bindingGeneration: Long = 0L
     private var loadGeneration: Long = 0L
+    private var dashboardEdits: Long = 0L
     private var loadJob: Job? = null
     private var checklistLoadGeneration: Long = 0L
     private var checklistLoadJob: Job? = null
@@ -175,9 +177,10 @@ class BotParityViewModel @Inject constructor(
                     _state.update { it.copy(pagesError = err.message) }
                 }
 
+                val editsBefore = dashboardEdits
                 val dashRes = repository.loadDashboard(host, botId)
                 if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                dashRes.onSuccess { dash ->
+                if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
                     _state.update {
                         it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                     }
@@ -431,6 +434,8 @@ class BotParityViewModel @Inject constructor(
         val botId = boundBotId ?: return
         if (!_state.value.writable || _state.value.mutatingDashboard) return
         val expectedBinding = bindingGeneration
+        val shown = _state.value.decisionItem(itemId)
+        dashboardEdits++
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
         viewModelScope.launch {
             try {
@@ -441,10 +446,9 @@ class BotParityViewModel @Inject constructor(
                 if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
                 _state.update { it.copy(dashboard = latest) }
                 val items = (latest as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
-                if (items.none { it.itemId == itemId }) {
-                    _state.update {
-                        it.copy(dashboardError = "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.")
-                    }
+                val changed = whyDecisionCannotBeConfirmed(shown, items.firstOrNull { it.itemId == itemId })
+                if (changed != null) {
+                    _state.update { it.copy(dashboardError = changed) }
                     return@launch
                 }
                 val updated = repository.updateDecisions(
@@ -470,11 +474,26 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             } finally {
+                dashboardEdits++
                 if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
         }
+    }
+
+    private fun BotParityUiState.decisionItem(itemId: String): BotDashboardDecisionItem? =
+        (dashboard as? BotDashboardSnapshot.Active)?.decisionItems?.firstOrNull { it.itemId == itemId }
+
+    private fun whyDecisionCannotBeConfirmed(
+        shown: BotDashboardDecisionItem?,
+        latest: BotDashboardDecisionItem?,
+    ): String? = when {
+        latest == null -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
+        latest.status == "resolved" || latest.status == "dismissed" -> "다른 기기에서 이미 정한 항목이에요. 목록을 새로 불러왔어요."
+        latest.title != shown?.title || latest.reason != shown.reason ->
+            "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
+        else -> null
     }
 
     private fun showDashboardFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {
