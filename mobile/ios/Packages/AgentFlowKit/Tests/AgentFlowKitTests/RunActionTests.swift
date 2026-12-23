@@ -49,8 +49,12 @@ final class RunActionTests: XCTestCase {
             try object(#"{"op":"merge","argv":["merge"]}"#),
             try object(#"{"op":"decide","label":"고르기","decision":"d1","question":"어느 쪽?","choices":[{"label":"안전하게","argv":["decision","answer"]},{"label":"빠르게","value":"fast","argv":["decision","answer"]},{"label":"","argv":["x"]},{"label":"argv 없음"}]}"#)
         ])
-        let decide = try XCTUnwrap(actions.first)
-        XCTAssertEqual(actions.count, 1)
+        XCTAssertEqual(actions.map(\.index), [0, 1])
+        XCTAssertNil(actions[0].actionKey)
+        XCTAssertFalse(actions[0].isSendable)
+        XCTAssertFalse(RunAction(index: 0, op: "decide", label: "고르기", actionKey: "k").isSendable)
+        let decide = try XCTUnwrap(actions.last)
+        XCTAssertTrue(decide.isSendable)
         XCTAssertEqual(decide.index, 1)
         XCTAssertEqual(decide.question, "어느 쪽?")
         XCTAssertEqual(decide.choices, [
@@ -90,6 +94,6 @@ final class RunActionTests: XCTestCase {
 
         XCTAssertNil(RunActionGate.blockedReason(scope: .standard))
         XCTAssertNotNil(RunActionGate.blockedReason(scope: .readonly))
-        XCTAssertNotNil(RunActionGate.blockedReason(scope: nil))
+        XCTAssertEqual(RunActionGate.blockedReason(scope: nil), "연결된 컴퓨터가 없어 지금은 실행할 수 없어요. 다시 연결해 주세요.")
     }
 }

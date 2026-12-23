@@ -7,7 +7,7 @@ struct AfActRequestDTO: Encodable, Sendable {
     let run: String
     let op: String
     let index: Int
-    let actionKey: String
+    let actionKey: String?
     let choice: String?
     let choiceKey: String?
     let text: String?
@@ -38,12 +38,12 @@ enum RunActionMapper {
 
     static func map(_ actions: [[String: JsonValue]]) -> [RunAction] {
         actions.enumerated().compactMap { index, action in
-            guard let op = filledText(action["op"]), let key = actionKey(action) else { return nil }
+            guard let op = filledText(action["op"]) else { return nil }
             return RunAction(
                 index: index,
                 op: op,
                 label: filledText(action["label"]) ?? op,
-                actionKey: key,
+                actionKey: actionKey(action),
                 question: filledText(action["question"]),
                 choices: (action["choices"]?.arrayValue ?? []).compactMap(choice),
                 takesText: filledText(action["input"]) == "text"
