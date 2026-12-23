@@ -303,7 +303,9 @@ export function DetailsPanel({ session }: { session: Session }) {
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
                 >
                   <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">{sc.title ?? sc.purpose}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
+                  </span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
                     {ago(sc.updatedAt, lang)}
                   </span>

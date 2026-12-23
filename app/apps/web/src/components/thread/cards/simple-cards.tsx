@@ -1,6 +1,6 @@
 import {
   type ItemOf,
-  LoginToolId,
+  type LoginToolId,
   type ProviderAccountsListResponse,
   type SetupStatus,
   splitSender,
@@ -29,7 +29,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useProjectArchived, useSession, useSetupStatus } from "@/lib/queries";
+import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
@@ -153,13 +153,14 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
-  const tool = LoginToolId.safeParse(session?.provider);
+  const tool = session?.provider;
   const accountId = session?.accountId;
   const archived = useProjectArchived(session?.projectId);
   const offline = useConnectionStore((state) => state.disconnected);
   const { data } = useSetupStatus();
   const openFix = useSetupFixStore((s) => s.open);
-  const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
+  const check = data?.checks.find((c) => c.id === tool);
+  const descriptor = useSnapshotData((s) => s.providers?.find((p) => p.id === tool), undefined);
   const [verifiedSession, setVerifiedSession] = useState<typeof session>();
   const attempt = useRef(0);
   const active = Boolean(session && retryTurnId && !archived && !session.archivedAt);
@@ -177,19 +178,19 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     onError: (e) => toast.error(t("setup.loginCommandError"), { description: e.message }),
   });
   const signIn = () => {
-    if (!tool.success || accountId != null || isClientDisconnected()) return;
+    if (!tool || accountId != null || isClientDisconnected()) return;
     const token = ++attempt.current;
     setVerifiedSession(undefined);
     const onRechecked = (status: SetupStatus) => {
       if (token !== attempt.current) return;
-      const result = status.checks.find((entry) => entry.id === tool.data);
+      const result = status.checks.find((entry) => entry.id === tool);
       if (result?.state === "ok" && result.loggedIn) setVerifiedSession(session);
     };
     if (check?.fix?.kind === "login") openFix(check, onRechecked);
     else
-      loginCommand.mutate(tool.data, {
+      loginCommand.mutate(tool, {
         onSuccess: (res) => {
-          if (token === attempt.current && res.tool === tool.data)
+          if (token === attempt.current && res.tool === tool)
             openFix(
               { label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } },
               onRechecked,
@@ -265,9 +266,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     retry.mutate();
   };
   const baseProvider =
-    session?.provider === "claude"
-      ? "Claude"
-      : (check?.label ?? session?.provider ?? t("authRetry.provider"));
+    descriptor?.displayName || check?.label || session?.provider || t("authRetry.provider");
   const cachedAccounts =
     queryClient.getQueryData<ProviderAccountsListResponse>(providerAccountsKey)?.accounts;
   const matchedAccount =
@@ -282,6 +281,11 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     : null;
   const provider = accountDisplayName ? `${baseProvider} · ${accountDisplayName}` : baseProvider;
   const scopedLogin = active && accountId != null && !verified;
+  const noLogin =
+    accountId == null &&
+    !verified &&
+    descriptor?.loginCommand !== undefined &&
+    !descriptor.loginCommand;
   return (
     <div role="status" className="auth-recovery">
       <span>
@@ -311,7 +315,9 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
               ? t("authRetry.sent")
               : verified
                 ? t("authRetry.unsent")
-                : t("authRetry.hint")}
+                : noLogin
+                  ? t("authRetry.noLogin", { provider: baseProvider })
+                  : t("authRetry.hint")}
           </p>
         )}
         {!verified && (
@@ -341,7 +347,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
             </Button>
           </div>
         )}
-        {active && !scopedLogin && (tool.success || verified) && !retry.isSuccess && (
+        {active && !scopedLogin && !noLogin && (tool || verified) && !retry.isSuccess && (
           <Button
             type="button"
             className="h-auto min-h-10 rounded-[var(--r-button)] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
