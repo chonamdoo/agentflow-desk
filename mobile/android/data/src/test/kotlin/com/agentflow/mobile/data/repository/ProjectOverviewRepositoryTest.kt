@@ -18,6 +18,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
+private const val FETCHED_AT = "2026-12-23T00:00:00Z"
+
 class ProjectOverviewRepositoryTest {
     private val server = MockWebServer()
     private lateinit var host: HostProfile
@@ -52,7 +54,7 @@ class ProjectOverviewRepositoryTest {
         key: String,
         states: List<String>,
         connected: Boolean = true,
-        lastSyncAt: String? = "2026-12-23T00:00:00Z",
+        lastSyncAt: String? = FETCHED_AT,
         lastError: String? = null,
     ): String {
         val rows = states.joinToString(",") { """{"state":"$it","number":1,"title":"t"}""" }
@@ -70,9 +72,9 @@ class ProjectOverviewRepositoryTest {
         answer(list("issues", listOf("open", "open", "closed")))
         answer(list("prs", listOf("open", "draft", "merged", "closed")))
 
-        assertEquals(ProjectGithubCount.Counted(2, atLeast = false, syncFailed = false), issues().getOrThrow())
+        assertEquals(ProjectGithubCount.Counted(2, atLeast = false, syncFailed = false, syncedAt = FETCHED_AT), issues().getOrThrow())
         assertEquals(
-            ProjectGithubCount.Counted(2, atLeast = false, syncFailed = false),
+            ProjectGithubCount.Counted(2, atLeast = false, syncFailed = false, syncedAt = FETCHED_AT),
             repository.openPulls(host, "p1", true).getOrThrow(),
         )
         assertEquals("/api/projects/p1/github/issues", server.takeRequest().path)
@@ -83,7 +85,7 @@ class ProjectOverviewRepositoryTest {
     fun aFullSyncWindowIsReportedAsALowerBound() = runTest {
         answer(list("issues", List(100) { if (it < 50) "open" else "closed" }))
 
-        assertEquals(ProjectGithubCount.Counted(50, atLeast = true, syncFailed = false), issues().getOrThrow())
+        assertEquals(ProjectGithubCount.Counted(50, atLeast = true, syncFailed = false, syncedAt = FETCHED_AT), issues().getOrThrow())
     }
 
     @Test
@@ -98,7 +100,7 @@ class ProjectOverviewRepositoryTest {
         assertEquals(ProjectGithubCount.NotConnected(null), issues(known = false).getOrThrow())
         assertEquals(ProjectGithubCount.SyncFailed("rate limited"), issues().getOrThrow())
         assertEquals(ProjectGithubCount.NotConnected("로그인이 필요합니다"), issues().getOrThrow())
-        assertEquals(ProjectGithubCount.Counted(0, atLeast = false, syncFailed = false), issues().getOrThrow())
+        assertEquals(ProjectGithubCount.Counted(0, atLeast = false, syncFailed = false, syncedAt = FETCHED_AT), issues().getOrThrow())
     }
 
     @Test

@@ -34,6 +34,8 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.ProjectOverviewViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -126,6 +128,17 @@ class ProjectOverviewScreenTest {
         compose.onNodeWithTag("overview-reload").performScrollTo().performClick()
 
         compose.runOnIdle { assertEquals(2, figures.issueReads) }
+    }
+
+    @Test
+    fun aFetchedCountSaysHowLongAgoItWasFetched() {
+        val threeDaysAgo = Instant.now().minus(3, ChronoUnit.DAYS).toString()
+        figures.issues("one").complete(Result.success(ProjectGithubCount.Counted(0, false, false, syncedAt = threeDaysAgo)))
+        figures.pulls = Result.success(ProjectGithubCount.Counted(2, false, false))
+        show()
+
+        within("overview-issues", "3일 전 확인").assertIsDisplayed()
+        within("overview-pulls", "확인").assertDoesNotExist()
     }
 
     @Test
