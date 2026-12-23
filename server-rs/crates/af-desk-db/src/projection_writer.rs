@@ -1665,4 +1665,39 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn failed_commit_leaves_the_projection_connection_usable() {
+        let dir = temp_dir("commit-failure");
+        let path = dir.join("projection.db");
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE tx_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE tx_child (
+                 parent_id INTEGER REFERENCES tx_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );",
+        )
+        .expect("create probe tables");
+        let error = run_in_immediate_tx(&conn, || {
+            conn.execute("INSERT INTO tx_child (parent_id) VALUES (1)", [])?;
+            Ok(())
+        })
+        .expect_err("deferred foreign key must fail the commit");
+        assert!(
+            error.to_string().contains("FOREIGN KEY constraint failed"),
+            "{error}"
+        );
+        run_in_immediate_tx(&conn, || {
+            conn.execute("INSERT INTO tx_parent (id) VALUES (2)", [])?;
+            Ok(())
+        })
+        .expect("next write");
+        let second = Connection::open(&path).expect("open second connection");
+        let rows: i64 = second
+            .query_row("SELECT count(*) FROM tx_parent", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(rows, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
