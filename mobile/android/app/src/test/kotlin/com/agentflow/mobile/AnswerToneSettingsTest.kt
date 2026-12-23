@@ -4,7 +4,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -26,6 +33,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.AnswerToneSettings
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -60,6 +68,11 @@ class AnswerToneSettingsTest {
     @Volatile private var settings = """{"responseStyle":{"preset":"default","customText":""}}"""
     @Volatile private var patchStatus = 200
     @Volatile private var keepsChanges = true
+    @Volatile private var losesReadAfterSave = false
+    @Volatile private var failsNextRead = false
+    private var reads = 0
+    private var canWrite by mutableStateOf(true)
+    private var reachable by mutableStateOf(true)
 
     @Before
     fun startServer() {
@@ -75,6 +88,10 @@ class AnswerToneSettingsTest {
                         val change = Json.parseToJsonElement(body).jsonObject.getValue("responseStyle").jsonObject
                         settings = """{"responseStyle":${JsonObject(saved + change)}}"""
                     }
+                    failsNextRead = losesReadAfterSave
+                } else if (failsNextRead) {
+                    failsNextRead = false
+                    return MockResponse().setResponseCode(500).setBody("{}")
                 }
                 return MockResponse().setBody(settings)
             }
@@ -85,7 +102,8 @@ class AnswerToneSettingsTest {
     @After
     fun stopServer() = server.shutdown()
 
-    private fun open(writable: Boolean = true) {
+    private fun open(writable: Boolean = true, restoration: StateRestorationTester? = null) {
+        canWrite = writable
         val host = HostProfile(
             id = "host",
             displayName = "Desk",
@@ -99,19 +117,37 @@ class AnswerToneSettingsTest {
         val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
         val repository = WorkspaceRepository(InMemoryHostRepository(listOf(host)), registry, api, SessionExpiry()) { error("Unexpected note") }
-        val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
-        compose.setContent {
+        val counted = object : Workspace by repository {
+            override suspend fun answerTone(host: HostProfile) = repository.answerTone(host).also { reads += 1 }
+        }
+        val workspace = WorkspaceViewModel(counted, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val content = @androidx.compose.runtime.Composable {
             AgentFlowTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("설정")
-                    AnswerToneSettings(host, workspace, writable)
+                    AnswerToneSettings(host, workspace, canWrite, reachable)
                 }
             }
         }
+        if (restoration == null) compose.setContent(content) else restoration.setContent(content)
     }
 
     private fun awaitText(text: String) = compose.waitUntil(10_000) {
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private fun awaitRow(label: String) = compose.waitUntil(10_000) {
+        compose.onAllNodes(hasTestTag("answer-tone") and hasText(label)).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private fun awaitSaved(label: String) = compose.waitUntil(10_000) {
+        compose.onAllNodesWithText("다음 답변부터 적용돼요.").fetchSemanticsNodes().isEmpty() &&
+            compose.onAllNodes(hasTestTag("answer-tone") and hasText(label)).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private fun write(text: String) {
+        pick("custom")
+        compose.onNodeWithTag("answer-tone-text").performScrollTo().performTextReplacement(text)
     }
 
     private fun pick(preset: String) {
@@ -127,7 +163,7 @@ class AnswerToneSettingsTest {
         compose.onNodeWithText("어떤 AI를 쓰든 똑같이 적용돼요.", substring = true).assertIsDisplayed()
         pick("concise")
         compose.onNodeWithText("저장").performClick()
-        awaitText("실용 · 핵심형")
+        awaitSaved("실용 · 핵심형")
         assertEquals(listOf("""{"responseStyle":{"preset":"concise"}}"""), patches.toList())
     }
 
@@ -141,7 +177,7 @@ class AnswerToneSettingsTest {
         compose.onNodeWithText("저장").assertIsNotEnabled()
         compose.onNodeWithTag("answer-tone-text").performTextReplacement(" 짧게 답해 주세요. ")
         compose.onNodeWithText("저장").performClick()
-        awaitText("내가 적은 말투로 답해요.")
+        awaitSaved("직접 입력")
         assertEquals(listOf("""{"responseStyle":{"preset":"custom","customText":"짧게 답해 주세요."}}"""), patches.toList())
     }
 
@@ -174,8 +210,62 @@ class AnswerToneSettingsTest {
     fun aServerWithoutAKnownToneShowsNoSetting() {
         settings = """{"responseStyle":{"preset":"brand_new","customText":""}}"""
         open()
-        compose.waitUntil(10_000) { server.requestCount == 1 }
+        compose.waitUntil(10_000) { reads == 1 }
         compose.waitForIdle()
         compose.onNodeWithTag("answer-tone-settings").assertDoesNotExist()
+    }
+
+    @Test
+    fun aWrittenToneIsHeldWhileTheConnectionIsUnconfirmed() {
+        open()
+        awaitText("쉬운 설명 · 간결체")
+        write("천천히 설명해 주세요")
+        compose.runOnIdle { canWrite = false }
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        awaitText("연결이 돌아오면 바꿀 수 있어요.")
+        compose.onAllNodesWithText("다시 연결해 주세요", substring = true).assertCountEquals(0)
+        compose.runOnIdle { reachable = false }
+        compose.onNodeWithTag("answer-tone-settings").assertDoesNotExist()
+        compose.onNodeWithTag("answer-tone-text").assertTextContains("천천히 설명해 주세요")
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        assertTrue(patches.isEmpty())
+        compose.runOnIdle {
+            reachable = true
+            canWrite = true
+        }
+        compose.onNodeWithText("저장").performClick()
+        awaitSaved("직접 입력")
+        assertEquals(listOf("""{"responseStyle":{"preset":"custom","customText":"천천히 설명해 주세요"}}"""), patches.toList())
+    }
+
+    @Test
+    fun aWrittenToneSurvivesTheScreenBeingRecreated() {
+        val restoration = StateRestorationTester(compose)
+        open(restoration = restoration)
+        awaitText("쉬운 설명 · 간결체")
+        write("돌려도 남아야 해요")
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithTag("answer-tone-text").assertTextContains("돌려도 남아야 해요")
+    }
+
+    @Test
+    fun aSavedToneIsReadAgainWhenTheFirstReadAfterSavingFails() {
+        losesReadAfterSave = true
+        open()
+        awaitText("쉬운 설명 · 간결체")
+        pick("concise")
+        compose.onNodeWithText("저장").performClick()
+        awaitText("HTTP 500")
+        awaitRow("실용 · 핵심형")
+        compose.onNodeWithText("취소").performClick()
+        compose.onNodeWithTag("answer-tone").assertTextContains("실용 · 핵심형")
+    }
+
+    @Test
+    fun aFailedReadAsksToCheckTheToneNotAList() {
+        settings = "{"
+        open()
+        awaitText("말투를 다시 확인해 주세요.")
+        compose.onAllNodesWithText("목록", substring = true).assertCountEquals(0)
     }
 }

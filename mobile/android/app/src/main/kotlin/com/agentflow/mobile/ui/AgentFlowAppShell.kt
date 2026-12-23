@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
@@ -61,6 +62,7 @@ import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.resolveChatStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.navigation.showChat
+import com.agentflow.mobile.navigation.waitsForSend
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -104,6 +106,7 @@ import com.agentflow.mobile.ui.screens.visibleApprovals
 import com.agentflow.mobile.ui.screens.visibleBoardCards
 import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
+import com.agentflow.mobile.viewmodel.newChatStartLabel
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
@@ -545,23 +548,22 @@ fun AgentFlowAppShell(
         snackbarHostState.dismissTransientSuccessSnackbar()
         backStack.showChat(AppDestination.ProjectSession(sessionId, projectName))
     }
+    fun waits(projectId: String?, opens: List<RegisteredProject> = emptyList()): Boolean =
+        briefingViewModel.state.value.let { waitsForSend(projectId, it.isSending, it.selectedProjectId, opens) }
     fun startNewChat(projectId: String) {
+        if (waits(projectId)) return
         newChat = true
         overallChat = false
-        if (briefingViewModel.state.value.isSending) {
-            selectTab(TopLevelTab.CHAT)
-            return
-        }
-        briefingViewModel.dismissProjectRequestCard()
+        if (!briefingViewModel.state.value.isSending) briefingViewModel.dismissProjectRequestCard()
         briefingViewModel.selectProjectTarget(projectId)
         activeHost?.let { workspace.rememberChat(it, projectId, null) }
         selectTab(TopLevelTab.CHAT)
     }
     fun openOverallChat() {
-        if (briefingViewModel.state.value.isSending) return
+        if (waits(null)) return
         newChat = false
         overallChat = true
-        briefingViewModel.dismissProjectRequestCard()
+        if (!briefingViewModel.state.value.isSending) briefingViewModel.dismissProjectRequestCard()
         briefingViewModel.selectProjectTarget(null)
         selectTab(TopLevelTab.CHAT)
     }
@@ -569,10 +571,13 @@ fun AgentFlowAppShell(
         val session = start?.session
         when {
             start == null -> return false
-            session == null -> startNewChat(start.project.projectId)
+            session == null -> if (waits(start.project.projectId)) return false else startNewChat(start.project.projectId)
             else -> showChat(session.sessionId, start.project.name)
         }
         return true
+    }
+    fun switchToProject(projectId: String) {
+        if (!openChat(resolveChatStart(chatProjects.filter { it.projectId == projectId }, null))) startNewChat(projectId)
     }
     fun openLastChat(): Boolean =
         activeHost != null && lastHost == activeHost && openChat(resolveChatStart(chatProjects, workspace.lastChat(activeHost)))
@@ -600,11 +605,11 @@ fun AgentFlowAppShell(
             }?.projectId,
             onSelect = { id ->
                 switchingProject = false
-                if (id == null) openOverallChat()
-                else openChat(resolveChatStart(chatProjects.filter { it.projectId == id }, null))
+                if (id == null) openOverallChat() else switchToProject(id)
             },
             onDismiss = { switchingProject = false },
             allSelected = false,
+            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId, chatProjects) },
         )
     }
     val chatStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
@@ -653,7 +658,7 @@ fun AgentFlowAppShell(
             onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
             onOpenBots = { dismiss(); push(AppDestination.Bots) },
             onSelect = { id -> dismiss(); startNewChat(id) },
-            disabled = briefingState.isSending,
+            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
             unreadCount = unread,
             pendingQaCount = qaState.pendingApprovalCount,
             estopActive = snapshot?.estop?.active == true,
@@ -758,7 +763,14 @@ fun AgentFlowAppShell(
                             estopActive = snapshot?.estop?.active == true,
                             nowMs = nowMs,
                             onEdit = briefingViewModel::edit,
-                            onSend = { sid -> briefingViewModel.send(sid, activeProjects, newChatAccounts) },
+                            onSend = { sid ->
+                                briefingViewModel.send(sid, activeProjects, newChatAccounts, settingsViewModel.holdNewChatAccounts())
+                            },
+                            newChatStart = newChatStartLabel(
+                                activeProjects.firstOrNull { it.projectId == briefingState.selectedProjectId },
+                                newChatAccounts,
+                                accountFailoverState.slices,
+                            ),
                             onRetry = {
                                 homeViewModel.refresh()
                                 briefingViewModel.refresh()
@@ -787,7 +799,7 @@ fun AgentFlowAppShell(
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
-                            onSelectProjectTarget = { id -> if (id == null) openOverallChat() else startNewChat(id) },
+                            onSelectProjectTarget = { id -> if (id == null) openOverallChat() else switchToProject(id) },
                             onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
                             onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
                             onAddAttachment = briefingViewModel::addAttachment,
@@ -921,6 +933,9 @@ fun AgentFlowAppShell(
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                             selectedNewChatAccounts = newChatAccounts,
+                            accountSlices = accountFailoverState.slices,
+                            holdNewChatAccounts = settingsViewModel::holdNewChatAccounts,
+                            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                         )
                     }
@@ -983,74 +998,78 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    ProjectSessionScreen(
-                        onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
-                        onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
-                        headerStatus = chatStatus,
-                        state = projectSessionState,
-                        scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
-                        estopActive = snapshot?.estop?.active == true,
-                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
-                        authExpired = homeState.authExpired,
-                        isOffline = sessionOffline,
-                        sessionSynced = sessionSynced,
-                        onEditInput = projectSessionViewModel::editInput,
-                        onAddAttachment = projectSessionViewModel::addAttachment,
-                        onRemoveAttachment = projectSessionViewModel::removeAttachment,
-                        onAttachmentError = projectSessionViewModel::reportAttachmentError,
-                        onSendMessage = projectSessionViewModel::sendMessage,
-                        onChoiceSelected = projectSessionViewModel::submitChoice,
-                        onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
-                        onLoadModels = projectSessionViewModel::loadModels,
-                        onSelectModel = projectSessionViewModel::selectModel,
-                        onRetry = {
-                            homeViewModel.refresh()
-                            projectSessionViewModel.refresh()
-                        },
-                        onBack = ::pop,
-                        workItemsActions = projectSessionViewModel.workItemsActions,
-                        starterActions = projectSessionViewModel.starterActions,
-                        recallActions = projectSessionViewModel.recallActions,
-                        subagentActions = projectSessionViewModel.subagentActions,
-                        onOpenExistingSession = openSession,
-                        compactAction = {
-                            SessionCompactAction(
-                                enabled = allowEdit && sessionSynced && !sessionOffline &&
-                                    snapshot?.estop?.active != true,
-                                isCompacting = sessionParityState.isCompacting,
-                                noticeMessage = sessionParityState.noticeMessage,
-                                errorMessage = sessionParityState.compactError,
-                                onCompact = {
-                                    sessionParityViewModel.compactSession {
-                                        projectSessionViewModel.refresh()
-                                    }
-                                },
-                            )
-                        },
-                        toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
-                            {
-                                SessionToolApprovalsSection(
-                                    state = sessionParityState,
-                                    scope = actionScope,
-                                    nowMs = nowMs,
-                                    onRefresh = sessionParityViewModel::refreshToolApprovals,
-                                    onDecide = { approval, decision ->
-                                        sessionParityViewModel.decideToolApproval(approval, decision)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (chatRoot) updateNotice()
+                        ProjectSessionScreen(
+                            modifier = Modifier.weight(1f),
+                            onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
+                            onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
+                            headerStatus = chatStatus,
+                            state = projectSessionState,
+                            scope = if (allowEdit && sessionSynced) actionScope else MobileScope.MOBILE_READONLY.wire,
+                            estopActive = snapshot?.estop?.active == true,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                            authExpired = homeState.authExpired,
+                            isOffline = sessionOffline,
+                            sessionSynced = sessionSynced,
+                            onEditInput = projectSessionViewModel::editInput,
+                            onAddAttachment = projectSessionViewModel::addAttachment,
+                            onRemoveAttachment = projectSessionViewModel::removeAttachment,
+                            onAttachmentError = projectSessionViewModel::reportAttachmentError,
+                            onSendMessage = projectSessionViewModel::sendMessage,
+                            onChoiceSelected = projectSessionViewModel::submitChoice,
+                            onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
+                            onLoadModels = projectSessionViewModel::loadModels,
+                            onSelectModel = projectSessionViewModel::selectModel,
+                            onRetry = {
+                                homeViewModel.refresh()
+                                projectSessionViewModel.refresh()
+                            },
+                            onBack = ::pop,
+                            workItemsActions = projectSessionViewModel.workItemsActions,
+                            starterActions = projectSessionViewModel.starterActions,
+                            recallActions = projectSessionViewModel.recallActions,
+                            subagentActions = projectSessionViewModel.subagentActions,
+                            onOpenExistingSession = openSession,
+                            compactAction = {
+                                SessionCompactAction(
+                                    enabled = allowEdit && sessionSynced && !sessionOffline &&
+                                        snapshot?.estop?.active != true,
+                                    isCompacting = sessionParityState.isCompacting,
+                                    noticeMessage = sessionParityState.noticeMessage,
+                                    errorMessage = sessionParityState.compactError,
+                                    onCompact = {
+                                        sessionParityViewModel.compactSession {
+                                            projectSessionViewModel.refresh()
+                                        }
                                     },
                                 )
-                            }
-                        } else {
-                            null
-                        },
-                        parityState = sessionParityState,
-                        onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
-                            { requestId, answers ->
-                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
-                            }
-                        } else {
-                            null
-                        },
-                    )
+                            },
+                            toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
+                                {
+                                    SessionToolApprovalsSection(
+                                        state = sessionParityState,
+                                        scope = actionScope,
+                                        nowMs = nowMs,
+                                        onRefresh = sessionParityViewModel::refreshToolApprovals,
+                                        onDecide = { approval, decision ->
+                                            sessionParityViewModel.decideToolApproval(approval, decision)
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            parityState = sessionParityState,
+                            onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
+                                { requestId, answers ->
+                                    sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
                 entry<AppDestination.Bots> {
                     LaunchedEffect(connected) {
