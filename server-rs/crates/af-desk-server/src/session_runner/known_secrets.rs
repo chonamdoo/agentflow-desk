@@ -23,6 +23,15 @@ const AUTH_SCHEMES: [&str; 3] = ["Bearer ", "Basic ", "Token "];
 pub(super) struct KnownSecrets(Vec<Zeroizing<String>>);
 
 impl KnownSecrets {
+    #[cfg(test)]
+    pub(super) fn holding(values: &[&str]) -> Self {
+        let mut known = Self::default();
+        for value in values {
+            known.add(value);
+        }
+        known
+    }
+
     pub(super) fn for_turn(
         state: &Batch3State,
         data_dir: &Path,
@@ -180,23 +189,76 @@ fn without_line_breaks(text: &str) -> (Cow<'_, str>, Vec<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use af_vault::VaultMasterKey;
+    use af_vault::keychain_file::KeychainOnlyFile;
+    use af_vault::keystore::{KeyStoreBackendKind, KeyStoreError, MasterKeyStore};
     use serde_json::json;
 
     use super::*;
-    use crate::event_hub::Batch4State;
     use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect};
-    use crate::self_improvement::report_mcp::ReportMcpHost;
     use crate::vault::{PersistenceMode, ServerVault};
 
-    fn knowing(values: &[&str]) -> KnownSecrets {
-        let mut known = KnownSecrets::default();
-        for value in values {
-            known.add(value);
+    fn cli_turn(env: &[(&str, &str)]) -> TurnTransport {
+        TurnTransport::OneShotCli {
+            spawn: ProcessSpec {
+                args: Vec::new(),
+                env: env
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                env_remove: Vec::new(),
+            },
+            dialect: StreamDialect::CodexJsonl,
+            startup_timeout: StartupTimeout::Standard,
+            interactive_control: None,
         }
-        known
+    }
+
+    fn data_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-known-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn register_direct_api_key(state: &Batch3State, dir: &Path, key: &str) {
+        KeychainOnlyFile::new(dir, state.direct_api.keystore())
+            .put("provider.account-1.apiKey", key, "registration-1")
+            .expect("register key");
+    }
+
+    #[derive(Default)]
+    struct RefusingKeyStore(AtomicUsize);
+
+    impl MasterKeyStore for RefusingKeyStore {
+        fn load_master_key(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<VaultMasterKey>, KeyStoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(KeyStoreError::AccessFailed("refused".to_string()))
+        }
+
+        fn store_master_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &VaultMasterKey,
+        ) -> Result<(), KeyStoreError> {
+            Err(KeyStoreError::AccessFailed("refused".to_string()))
+        }
+
+        fn delete_master_key(&self, _: &str, _: &str) -> Result<(), KeyStoreError> {
+            Err(KeyStoreError::AccessFailed("refused".to_string()))
+        }
+
+        fn backend_kind(&self) -> KeyStoreBackendKind {
+            KeyStoreBackendKind::InMemoryFake
+        }
     }
 
     fn assert_hidden(known: &KnownSecrets, secret: &str) {
@@ -250,37 +312,20 @@ mod tests {
                 .expect("store secret");
         }
         let state = Batch3State {
-            report_mcp_host: Some(Arc::new(ReportMcpHost {
-                realtime: Arc::new(Batch4State::default()),
-                install_token: "install-violet-lantern".to_string(),
-                version: "test".to_string(),
-            })),
+            server_token: Some("install-violet-lantern".to_string()),
             ..Batch3State::default()
         };
         state.set_vault(Some(Arc::new(vault)));
-        let dir = std::env::temp_dir().join(format!("af-known-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = data_dir();
         std::fs::write(
             dir.join("secrets.json"),
             json!({ "account-1": "file-violet-lantern" }).to_string(),
         )
         .expect("write secrets");
-        let transport = TurnTransport::OneShotCli {
-            spawn: ProcessSpec {
-                args: Vec::new(),
-                env: BTreeMap::from([
-                    (
-                        "ANY_SERVICE_TOKEN".to_string(),
-                        "env-violet-lantern".to_string(),
-                    ),
-                    ("ANY_MODE".to_string(), "visible-mode".to_string()),
-                ]),
-                env_remove: Vec::new(),
-            },
-            dialect: StreamDialect::CodexJsonl,
-            startup_timeout: StartupTimeout::Standard,
-            interactive_control: None,
-        };
+        let transport = cli_turn(&[
+            ("ANY_SERVICE_TOKEN", "env-violet-lantern"),
+            ("ANY_MODE", "visible-mode"),
+        ]);
         let known = KnownSecrets::for_turn(&state, &dir, &transport);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         for secret in [
@@ -312,8 +357,43 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_direct_api_key_is_found_by_its_value() {
+        let state = Batch3State::default();
+        let dir = data_dir();
+        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
+        let known = KnownSecrets::for_turn(&state, &dir, &cli_turn(&[]));
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert_hidden(&known, "violetharborlanternbreeze");
+    }
+
+    #[test]
+    fn the_keychain_is_not_asked_without_a_registered_key() {
+        let state = Batch3State::default();
+        let keystore = Arc::new(RefusingKeyStore::default());
+        state.direct_api.set_keystore(keystore.clone());
+        let dir = data_dir();
+        KnownSecrets::for_turn(&state, &dir, &cli_turn(&[]));
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert_eq!(keystore.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_unreadable_keychain_leaves_the_other_secrets_hidden() {
+        let state = Batch3State::default();
+        let dir = data_dir();
+        register_direct_api_key(&state, &dir, "violetharborlanternbreeze");
+        let keystore = Arc::new(RefusingKeyStore::default());
+        state.direct_api.set_keystore(keystore.clone());
+        let transport = cli_turn(&[("ANY_SERVICE_TOKEN", "env-violet-lantern")]);
+        let known = KnownSecrets::for_turn(&state, &dir, &transport);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert_eq!(keystore.0.load(Ordering::SeqCst), 1);
+        assert_hidden(&known, "env-violet-lantern");
+    }
+
+    #[test]
     fn a_known_value_cut_by_a_line_break_is_still_found() {
-        let known = knowing(&["violet-harbor-lantern"]);
+        let known = KnownSecrets::holding(&["violet-harbor-lantern"]);
         let shown = known
             .hide("가\nviolet-har\nbor-lantern 나\r\nviolet-harbor-\r\nlantern\n다\n")
             .into_owned();
@@ -328,7 +408,7 @@ mod tests {
 
     #[test]
     fn each_line_of_a_known_value_is_found_before_the_rest_arrives() {
-        let known = knowing(&["first-violet-line\nsecond-violet-line\n"]);
+        let known = KnownSecrets::holding(&["first-violet-line\nsecond-violet-line\n"]);
         assert_hidden(&known, "first-violet-line");
         assert_hidden(&known, "second-violet-line");
         assert_hidden(&known, "first-violet-line\nsecond-violet-line");
@@ -336,7 +416,7 @@ mod tests {
 
     #[test]
     fn known_values_that_overlap_leave_nothing_behind() {
-        let known = knowing(&["violet-harbor", "harbor-lantern"]);
+        let known = KnownSecrets::holding(&["violet-harbor", "harbor-lantern"]);
         let shown = known.hide("앞 violet-harbor-lantern 뒤").into_owned();
         assert_eq!(shown.matches("[REDACTED sha256:").count(), 1, "{shown}");
         assert!(!shown.contains("violet") && !shown.contains("lantern"));
@@ -348,8 +428,8 @@ mod tests {
 
     #[test]
     fn a_value_too_short_to_tell_from_a_word_is_left_alone() {
-        let known = knowing(&["", "1234567"]);
+        let known = KnownSecrets::holding(&["", "1234567"]);
         assert_eq!(known.hide("1234567 rows"), "1234567 rows");
-        assert_hidden(&knowing(&["12345678"]), "12345678");
+        assert_hidden(&KnownSecrets::holding(&["12345678"]), "12345678");
     }
 }

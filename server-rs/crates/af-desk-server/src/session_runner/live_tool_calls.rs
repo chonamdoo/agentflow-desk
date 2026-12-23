@@ -871,6 +871,76 @@ mod tests {
     }
 
     #[test]
+    fn an_open_bracket_does_not_skip_what_a_json_reader_checks() {
+        let escaped = secret().replacen('p', "\\u0070", 1);
+        let quoted = format!(r#"{{"msg":"{escaped}"}}"#)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        for (reason, text) in [
+            ("escaped value", format!(r#"{{"msg":"{escaped}","next":{{"#)),
+            (
+                "escaped value inside a string",
+                format!(r#"{{"body":"{quoted}","next":{{"#),
+            ),
+            (
+                "secret name",
+                r#"token={"a":"violet-harbor-one","b":"violet-harbor-two","c":{"#.to_string(),
+            ),
+            ("nesting", r#"{"a":"#.repeat(70)),
+        ] {
+            let shown = redact_text(&KnownSecrets::default(), &text);
+            assert!(shown == redacted_marker(&text), "{reason}: {shown}");
+        }
+    }
+
+    #[test]
+    fn everyday_code_with_an_open_bracket_is_still_readable() {
+        for (text, kept) in [
+            (
+                concat!(
+                    "function List({ items, token }) {\n",
+                    "  return items.map((item) => (\n",
+                    "    <Row key={item.id} token={token} onPick={() => pick(item)} />\n",
+                ),
+                "onPick={() => pick(item)} />\n",
+            ),
+            (
+                "{\n  \"title\": \"caf\\u00e9 \\/menu\",\n  \"next\": {\n",
+                "\"title\": \"caf\\u00e9 \\/menu\"",
+            ),
+        ] {
+            let shown = redact_text(&KnownSecrets::default(), text);
+            assert!(shown.contains(kept), "{shown}");
+        }
+    }
+
+    #[test]
+    fn running_output_holds_back_the_start_of_a_known_secret() {
+        let known = KnownSecrets::holding(&["violet-harbor-lantern"]);
+        let shown = |output: &str| {
+            let mut call = call(ToolAction::Command {
+                command: "x".to_string(),
+                cwd: None,
+                exit_code: None,
+            });
+            call.status = NormalizedItemStatus::InProgress;
+            call.output = Some(output.to_string());
+            let item = Value::Object(tool_call_item(&call, Path::new("/w"), &known));
+            item["output"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(shown("one\nviolet-har\n"), "one\n");
+        let whole = shown("one\nviolet-har\nbor-lantern\n");
+        assert!(whole.starts_with("one\n[REDACTED sha256:"), "{whole}");
+        assert!(
+            !whole.contains("violet") && !whole.contains("lantern"),
+            "{whole}"
+        );
+    }
+
+    #[test]
     fn output_is_cut_by_characters_after_secrets_are_hidden() {
         let short = command_with_output(NormalizedItemStatus::Completed, "가나다\n");
         assert_eq!(

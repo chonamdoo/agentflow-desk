@@ -450,17 +450,24 @@ mod tests {
         question.1 = true;
         let mut steps = start("2", "other", "Run update_steps", json!({}));
         steps.0["name"] = json!("update_steps");
-        let mut agent = start("3", "other", "Look around", json!({}));
-        agent.0["name"] = json!("Agent");
         let calls = read(&[
             question,
             end("1", "completed", json!({ "title": "Ask" })),
             steps,
             end("2", "completed", json!({ "title": "Steps" })),
-            agent,
-            end("3", "completed", json!({ "title": "Look around" })),
             (json!({ "sessionUpdate": "plan", "entries": [] }), false),
         ]);
         assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_name_that_makes_no_other_row_still_gets_one() {
+        for name in ["Agent", "Task", "TaskList", "TodoWrite", "ExitPlanMode"] {
+            let mut named = start("1", "other", "Look around", json!({}));
+            named.0["name"] = json!(name);
+            let calls = read(&[named, end("1", "completed", json!({}))]);
+            assert_eq!(calls.len(), 2, "{name}");
+            assert_eq!(calls[1].tool_name, name, "{name}");
+        }
     }
 }

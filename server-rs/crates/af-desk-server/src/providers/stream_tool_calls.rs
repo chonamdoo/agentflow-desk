@@ -544,10 +544,62 @@ mod tests {
             json!({ "id": "b", "type": "collab_agent_tool_call", "tool": "spawn_agent" }),
             json!({ "id": "c", "type": "agent_message", "text": "hi" }),
             json!({ "id": "d", "type": "reasoning", "text": "hm" }),
-            json!({ "id": "e", "type": "function_call", "name": "AskUserQuestion" }),
         ]
         .map(|item| codex("item.completed", item));
         assert!(tool_calls(StreamDialect::CodexJsonl, &codex_items).is_empty());
+    }
+
+    #[test]
+    fn codex_calls_named_like_another_row_are_kept() {
+        let names = [
+            "Agent",
+            "Task",
+            "TodoWrite",
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskGet",
+            "TaskList",
+            "AskUserQuestion",
+            "ExitPlanMode",
+        ];
+        let items = names
+            .map(|name| json!({ "id": name, "type": "function_call", "name": name }))
+            .map(|item| codex("item.completed", item));
+        let calls = tool_calls(StreamDialect::CodexJsonl, &items);
+        let kept: Vec<&str> = calls.iter().map(|call| call.tool_name.as_str()).collect();
+        assert_eq!(kept, names);
+    }
+
+    #[test]
+    fn a_failed_call_is_declined_only_when_the_user_refused() {
+        for (content, status) in [
+            (
+                "EACCES: permission denied, open '/etc/shadow'",
+                NormalizedItemStatus::Failed,
+            ),
+            (
+                "Request failed with status code 403 Access Denied",
+                NormalizedItemStatus::Failed,
+            ),
+            (
+                "The server rejected the request",
+                NormalizedItemStatus::Failed,
+            ),
+            (
+                "The user doesn't want to proceed with this tool use. The tool use was rejected",
+                NormalizedItemStatus::Declined,
+            ),
+            ("Tool call denied by user", NormalizedItemStatus::Declined),
+        ] {
+            let calls = tool_calls(
+                StreamDialect::ClaudeStreamJson,
+                &[
+                    claude_use("call-1", "Read", json!({ "file_path": "/w/a" })),
+                    claude_result("call-1", json!(content), true, json!({})),
+                ],
+            );
+            assert_eq!(calls[1].status, status, "{content}");
+        }
     }
 
     #[test]

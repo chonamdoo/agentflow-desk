@@ -6,6 +6,7 @@ use std::time::Duration;
 use af_desk_db::rusqlite::{Connection, OpenFlags};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::vault::{PersistenceMode, ServerVault};
+use af_vault::keychain_file::KeychainOnlyFile;
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -657,6 +658,42 @@ async fn a_secret_the_server_knows_reaches_nobody_even_when_it_looks_like_a_word
     let secret = "violetharborlanternbreeze";
     let stored = json!({ "botToken": secret }).to_string();
     assert_a_split_secret_reaches_nobody("known", secret, Some(&stored)).await;
+}
+
+#[tokio::test]
+async fn a_registered_api_key_and_the_server_token_reach_nobody() {
+    let key = "violetharborlanternbreeze";
+    let output = format!("before {key} between {SANDBOX_TOKEN} after\n");
+    for provider in SupportedProvider::ALL {
+        let label = provider.id();
+        let harness = SandboxHarness::start(&format!("tool-own-{label}")).await;
+        KeychainOnlyFile::new(
+            &harness.data_dir,
+            harness.server().direct_api_state().keystore(),
+        )
+        .put("provider.account-1.apiKey", key, "registration-1")
+        .expect("register key");
+        install_fake_cli_scripts(
+            &harness,
+            provider,
+            &scripts_for(&[ended("call-1", "cat keys", &output, 0)], 1, ""),
+        );
+        let snapshot = run_session_turn(&harness, provider, "run it").await;
+        let rows = tool_rows(&snapshot);
+        assert_eq!(rows.len(), 1, "{label}: {snapshot}");
+        let shown = rows[0]["output"]["text"].as_str().expect("output");
+        assert!(shown.starts_with("before [REDACTED sha256:"), "{shown}");
+        assert!(shown.contains("] between [REDACTED sha256:"), "{shown}");
+        assert!(shown.ends_with("] after\n"), "{shown}");
+        for needle in [key, SANDBOX_TOKEN] {
+            assert!(
+                !snapshot.to_string().contains(needle),
+                "{label}: {snapshot}"
+            );
+        }
+        assert_eq!(places_in_db(&harness, key), Vec::<String>::new(), "{label}");
+        harness.shutdown().await;
+    }
 }
 
 async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: Option<&str>) {
