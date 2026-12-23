@@ -222,8 +222,10 @@ function Questions({ target }: { target: Target }) {
       try {
         return await client.network.discoverDeviceQueries(target, signal);
       } catch (error) {
-        if (!NOT_ALLOWED_CODES.has(errorCode(error))) throw error;
-        void queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+        const code = errorCode(error);
+        if (!NOT_ALLOWED_CODES.has(code)) throw error;
+        if (code === "capability_unavailable")
+          void queryClient.invalidateQueries({ queryKey: SNAPSHOT_KEY });
         return null;
       }
     },
@@ -237,11 +239,13 @@ function Questions({ target }: { target: Target }) {
     await queryClient.invalidateQueries({ queryKey: key });
   };
 
-  if (open && ready.isError) return <Retry onRetry={() => void ready.refetch()} />;
+  const lost = open && ready.isError && <Retry onRetry={() => void ready.refetch()} />;
+  if (lost && ready.data === undefined) return lost;
   const found = open ? (ready.data ?? null) : null;
   const preparing = found !== null && !found.online;
   return (
     <>
+      {lost}
       {preparing && (
         <ul className="flex flex-col gap-1 text-sm" data-testid="device-ask-prepare">
           <li>{t("channels.deviceAsk.prepareAndroid")}</li>
@@ -308,6 +312,7 @@ function Question({
     onSettled: refresh,
   });
   const allowed = ready?.allowedKinds.includes(kind) ?? false;
+  if (answer && !allowed) setAnswer(null);
   const online = ready?.online ?? false;
   const available = ready?.availableKinds.includes(kind) ?? false;
 
@@ -401,7 +406,7 @@ function Question({
           {t(failure)}
         </p>
       )}
-      {answer && allowed && (
+      {answer && (
         <div
           role="status"
           className="flex flex-wrap items-start justify-between gap-3 rounded-md bg-sunk p-3 text-sm"
@@ -424,8 +429,8 @@ function Answer({ answer, lang }: { answer: DeviceQueryResponse; lang: UiLanguag
     if (busy.length === 0) return <p>{t("channels.deviceAsk.free")}</p>;
     return (
       <ul className="flex min-w-0 flex-col gap-1 tabular-nums">
-        {busy.map((slot) => (
-          <li key={`${slot.start}/${slot.end}`}>{busyLabel(slot, timeZone, lang)}</li>
+        {[...new Set(busy.map((slot) => busyLabel(slot, timeZone, lang)))].map((label) => (
+          <li key={label}>{label}</li>
         ))}
       </ul>
     );

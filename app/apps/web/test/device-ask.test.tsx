@@ -231,7 +231,7 @@ describe("asking a phone once", () => {
     expect(screen.queryByTestId("device-ask-answer-contact_selected")).toBeNull();
   });
 
-  it("hides an answer as soon as the setting is turned off somewhere else", async () => {
+  it("throws an answer away once the setting is turned off somewhere else", async () => {
     let allowed = true;
     const view = show(network(), {
       discoverDeviceQueries: async () => (allowed ? discovery() : discovery({ allowedKinds: [] })),
@@ -249,6 +249,74 @@ describe("asking a phone once", () => {
     allowed = false;
     await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
     await waitFor(() => expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull());
+    allowed = true;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    await waitFor(() => expect(button(calendar, "Turn off")).not.toBeNull());
+    expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull();
+  });
+
+  it("keeps a waiting question and an answer when one state check fails", async () => {
+    let failing = false;
+    const signals: AbortSignal[] = [];
+    const view = show(network(), {
+      discoverDeviceQueries: async () => {
+        if (failing) throw new ApiRequestError(500, "internal", "broken");
+        return discovery();
+      },
+      askDevice: (input: Record<string, unknown>, signal: AbortSignal) => {
+        signals.push(signal);
+        if (input.queryKind === "contact_selected") return new Promise(() => {});
+        return Promise.resolve({
+          ...input,
+          status: "accepted",
+          permissionVersion: 1,
+          observedAt: "2026-12-23T00:00:00Z",
+          result: { timeZone: "Asia/Seoul", busy: [] },
+        });
+      },
+    });
+    const calendar = await row("calendar_busy");
+    fireEvent.click(button(calendar, "Ask") as HTMLElement);
+    await within(calendar).findByText("No busy times today or tomorrow.");
+    fireEvent.click(button(await row("contact_selected"), "Ask") as HTMLElement);
+    failing = true;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    expect((await screen.findByRole("alert")).textContent).toContain("Check again");
+    expect(screen.getByTestId("device-ask-answer-calendar_busy")).toBeTruthy();
+    expect(signals[1]?.aborted).toBe(false);
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
+  it("does not reload the whole app when only this bot has no permission", async () => {
+    const flag = vi.fn(() => OPEN);
+    const discoverDeviceQueries = vi.fn(async () => {
+      throw new ApiRequestError(403, "personal_device_query_denied", "no permission");
+    });
+    const view = show(network(), { discoverDeviceQueries }, flag);
+    expect(button(await row("calendar_busy"), "Turn on")).not.toBeNull();
+    const loads = flag.mock.calls.length;
+    await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
+    expect(discoverDeviceQueries.mock.calls.length).toBeGreaterThan(1);
+    expect(flag.mock.calls.length).toBe(loads);
+  });
+
+  it("shows the same meeting from two calendars once", async () => {
+    const slot = { start: "2026-12-23T01:00:00Z", end: "2026-12-23T02:00:00Z" };
+    show(network(), {
+      askDevice: async (input: Record<string, unknown>) => ({
+        ...input,
+        status: "accepted",
+        permissionVersion: 1,
+        observedAt: "2026-12-23T00:00:00Z",
+        result: { timeZone: "Asia/Seoul", busy: [slot, slot] },
+      }),
+    });
+    fireEvent.click(button(await row("calendar_busy"), "Ask") as HTMLElement);
+    const answer = await screen.findByTestId("device-ask-answer-calendar_busy");
+    expect(within(answer).getAllByRole("listitem")).toHaveLength(1);
   });
 
   it("does not show an empty calendar when the phone denied or never answered", async () => {
