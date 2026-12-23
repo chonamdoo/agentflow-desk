@@ -166,7 +166,7 @@ impl ProviderAdapter for AgyAdapter {
                 },
             ),
             usage_mode: UsageMode::DeduplicatedAcpSession,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
         },
         cli_update: CliUpdateSpec {
