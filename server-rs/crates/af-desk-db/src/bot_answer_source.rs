@@ -5,6 +5,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::bot_turn_context::is_direct_api_harness;
+use crate::direct_api_binding::{
+    BotRuntimeSelection, DirectApiSelection, bot_runtime_selection_on_conn,
+};
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{
     BotProviderPreference, StoredProviderPreference, bot_provider_preference_on_conn,
@@ -17,7 +20,18 @@ use crate::write_bots::{
 };
 use crate::write_sessions::table_exists_on_conn;
 
-pub const BINDING_CANNOT_ANSWER: &str = "binding_cannot_answer";
+pub const BINDING_HAS_NO_CHAT: &str = "binding_has_no_chat";
+pub const BINDING_KEY_NEEDS_ACCOUNT: &str = "binding_key_needs_account";
+pub const BINDING_ACCOUNT_MISMATCH: &str = "binding_account_mismatch";
+
+pub fn is_binding_refusal(code: &str) -> bool {
+    [
+        BINDING_HAS_NO_CHAT,
+        BINDING_KEY_NEEDS_ACCOUNT,
+        BINDING_ACCOUNT_MISMATCH,
+    ]
+    .contains(&code)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,14 +46,16 @@ pub struct BotAnswerSelection {
     pub source: BotAnswerSource,
     pub runtime: BotProviderPreference,
     pub direct_api: bool,
+    pub runtime_selection: BotRuntimeSelection,
 }
 
 impl BotAnswerSelection {
-    pub fn from_bot_model(preference: BotProviderPreference) -> Option<Self> {
+    fn from_bot_model(preference: BotProviderPreference) -> Option<Self> {
         has_bot_model(&preference).then_some(Self {
             source: BotAnswerSource::BotModel,
             runtime: preference,
             direct_api: false,
+            runtime_selection: BotRuntimeSelection::Unchanged,
         })
     }
 
@@ -48,7 +64,16 @@ impl BotAnswerSelection {
             source: BotAnswerSource::Default,
             runtime: BotProviderPreference::default(),
             direct_api: false,
+            runtime_selection: BotRuntimeSelection::Unchanged,
         }
+    }
+
+    pub fn conflicts_with_its_binding(&self) -> bool {
+        matches!(
+            self.runtime_selection,
+            BotRuntimeSelection::InstalledConflict
+                | BotRuntimeSelection::DirectApi(DirectApiSelection { conflict: true, .. })
+        )
     }
 
     pub fn into_installed_preference(self) -> BotProviderPreference {
@@ -169,6 +194,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
                 account_id,
             },
             direct_api: true,
+            runtime_selection: BotRuntimeSelection::Unchanged,
         });
     }
     let Some(provider) = ProviderId::ALL
@@ -177,7 +203,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
         .find(|registration| registration.bot_binding_harness == harness)
     else {
         return Err(DbError::Conflict {
-            code: BINDING_CANNOT_ANSWER,
+            code: BINDING_HAS_NO_CHAT,
             message: format!(
                 "바인딩 '{binding_id}'의 '{harness}'에는 대화에 답하는 기능이 없습니다. \
                  봇 모델을 고르거나 다른 바인딩을 쓰세요."
@@ -186,7 +212,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
     };
     if auth_mode == "vault_ref" && account_id.is_none() {
         return Err(DbError::Conflict {
-            code: BINDING_CANNOT_ANSWER,
+            code: BINDING_KEY_NEEDS_ACCOUNT,
             message: format!(
                 "바인딩 '{binding_id}'의 보관함 키로는 {}의 대화에 답할 수 없습니다. \
                  키를 등록한 계정을 연결하거나 다른 인증 방식을 고르세요.",
@@ -198,7 +224,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
         && canonical_provider_id(&owner.to_ascii_lowercase()) != provider.id
     {
         return Err(DbError::Conflict {
-            code: BINDING_CANNOT_ANSWER,
+            code: BINDING_ACCOUNT_MISMATCH,
             message: format!(
                 "바인딩 '{binding_id}'에 다른 프로바이더({owner})의 계정이 붙어 있어 {}의 대화에 답할 수 없습니다. \
                  같은 프로바이더의 계정을 고르세요.",
@@ -214,6 +240,7 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
             account_id,
         },
         direct_api: false,
+        runtime_selection: BotRuntimeSelection::Unchanged,
     })
 }
 
@@ -231,13 +258,17 @@ pub(crate) fn bot_answer_selection_on_conn(
         .optional()?;
     let canonical_id = stored_id.as_deref().unwrap_or(bot_id);
     let preference = bot_provider_preference_on_conn(conn, canonical_id)?.unwrap_or_default();
-    if let Some(selection) = BotAnswerSelection::from_bot_model(preference) {
-        return Ok(selection);
-    }
-    match attached_binding_on_conn(conn, canonical_id)? {
-        Some(binding) => selection_from_binding(&binding),
-        None => Ok(BotAnswerSelection::bot_default()),
-    }
+    let selection = match BotAnswerSelection::from_bot_model(preference) {
+        Some(selection) => selection,
+        None => match attached_binding_on_conn(conn, canonical_id)? {
+            Some(binding) => selection_from_binding(&binding)?,
+            None => return Ok(BotAnswerSelection::bot_default()),
+        },
+    };
+    Ok(BotAnswerSelection {
+        runtime_selection: bot_runtime_selection_on_conn(conn, canonical_id)?,
+        ..selection
+    })
 }
 
 pub(crate) fn ensure_attached_binding_can_answer_on_conn(
@@ -261,13 +292,8 @@ fn readable_answer_on_conn(
 ) -> Result<Option<BotAnswerSelection>, DbError> {
     match bot_answer_selection_on_conn(conn, bot_id) {
         Ok(selection) => Ok(Some(selection)),
-        Err(
-            DbError::Json(_)
-            | DbError::Conflict {
-                code: BINDING_CANNOT_ANSWER,
-                ..
-            },
-        ) => Ok(None),
+        Err(DbError::Json(_)) => Ok(None),
+        Err(DbError::Conflict { code, .. }) if is_binding_refusal(code) => Ok(None),
         Err(err) => Err(err),
     }
 }

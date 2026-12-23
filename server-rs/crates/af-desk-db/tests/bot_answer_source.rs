@@ -4,9 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use af_desk_db::bot_answer_source::{
-    BINDING_CANNOT_ANSWER, BindingWriteMode, BotAnswerChange, BotAnswerSelection, BotAnswerSource,
-    BotBindingSwitch,
+    BINDING_ACCOUNT_MISMATCH, BINDING_HAS_NO_CHAT, BINDING_KEY_NEEDS_ACCOUNT, BindingWriteMode,
+    BotAnswerChange, BotAnswerSelection, BotAnswerSource, BotBindingSwitch,
 };
+use af_desk_db::direct_api_binding::BotRuntimeSelection;
 use af_desk_db::read_bots::BotProviderPreference;
 use af_desk_db::settings::{DefaultProviderKind, resolve_default_provider_for_kind};
 use af_desk_db::{DbError, DeskDb};
@@ -88,6 +89,7 @@ fn from_binding(
         source: BotAnswerSource::Binding,
         runtime: preference(Some(harness), model, account_id),
         direct_api: false,
+        runtime_selection: BotRuntimeSelection::Unchanged,
     }
 }
 
@@ -95,10 +97,10 @@ fn answer(db: &DeskDb, bot_id: &str) -> BotAnswerSelection {
     db.bot_answer_selection(bot_id).expect("answer")
 }
 
-fn refusal<T: std::fmt::Debug>(result: Result<T, DbError>) -> String {
+fn refusal<T: std::fmt::Debug>(expected: &str, result: Result<T, DbError>) -> String {
     match result {
-        Err(DbError::Conflict { code, message }) if code == BINDING_CANNOT_ANSWER => message,
-        other => panic!("expected {BINDING_CANNOT_ANSWER}, got {other:?}"),
+        Err(DbError::Conflict { code, message }) if code == expected => message,
+        other => panic!("expected {expected}, got {other:?}"),
     }
 }
 
@@ -167,6 +169,7 @@ fn the_bot_model_comes_first_then_the_binding_then_the_default() {
                 source: BotAnswerSource::BotModel,
                 runtime: expected,
                 direct_api: false,
+                runtime_selection: BotRuntimeSelection::Unchanged,
             },
             "{bot_id}"
         );
@@ -204,16 +207,23 @@ fn a_binding_without_a_registered_provider_is_refused_where_it_would_answer() {
         create_bot(&db, "b-ok", json!({"bindingId": "bind-ok"})).expect("create bot");
         let before = stored_rows(&db);
 
-        for message in
-            [
-                refusal(create_bot(&db, "b-new", json!({"bindingId": binding_id}))),
-                refusal(db.switch_bot_binding("b-ok", &binding_id, 1)),
-                refusal(db.write_bot_binding_switch(
+        for message in [
+            refusal(
+                BINDING_HAS_NO_CHAT,
+                create_bot(&db, "b-new", json!({"bindingId": binding_id})),
+            ),
+            refusal(
+                BINDING_HAS_NO_CHAT,
+                db.switch_bot_binding("b-ok", &binding_id, 1),
+            ),
+            refusal(
+                BINDING_HAS_NO_CHAT,
+                db.write_bot_binding_switch(
                     &switch("b-ok", &binding_id),
                     BindingWriteMode::Preview,
-                )),
-            ]
-        {
+                ),
+            ),
+        ] {
             assert!(
                 message.contains(harness) && message.contains(&binding_id),
                 "{harness}: {message}"
@@ -243,7 +253,10 @@ fn a_shared_binding_cannot_become_one_that_leaves_a_bot_without_an_answer() {
     let before = stored_rows(&db);
     let grok = json!({"harness": "grok", "model": "grok-3", "authMode": "none"});
     for mode in [BindingWriteMode::Preview, BindingWriteMode::Save] {
-        refusal(db.write_provider_binding("bind-shared", &grok, None, mode));
+        refusal(
+            BINDING_HAS_NO_CHAT,
+            db.write_provider_binding("bind-shared", &grok, None, mode),
+        );
     }
     assert_eq!(stored_rows(&db), before);
 }
@@ -276,8 +289,14 @@ fn a_vault_key_answers_only_through_an_account_of_the_same_provider() {
     db.upsert_provider_binding("bind-account", &vault_binding)
         .expect("binding with its own account");
 
-    for binding_id in ["bind-key-only", "bind-other-owner"] {
-        let message = refusal(create_bot(&db, "b-key", json!({"bindingId": binding_id})));
+    for (binding_id, code) in [
+        ("bind-key-only", BINDING_KEY_NEEDS_ACCOUNT),
+        ("bind-other-owner", BINDING_ACCOUNT_MISMATCH),
+    ] {
+        let message = refusal(
+            code,
+            create_bot(&db, "b-key", json!({"bindingId": binding_id})),
+        );
         assert!(message.contains(binding_id), "{message}");
     }
     create_bot(&db, "b-key", json!({"bindingId": "bind-account"})).expect("create bot");
@@ -542,6 +561,7 @@ fn an_upgrade_writes_the_model_that_answered_only_where_none_was_chosen() {
                 source: BotAnswerSource::BotModel,
                 runtime: preference(Some(&answered_before), None, None),
                 direct_api: false,
+                runtime_selection: BotRuntimeSelection::Unchanged,
             },
             "{bot_id}"
         );

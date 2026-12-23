@@ -277,13 +277,98 @@ async fn a_preview_names_the_change_and_the_reason_a_bot_could_not_answer_withou
     );
     assert_eq!(stored_bot(port).await, bound, "a preview saves nothing");
     expect(port, StatusCode::OK, Method::PUT, &binding_path, next).await;
-    assert_eq!(
-        stored_bot(port).await["answeredBy"],
-        told["answerChanges"][0]["after"]
-    );
+    let mut expected = told["answerChanges"][0]["after"].clone();
+    expected["error"] = told["answerChanges"][0]["blocked"].clone();
+    assert_eq!(stored_bot(port).await["answeredBy"], expected);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
+async fn a_bot_is_told_that_the_account_of_its_binding_is_off_before_and_after_the_switch() {
+    for provider in SupportedProvider::ALL {
+        let install = Install::existing_before_the_provider_was_registered(
+            provider,
+            &format!("answer-account-{}", provider.id()),
+        );
+        let account_id = format!("acc-answer-{}", provider.id());
+        let db = install.open_db();
+        db.create_provider_account(&json!({
+            "id": account_id,
+            "providerKind": provider.id(),
+            "label": "Answer Account",
+            "authMode": "api_key",
+        }))
+        .expect("create account");
+        db.close().expect("close db");
+        let srv = install.boot().await;
+        let port = srv.port();
+        expect(
+            port,
+            StatusCode::OK,
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/{}", binding_id(provider)),
+            json!({
+                "harness": harness(provider),
+                "model": "default",
+                "authMode": "vault_ref",
+                "vaultRef": format!("vault:provider_account_{account_id}"),
+                "accountId": account_id,
+            }),
+        )
+        .await;
+        create_bot(port, json!({"writeMode": "workspace_write"})).await;
+        let switch = json!({
+            "bindingId": binding_id(provider),
+            "expectedBindingGeneration": 1,
+            "clearBotModel": true,
+        });
+
+        for (enabled, off) in [(true, false), (false, true)] {
+            expect(
+                port,
+                StatusCode::OK,
+                Method::PATCH,
+                &format!("/api/provider-accounts/{account_id}"),
+                json!({"enabled": enabled}),
+            )
+            .await;
+            let told = expect(
+                port,
+                StatusCode::OK,
+                Method::POST,
+                &format!("{BOT}/binding/preview"),
+                switch.clone(),
+            )
+            .await;
+            let change = &told["answerChanges"][0];
+            assert_eq!(change["after"]["accountId"], account_id, "{told}");
+            assert_eq!(
+                change["blocked"]["code"] == "account_unavailable",
+                off,
+                "{} enabled={enabled}: {told}",
+                provider.id()
+            );
+        }
+
+        expect(
+            port,
+            StatusCode::OK,
+            Method::PUT,
+            &format!("{BOT}/binding"),
+            switch,
+        )
+        .await;
+        let answered_by = &stored_bot(port).await["answeredBy"];
+        assert_eq!(answered_by["provider"], provider.id(), "{answered_by}");
+        assert_eq!(
+            answered_by["error"]["code"], "account_unavailable",
+            "{answered_by}"
+        );
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&install.root);
+    }
 }
 
 #[tokio::test]
@@ -316,10 +401,7 @@ async fn a_binding_nobody_can_answer_with_is_refused_with_its_reason() {
             json!({"bindingId": "bind-grok", "expectedBindingGeneration": 1}),
         )
         .await;
-        assert_eq!(
-            refused["error"]["code"], "binding_cannot_answer",
-            "{refused}"
-        );
+        assert_eq!(refused["error"]["code"], "binding_has_no_chat", "{refused}");
         let message = refused["error"]["message"].as_str().expect("message");
         assert!(message.contains("grok"), "{message}");
         assert_eq!(stored_bot(port).await, created, "{path} saved something");
