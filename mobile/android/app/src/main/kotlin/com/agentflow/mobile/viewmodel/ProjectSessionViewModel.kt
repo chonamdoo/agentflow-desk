@@ -2968,9 +2968,10 @@ class ProjectSessionViewModel internal constructor(
                     forgetClientMessageId(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
-                    movedSessions.record(originatingHost, pending.sessionId, next)
+                    movedSessions.record(originatingHost, pending.sessionId, next, sendId)
+                    val shown = movedSessions.target(hostRepository?.activeProfile?.value, pending.sessionId)
                     if (mutableState.value.sessionId == pending.sessionId) {
-                        mutableState.value = mutableState.value.copy(continuedSessionId = next)
+                        mutableState.value = mutableState.value.copy(continuedSessionId = shown)
                     }
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
@@ -3009,7 +3010,7 @@ class ProjectSessionViewModel internal constructor(
                             },
                         )
                         saveCurrentSessionDraft()
-                        if (next != null && screenSessionId == pending.sessionId) {
+                        if (next != null && next == shown && screenSessionId == pending.sessionId) {
                             followedSessionId = next
                             mutableState.value = mutableState.value.copy(followSessionId = next)
                         } else if (visibleSessionId == pending.sessionId) {
