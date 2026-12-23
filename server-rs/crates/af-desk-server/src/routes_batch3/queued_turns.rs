@@ -268,6 +268,13 @@ pub(super) async fn change(
     if let Some(denied) = refuse_other_senders(ctx, &sid, turn_id).await {
         return denied;
     }
+    if *method == Method::PATCH && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can edit this queued message",
+        );
+    }
     let text = if *method == Method::PATCH {
         let body = match ctx.parse_json() {
             Ok(value) => value,

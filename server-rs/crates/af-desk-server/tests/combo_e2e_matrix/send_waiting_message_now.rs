@@ -521,7 +521,7 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     let snap = snapshot(&harness, &sid).await;
     assert_eq!(snap["turns"][0]["status"], "running", "{snap:#}");
 
-    let (status, edited) = call_as(
+    let (status, refused) = call_as(
         &harness,
         &mine,
         Method::PATCH,
@@ -529,7 +529,9 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
         json!({ "text": "phone edited" }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"]["code"], "owner_required", "{refused}");
+    assert_eq!(waiting(&harness, &sid).await, before);
     let dropped = waiting_path(&harness, &sid, "drop this").await;
     let (status, removed) = call_as(&harness, &mine, Method::DELETE, &dropped, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{removed}");
@@ -549,19 +551,19 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
             answer("one", "interrupted", ""),
             answer("two", "completed", "reply-3"),
             answer("three", "completed", "reply-4"),
-            answer("phone edited", "completed", "reply-2"),
+            answer("from phone", "completed", "reply-2"),
             answer("", "interrupted", ""),
         ]
     );
-    for (token, status, code) in [
-        (&mine, StatusCode::CONFLICT, "already_sent"),
-        (&stranger, StatusCode::NOT_FOUND, "session_not_found"),
-    ] {
+    let late = (StatusCode::CONFLICT, "already_sent");
+    let unseen = (StatusCode::NOT_FOUND, "session_not_found");
+    let owner_only = (StatusCode::FORBIDDEN, "owner_required");
+    for (token, edit, other) in [(&mine, owner_only, late), (&stranger, unseen, unseen)] {
         for path in [&own, &dropped] {
-            for (method, path) in [
-                (Method::PATCH, path.clone()),
-                (Method::DELETE, path.clone()),
-                (Method::POST, format!("{path}/send-now")),
+            for (method, path, (status, code)) in [
+                (Method::PATCH, path.clone(), edit),
+                (Method::DELETE, path.clone(), other),
+                (Method::POST, format!("{path}/send-now"), other),
             ] {
                 let (answered, late) = call_as(
                     &harness,
