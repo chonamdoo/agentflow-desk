@@ -435,13 +435,13 @@ fun SettingsScreen(
                     )
                 }
             } else {
-                if (reachable) {
+                if (USAGE_LIMIT_NOTICE && reachable) {
                     item(key = "usage-limit-settings") {
                         UsageLimitSettings(
                             host = host,
                             workspace = workspace,
                             writable = writable,
-                            canPickAccount = writable && accountFailoverState().allowConversationAccountSwitch,
+                            accounts = accountFailoverState(),
                         )
                     }
                 }

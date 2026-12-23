@@ -96,7 +96,8 @@ import com.agentflow.mobile.ui.screens.SideChatUi
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
-import com.agentflow.mobile.ui.screens.UsageLimitUi
+import com.agentflow.mobile.ui.screens.USAGE_LIMIT_NOTICE
+import com.agentflow.mobile.ui.screens.rememberUsageLimit
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.ui.screens.canStartWithAnotherAccount
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
@@ -208,7 +209,7 @@ fun AgentFlowAppShell(
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
     val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
-    val limitResets by settingsViewModel.limitResets.collectAsStateWithLifecycle()
+    val limitStops by settingsViewModel.limitStops.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
@@ -971,14 +972,21 @@ fun AgentFlowAppShell(
                     }
                     val stoppedByLimit = projectSessionState.sessionId == key.sessionId &&
                         projectSessionState.messages.lastOrNull()?.isUsageLimit == true
-                    var resumesAfterLimit by remember(homeState.activeHost, key.sessionId) { mutableStateOf<Boolean?>(null) }
-                    LaunchedEffect(homeState.activeHost, key.sessionId, stoppedByLimit) {
-                        val host = homeState.activeHost
-                        if (stoppedByLimit && host != null) {
-                            settingsViewModel.loadAccountFailover()
-                            resumesAfterLimit = workspace.limitRetry(host).getOrNull()
-                        }
-                    }
+                    val usageLimit = rememberUsageLimit(
+                        host = homeState.activeHost,
+                        sessionId = key.sessionId,
+                        stoppedByLimit = stoppedByLimit,
+                        stop = limitStops[key.sessionId],
+                        nowMs = nowMs,
+                        canPickAccount = allowEdit && canStartWithAnotherAccount(
+                            accounts = accountFailoverState,
+                            provider = projectSessionState.session?.provider,
+                            project = cachedMatch?.first,
+                        ),
+                        workspace = workspace,
+                        loadAccounts = settingsViewModel::loadAccountFailover,
+                        onOpenSettings = { push(AppDestination.Settings(SettingsStart.LIMIT)) },
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -1019,17 +1027,7 @@ fun AgentFlowAppShell(
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
                         onQuoteAnswer = projectSessionViewModel::quoteAnswer,
-                        usageLimit = UsageLimitUi(
-                            nowMs = nowMs,
-                            resetsAtEpochMs = limitResets[key.sessionId],
-                            resumesItself = resumesAfterLimit,
-                            canPickAccount = allowEdit && canStartWithAnotherAccount(
-                                accounts = accountFailoverState,
-                                provider = projectSessionState.session?.provider,
-                                projectProvider = cachedMatch?.first?.defaultProvider,
-                            ),
-                            onOpenSettings = { push(AppDestination.Settings(SettingsStart.LIMIT)) },
-                        ),
+                        usageLimit = usageLimit,
                         sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
                             SideChatUi(
                                 state = sideChatState,
@@ -1847,10 +1845,11 @@ fun AgentFlowAppShell(
     val limitedHere = activeLimitNotice != null &&
         activeLimitNotice?.sessionId == (currentKey as? AppDestination.ProjectSession)?.sessionId
     LaunchedEffect(limitedHere) { if (limitedHere) settingsViewModel.dismissLimitNotice() }
-    activeLimitNotice?.takeIf { !limitedHere }?.let { limitNotice ->
+    activeLimitNotice?.takeIf { USAGE_LIMIT_NOTICE && !limitedHere }?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
             nowMs = nowMs,
+            hasCard = snapshot?.projects.orEmpty().any { project -> project.sessions.any { it.sessionId == limitNotice.sessionId } },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings(SettingsStart.LIMIT))

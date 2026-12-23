@@ -100,6 +100,7 @@ import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.domain.usecase.GenUiHold
 import com.agentflow.mobile.domain.usecase.GenUiThread
@@ -175,6 +176,7 @@ import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
+import com.agentflow.mobile.ui.screens.USAGE_LIMIT_NOTICE
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -3402,6 +3404,7 @@ class SettingsViewModel @Inject constructor(
     private val notifier: OngoingStatusNotifier,
     private val accountFailoverRepository: AccountFailoverRepository,
     private val deskRealtime: DeskRealtimeRepository,
+    private val workspaceRepository: Workspace? = null,
 ) : ViewModel() {
     val prefs: StateFlow<DevicePrefsState> = devicePrefs.state
 
@@ -3417,8 +3420,11 @@ class SettingsViewModel @Inject constructor(
     private val mutableLimitNotice = MutableStateFlow<DeskRealtimeEvent.ProviderLimitReached?>(null)
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
-    private val mutableLimitResets = MutableStateFlow<Map<String, Long?>>(emptyMap())
-    val limitResets: StateFlow<Map<String, Long?>> = mutableLimitResets.asStateFlow()
+    private val stops = LimitStops(viewModelScope) {
+        val host = hostRepository.activeProfile.value
+        if (USAGE_LIMIT_NOTICE && host != null) workspaceRepository?.limitRetry(host)?.getOrNull() else null
+    }
+    val limitStops: StateFlow<Map<String, LimitStop>> = stops.state
 
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
@@ -3448,16 +3454,18 @@ class SettingsViewModel @Inject constructor(
 
     fun syncRealtime(connected: Boolean) {
         realtimeJob?.cancel()
+        stops.connectionChanged()
         if (!connected) { mutableFailoverToast.value = null; mutableLimitNotice.value = null; return }
         realtimeJob = viewModelScope.launch {
             deskRealtime.observeEvents().collect { event ->
                 when (event) {
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> {
-                        mutableLimitResets.update { it + (event.sessionId to event.resetsAtEpochMs) }
+                        stops.stopped(event)
                         mutableLimitNotice.value = event
                     }
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.Reconnected -> stops.connectionChanged()
                     else -> Unit
                 }
             }
@@ -3467,7 +3475,7 @@ class SettingsViewModel @Inject constructor(
     fun resetAccountFailoverForConnectionChange() {
         loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1
         failoverSnapshot = AccountFailoverSnapshot(); providerErrors = emptyMap()
-        mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableLimitResets.value = emptyMap()
+        mutableFailoverToast.value = null; mutableLimitNotice.value = null; stops.clear()
         mutableAccountFailover.value = AccountFailoverUiState()
     }
 
