@@ -2906,6 +2906,7 @@ class BriefingViewModel internal constructor(
         sessionId: String?,
         projects: List<RegisteredProject> = emptyList(),
         accounts: Map<AccountFailoverProvider, String> = emptyMap(),
+        onAccountUsed: (String?) -> Unit = {},
     ) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
@@ -2965,7 +2966,9 @@ class BriefingViewModel internal constructor(
             )
             viewModelScope.launch {
                 val sent = if (matchedProject != null && (sentAttachments.isNotEmpty() || account != null)) {
-                    quickInstruction.startProjectChat(matchedProject.projectId, content, sentAttachments, account).map { openedId ->
+                    quickInstruction.startProjectChat(matchedProject.projectId, content, sentAttachments, account) {
+                        onAccountUsed(account?.provider)
+                    }.map { openedId ->
                         HomeProjectRequestResult.Delivered(
                             bindingId = "",
                             homeMessageId = "",
@@ -3424,6 +3427,7 @@ class SettingsViewModel @Inject constructor(
     private var loadJob: Job? = null
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
+    private val newChatPicks = NewChatAccountPicks()
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
@@ -3483,10 +3487,22 @@ class SettingsViewModel @Inject constructor(
         if (!failoverSnapshot.allowConversationAccountSwitch || !account.isVerified) return
         val exists = failoverSnapshot.accounts.any { it.provider == account.provider && it.id == account.id && it.isVerified }
         if (!exists) return
+        newChatPicks.picked(account.provider)
         mutableAccountFailover.update { state ->
             state.copy(
                 selectedNewChatAccounts = (state.selectedNewChatAccounts + (account.provider to account.id)).toImmutableMap(),
             )
+        }
+    }
+
+    fun holdNewChatAccounts(): (String?) -> Unit {
+        val unchanged = newChatPicks.hold()
+        return { wire ->
+            unchanged(wire)?.let { used ->
+                mutableAccountFailover.update {
+                    it.copy(selectedNewChatAccounts = (it.selectedNewChatAccounts - used).toImmutableMap())
+                }
+            }
         }
     }
 

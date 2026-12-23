@@ -11,8 +11,10 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.serialization.json.jsonObject
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
@@ -33,7 +35,11 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
@@ -647,6 +653,47 @@ class HostFeatureRepositoriesTest {
             assertTrue(repo.startProjectChat("p1", "다른 곳", listOf(file), null).isFailure)
             server.takeRequest()
             assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
+    fun theFirstProjectMessageStaysOnTheComputerItStartedOnWhenTheUserSwitchesWhileWaiting() = runBlocking {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val asked = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                first.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path == "/api/orchestration/projects/p1/pm") {
+                            asked.countDown()
+                            release.await(10, TimeUnit.SECONDS)
+                            return MockResponse().setBody("""{"session":{"id":"pm-1","projectId":"p1","role":"pm"},"seq":1}""")
+                        }
+                        return MockResponse().setBody("""{"status":"running","sessionId":"pm-1"}""")
+                    }
+                }
+                second.enqueue(MockResponse().setResponseCode(500))
+                val hosts = FakeHostRepository()
+                val registry = ActiveHostRegistry().apply { update(first.url("/").toString().trimEnd('/'), "token-a", "a", 1L) }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
+                val file = com.agentflow.mobile.core.model.ChatAttachmentDraft("a", "a.txt", "text/plain", "bm90ZQ==", 4L)
+
+                val sending = async(Dispatchers.IO) { repo.startProjectChat("p1", "파일 봐 줘", listOf(file), null) }
+                assertTrue(asked.await(10, TimeUnit.SECONDS))
+                registry.update(second.url("/").toString().trimEnd('/'), "token-b", "b", 2L)
+                hosts.activeProfile.value = requireNotNull(hosts.activeProfile.value).copy(id = "b", scope = "mobile:readonly")
+                release.countDown()
+
+                assertEquals("pm-1", sending.await().getOrThrow())
+                assertEquals("Bearer token-a", first.takeRequest().getHeader("Authorization"))
+                val message = first.takeRequest()
+                assertEquals("/api/sessions/pm-1/messages", message.path)
+                assertEquals("Bearer token-a", message.getHeader("Authorization"))
+                assertTrue(message.body.readUtf8().contains("a.txt"))
+                assertEquals(0, second.requestCount)
+            }
         }
     }
 

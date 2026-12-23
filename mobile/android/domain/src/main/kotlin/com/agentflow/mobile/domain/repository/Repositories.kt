@@ -302,6 +302,7 @@ interface QuickInstructionRepository {
         text: String,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         account: NewChatAccount?,
+        onCreated: () -> Unit = {},
     ): Result<String>
     suspend fun sendHomeProjectRequest(
         input: com.agentflow.mobile.core.model.HomeProjectRequestInput,

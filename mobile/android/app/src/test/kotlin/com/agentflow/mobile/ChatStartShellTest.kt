@@ -1,16 +1,21 @@
 package com.agentflow.mobile
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -18,10 +23,18 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
+import com.agentflow.mobile.update.AppReleaseAvailability
+import com.agentflow.mobile.update.AppReleasePhase
+import com.agentflow.mobile.update.AppReleaseUpdateUiState
+import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import java.security.Security
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -47,13 +60,15 @@ class ChatStartShellTest {
 
     private val requests = CopyOnWriteArrayList<String>()
     private var scenario: ActivityScenario<MainActivity>? = null
+    private val heldRequest = CountDownLatch(1)
+    private var holdProjectRequest = false
     private val prefs get() = DevicePrefs(RuntimeEnvironment.getApplication())
     private val store by lazy {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
     }
 
     private fun session(id: String, project: String, title: String, updatedAt: String) =
-        """{"id":"$id","projectId":"$project","title":"$title","status":"idle","role":"agent","updatedAt":"$updatedAt"}"""
+        """{"id":"$id","projectId":"$project","title":"$title","status":"idle","role":"agent","provider":"brand-new-local","updatedAt":"$updatedAt"}"""
 
     private val sessions = listOf(
         session("s-old", "p-alpha", "Alpha 첫 대화", "2026-12-01T00:00:00Z"),
@@ -70,9 +85,12 @@ class ChatStartShellTest {
                 val path = request.path.orEmpty().substringBefore('?')
                 requests += "${request.method} $path"
                 val detail = sessions.firstOrNull { path == "/api/sessions/" + it.substringAfter("\"id\":\"").substringBefore('"') }
+                if (holdProjectRequest && path == "/api/orchestration/home/project-request") {
+                    heldRequest.await(30, TimeUnit.SECONDS)
+                }
                 return when {
                     path == "/api/snapshot" -> MockResponse().setBody(
-                        """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha"},{"id":"p-beta","name":"Beta"},{"id":"p-empty","name":"Gamma"}],
+                        """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha","defaultProvider":"brand-new-local"},{"id":"p-beta","name":"Beta"},{"id":"p-empty","name":"Gamma"}],
                            "sessions":[${sessions.joinToString(",")}]}""",
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
@@ -111,6 +129,7 @@ class ChatStartShellTest {
 
     @After
     fun close() {
+        heldRequest.countDown()
         scenario?.close()
         runBlocking {
             store.saveProfiles(emptyList())
@@ -171,6 +190,7 @@ class ChatStartShellTest {
         awaitChat("Alpha", "Alpha 최근 대화")
         switchTo("Gamma")
         awaitChat("Gamma", "새 대화")
+        composeRule.onNodeWithText("시작 AI: 컴퓨터에 정한 기본 AI").assertIsDisplayed()
         assertEquals(LastChat("p-empty", null), prefs.lastChat("desk"))
         tab("프로젝트")
         composeRule.waitForIdle()
@@ -180,5 +200,88 @@ class ChatStartShellTest {
         composeRule.onNodeWithTag("composer-primary-action").performClick()
         awaitChat("Alpha", "Alpha 첫 대화")
         assertTrue("POST /api/orchestration/home/project-request" in requests)
+    }
+
+    @Test
+    fun pickingAProjectOnTheNewConversationScreenOpensItsLatestConversation() {
+        launch(LastChat("p-beta", "s-beta"))
+        awaitChat("Beta", "Beta 최신 대화")
+        switchTo("Gamma")
+        awaitChat("Gamma", "새 대화")
+        switchTo("Alpha")
+        awaitChat("Alpha", "Alpha 최근 대화")
+        composeRule.waitUntil(10_000) { prefs.lastChat("desk") == LastChat("p-alpha", "s-new") }
+    }
+
+    private fun sendFromANewConversationAndHoldTheAnswer() {
+        holdProjectRequest = true
+        launch(LastChat("p-beta", "s-beta"))
+        awaitChat("Beta", "Beta 최신 대화")
+        switchTo("Gamma")
+        awaitChat("Gamma", "새 대화")
+        composeRule.onNode(hasSetTextAction()).performTextInput("정리해 줘")
+        composeRule.onNodeWithTag("composer-primary-action").performClick()
+        composeRule.waitUntil(10_000) { "POST /api/orchestration/home/project-request" in requests }
+    }
+
+    @Test
+    fun askingAnotherPmWaitsUntilTheMessageIsSent() {
+        sendFromANewConversationAndHoldTheAnswer()
+        tab("프로젝트")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("project-p-alpha").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText(WAITS_FOR_SEND).performScrollTo().assertIsDisplayed()
+        heldRequest.countDown()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasText(WAITS_FOR_SEND)).fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun theNewTaskWindowNamesTheAiThatStartsIt() {
+        launch(LastChat("p-beta", "s-beta"))
+        awaitChat("Beta", "Beta 최신 대화")
+        tab("프로젝트")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("project-p-alpha").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("시작 AI: brand-new-local · 기본 계정").assertIsDisplayed()
+    }
+
+    @Test
+    fun theTitleOpensAnotherConversationButNotAnotherNewOneWhileSending() {
+        sendFromANewConversationAndHoldTheAnswer()
+        composeRule.onNodeWithTag("home-project-target-picker").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(WAITS_FOR_SEND).assertIsDisplayed()
+        composeRule.onNodeWithTag("project-target-all").assertIsNotEnabled()
+        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).performClick()
+        awaitChat("Alpha", "Alpha 최근 대화")
+    }
+
+    @Test
+    fun theNewVersionNoticeIsShownOnTheConversationOpenedFirst() {
+        launch(LastChat("p-alpha", "s-old"))
+        awaitChat("Alpha", "Alpha 첫 대화")
+        scenario?.onActivity { activity ->
+            val viewModel = ViewModelProvider(activity)[AppReleaseUpdateViewModel::class.java]
+            val field = AppReleaseUpdateViewModel::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
+            val state = field.get(viewModel) as MutableStateFlow<AppReleaseUpdateUiState>
+            state.value = state.value.copy(
+                alertsEnabled = true,
+                phase = AppReleasePhase.Available(AppReleaseAvailability("9.9.9", 999L)),
+            )
+        }
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("app-update-home-notice", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        awaitChat("Alpha", "Alpha 첫 대화")
     }
 }
