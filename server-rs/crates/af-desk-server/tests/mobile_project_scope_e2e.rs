@@ -6686,21 +6686,60 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         assert_eq!(status, StatusCode::OK, "{token}: {raw}");
         fx.assert_no_foreign_data(&format!("{token} taken budget id"), &raw);
         let saved = reply["settings"]["budgets"].as_array().expect("budgets");
-        assert_eq!(saved.len(), 3, "{token}: {raw}");
-        assert_eq!(saved[0]["id"], "budget-alpha", "{token}: {raw}");
-        for row in &saved[1..] {
-            let id = row["id"].as_str().expect("budget id");
-            assert!(
-                !guesses.contains(&id),
-                "{token}: a taken id must look like a free one"
-            );
-        }
+        let saved_ids: Vec<&str> = saved.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(
+            saved_ids,
+            ["budget-alpha", guesses[0], guesses[1]],
+            "{token}: a taken id must look like a free one"
+        );
         let kept = stored();
         let rows = kept.as_array().expect("stored budgets");
         let ids: BTreeSet<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
         assert_eq!((rows.len(), ids.len()), (4, 4), "{token}: {kept}");
-        assert!(rows.contains(&hidden), "{token}: {kept}");
+        let mut other = rows[3].clone();
+        other["id"] = hidden["id"].clone();
+        assert_eq!(other, hidden, "{token}: {kept}");
         fx.owner("PUT", path, json!({"budgets": kept})).await;
+
+        let alert = |id: &str, limit: f64| json!({"id": id, "projectId": null, "period": "daily", "limitUsd": limit, "warnAtPercent": 80, "enabled": true});
+        let alert_id = "mobile-daily-alert";
+        fx.owner("PUT", path, json!({"budgets": []})).await;
+        for taken in [false, true] {
+            let mut other = hidden.clone();
+            if taken {
+                other["id"] = json!(alert_id);
+            }
+            let start = json!({"usage": {"budgets": [own, other]}});
+            fx.owner("PATCH", "/api/settings", start).await;
+            for limit in [3.0, 4.0] {
+                let (_, seen, raw) = fx.get(token, path).await;
+                fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
+                let budgets = seen["settings"]["budgets"].as_array().expect("budgets");
+                let mut budgets = budgets.clone();
+                budgets.retain(|row| row["id"] != alert_id);
+                budgets.push(alert(alert_id, limit));
+                let change = json!({"usage": {"budgets": budgets}});
+                let (status, _, raw) =
+                    send_json(fx.port, token, "PATCH", "/api/settings", Some(&change)).await;
+                assert_eq!(status, StatusCode::OK, "{token} {limit}: {raw}");
+                fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
+                let (_, kept, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+                let context = format!("{token} {limit} {taken}: {}", kept["usage"]);
+                let rows = kept["usage"]["budgets"].as_array().expect("budgets");
+                assert_eq!(rows.len(), 3, "{context}");
+                assert_eq!(rows[0]["id"], own["id"], "{context}");
+                assert_eq!(rows[1], alert(alert_id, limit), "{context}");
+                assert_ne!(rows[2]["id"], alert_id, "{context}");
+                let mut row = rows[2].clone();
+                if taken {
+                    row["id"] = hidden["id"].clone();
+                }
+                assert_eq!(row, hidden, "{context}");
+            }
+        }
+        let empty = json!({"usage": {"budgets": []}});
+        fx.owner("PATCH", "/api/settings", empty).await;
+        fx.owner("PUT", path, both.clone()).await;
 
         let (_, before, _) = fx.get(TEST_TOKEN, "/api/settings").await;
         for change in [
