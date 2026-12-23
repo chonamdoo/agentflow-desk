@@ -526,6 +526,9 @@ job_other() {
 }
 
 job_nested() {
+  local lists="$WORK_DIR/other.binaries.json"
+  [ "$STATE_server_build" != ok ] || lists="$WORK_DIR/server.binaries.json:$lists"
+  export AFDESK_TEST_BINARIES="$lists"
   use_plain_server_bin
   export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
   test_group nested other "$NESTED_THREADS"

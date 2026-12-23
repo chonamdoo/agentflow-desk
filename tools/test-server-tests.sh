@@ -181,6 +181,14 @@ case "$command" in
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        lists="" files=()
+        [ -z "${AFDESK_TEST_BINARIES:-}" ] || IFS=':' read -r -a files <<< "$AFDESK_TEST_BINARIES"
+        for file in ${files[@]+"${files[@]}"}; do
+          state=missing
+          [ ! -s "$file" ] || state=ready
+          lists="${lists:+$lists:}${file##*/}=$state"
+        done
+        echo "testbinaries $group $lists" >> "$FAKE_DIR/calls"
         echo "fake output-begin $group"
         step "run-$group"
         echo "fake output-end $group"
@@ -367,7 +375,7 @@ fail() {
 RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
-  -u SERVER_TESTS_STOP_SECONDS
+  -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
 runner() {
@@ -383,6 +391,12 @@ threads_are() {
       || fail "thread count for ${pair%%=*}: want ${pair#*=}"
   done
 }
+
+test_binaries_are() {
+  grep -qxF -- "testbinaries $1 $2" "$CALLS" || fail "test binary lists of $1: want '$2'"
+}
+
+BOTH_LISTS="server.binaries.json=ready:other.binaries.json=ready"
 
 before() {
   local first second
@@ -518,6 +532,9 @@ for SHELL_BIN in "${shells[@]}"; do
   has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args"
   threads_are 12 6 1
   has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
+  test_binaries_are nested "$BOTH_LISTS"
+  test_binaries_are server ""
+  test_binaries_are other ""
   lacks "$OUT" "CPU 수를 알 수 없어"
   [ "$(ran_in server)" = 'af-desk-server one::lib_test
 af-desk-server::all alpha::a_test
@@ -639,6 +656,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     before build-server build-other
     before build-other run-other
     before build-other run-nested
+    test_binaries_are nested "$BOTH_LISTS"
   done
 
   CASE="stale junit is not reported"
@@ -669,6 +687,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     has "$OUT" "FAIL: 단계 server_build: fail"
     has "$OUT" "FAIL: 단계 server: skipped"
     [ "$(ran_groups)" = "nested other " ] || fail "groups: $(ran_groups)"
+    test_binaries_are nested "other.binaries.json=ready"
 
     CASE="other test build gives nothing ($broken)"
     reset_fixtures
