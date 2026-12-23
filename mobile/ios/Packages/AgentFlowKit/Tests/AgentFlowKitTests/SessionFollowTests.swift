@@ -313,6 +313,85 @@ final class SessionFollowTests: XCTestCase {
         XCTAssertEqual(stayed.sessionId, "s")
     }
 
+    private func sentFromS(_ state: ProjectSessionState, _ text: String) -> ProjectSessionState {
+        let reducer = ProjectSessionReducer()
+        var next = state
+        for intent in [
+            ProjectSessionIntent.open(sessionId: "z", projectName: "", cachedSession: nil),
+            .open(sessionId: "s", projectName: "", cachedSession: nil),
+            .updateComposer(text),
+            .sendMessage
+        ] {
+            next = reducer.reduce(state: next, intent: intent).state
+        }
+        return next
+    }
+
+    private func answered(_ state: ProjectSessionState, _ sendToken: Int, _ destination: String?) -> ProjectSessionState {
+        ProjectSessionReducer().reduce(
+            state: state,
+            intent: .delivered(sessionId: "s", sentText: "글", sendToken: sendToken, movedTo: destination)
+        ).state
+    }
+
+    func testALateOlderAnswerDoesNotReplaceTheNewerOne() throws {
+        let older = sentFromS(ProjectSessionState(), "먼저 보낸 글")
+        let newer = sentFromS(older, "나중에 보낸 글")
+        let first = try XCTUnwrap(older.activeSendToken)
+        let second = try XCTUnwrap(newer.activeSendToken)
+
+        let moved = answered(newer, second, "u")
+        XCTAssertEqual(moved.movedToBySessionId, ["s": "u"])
+        XCTAssertEqual(answered(moved, first, "t").movedToBySessionId, ["s": "u"])
+        XCTAssertEqual(answered(moved, first, nil).movedToBySessionId, ["s": "u"])
+        XCTAssertEqual(answered(answered(newer, second, nil), first, "t").movedToBySessionId, [:])
+        XCTAssertEqual(answered(answered(newer, first, "t"), second, "u").movedToBySessionId, ["s": "u"])
+    }
+
+    func testAnAnswerFromThePreviousComputerChangesNothing() throws {
+        let old = sentFromS(ProjectSessionState(), "이전 컴퓨터의 글")
+        let oldToken = try XCTUnwrap(old.activeSendToken)
+        let reset = ProjectSessionReducer().reduce(state: old, intent: .resetForConnectionChange).state
+        let new = sentFromS(reset, "새 컴퓨터의 글")
+        for destination in ["t", nil] as [String?] {
+            let late = answered(new, oldToken, destination)
+            XCTAssertEqual(late.movedToBySessionId, [:])
+            XCTAssertNil(late.movedSession)
+            XCTAssertTrue(late.isSending)
+        }
+        let moved = answered(new, try XCTUnwrap(new.activeSendToken), "u")
+        XCTAssertEqual(moved.movedSession?.to, "u")
+        XCTAssertEqual(answered(moved, oldToken, nil).movedToBySessionId, ["s": "u"])
+    }
+
+    func testAFirstChatThatMovedShowsTheSentWordsOnceAndStopsWaiting() throws {
+        let reducer = OrchestratorReducer()
+        func detail(_ id: String, _ texts: [String]) -> ProjectSessionDetail {
+            ProjectSessionDetail(
+                session: ProjectSessionSummary(id: id, projectId: "p", title: "담당", status: "idle"),
+                messages: texts.enumerated().map { ProjectSessionMessage(id: "\(id)-\($0.offset)", role: .user, content: $0.element) }
+            )
+        }
+        var state = OrchestratorState()
+        state = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(detail("s", ["하나", "둘", "셋"]), generation: state.loadGeneration)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("자료를 봐 주세요")).state
+        state = reducer.reduce(state: state, intent: .submitPrompt).state
+        let token = try XCTUnwrap(state.activeSendToken)
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(sessionId: "t", status: "running", sentText: "자료를 봐 주세요", sendToken: token)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(detail("t", ["자료를 봐 주세요"]), generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(state.messages.map(\.text), ["자료를 봐 주세요"])
+        XCTAssertFalse(state.isAwaitingReply)
+    }
+
     func testTheNewConversationStacksOnTopSoBackReturnsToTheOldOne() {
         let old = AppRoute.projectSession(projectId: "p", sessionId: "s", projectName: "", initialTitle: "")
         let new = AppRoute.projectSession(projectId: "p", sessionId: "t", projectName: "", initialTitle: "")
