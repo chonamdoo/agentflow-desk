@@ -591,7 +591,11 @@ export function AfCardList({
             setStartRefusal({ message: description });
           }
         }
-        toast.error("조작 실패", { description });
+        if (op === "merge" && err instanceof ApiRequestError && err.timedOut) {
+          toast.warning(t("project.mergeUnconfirmed"));
+        } else {
+          toast.error("조작 실패", { description });
+        }
         return false;
       } finally {
         setPending((current) => {

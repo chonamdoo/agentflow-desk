@@ -157,6 +157,7 @@
 |---|---|---|---|
 | 봇별 중지 | `testid:bot-pause-confirm` | 격리된 시험 봇 두 개 | 창에서 대상 이름을 확인한다. 취소 후 두 봇이 유지되고 다시 열어 확인하면 선택한 봇만 중지되는지 관찰한다. |
 | 봇 첨부 | `testid:bot-attach-btn`, `testid:bot-attach-input` | 첨부 가능한 대화 | 시험 파일을 선택한 뒤 전송 전에 첨부 상태를 확인한다. |
+| 봇이 보내려는 메시지 승인 | `testid:bot-inline-approvals`, `testid:send-preview-target-*`, `testid:bots-dispatch-error` | 보낼 내용이 보이는 승인 카드, 가짜 메신저 | 승인을 한 번 누르면 메신저에 한 번 나가고 카드가 사라진다. 거절하면 나가지 않는다. 메신저가 받지 않으면 보냈다고 알리지 않고 오류를 보인다. |
 | 봇 전송 오류 | `testid:bots-dispatch-error-more`, `testid:bots-dispatch-error-text` | 긴 전송 오류 | 전체 보기를 열고 기존 오류와 본문을 대조한다. |
 | 연결 | `testid:connection-today` | 연결 메뉴 열림 | 오늘 사용량으로 이동하고 기존 메뉴가 닫히는지 확인한다. |
 | 화면 판단 | `testid:decision-mode`, `testid:decision-bot`, `testid:decision-model`, `testid:decision-effort`, `testid:decision-goal`, `testid:decision-run` | 격리된 시험 페이지와 가짜 제공자 | 모드별 선택 항목을 확인한다. 실행 뒤 목표와 실제 시험 페이지의 상태를 대조한다. |
@@ -707,7 +708,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 에이전트 메모리 탭 | `testid:agent-config-sync-cli-btn`, `testid:agent-config-sync-cli-confirm-btn` | 데스크톱 폭에서만 보인다. 휴대폰 폭에서는 동기화 막대가 없다. | 동기화 버튼을 누르면 확인 문구와 확인 버튼이 나온다. 확인을 누르면 진행 중 비활성이 되고, 끝나면 결과 목록이나 오류 문구를 본다. |
+| 에이전트 메모리 탭 | `testid:cli-guides`, `testid:cli-guides-idle`, `testid:agent-config-sync-cli-btn`, `testid:cli-guides-dialog`, `testid:agent-config-sync-cli-confirm-btn` | 데스크톱 폭에서만 보인다. 휴대폰 폭에서는 없다. 도구마다 "같음", "다름", "파일 없음", "확인 못 함"이 뜬다. 모두 확인했고 바뀔 도구가 없으면 버튼 대신 이유가 뜬다. 확인 못 한 도구가 있으면 버튼이 그대로 있다. 상태를 읽지 못하면 버튼이 그대로 있고, 누르면 설치한 모든 도구를 바꾼다고 알린다. | "지침 맞추기"를 누르면 확인 창에 도구별로 바뀔 내용이 나온다. "취소"는 아무것도 쓰지 않는다. "바꾸기"를 누르면 진행 중 비활성이 되고, 끝나면 "같음"과 원래 파일 이름이나 오류 문구를 본다. |
 | 자동화 상세 분류 신고 | `testid:automation-triage-report-trigger`, `testid:triage-issue-number-input`, `testid:triage-issue-title-input`, `testid:triage-decision-select`, `testid:triage-duplicate-of-input`, `testid:triage-summary-input` | 프로젝트 자동화 상세 화면을 연다. 중복 대상 칸은 결정이 중복일 때만 보인다. | 신고 버튼으로 대화상자를 연다. 이슈 번호, 제목, 요약을 입력한다. 결정을 중복으로 바꾸면 중복 대상 번호 칸이 나타난다. |
 | 자동화 상세 분류 신고 | `testid:triage-allow-start-checkbox`, `testid:triage-report-submit` | 시작 허용 체크는 결정이 준비됨일 때만 보인다. 격리 환경에서만 제출한다. | 양의 정수 번호와 요약이 있어야 제출이 켜진다. 중복이면 대상 번호도 필요하다. 제출하면 대화상자가 닫히고 알림이, 실패하면 오류 문구가 나온다. |
 | 결정 카드 머리 | `testid:decision-metrics-trigger` | 지표 열기 처리기가 있을 때만 보인다. 서버가 지표 비활성으로 응답하면 이후 사라진다. | 버튼을 누르면 결정 지표 대화상자가 열린다. |

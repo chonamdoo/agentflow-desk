@@ -685,7 +685,7 @@ export function AmbientStatusFooter({
                     quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
               const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
               const resetNote = quota.resetsAt
-                ? t("ambient.resets", { time: until(quota.resetsAt) })
+                ? t("ambient.resets", { time: until(quota.resetsAt, lang) })
                 : "";
               const titleText =
                 quota.remainingPercent !== null

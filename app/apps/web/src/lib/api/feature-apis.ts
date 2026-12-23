@@ -1,4 +1,5 @@
 import type {
+  AgentConfigCliDiff,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
@@ -159,6 +160,7 @@ export interface AgentConfigApi {
   listSkills(projectId: string | null): Promise<AgentSkillListResponse>;
   /** What a session's provider loads from its working directory. */
   loaded(sessionId: string): Promise<LoadedAgentConfig>;
+  cliDiff(): Promise<AgentConfigCliDiff>;
   syncCli(req?: AgentConfigSyncCliRequest): Promise<AgentConfigSyncCliResponse>;
 }
 

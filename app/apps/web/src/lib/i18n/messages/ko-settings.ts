@@ -531,8 +531,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.allowOffHelp": "AgentFlow가 이 컴퓨터(127.0.0.1)에서만 응답합니다.",
   "settings.network.allowNeedPassword": "먼저 아래에서 비밀번호를 설정하세요.",
   "settings.network.password": "비밀번호",
-  "settings.network.passwordSetHelp":
-    "{ago}에 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
+  "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
   "settings.network.passwordUnsetHelp":
     "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
   "settings.network.addresses": "접속 주소",

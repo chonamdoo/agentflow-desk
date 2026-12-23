@@ -41,6 +41,7 @@ import type {
   WorkspaceLinkItem,
 } from "./bot-workspace";
 import { readEffectiveWriteScope } from "./bot-write-scope";
+import { approveOutboundSend, denyOutboundSend, type OutboundSendResult } from "./outbound-send";
 import { type PagePreview, readPagePreview } from "./p45-pages/page-preview";
 
 export type { RoomActionKind, RoomReplyTarget };
@@ -173,6 +174,7 @@ export type BotWriteMode = "read_only" | "workspace_write";
 export type BotSubagentConfigStatus = "missing" | "valid" | "corrupt";
 
 export interface BotApiSummaryRow {
+  readonly roomEligible?: boolean;
   readonly botId: string;
   readonly slug: string;
   readonly displayName: string;
@@ -523,6 +525,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     role: row.role,
     originTemplateId: row.originTemplateId ?? null,
     isPrimary: row.kind === "primary",
+    roomEligible: row.roomEligible,
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
     writeMode: normalizeBotWriteMode(row.writeMode),
@@ -565,6 +568,7 @@ export function mergeBotDetailIntoRosterItem(
     role: bot.role,
     originTemplateId: bot.originTemplateId ?? base.originTemplateId ?? null,
     isPrimary: bot.kind === "primary",
+    roomEligible: bot.roomEligible ?? base.roomEligible,
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
     writeMode,
@@ -1529,7 +1533,7 @@ export async function postControlHandoff(
 export async function dispatchCardTicket(
   ticket: CardTicketDispatch,
   sourceCard?: BotCardItem,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<OutboundSendResult> {
   if (ticket.action === "take_control" || ticket.action === "hand_back") {
     return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
   }
@@ -1559,6 +1563,19 @@ export async function dispatchCardTicket(
     } catch {
       return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
     }
+  }
+
+  if (sourceCard?.sendPreview && (ticket.action === "approve" || ticket.action === "deny")) {
+    const settle = ticket.action === "approve" ? approveOutboundSend : denyOutboundSend;
+    const result = await settle({
+      approvalId: ticket.approvalId,
+      botId: sourceCard.botId,
+      runId: sourceCard.runId,
+      payloadSha256: ticket.payloadSha256,
+      policyEpoch: ticket.policyEpoch,
+      preview: sourceCard.sendPreview,
+    });
+    return result.ok ? result : { ...result, error: result.error || SERVER_UNREACHABLE_MESSAGE };
   }
 
   if (ticket.action === "approve" && sourceCard?.botId) {
@@ -1974,6 +1991,8 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(readOptionalTrimmedString(obj.state)
       ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
       : {}),
+    turnOwner: readOptionalTrimmedString(obj.turnOwner) ?? undefined,
+    coordinatorBotId: readOptionalTrimmedString(obj.coordinatorBotId) ?? undefined,
     ...(obj.mode === "pipeline" &&
     typeof obj.maxHops === "number" &&
     Number.isSafeInteger(obj.maxHops) &&
@@ -2267,19 +2286,28 @@ export async function postStopBotConversation(
   }
 }
 
-export async function postStopBotRoom(
-  roomId: string,
-  turnSeq?: number,
+export interface BotRoomChange {
+  readonly memberBotIds?: readonly string[];
+  readonly coordinatorBotId?: string;
+  readonly maxHops?: number;
+  readonly turnSeq?: number;
+}
+
+async function writeBotRoom(
+  method: "POST" | "PATCH",
+  path: string,
+  payload: BotRoomChange,
+  fallback: string,
 ): Promise<PostStopBotRoomResult> {
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/stop`, {
-      method: "POST",
+    const res = await fetch(`${serverOrigin}/api/bots/rooms/${path}`, {
+      method,
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ turnSeq }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      const parsedErr = await readApiErrorDetails(res, "그룹 대화를 멈추지 못했습니다.");
+      const parsedErr = await readApiErrorDetails(res, fallback);
       return {
         ok: false,
         error: parsedErr.message,
@@ -2294,6 +2322,36 @@ export async function postStopBotRoom(
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
+}
+
+export function postStopBotRoom(roomId: string, turnSeq?: number): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "POST",
+    `${encodeURIComponent(roomId)}/stop`,
+    { turnSeq },
+    "그룹 대화를 멈추지 못했습니다.",
+  );
+}
+
+export function patchBotRoom(
+  roomId: string,
+  change: BotRoomChange,
+): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "PATCH",
+    encodeURIComponent(roomId),
+    change,
+    "그룹 설정을 저장하지 못했습니다.",
+  );
+}
+
+export function postEndBotRoom(roomId: string): Promise<PostStopBotRoomResult> {
+  return writeBotRoom(
+    "POST",
+    `${encodeURIComponent(roomId)}/archive`,
+    {},
+    "그룹을 끝내지 못했습니다.",
+  );
 }
 
 function normalizeCommitPrefill(raw: unknown): CommitRoomCardPrefill | null {

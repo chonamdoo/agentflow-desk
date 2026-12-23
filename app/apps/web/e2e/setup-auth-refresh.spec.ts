@@ -151,11 +151,11 @@ test.describe("provider login status after OAuth 401", () => {
     expect(seededStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
 
     await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`, { waitUntil: "commit" });
     const initialStatusResponse = page.waitForResponse((res) => {
       const parsed = new URL(res.url());
       return parsed.pathname === "/api/setup/status" && res.status() === 200;
     });
-    await page.goto(`${server.url}/settings/providers`);
     const initialStatus = (await (await initialStatusResponse).json()) as SetupStatusResponse;
     expect(initialStatus.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
     expect(initialStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
