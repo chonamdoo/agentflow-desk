@@ -10,6 +10,23 @@ use crate::migrate::{DbError, DeskDb};
 use crate::telegram_receive::{RECEIVE_START_KEY, note_receive_start};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
+pub const CONNECTOR_PLAIN_FIELDS: [&str; 14] = [
+    "apiBaseUrl",
+    "webhookUrl",
+    "endpoint",
+    "url",
+    "baseUrl",
+    "oauthAuthorizeUrl",
+    "oauthTokenUrl",
+    "oauthClientId",
+    "imapHost",
+    "imapPort",
+    "smtpHost",
+    "smtpPort",
+    "phoneNumberId",
+    "username",
+];
+
 pub const EXTERNAL_CONNECTOR_KINDS: [&str; 9] = [
     "slack",
     "telegram",
@@ -742,22 +759,7 @@ impl DeskDb {
                 if let Some(scopes) = requested_scopes {
                     merged_cfg.insert("scopes".to_string(), json!(scopes));
                 }
-                for nonsecret_field in [
-                    "apiBaseUrl",
-                    "webhookUrl",
-                    "endpoint",
-                    "url",
-                    "baseUrl",
-                    "oauthAuthorizeUrl",
-                    "oauthTokenUrl",
-                    "oauthClientId",
-                    "imapHost",
-                    "imapPort",
-                    "smtpHost",
-                    "smtpPort",
-                    "phoneNumberId",
-                    "username",
-                ] {
+                for nonsecret_field in CONNECTOR_PLAIN_FIELDS {
                     if let Some(val) = input.get(nonsecret_field)
                         && !val.is_null()
                     {

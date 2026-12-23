@@ -80,6 +80,22 @@ impl ServerVault {
         self.inner.set_secret(key, value, mode)
     }
 
+    pub(crate) fn is_persisted(&self, key: &str) -> bool {
+        self.inner.is_persisted(key)
+    }
+
+    pub(crate) fn update_persisted(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        self.inner.update_persisted(key, value)
+    }
+
+    pub(crate) fn replace_in_memory(&self, key: &str, value: &str) -> Result<(), VaultError> {
+        self.inner.replace_in_memory(key, value)
+    }
+
+    pub(crate) fn forget_persisted(&self, key: &str) -> Result<(), VaultError> {
+        self.inner.forget_persisted(key)
+    }
+
     pub(crate) fn store_personal_grant(
         &self,
         id: &str,
