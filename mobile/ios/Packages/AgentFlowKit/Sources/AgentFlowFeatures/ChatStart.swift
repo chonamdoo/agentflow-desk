@@ -42,7 +42,8 @@ struct ChatStart {
         if let lastProject, let session = lastProject.sessions.first(where: { $0.id == last?.sessionId && !$0.isArchived }) {
             return ChatStart(project: lastProject, session: session)
         }
-        if let latest = HomeRecentSessionResolver.latestNonArchived(in: projects, selectedProjectId: lastProject?.id) {
+        if let latest = HomeRecentSessionResolver.latestNonArchived(in: projects, selectedProjectId: lastProject?.id)
+            ?? HomeRecentSessionResolver.latestNonArchived(in: projects, selectedProjectId: nil) {
             return ChatStart(project: latest.project, session: latest.session)
         }
         return (lastProject ?? projects.first).map { ChatStart(project: $0, session: nil) }

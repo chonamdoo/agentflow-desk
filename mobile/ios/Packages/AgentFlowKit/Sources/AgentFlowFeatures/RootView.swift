@@ -66,6 +66,7 @@ public struct RootView: View {
     @State private var drawerPresented = false
     @State private var drawerSearching = false
     @State private var switchingProject = false
+    @State private var showingStatusMenu = false
     private let lastChats = LastChatStore()
     @State private var keyboardVisible = false
     @AppStorage("desk.appearance") private var appearance = "system"
@@ -225,7 +226,7 @@ public struct RootView: View {
         switch chatStatus.action {
         case .pair: router.isPairingPresented = true
         case .openConfirmations: router.selectedTab = .confirmations
-        case .openSettings: router.push(.deviceSettings)
+        case .openSettings: showingStatusMenu = true
         }
     }
 
@@ -368,6 +369,7 @@ public struct RootView: View {
             estopActive: stores.halt.state.estop.active,
             newChatAccounts: newChatAccounts,
             onTarget: { router.chat = $0 == nil ? .overall : .newChat },
+            onSwitchProject: switchProject,
             onOpenCard: open,
             onOpenConfirmations: { router.selectedTab = .confirmations },
             onOpenProjects: openProjects,
@@ -527,6 +529,9 @@ public struct RootView: View {
                 choose: switchProject
             )
         }
+        .modifier(ChatStatusMenu(
+            isPresented: $showingStatusMenu, router: router, connection: stores.connection, appUpdates: stores.appUpdates
+        ))
         .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
             router.reconcileProjects(Set(ids))
         }
@@ -586,6 +591,7 @@ public struct RootView: View {
         .onChange(of: router.linkNavigationEpoch) { _, _ in
             drawerPresented = false
             switchingProject = false
+            showingStatusMenu = false
             #if canImport(UIKit)
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
@@ -822,20 +828,8 @@ public struct RootView: View {
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
-                    if router.homePath.last == .newProjectSession(projectId: projectId, projectName: projectName), router.selectedTab == .home {
-                        router.showChat(.session(
-                            projectId: projectId, sessionId: created.id, projectName: projectName, title: created.title
-                        ))
-                        return
-                    }
-                    router.replace(
-                        .newProjectSession(projectId: projectId, projectName: projectName),
-                        with: .projectSession(
-                            projectId: projectId,
-                            sessionId: created.id,
-                            projectName: projectName,
-                            initialTitle: created.title
-                        )
+                    router.openCreatedSession(
+                        created.id, title: created.title, projectId: projectId, projectName: projectName
                     )
                 },
                 onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in

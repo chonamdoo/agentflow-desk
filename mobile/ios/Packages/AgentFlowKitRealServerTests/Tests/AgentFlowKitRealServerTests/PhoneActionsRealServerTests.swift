@@ -530,6 +530,47 @@ final class PhoneActionsRealServerTests: XCTestCase {
         XCTAssertEqual(remaining, [])
     }
 
+    func testTheAppReopensTheLastChatAndTheNextOneOnceItIsArchived() async throws {
+        let folders = [try workFolder(), try workFolder()]
+        UserDefaults.standard.removeObject(forKey: LastChatStore.key)
+        defer {
+            folders.forEach { try? FileManager.default.removeItem(at: $0) }
+            UserDefaults.standard.removeObject(forKey: LastChatStore.key)
+        }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            var projects: [String] = []
+            for (index, folder) in folders.enumerated() {
+                let project = try await owner(server, "POST", "/api/projects", ["name": "마지막 대화 \(index)", "path": folder.path])
+                projects.append(try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String))
+            }
+            var sessions: [String] = []
+            for (project, folder) in [(0, 0), (0, 0), (1, 1)] {
+                let session = try await owner(server, "POST", "/api/sessions", [
+                    "projectId": projects[project], "cwd": folders[folder].path, "title": "대화 \(sessions.count)",
+                    "provider": "claude", "role": "agent", "autonomy": "supervised"
+                ])
+                sessions.append(try XCTUnwrap((session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String))
+            }
+            let phone = try await pair(server, scope: .standard)
+            LastChatStore().remember(LastChat(projectId: projects[0], sessionId: sessions[0]), on: phone.profile.id)
+
+            let (stores, router, window) = openApp(phone)
+            try await wait("마지막 대화") { stores.projectSession.state.session?.id == sessions[0] }
+            XCTAssertEqual(router.homePath, [])
+            closeApp(window)
+
+            _ = try await owner(server, "POST", "/api/sessions/\(sessions[0])/archive", [:])
+            let (nextStores, _, nextWindow) = openApp(phone)
+            defer { closeApp(nextWindow) }
+            try await wait("같은 프로젝트의 다음 대화") { nextStores.projectSession.state.session?.id == sessions[1] }
+
+            let viewer = try await pair(server, scope: .readonly)
+            let refused = try await status(server, "POST", "/api/orchestration/projects/\(projects[0])/pm", token: viewer.token, [:])
+            XCTAssertEqual(refused, 403)
+        }
+    }
+
     private func openApp(_ phone: Phone) -> (AppStores, AppRouter, NSWindow) {
         PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
         resetDependencies()

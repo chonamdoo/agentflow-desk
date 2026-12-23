@@ -38,6 +38,7 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+    private let onSwitchProject: ((ProjectSummary?) -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -52,6 +53,7 @@ public struct BriefingView: View {
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var choosingTarget = false
+    @State private var choosingFromTitle = false
     @State private var browsingMaterials = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
@@ -72,6 +74,7 @@ public struct BriefingView: View {
         estopActive: Bool = false,
         newChatAccounts: [AccountFailoverProvider: String] = [:],
         onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
+        onSwitchProject: ((ProjectSummary?) -> Void)? = nil,
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -105,6 +108,7 @@ public struct BriefingView: View {
         self.estopActive = estopActive
         self.newChatAccounts = newChatAccounts
         self.onTarget = onTarget
+        self.onSwitchProject = onSwitchProject
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -181,6 +185,7 @@ public struct BriefingView: View {
                 onTapPill: { handlePillAction(topPill.action) },
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
+                    choosingFromTitle = true
                     choosingTarget = true
                 } : nil,
                 projectFocus: $targetButtonFocused,
@@ -231,7 +236,10 @@ public struct BriefingView: View {
                 if isConnected, let projects {
                     Color.clear
                         .frame(width: .zero, height: .zero)
-                        .sheet(isPresented: $choosingTarget, onDismiss: { targetButtonFocused = true }) {
+                        .sheet(isPresented: $choosingTarget, onDismiss: {
+                            choosingFromTitle = false
+                            targetButtonFocused = true
+                        }) {
                             ProjectChooser(
                                 store: projects,
                                 connection: connection,
@@ -239,7 +247,7 @@ public struct BriefingView: View {
                                 title: "프로젝트 바꾸기",
                                 allTitle: HomeStartCopy.overallChat,
                                 allDetail: HomeStartCopy.overallChatDetail,
-                                choose: target
+                                choose: chooseProject
                             )
                         }
                 }
@@ -677,6 +685,14 @@ public struct BriefingView: View {
         guard connection.state.canEditWorkspace, !estopActive, !needsTarget else { return false }
         guard let id = orchestrator.state.selectedProjectId else { return true }
         return projects?.state.projects.contains(where: { $0.id == id }) == true
+    }
+
+    private func chooseProject(_ project: ProjectSummary?) {
+        if choosingFromTitle, let onSwitchProject {
+            onSwitchProject(project)
+        } else {
+            target(project)
+        }
     }
 
     private func target(_ project: ProjectSummary?) {
