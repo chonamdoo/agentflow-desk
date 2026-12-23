@@ -22,6 +22,8 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import java.security.Security
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -49,6 +51,28 @@ class ArchivedConversationTest {
     @Volatile private var archived = true
     @Volatile private var restoreRefusal: String? = null
 
+    @Volatile private var listProviders = false
+    @Volatile private var restoreGate: CountDownLatch? = null
+    private val providers = listOf("claude", "codex", "agy", "local-llm")
+    private val restoredIds = CopyOnWriteArrayList<String>()
+
+    private fun archivedBy(provider: String, at: String? = "\"2026-12-23T00:00:00Z\"") =
+        """{"id":"s-$provider","projectId":"p","title":"$provider 기록","status":"${if (at == null) "idle" else "archived"}",
+            "role":"pm","provider":"$provider","archivedAt":$at,"updatedAt":"2026-12-02T00:00:00Z"}"""
+
+    private fun providerAnswer(path: String): MockResponse? {
+        val provider = providers.firstOrNull { path == "/api/sessions/s-$it" || path == "/api/sessions/s-$it/unarchive" }
+            ?: return null
+        if (path.endsWith("/unarchive")) {
+            restoredIds += "s-$provider"
+            return MockResponse().setBody("""{"session":${archivedBy(provider, at = null)}}""")
+        }
+        return MockResponse().setBody(
+            """{"session":${archivedBy(provider)},"items":[{"sessionId":"s-$provider","threadId":"t","turnId":"turn-1","position":1,
+               "item":{"id":"answer","kind":"assistant_message","text":"$provider 답이에요."}}]}""",
+        )
+    }
+
     private val store by lazy {
         EncryptedHostProfileStore(RuntimeEnvironment.getApplication(), KeystoreTokenCipher(), NetworkModule.provideJson())
     }
@@ -65,19 +89,28 @@ class ArchivedConversationTest {
                 }
                 val path = request.path.orEmpty().substringBefore('?')
                 requests += "${request.method} $path"
+                providerAnswer(path)?.let { return it }
                 return when (path) {
                     "/api/snapshot" -> MockResponse().setBody(
-                        """{"seq":1,"projects":[{"id":"p","name":"reading-club"}],"sessions":[${if (archived) "" else conversation}],"inbox":[]}""",
+                        """{"seq":1,"projects":[{"id":"p","name":"reading-club"},{"id":"q","name":"choir-notes"}],"sessions":[${if (archived) "" else conversation}],"inbox":[]}""",
                     )
                     "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
                     "/api/sessions/s-pm/unarchive" -> restoreRefusal?.let {
-                        MockResponse().setResponseCode(409).setBody("""{"error":{"code":"$it","message":"refused"}}""")
+                        MockResponse().setResponseCode(409).setBody("""{"error":{"code":"$it","message":"server says $it"}}""")
                     } ?: run {
+                        restoreGate?.await(30, TimeUnit.SECONDS)
                         archived = false
                         MockResponse().setBody("""{"session":$conversation}""")
                     }
-                    "/api/projects/p/sessions/archived" ->
-                        MockResponse().setBody("""{"sessions":[${if (archived) conversation else ""}],"nextCursor":null}""")
+                    "/api/projects/p/sessions/archived" -> {
+                        val rows = if (listProviders) {
+                            providers.filter { "s-$it" !in restoredIds }.joinToString(",") { archivedBy(it) }
+                        } else {
+                            if (archived) conversation else ""
+                        }
+                        MockResponse().setBody("""{"sessions":[$rows],"nextCursor":null}""")
+                    }
+                    "/api/projects/q/sessions/archived" -> MockResponse().setBody("""{"sessions":[],"nextCursor":null}""")
                     "/api/sessions/s-pm" -> MockResponse().setBody(
                         """{"session":$conversation,"items":[{"sessionId":"s-pm","threadId":"t","turnId":"turn-1","position":1,
                            "item":{"id":"answer","kind":"assistant_message","text":"모집은 3월 2일에 시작해요."}}]}""",
@@ -89,7 +122,7 @@ class ArchivedConversationTest {
         start()
     }
 
-    private fun openArchive(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
+    private fun openArchive(scope: MobileScope = MobileScope.MOBILE_STANDARD, first: String = "s-pm") {
         SoftwareAndroidKeyStore.key.set(null)
         Security.addProvider(SoftwareAndroidKeyStore)
         runBlocking {
@@ -113,14 +146,29 @@ class ArchivedConversationTest {
         composeRule.waitUntil(30_000) { "GET /api/snapshot" in requests }
         composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("project-p").fetchSemanticsNodes().isNotEmpty() }
-        composeRule.onNodeWithTag("project-p").performClick()
+        showArchiveOf("p")
+        awaitShown("archived-open-$first", true)
+    }
+
+    private fun showArchiveOf(project: String) {
+        awaitShown("project-$project", true)
+        composeRule.onNodeWithTag("project-$project").performClick()
         composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
         composeRule.onNodeWithText("보관함").performScrollTo().performClick()
-        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("archived-open-s-pm").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun awaitShown(tag: String, shown: Boolean) = composeRule.waitUntil(10_000) {
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() == shown
+    }
+
+    private fun back() {
+        scenario?.onActivity { it.onBackPressedDispatcher.onBackPressed() }
     }
 
     @After
     fun close() {
+        restoreGate?.countDown()
         scenario?.close()
         runBlocking {
             store.saveProfiles(emptyList())
@@ -153,7 +201,7 @@ class ArchivedConversationTest {
         composeRule.onNodeWithTag("archived-open-s-pm").assertExists()
         restoreRefusal = "worktree_retiring"
         composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
-        awaitText("항목이 바뀌었습니다. 목록을 새로 고치세요.")
+        awaitText("server says worktree_retiring")
         composeRule.onNodeWithTag("archived-open-s-pm").assertExists()
         restoreRefusal = null
         composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
@@ -161,6 +209,43 @@ class ArchivedConversationTest {
         awaitText("보관된 대화가 없습니다")
         composeRule.onNodeWithTag("archived-open-s-pm").assertDoesNotExist()
         assertEquals(3, requests.count { it == "POST /api/sessions/s-pm/unarchive" })
+    }
+
+    @Test
+    fun archivedConversationsOfEveryProviderOpenForReadingAndRestore() {
+        listProviders = true
+        openArchive(first = "s-claude")
+        providers.forEach { provider ->
+            composeRule.onNodeWithTag("archived-open-s-$provider").performScrollTo().performClick()
+            awaitText("$provider 답이에요.")
+            composeRule.onNodeWithText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.").assertIsDisplayed()
+            composeRule.onNodeWithTag("composer-input").assertDoesNotExist()
+            back()
+            awaitShown("archived-restore-s-$provider", true)
+            composeRule.onNodeWithTag("archived-restore-s-$provider").performScrollTo().performClick()
+            awaitShown("archived-open-s-$provider", false)
+        }
+        assertEquals(providers.map { "s-$it" }, restoredIds.toList())
+    }
+
+    @Test
+    fun aRestoreThatAnswersAfterLeavingTheProjectSaysNothingThere() {
+        val gate = CountDownLatch(1)
+        restoreGate = gate
+        openArchive()
+        composeRule.onNodeWithTag("archived-restore-s-pm").performScrollTo().performClick()
+        composeRule.waitUntil(10_000) { "POST /api/sessions/s-pm/unarchive" in requests }
+        back()
+        showArchiveOf("q")
+        awaitText("보관된 대화가 없습니다")
+        fun listed() = requests.count { it == "GET /api/projects/q/sessions/archived" }
+        val before = listed()
+        gate.countDown()
+        composeRule.waitUntil(30_000) {
+            composeRule.waitForIdle()
+            listed() > before
+        }
+        composeRule.onNodeWithText("대화를 되돌렸어요.", substring = true).assertDoesNotExist()
     }
 
     @Test

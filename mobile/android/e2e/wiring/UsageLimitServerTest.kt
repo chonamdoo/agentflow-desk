@@ -4,14 +4,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isOff
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -20,8 +24,10 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.ui.screens.UsageLimitSettings
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.io.File
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -32,7 +38,7 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
-class UsageLimitServerTest : WiringServerCase() {
+class UsageLimitServerTest : PhoneServerCase() {
 
     private class Phone(val host: HostProfile, val workspace: WorkspaceViewModel)
 
@@ -54,6 +60,39 @@ class UsageLimitServerTest : WiringServerCase() {
         return Phone(host, workspace)
     }
 
+    private fun stopAtTheLimit() = File(root, "bin/claude").writeText(
+        listOf(
+            "#!/bin/sh",
+            "IFS= read -r first || first=",
+            "case \"\$* \$first\" in *--no-session-persistence*) exit 0 ;; esac",
+            "/bin/sleep 2",
+            "printf '%s\\n' '{\"is_error\":true,\"result\":\"weekly limit reached · resets Monday 00:00 UTC\"}'",
+            "exit 1",
+        ).joinToString("\n", postfix = "\n"),
+    )
+
+    @Test
+    fun aRealLimitStopShowsTheCardAndAnotherConversationsStopShowsTheNotice() {
+        stopAtTheLimit()
+        val project = newProject("reading-club")
+        val session = newConversation(project, "모임 준비")
+        val other = newConversation(project, "뒷정리")
+        onPhone(LastChat(project, session)) {
+            await { compose.onAllNodesWithTag("composer-input").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("composer-input").performTextInput("모집 글을 써 줘")
+            compose.onNodeWithTag("composer-primary-action").performClick()
+            awaitText("Claude 사용 한도가 찼어요")
+            awaitText("다시 쓸 수 있는 시각: Monday 00:00 UTC.")
+            compose.onNodeWithText("서버 오류 글").performClick()
+            awaitText("weekly limit reached")
+            compose.onAllNodesWithText("이 대화를 이어서 해요", substring = true).assertCountEquals(0)
+
+            call("POST", "/api/sessions/$other/messages", """{"text":"정리해 줘"}""")
+            awaitText("멈춘 대화를 열면 어떻게 이어지는지 볼 수 있어요.")
+        }
+        assertEquals(1, savedItems(session, "error").size)
+    }
+
     @Test
     fun theRealServerSavesThePhonesLimitSettingAndRefusesAReadonlyPhone() {
         val owner = phone(MobileScope.MOBILE_STANDARD)
@@ -62,7 +101,7 @@ class UsageLimitServerTest : WiringServerCase() {
         compose.setContent {
             AgentFlowTheme {
                 key(device) {
-                    UsageLimitSettings(device.host, device.workspace, writable = true, canPickAccount = false)
+                    UsageLimitSettings(device.host, device.workspace, writable = true, accounts = AccountFailoverUiState())
                 }
             }
         }

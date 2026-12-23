@@ -261,11 +261,11 @@ class SideChatShellTest {
 
     @Test
     fun aRefusedQuestionStaysInTheInputWithTheReason() {
-        refusal = MockResponse().setResponseCode(409).setBody("""{"error":{"code":"session_archived","message":"보관한 대화예요"}}""")
+        refusal = MockResponse().setResponseCode(409).setBody("""{"error":{"code":"session_archived","message":"Cannot start a side chat on an archived session"}}""")
         launch()
         openSideChat()
         ask("남은 자리는 어디에서 계산해?")
-        await("보관한 대화예요")
+        await("보관한 대화에서는 할 수 없습니다.")
         composeRule.onNode(sideInput).assertTextContains("남은 자리는 어디에서 계산해?")
     }
 
