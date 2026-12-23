@@ -8254,7 +8254,7 @@ fn load_bot_memory_pack_prior_units(
         data_dir,
         project_dir.as_deref(),
         project_id,
-        false,
+        &crate::agent_instructions::RepoInstructionFiles::Omitted,
         include_response_style,
     );
     let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
