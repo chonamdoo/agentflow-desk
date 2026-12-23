@@ -10,6 +10,7 @@ pub mod delegation;
 pub mod grade_d_model_preset;
 pub mod incidents;
 pub mod js_json;
+pub(crate) mod periodic_reconcile;
 pub mod projector;
 pub mod review;
 pub mod review_policy_bridge;
