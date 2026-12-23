@@ -286,16 +286,32 @@ class OutboundSendRepositoryTest {
             ),
         )
         assertEquals(
-            OutboundSendResult.Unknown("Sending started, but its result was never recorded"),
+            OutboundSendResult.Unknown("보내기를 시작했지만 결과가 기록되지 않았습니다."),
             askedAgain("""{"state":"unknown","reasonCode":"result_not_recorded","reason":"Sending started, but its result was never recorded"}"""),
         )
         assertEquals(
-            OutboundSendResult.NotSent("gate_closed_before_dispatch"),
+            OutboundSendResult.NotSent("보내기 직전에 보낼 수 없게 되어 보내지 않았습니다."),
             askedAgain("""{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}"""),
         )
         assertEquals(
             OutboundSendResult.NotSent("이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."),
             askedAgain(null),
+        )
+    }
+
+    @Test
+    fun aClosedApprovalReasonCodeIsShownInKorean() {
+        assertEquals(
+            OutboundSendResult.NotSent("이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."),
+            askedAgain("""{"state":"not_sent","reasonCode":"approval_closed","reason":"Approval closed before sending"}"""),
+        )
+    }
+
+    @Test
+    fun anExpiredApprovalAsksForANewRequestInsteadOfAnotherTry() {
+        assertEquals(
+            OutboundSendResult.NotSent("유효 시간이 지나 보내지 않았습니다. 새 요청이 필요해요."),
+            answer(409, """{"error":{"code":"approval_expired","message":"Approval has expired"}}"""),
         )
     }
 

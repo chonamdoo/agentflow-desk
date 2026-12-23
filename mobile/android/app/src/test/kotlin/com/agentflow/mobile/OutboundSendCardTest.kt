@@ -172,6 +172,16 @@ class OutboundSendCardTest {
     }
 
     @Test
+    fun aRefusedSendThatLeftTheListKeepsItsSendButton() {
+        show()
+        settled(OutboundSendResult.Refused("지금은 보낼 수 없습니다."))
+        shows("승인했지만 보내지 않았어요", "지금은 보낼 수 없습니다.")
+        hides("승인", "거절")
+        compose.onNodeWithText("보내기").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf<InboxUiIntent>(InboxUiIntent.RequestDecision(pending, ApprovalScopeChoice.ONCE)), intents.toList())
+    }
+
+    @Test
     fun aViewOnlyPhoneKeepsTheButtonsAndSaysWhy() {
         scope = MobileScope.MOBILE_READONLY.wire
         show()

@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -56,6 +57,7 @@ class OutboundSendViewModelTest {
     private val calls = mutableListOf<String>()
     private var approval: suspend (ApprovalDecision) -> Result<ApprovalOutcome> = { Result.success(outcome(it, accepted = true)) }
     private var send: suspend () -> OutboundSendResult = { OutboundSendResult.Sent() }
+    private var now: Long? = null
 
     @Before
     fun setUp() = Dispatchers.setMain(mainDispatcher)
@@ -93,7 +95,7 @@ class OutboundSendViewModelTest {
             hostRepository = hosts,
             sessionExpiry = SessionExpiry(),
             approveOutboundSend = ApproveOutboundSendUseCase(resolve, sender),
-            clockMs = { item.createdAtEpochMs },
+            clockMs = { now ?: item.createdAtEpochMs },
         )
         show(vm, item)
         return vm
@@ -250,6 +252,65 @@ class OutboundSendViewModelTest {
         runCurrent()
         assertEquals(listOf("approve"), calls)
         assertNull(vm.card())
+    }
+
+    @Test
+    fun aRefusedSendThatLeftTheListIsSentOnceMoreOnlyWhenTapped() = runTest(mainDispatcher) {
+        send = { OutboundSendResult.Refused("막혔습니다.") }
+        val item = outboundSendItem(awaitingSend = true)
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        now = item.expiresAtEpochMs + 1
+        show(vm)
+        advanceTimeBy(600_000)
+        assertEquals(listOf("send"), calls)
+
+        send = { OutboundSendResult.NotSent("새 요청이 필요해요.") }
+        val left = requireNotNull(vm.card()).item
+        vm.approve(left)
+        vm.approve(left)
+        runCurrent()
+        assertEquals(listOf("send", "send"), calls)
+        assertEquals(OutboundSendResult.NotSent("새 요청이 필요해요."), vm.card()?.result)
+    }
+
+    @Test
+    fun anOldCopyNeverApprovesOrSendsAChangedRequest() = runTest(mainDispatcher) {
+        approval = { Result.failure(IOException("offline")) }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        vm.approve(item)
+        runCurrent()
+        show(vm)
+        vm.approve(item)
+        runCurrent()
+        assertEquals(listOf("approve"), calls)
+
+        show(vm, item.copy(cardId = "card-changed", awaitingSend = true))
+        vm.approve(item)
+        runCurrent()
+        assertEquals(listOf("approve"), calls)
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterAConnectionSwitchIsDropped() = runTest(mainDispatcher) {
+        send = {
+            delay(95_000)
+            OutboundSendResult.Sent()
+        }
+        val item = outboundSendItem()
+        val vm = viewModel(item)
+        val seen = mutableListOf<InboxUiEffect>()
+        backgroundScope.launch { vm.effects.collect { seen += it } }
+        vm.approve(item)
+        runCurrent()
+        hosts.activeProfile.value = host.copy(id = "other", baseUrl = "https://other.tail9f.ts.net", pairedAtEpochMs = 2L)
+        runCurrent()
+        advanceTimeBy(95_001)
+        assertTrue(vm.state.value.outboundSends.isEmpty())
+        assertTrue(seen.none { it is InboxUiEffect.ShowMessage })
+        assertEquals(listOf("approve", "send"), calls)
     }
 
     @Test
