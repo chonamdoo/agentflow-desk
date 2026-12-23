@@ -492,6 +492,9 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
+  "agents.mcp.savedOnly":
+    "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
+  "agents.mcp.empty": "Servers you add show up here.",
   "agents.mcp.subtab.marketplace": "Marketplace",
   "agents.mcp.subtab.manual": "Installed & Manual",
   "agents.tab.hooks": "Hooks",

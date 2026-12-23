@@ -1,6 +1,6 @@
 import type { AgentConfigScope, LoadedHooks, Session } from "@codeden/contracts";
 import { EditorView } from "@codemirror/view";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HooksList } from "@/components/agents/hooks-list";
 import { McpServers } from "@/components/agents/mcp-servers";
@@ -11,6 +11,7 @@ import { httpAgentConfigApi } from "@/lib/api/http-features";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { AgentsPage } from "@/routes/agents";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 describe("McpServers", () => {
@@ -35,6 +36,44 @@ describe("McpServers", () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(removeMcp).toHaveBeenCalled());
     await waitFor(() => expect(screen.queryByText("linear")).toBeNull());
+  });
+});
+
+describe("the note on saved MCP servers", () => {
+  afterEach(() => act(() => useLocaleStore.getState().setLanguage("en")));
+
+  it.each([
+    [
+      "en",
+      "p-storefront",
+      /doesn't connect them to chats or bots automatically/,
+      /Marketplace are managed separately/,
+    ],
+    [
+      "ko",
+      "p-storefront",
+      /대화와 봇에는 자동으로 연결되지 않아요/,
+      /마켓플레이스에서 설치한 서버는 따로 관리해요/,
+    ],
+    ["en", null, /doesn't connect them/, /Marketplace/],
+  ] as const)(
+    "says in %s (%s) that they aren't connected",
+    async (lang, projectId, saved, market) => {
+      useLocaleStore.getState().setLanguage(lang);
+      renderWithClient(<McpServers projectId={projectId} />);
+      const note = (await screen.findByTestId("mcp-saved-only")).textContent;
+      expect(note).toMatch(saved);
+      expect(note).toMatch(market);
+      expect(document.body.textContent).not.toContain("give your agents extra tools");
+    },
+  );
+
+  it("belongs to the saved list, not to the Marketplace", async () => {
+    renderWithClient(<AgentsPage tab="mcp" projectId="p-storefront" />);
+    fireEvent.click(await screen.findByTestId("agents-mcp-subtab-manual"));
+    expect(await screen.findByTestId("mcp-saved-only")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("agents-mcp-subtab-marketplace"));
+    expect(screen.queryByTestId("mcp-saved-only")).toBeNull();
   });
 });
 
