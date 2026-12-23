@@ -125,10 +125,9 @@ export function ConfigFileEditor({
     setLocalEdit(() => null);
     setReloadNonce((n) => n + 1);
   };
-  const stableDocKeyRef = useRef(`${file.absolutePath}-0-0`);
-  if (!localEdit) {
-    stableDocKeyRef.current = `${file.absolutePath}-${content.dataUpdatedAt}-${reloadNonce}`;
-  }
+  const docKey = `${file.absolutePath}-${content.data?.sha256 ?? ""}-${reloadNonce}`;
+  const stableDocKeyRef = useRef(docKey);
+  if (!localEdit) stableDocKeyRef.current = docKey;
   const dirty = content.data !== undefined && draft !== content.data.content;
 
   const openReview = async () => {
@@ -143,22 +142,26 @@ export function ConfigFileEditor({
   };
 
   const save = useMutation({
-    mutationFn: () =>
-      client.agentConfig.write({
-        ...locator,
-        content: draft,
-        expectedSha256,
-      }),
-    onSuccess: (res) => {
+    mutationFn: (sent: { content: string; expectedSha256: string | null }) =>
+      client.agentConfig.write({ ...locator, ...sent }),
+    onSuccess: (res, sent) => {
       const updatedFile: AgentConfigFileContent = res.file ?? {
         ...locator,
         absolutePath: content.data?.absolutePath ?? file.absolutePath,
         exists: true,
-        content: draft,
+        content: sent.content,
         sha256: "sha256" in res ? res.sha256 : null,
       };
       queryClient.setQueryData(key, updatedFile);
-      setLocalEdit(() => null);
+      setLocalEdit((prev) =>
+        prev && prev.draft !== sent.content
+          ? {
+              draft: prev.draft,
+              baseContent: updatedFile.content,
+              baseSha256: updatedFile.sha256,
+            }
+          : null,
+      );
       setReview(false);
       onChanged();
       toast.success(`Saved ${file.name}`, {
@@ -187,8 +190,8 @@ export function ConfigFileEditor({
     mutationFn: () => client.agentConfig.remove(locator, { folder: file.kind === "skill" }),
     onSuccess: (res) => {
       setConfirmDelete(false);
+      setLocalEdit(() => null);
       if (isDynamicPath) {
-        setLocalEdit(() => null);
         setDeleted(true);
         void queryClient.cancelQueries({ queryKey: key, exact: true });
         onDeleted?.(file);
@@ -331,7 +334,7 @@ export function ConfigFileEditor({
         title={`Review changes to ${file.name}`}
         diff={diff}
         error={diffError}
-        onConfirm={() => save.mutate()}
+        onConfirm={() => save.mutate({ content: draft, expectedSha256 })}
         saving={save.isPending}
       />
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
