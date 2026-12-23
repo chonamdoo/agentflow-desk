@@ -1619,7 +1619,7 @@ pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
     }
 }
 
-pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
+pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
     match raw {
         Value::Null => None,
         Value::String(s) => {
