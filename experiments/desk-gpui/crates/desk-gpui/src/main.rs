@@ -71,6 +71,7 @@ pub mod scenarios;
 pub(crate) mod schedule_pane;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
+pub(crate) mod server_refusal;
 pub(crate) mod session_question_card;
 pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
@@ -10637,9 +10638,7 @@ impl DeskApp {
                 Ok(connector) => {
                     self.show_connect_wizard = false;
                     self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.clear_secrets();
-                        modal.state.busy = false;
-                        modal.state.error_message = None;
+                        modal.state.saved();
                         cx.notify();
                     });
                     self.connections_pane.update(cx, |pane, cx| {
@@ -10652,8 +10651,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.busy = false;
-                        modal.state.error_message = Some(err);
+                        modal.state.refused(err);
                         cx.notify();
                     });
                 }

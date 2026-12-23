@@ -27,6 +27,8 @@ use crate::theme::{
 
 actions!(desk_connect_wizard, [WizardPaste]);
 
+#[path = "connect_wizard_save.rs"]
+mod save;
 #[path = "connect_wizard_signing.rs"]
 mod signing;
 
@@ -1130,19 +1132,10 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.state.build_oauth_complete_request() {
-                                            Ok((id, req)) => {
-                                                this.state.busy = true;
-                                                this.state.error_message = None;
-                                                this.state.clear_secrets();
-                                                cx.notify();
-                                                on_complete_oauth(id, req);
-                                            }
-                                            Err(msg) => {
-                                                this.state.error_message = Some(msg);
-                                                cx.notify();
-                                            }
+                                        if let Some((id, req)) = this.state.submit_code() {
+                                            on_complete_oauth(id, req);
                                         }
+                                        cx.notify();
                                     }))
                             })
                             .child("인증 완료"),
@@ -1349,19 +1342,10 @@ impl ConnectWizardModal {
                                 .when(can_submit, |d| {
                                     d.cursor_pointer().on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            match this.state.build_upsert_request() {
-                                                Ok(req) => {
-                                                    this.state.busy = true;
-                                                    this.state.error_message = None;
-                                                    this.state.clear_secrets();
-                                                    cx.notify();
-                                                    on_submit(req);
-                                                }
-                                                Err(msg) => {
-                                                    this.state.error_message = Some(msg);
-                                                    cx.notify();
-                                                }
+                                            if let Some(req) = this.state.submit() {
+                                                on_submit(req);
                                             }
+                                            cx.notify();
                                         },
                                     ))
                                 })
@@ -1394,19 +1378,10 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.state.build_oauth_complete_request() {
-                                            Ok((id, req)) => {
-                                                this.state.busy = true;
-                                                this.state.error_message = None;
-                                                this.state.clear_secrets();
-                                                cx.notify();
-                                                on_complete_oauth(id, req);
-                                            }
-                                            Err(msg) => {
-                                                this.state.error_message = Some(msg);
-                                                cx.notify();
-                                            }
+                                        if let Some((id, req)) = this.state.submit_code() {
+                                            on_complete_oauth(id, req);
                                         }
+                                        cx.notify();
                                     }))
                             })
                             .child("코드로 연결 완료"),
@@ -2112,19 +2087,10 @@ impl Render for ConnectWizardModal {
                                         .when(can_submit, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    match this.state.build_upsert_request() {
-                                                        Ok(req) => {
-                                                            this.state.busy = true;
-                                                            this.state.error_message = None;
-                                                            this.state.clear_secrets();
-                                                            cx.notify();
-                                                            on_submit(req);
-                                                        }
-                                                        Err(msg) => {
-                                                            this.state.error_message = Some(msg);
-                                                            cx.notify();
-                                                        }
+                                                    if let Some(req) = this.state.submit() {
+                                                        on_submit(req);
                                                     }
+                                                    cx.notify();
                                                 },
                                             ))
                                         })

@@ -8167,7 +8167,7 @@ impl BackendController {
                 Err(err) => {
                     let _ = tx
                         .send(BackendMsg::ConnectorUpserted(Err(
-                            format_bot_channel_binding_error_ko(&err),
+                            crate::server_refusal::connector_save_text(&err),
                         )))
                         .await;
                 }
@@ -8241,7 +8241,7 @@ impl BackendController {
             let res = client
                 .start_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| crate::server_refusal::server_text(&e));
             let _ = tx.send(BackendMsg::ConnectorOAuthStarted(res)).await;
         });
     }
@@ -8255,7 +8255,7 @@ impl BackendController {
             let res = client
                 .complete_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| crate::server_refusal::server_text(&e));
             let _ = fetch_and_emit_connectors(&client, &tx).await;
             let _ = tx.send(BackendMsg::ConnectorUpserted(res)).await;
         });
@@ -9993,7 +9993,7 @@ impl BackendController {
                 .install_mcp_marketplace(&req)
                 .await
                 .map(|env| Box::new(env.install))
-                .map_err(|e| e.to_string());
+                .map_err(|e| crate::server_refusal::server_text(&e));
             let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
         });
     }
