@@ -423,69 +423,6 @@ fn env_scrub_helpers_strip_afdesk_vault_key_and_preserve_other_vars() {
     assert!(stdout.contains("KEEP_ME=visible"));
 }
 
-#[test]
-fn failed_disk_delete_stays_retryable_without_restoring_memory() {
-    let dir = temp_dir("retry-delete");
-    let vault = SecretVault::new_with_backends(
-        Some(dir.clone()),
-        Arc::new(InMemoryKeyStore::new()),
-        Arc::new(MapEnvLookup::empty()),
-    );
-    let key = "personal.connection";
-    vault
-        .set_secret(key, "synthetic-secret", PersistenceMode::Remember)
-        .unwrap();
-    let path = dir.join(VAULT_FILE_NAME);
-    let saved = dir.join("saved");
-    fs::rename(&path, &saved).unwrap();
-    fs::create_dir(&path).unwrap();
-    assert!(vault.delete_secret(key).is_err());
-    assert!(vault.get_secret(key).is_none());
-    fs::remove_dir(&path).unwrap();
-    fs::rename(saved, &path).unwrap();
-    assert!(vault.delete_secret(key).unwrap());
-    assert!(!path.exists());
-    assert!(!vault.delete_secret(key).unwrap());
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn protected_replacement_never_overwrites_an_unloaded_envelope() {
-    let dir = temp_dir("unloaded");
-    let keys = Arc::new(InMemoryKeyStore::new());
-    let open = || {
-        SecretVault::new_with_backends(
-            Some(dir.clone()),
-            keys.clone(),
-            Arc::new(MapEnvLookup::empty()),
-        )
-    };
-    let first = open();
-    first
-        .set_secret(
-            "connector.first",
-            "synthetic-existing",
-            PersistenceMode::Remember,
-        )
-        .unwrap();
-    let second = open();
-    assert!(
-        second
-            .replace_protected("personal.second", "synthetic-new", true)
-            .is_err()
-    );
-    assert!(second.get_secret("personal.second").is_none());
-    second.load_persisted().unwrap();
-    second
-        .replace_protected("personal.second", "synthetic-new", true)
-        .unwrap();
-    let after = open();
-    assert_eq!(after.load_persisted().unwrap().loaded_count, 2);
-    assert!(after.get_secret("connector.first").is_some());
-    assert!(after.get_secret("personal.second").is_some());
-    fs::remove_dir_all(dir).unwrap();
-}
-
 const SAVED_KEYS: [&str; 4] = [
     "connector.slack-one",
     "connector.telegram-two",
@@ -525,6 +462,7 @@ fn a_save_while_locked_is_refused_and_every_earlier_secret_survives_the_next_sav
         let vault = open();
         assert!(vault.load_persisted().is_err());
         assert!(!vault.retry_unread_file());
+        assert!(!open().retry_unread_file());
         let refused = vault
             .set_secret(new_key, "new-value", PersistenceMode::Remember)
             .expect_err("a locked vault file must not be replaced");
@@ -604,6 +542,14 @@ fn a_damaged_or_foreign_vault_file_is_kept_and_a_missing_one_is_created() {
             fs::rename(&aside, &path).expect("put the damaged file back");
         }
     }
+    let misconfigured = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(UnavailableKeyStore),
+        Arc::new(MapEnvLookup::from_pairs([(AFDESK_VAULT_KEY_ENV, "short")])),
+    );
+    let refused = save(&misconfigured).expect_err("a wrong key setting is reported as such");
+    assert!(refused.to_string().contains(AFDESK_VAULT_KEY_ENV));
+    assert_eq!(fs::read(&path).expect("read vault file"), intact);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&elsewhere);
 }
@@ -623,11 +569,16 @@ fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
     keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
     let vault = open();
     assert!(vault.load_persisted().is_err());
-    let [deleted, replaced, kept, also_kept] = SAVED_KEYS;
+    let [deleted, replaced, rejected, kept] = SAVED_KEYS;
     assert!(!vault.delete_secret(deleted).expect("delete"));
     vault
         .set_secret(replaced, "this-run", PersistenceMode::MemoryOnly)
         .expect("memory only");
+    vault
+        .set_secret(rejected, "not-saved", PersistenceMode::MemoryOnly)
+        .expect("memory only");
+    vault.discard_rejected_secret(rejected);
+    assert_eq!(read_value(&vault, rejected), None);
 
     keystore.set_read_failure(None);
     assert!(vault.retry_unread_file());
@@ -636,11 +587,74 @@ fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
     let reopened = open();
     assert_eq!(reopened.load_persisted().expect("load").loaded_count, 3);
     assert_eq!(read_value(&reopened, deleted), None);
-    for key in [replaced, kept, also_kept] {
+    for key in [replaced, rejected, kept] {
         assert_eq!(read_value(&reopened, key), Some(format!("saved-{key}")));
     }
-    for key in [kept, also_kept] {
+    for key in [rejected, kept] {
         assert_eq!(read_value(&vault, key), Some(format!("saved-{key}")));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_disk_delete_stays_retryable_without_restoring_memory() {
+    let dir = temp_dir("retry-delete");
+    let vault = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(InMemoryKeyStore::new()),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    let key = "personal.connection";
+    vault
+        .set_secret(key, "synthetic-secret", PersistenceMode::Remember)
+        .unwrap();
+    let path = dir.join(VAULT_FILE_NAME);
+    let saved = dir.join("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(vault.delete_secret(key).is_err());
+    assert!(vault.get_secret(key).is_none());
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    assert!(vault.delete_secret(key).unwrap());
+    assert!(!path.exists());
+    assert!(!vault.delete_secret(key).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn protected_replacement_never_overwrites_an_unloaded_envelope() {
+    let dir = temp_dir("unloaded");
+    let keys = Arc::new(InMemoryKeyStore::new());
+    let open = || {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keys.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    let first = open();
+    first
+        .set_secret(
+            "connector.first",
+            "synthetic-existing",
+            PersistenceMode::Remember,
+        )
+        .unwrap();
+    let second = open();
+    assert!(
+        second
+            .replace_protected("personal.second", "synthetic-new", true)
+            .is_err()
+    );
+    assert!(second.get_secret("personal.second").is_none());
+    second.load_persisted().unwrap();
+    second
+        .replace_protected("personal.second", "synthetic-new", true)
+        .unwrap();
+    let after = open();
+    assert_eq!(after.load_persisted().unwrap().loaded_count, 2);
+    assert!(after.get_secret("connector.first").is_some());
+    assert!(after.get_secret("personal.second").is_some());
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -796,7 +796,7 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     })
     .await
     {
-        let _ = vault.delete_secret(&vault_key);
+        vault.discard_rejected_secret(&vault_key);
         return db_error_response(err, b1);
     }
 

@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
-use af_desk_server::vault::VAULT_FILE_NAME;
+use af_desk_server::vault::{
+    InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, VAULT_FILE_NAME,
+};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -209,6 +211,55 @@ async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_unti
         assert_eq!(status, StatusCode::CREATED, "{saved}");
     }
     assert!(vault_file.exists());
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn a_rejected_connector_save_never_removes_the_secret_remembered_on_disk() {
+    let srv = TestServer::start("rejected-save").await;
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let reopen = || {
+        let vault = Arc::new(ServerVault::with_backends(
+            Some(srv.data_dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        ));
+        let _ = vault.load_persisted();
+        srv.state.batch3_state.set_vault(Some(Arc::clone(&vault)));
+        vault
+    };
+    let request = |mode: &str, transport: &str, token: &str| {
+        json!({
+            "id": "slack-kept",
+            "kind": "slack",
+            "label": "Slack",
+            "transportMode": transport,
+            "persistenceMode": mode,
+            "secrets": { "botToken": token }
+        })
+    };
+    let remembered = |vault: &ServerVault| {
+        vault
+            .get_secret("connector.slack-kept")
+            .is_some_and(|value| value.contains("synthetic-first-token"))
+    };
+    let post = |body: Value| srv.send(Method::POST, "/api/connectors", Some(body));
+    reopen();
+    let (status, saved) = post(request("remember", "socket", "synthetic-first-token")).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    for (mode, unlock_first) in [("memory_only", false), ("remember", true)] {
+        keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+        assert!(!remembered(&reopen()));
+        if unlock_first {
+            keystore.set_read_failure(None);
+        }
+        let (status, refused) = post(request(mode, "bogus", "synthetic-second-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_transport_mode");
+        keystore.set_read_failure(None);
+        assert!(remembered(&reopen()), "{mode}");
+    }
     srv.shutdown();
 }
 

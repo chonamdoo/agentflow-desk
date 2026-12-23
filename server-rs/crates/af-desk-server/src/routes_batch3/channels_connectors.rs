@@ -1186,6 +1186,7 @@ async fn upsert_connector_with_vault(
     }
 
     let vault = resolve_vault(ctx);
+    vault.retry_unread_file();
     let had_prior_secret = connectors_runtime::load_connector_secrets(&vault, &resolved_id);
     let mut vault_warning = None;
     let (vault_ref, fingerprint, configured_keys) = match body.get("secrets") {
@@ -1244,7 +1245,7 @@ async fn upsert_connector_with_vault(
                         persistence_mode,
                     );
                 } else {
-                    delete_connector_secrets(&vault, &resolved_id);
+                    connectors_runtime::discard_rejected_connector_secrets(&vault, &resolved_id);
                 }
             }
             db_error_response(err, &b1)

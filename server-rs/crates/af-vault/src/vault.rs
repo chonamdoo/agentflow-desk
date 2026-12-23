@@ -152,7 +152,7 @@ impl SecretVault {
 
     pub fn retry_unread_file(&self) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.file != VaultFile::Unread || self.read_vault_file(&mut guard).is_ok()
+        self.require_vault_file_read(&mut guard).is_ok()
     }
 
     fn require_vault_file_read(&self, state: &mut VaultState) -> Result<(), VaultError> {
@@ -161,10 +161,8 @@ impl SecretVault {
         }
         match self.read_vault_file(state) {
             Ok(_) => Ok(()),
-            Err(error @ VaultError::IoFailure(_)) => Err(error),
-            Err(VaultError::ProtectedStorageUnavailable(_) | VaultError::InvalidEnvKey(_)) => {
-                Err(VaultError::VaultFileLocked)
-            }
+            Err(error @ (VaultError::IoFailure(_) | VaultError::InvalidEnvKey(_))) => Err(error),
+            Err(VaultError::ProtectedStorageUnavailable(_)) => Err(VaultError::VaultFileLocked),
             Err(_) => Err(VaultError::VaultFileDamaged),
         }
     }
@@ -395,6 +393,16 @@ impl SecretVault {
             return Err(error);
         }
         Ok(true)
+    }
+
+    pub fn discard_rejected_secret(&self, key: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.file == VaultFile::Unread {
+            guard.memory.remove(key);
+            return;
+        }
+        drop(guard);
+        let _ = self.delete_secret(key);
     }
 
     /// Lists configured secret keys and whether each is persisted in encrypted storage.

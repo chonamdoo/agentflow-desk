@@ -241,6 +241,12 @@ pub fn delete_connector_secrets_checked(
     vault.delete_secret(&vault_key)
 }
 
+pub fn discard_rejected_connector_secrets(vault: &ServerVault, connector_id: &str) {
+    if let Ok(vault_key) = connector_vault_key(connector_id) {
+        vault.discard_rejected_secret(&vault_key);
+    }
+}
+
 pub fn hydrate_connector_status(vault: &ServerVault, rec: &ConnectorRuntimeRecord) -> Value {
     let has_credentials = connector_vault_key(&rec.id)
         .ok()
@@ -1863,7 +1869,7 @@ pub async fn handle_connector_oauth_complete(
     {
         Ok(r) => r,
         Err(err) => {
-            delete_connector_secrets(&vault, connector_id);
+            discard_rejected_connector_secrets(&vault, connector_id);
             return db_error_response(err, &b1);
         }
     };

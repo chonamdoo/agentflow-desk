@@ -59,6 +59,10 @@ impl ServerVault {
     }
 
     pub(crate) fn personal_cleanup_available(&self) -> bool {
+        self.retry_unread_file()
+    }
+
+    pub(crate) fn retry_unread_file(&self) -> bool {
         self.inner.retry_unread_file()
     }
 
@@ -93,6 +97,10 @@ impl ServerVault {
     /// Deletes a secret from memory and encrypted disk storage if persisted.
     pub fn delete_secret(&self, key: &str) -> Result<bool, VaultError> {
         self.inner.delete_secret(key)
+    }
+
+    pub(crate) fn discard_rejected_secret(&self, key: &str) {
+        self.inner.discard_rejected_secret(key);
     }
 
     /// Lists configured secret keys and persistence flags without exposing secret values.
