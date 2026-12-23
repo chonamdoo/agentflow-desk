@@ -15,6 +15,8 @@ FAKE_DIR="$TMP_DIR/fake"
 FAKE_BIN="$TMP_DIR/bin"
 OUT="$TMP_DIR/out"
 EXTRA_TEST="af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
+SERVER_CRATE_REL="server-rs/crates/af-desk-server"
+FAKE_CRATE="$FAKE_REPO/$SERVER_CRATE_REL"
 CALLS="$FAKE_DIR/calls"
 RAN="$FAKE_DIR/ran"
 NESTED_BINARIES=(
@@ -60,22 +62,29 @@ case "$args" in *"--test-threads 1"*) serial=1 ;; esac
 [ -z "$serial" ] || group=nested
 
 select_tests() {
-  local expr="" packages=" " previous="" arg condition
+  local expr="" packages=" " targets="" previous="" arg condition
   for arg in "$@"; do
     case "$previous" in
       -p) packages="$packages$arg " ;;
       -E) expr="$arg" ;;
+      --test) targets="$targets $arg " ;;
     esac
+    case "$arg" in --lib | --bins) targets="$targets $arg " ;; esac
     previous="$arg"
   done
   condition="$(printf '%s' "$expr" | sed -E \
+    -e 's/test\(\/([^\/]*)\/\)/(name ~ \/\1\/)/g' \
     -e 's/package\(=([^()]*)\)/(pkg=="\1")/g' \
     -e 's/kind\(([a-z]+)\)/(kind=="\1")/g' \
     -e 's/binary\(=([^()]*)\)/(bin=="\1")/g' \
     -e 's/test\(~([^()]*)\)/index(name,"\1")/g' \
     -e 's/ & / \&\& /g' -e 's/ \| / || /g' -e 's/not \(/!(/g')"
-  awk -v packages="$packages" "{ pkg = \$1; kind = \$2; bin = \$3; name = \$4 }
-    index(packages, \" \" pkg \" \") && ($condition) {
+  awk -v packages="$packages" -v targets="$targets" "{ pkg = \$1; kind = \$2; bin = \$3; name = \$4 }
+    { built = targets == \"\" || pkg != \"af-desk-server\" \
+        || (kind == \"lib\" && index(targets, \" --lib \")) \
+        || (kind == \"bin\" && index(targets, \" --bins \")) \
+        || (kind == \"test\" && index(targets, \" \" bin \" \")) }
+    built && index(packages, \" \" pkg \" \") && ($condition) {
       id = pkg
       if (kind == \"test\") id = pkg \"::\" bin
       if (kind == \"bin\") id = pkg \"::bin/\" bin
@@ -136,7 +145,31 @@ artifact() {
   printf '{"reason":"compiler-artifact","target":{"kind":["%s"],"name":"%s"},"executable":"/t/debug/deps/%s"}\n' "$1" "$2" "$3"
 }
 
+merged_list() {
+  local name
+  {
+    printf '#[path = "../common/codemode.rs"]\nmod support;\n\n'
+    for name in "$@"; do
+      printf '#[path = "../%s.rs"]\nmod %s;\n' "$name" "$name"
+    done
+  } > "$FAKE_CRATE/tests/suite/all.rs"
+}
+
+server_layout() {
+  local name
+  rm -rf "$FAKE_CRATE"
+  mkdir -p "$FAKE_CRATE/tests/suite" "$FAKE_CRATE/tests/common"
+  printf '[[test]]\nname = "gated"\nrequired-features = ["extra-feature"]\n\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n' \
+    > "$FAKE_CRATE/Cargo.toml"
+  for name in alpha extra gated qa_codemode_mcp_e2e qa_node_report_evidence_real_node_e2e stray; do
+    : > "$FAKE_CRATE/tests/$name.rs"
+  done
+  : > "$FAKE_CRATE/tests/common/codemode.rs"
+  merged_list alpha extra qa_codemode_mcp_e2e
+}
+
 reset_fixtures() {
+  server_layout
   rm -rf "$FAKE_DIR"
   mkdir -p "$FAKE_DIR"
   : > "$CALLS"
@@ -153,11 +186,13 @@ TEST|server-rs/Cargo.toml|af-skills-sync|flags:--test+list_pages+--test+sync_ide
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--unknown
 SSOT
   cat > "$FAKE_DIR/universe" <<'UNIVERSE'
-af-desk-server test alpha a_test
+af-desk-server test all alpha::a_test
 af-desk-server bin desk-doctor doctor_test
 af-desk-server lib - one::lib_test
-af-desk-server test qa_codemode_mcp_e2e codemode_test
+af-desk-server test all qa_codemode_mcp_e2e::codemode_test
+af-desk-server test all extra::extra_test
 af-desk-server test qa_node_report_evidence_real_node_e2e node_test
+af-desk-server test stray stray_test
 af-protocol lib - z_test
 af-protocol lib - feature_discovery::tests::ts_gen_declarations_emit_expected_types
 af-review-gate lib - gate_test
@@ -303,8 +338,8 @@ for SHELL_BIN in "${shells[@]}"; do
   CASE="run succeeds"
   reset_fixtures
   run_ok "${run[@]}"
-  server_args="-p af-desk-server --features af-desk-server/test-support -E"
-  server_expr="(package(=af-desk-server) & ((kind(test) & binary(=alpha)) | (kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_codemode_mcp_e2e)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two)))"
+  server_args="-p af-desk-server --features af-desk-server/test-support --lib --bins --test all --test qa_node_report_evidence_real_node_e2e --test stray -E"
+  server_expr="(package(=af-desk-server) & ((kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)) | (kind(test) & binary(=all) & test(/^(alpha|qa_codemode_mcp_e2e)::/)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two)))"
   other_args="-p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync -E"
   other_expr="((package(=af-protocol)) | (package(=af-review-gate) & (kind(lib) | kind(bin))) | (package(=af-desk-tools)) | (package(=af-skills-sync) & ((kind(test) & binary(=list_pages)) | (kind(test) & binary(=sync_identity)) | (kind(test) & binary(=sync_matrix)))))"
   nested_expr="(package(=af-desk-tools) & kind(test) & (binary(=release_audit_gate) | binary(=settings_effect_gate)))"
@@ -315,9 +350,9 @@ for SHELL_BIN in "${shells[@]}"; do
   has "$CALLS" "nextest run nested $base $other_args $other_expr & $nested_expr $tail_args --test-threads 1"
   [ "$(grep -c -- '--test-threads' "$CALLS")" = 1 ] || fail "only the nested group may be serial"
   [ "$(ran_in server)" = 'af-desk-server one::lib_test
-af-desk-server::alpha a_test
+af-desk-server::all alpha::a_test
+af-desk-server::all qa_codemode_mcp_e2e::codemode_test
 af-desk-server::bin/desk-doctor doctor_test
-af-desk-server::qa_codemode_mcp_e2e codemode_test
 af-desk-server::qa_node_report_evidence_real_node_e2e node_test' ] || fail "server group: $(ran_in server)"
   [ "$(ran_in other)" = 'af-desk-tools::feature_map_cli map_test
 af-protocol feature_discovery::tests::ts_gen_declarations_emit_expected_types
@@ -418,6 +453,8 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   bad_ssot_line "af-desk-server|flags:--features+other+--lib"
   bad_ssot_line "af-protocol|flags:--features+test-support"
   bad_ssot_line "af-desk-server|flags:--lib"
+  bad_ssot_line "af-desk-server|flags:--features+test-support"
+  has "$OUT" "--test 가 없습니다"
   bad_ssot_line "af-protocol|flags:--test"
   bad_ssot_line "af-protocol|--lib"
 
@@ -569,15 +606,89 @@ af-skills-sync sync_matrix matrix_test'
   run_blocked "${run[@]}" verify
   has "$OUT" "0건인 묶음"
 
-  CASE="live SSOT is fully understood"
+  CASE="a filter matches names inside a merged file, not the file name"
   reset_fixtures
-  bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
+  printf 'TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+extra+--+extra\n' >> "$FAKE_DIR/ssot"
+  echo "af-desk-server test all extra::other" >> "$FAKE_DIR/universe"
   run_ok "${run[@]}" run
+  has "$CALLS" "(kind(test) & binary(=all) & test(/^(extra)::.*(extra)/))"
+  has "$RAN" "extra::extra_test"
+  lacks "$RAN" "extra::other"
+
+  CASE="verify: a merged test is lost"
+  reset_fixtures
+  drop_tests 'alpha::a_test'
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-desk-server alpha a_test"
+
+  for place in alpha.rs common/codemode.rs; do
+    CASE="merged source re-runs itself with --exact: $place"
+    reset_fixtures
+    echo 'let args = ["--exact", "name"];' > "$FAKE_CRATE/tests/$place"
+    run_blocked "${run[@]}" run
+    has "$OUT" "$place"
+    lacks "$CALLS" "nextest run"
+  done
+
+  CASE="unmerged source may re-run itself with --exact"
+  reset_fixtures
+  echo 'let args = ["--exact", "name"];' > "$FAKE_CRATE/tests/stray.rs"
+  run_ok "${run[@]}" run
+
+  CASE="merged list points to a missing file"
+  reset_fixtures
+  rm "$FAKE_CRATE/tests/alpha.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "alpha.rs"
+  lacks "$CALLS" "nextest run"
+
+  CASE="merged list is gone"
+  reset_fixtures
+  rm "$FAKE_CRATE/tests/suite/all.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "합친 시험 목록이 없습니다"
+  lacks "$CALLS" "nextest run"
+
+  for broken in 'mod stray;' '#[path = "../stray.rs"]' $'#[path = "../stray.rs"]\nmod other;' 'pub mod stray {}'; do
+    CASE="merged list has another shape: $broken"
+    reset_fixtures
+    printf '%s\n' "$broken" >> "$FAKE_CRATE/tests/suite/all.rs"
+    run_blocked "${run[@]}" run
+    has "$OUT" "줄 형식"
+    lacks "$CALLS" "nextest run"
+  done
+
+  CASE="live SSOT and live merged list select every server test once"
+  reset_fixtures
+  real="$REPO_ROOT/$SERVER_CRATE_REL"
+  rm -rf "$FAKE_CRATE"
+  mkdir -p "$FAKE_CRATE"
+  cp -R "$real/Cargo.toml" "$real/tests" "$FAKE_CRATE/"
+  bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
+  drop_tests '^af-desk-server test '
+  names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {
+    count = split($4, flag, "+")
+    for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
+  }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
+  total=0
+  for name in $names; do
+    total=$((total + 1))
+    if grep -qxF -- "mod $name;" "$real/tests/suite/all.rs"; then
+      echo "af-desk-server test all $name::live_test" >> "$FAKE_DIR/universe"
+    else
+      echo "af-desk-server test $name live_test" >> "$FAKE_DIR/universe"
+    fi
+  done
+  [ "$total" -gt 0 ] || fail "live SSOT names no server test file"
+  run_ok "${run[@]}" run
+  [ "$(grep -cE '( |::)live_test$' "$RAN")" = "$total" ] || fail "live server tests lost or run twice"
+  run_ok "${run[@]}" list
+  for name in $names; do
+    grep -qxF -- "af-desk-server $name live_test" "$OUT" || fail "live SSOT does not select $name"
+  done
   for expected_place in \
     nested=af-desk-tools::release_audit_gate \
     nested=af-desk-tools::settings_effect_gate \
-    server=af-desk-server::qa_codemode_mcp_e2e \
-    server=af-desk-server::qa_node_report_evidence_real_node_e2e \
     other=af-skills-sync::sync_identity \
     other=af-skills-sync::sync_matrix; do
     [ "$(awk -v id="${expected_place#*=}" '$2 == id { print $1 }' "$RAN")" = "${expected_place%%=*}" ] \

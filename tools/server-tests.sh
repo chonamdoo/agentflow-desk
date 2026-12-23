@@ -5,6 +5,9 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 MANIFEST="server-rs/Cargo.toml"
 SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
+SERVER_CRATE="server-rs/crates/$SERVER_PKG"
+MERGED_BIN="all"
+MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
@@ -49,7 +52,9 @@ LINE_PKGS=()
 LINE_CARGO_FLAGS=()
 LINE_FILTERS=()
 SERVER_PKGS=()
+SERVER_TARGETS=()
 SERVER_EXPR=""
+MERGED_NAMES=" "
 OTHER_PKGS=()
 OTHER_EXPR=""
 NESTED_EXPR=""
@@ -66,10 +71,76 @@ join_or() {
   printf '%s' "$joined"
 }
 
+add_server_target() {
+  case " ${SERVER_TARGETS[*]} " in
+    *" --test $1 "*) ;;
+    *) SERVER_TARGETS+=(--test "$1") ;;
+  esac
+}
+
+load_merged() {
+  local names gated guarded name file
+  local -a sources=()
+  [ -f "$MERGED_FILE" ] || die "합친 시험 목록이 없습니다: $MERGED_FILE"
+  names="$(awk '
+    function bad() { print "FAIL: " FILENAME ":" NR ": " $0 > "/dev/stderr"; failed = 1; exit 1 }
+    /^$/ { if (path != "") bad(); next }
+    /^#\[path = "\.\.\/[A-Za-z0-9_\/]+\.rs"\]$/ {
+      if (path != "") bad()
+      path = $0
+      sub(/^#\[path = "\.\.\//, "", path)
+      sub(/\.rs"\]$/, "", path)
+      next
+    }
+    /^mod [A-Za-z0-9_]+;$/ {
+      name = $2
+      sub(/;$/, "", name)
+      if (path == "") bad()
+      if (path !~ /\//) {
+        if (path != name) bad()
+        print name
+      }
+      path = ""
+      next
+    }
+    { bad() }
+    END { if (failed || path != "") exit 1 }
+  ' "$MERGED_FILE")" || die "$MERGED_FILE 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
+
+  for name in $names; do
+    file="$SERVER_CRATE/tests/$name.rs"
+    [ -f "$file" ] || die "$MERGED_FILE 가 없는 시험 파일을 가리킵니다: $file"
+    sources+=("$file")
+    MERGED_NAMES="$MERGED_NAMES$name "
+  done
+
+  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$SERVER_CRATE"/tests/*/*.rs || true)"
+  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $MERGED_FILE 에서 빼세요: $guarded"
+
+  gated=" $(awk '
+    function flush() { if (in_test && gated) print name; name = ""; gated = 0 }
+    /^\[/ { flush(); in_test = ($0 == "[[test]]") }
+    in_test && /^name[ \t]*=/ { split($0, part, "\""); name = part[2] }
+    in_test && /^required-features[ \t]*=/ { gated = 1 }
+    END { flush() }
+  ' "$SERVER_CRATE/Cargo.toml" | tr '\n' ' ')"
+
+  SERVER_TARGETS=(--lib --bins --test "$MERGED_BIN")
+  for file in "$SERVER_CRATE"/tests/*.rs; do
+    [ -f "$file" ] || continue
+    name="${file##*/}"
+    name="${name%.rs}"
+    case "$MERGED_NAMES$gated" in
+      *" $name "*) ;;
+      *) add_server_target "$name" ;;
+    esac
+  done
+}
+
 add_line() {
   local pkg="$1" spec="$2"
-  local -a flags=() cargo_flags=() kinds=() filters=() tests=()
-  local i=0 flag after_dashes=0 has_feature=0 expr
+  local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=()
+  local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
   checked_name "$pkg"
   case "$spec" in
     flags:*) spec="${spec#flags:}" ;;
@@ -91,8 +162,18 @@ add_line() {
         --test | --bin)
           i=$((i + 1))
           checked_name "${flags[$i]:-}"
-          kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
           cargo_flags+=("$flag" "${flags[$i]}")
+          if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
+            case "$MERGED_NAMES" in
+              *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
+              *)
+                add_server_target "${flags[$i]}"
+                kinds+=("(kind(test) & binary(=${flags[$i]}))")
+                ;;
+            esac
+          else
+            kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
+          fi
           ;;
         --features)
           i=$((i + 1))
@@ -108,9 +189,22 @@ add_line() {
     i=$((i + 1))
   done
 
+  [ "$pkg" != "$SERVER_PKG" ] || [ "$((${#kinds[@]} + ${#merged[@]}))" -gt 0 ] \
+    || die "$SERVER_PKG 줄에 --lib, --bins, --bin, --test 가 없습니다."
+
   expr="package(=$pkg)"
-  [ "${#kinds[@]}" -eq 0 ] || expr="$expr & ($(join_or "${kinds[@]}"))"
-  [ "${#tests[@]}" -eq 0 ] || expr="$expr & ($(join_or "${tests[@]}"))"
+  if [ "${#merged[@]}" -eq 0 ]; then
+    [ "${#kinds[@]}" -eq 0 ] || expr="$expr & ($(join_or "${kinds[@]}"))"
+    [ "${#tests[@]}" -eq 0 ] || expr="$expr & ($(join_or "${tests[@]}"))"
+  else
+    pattern="^($(IFS='|'; echo "${merged[*]}"))::"
+    [ "${#filters[@]}" -eq 0 ] || pattern="$pattern.*($(IFS='|'; echo "${filters[*]}"))"
+    selected=""
+    [ "${#kinds[@]}" -eq 0 ] || selected="$(join_or "${kinds[@]}")"
+    [ -z "$selected" ] || [ "${#tests[@]}" -eq 0 ] || selected="(($selected) & ($(join_or "${tests[@]}")))"
+    selected="${selected:+$selected | }(kind(test) & binary(=$MERGED_BIN) & test(/$pattern/))"
+    expr="$expr & ($selected)"
+  fi
 
   LINE_PKGS+=("$pkg")
   LINE_CARGO_FLAGS+=("${cargo_flags[*]-}")
@@ -155,7 +249,7 @@ nextest_group() {
   shift 2
   local -a args=()
   case "$group" in
-    server) args=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" -E "$SERVER_EXPR") ;;
+    server) args=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}" -E "$SERVER_EXPR") ;;
     other) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & not ($NESTED_EXPR)") ;;
     nested) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & ($NESTED_EXPR)") ;;
   esac
@@ -167,12 +261,19 @@ nextest_names() {
   nextest_group "$group" list --message-format oneline --color never > "$raw" \
     || die "cargo nextest list 가 실패했습니다 ($group)."
   [ -s "$raw" ] || die "nextest 가 고른 시험이 0건입니다 ($group)."
-  awk '{
+  awk -v server="$SERVER_PKG" -v suite="$MERGED_BIN" '{
     id = $1
     name = substr($0, length(id) + 2)
     at = index(id, "::")
-    if (at) print substr(id, 1, at - 1), substr(id, at + 2), name
-    else print id, "lib", name
+    pkg = at ? substr(id, 1, at - 1) : id
+    target = at ? substr(id, at + 2) : "lib"
+    if (pkg == server && target == suite) {
+      at = index(name, "::")
+      if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
+      target = substr(name, 1, at - 1)
+      name = substr(name, at + 2)
+    }
+    print pkg, target, name
   }' "$raw"
 }
 
@@ -332,6 +433,7 @@ run_all() {
   return "$status"
 }
 
+load_merged
 load_ssot
 load_nested
 case "$COMMAND" in
