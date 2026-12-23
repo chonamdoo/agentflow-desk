@@ -1855,7 +1855,7 @@ gates:
     | `expectedVersion` 지정 후 불일치 | 낙관적 동시성 위반 차단 | `409 account_switch_blocked`, `blockReason: "switch_conflict"` |
     | 실행 중 턴 / 승인 대기 / CLI 갱신 중 | `#1983`부터 기존 `409 turn_running`을 `account_switch_blocked` + `blockReason`으로 통합(§28 `reason`과 미중복) | `409 account_switch_blocked`, `blockReason: "turn_running" \| "approval_pending" \| "provider_update_in_progress"` |
 
-  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다.
+  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다. 로그인 실패 뒤 기존 대화를 재개하지 않고 새 대화를 열 때는, 신원이 같거나 비교할 신원 값이 없으면(프로바이더가 주지 않거나, 서버를 다시 켜서 기록이 없을 때) Desk에 저장된 그 대화의 이전 내용을 새 대화로 보내고, 신원이 다르다고 확인되거나 기억하는 신원이 있는데 확인하지 못하면 보내지 않는다(`#2738`). 한 번 보내지 않기로 한 대화와 거기서 이어진 새 대화에는, 서버를 다시 켤 때까지 신원이 같아도 보내지 않는다. 이 규칙은 로그인 실패 때문에 새로 여는 대화에만 적용하고, 계정 전환, 인용, 자동 압축, 봇이 실패한 뒤의 다음 말이 이전 내용을 보내는 동작은 정하지 않는다.
 - **개별 로그아웃 · 앱 연결 해제 · 기기 연결 해제 분리 (`#1982`).**
   - **공식 개별 로그아웃 (소유자·호스트 전용, `POST /api/provider-accounts/:id/logout`):** 제공자 능력 표에서 `individualLogout == true`가 확인된 조합에서만 해당 격리 프로필에 공식 로그아웃을 실행한다. 공식 개별 로그아웃이 불가능하면 **전체 로그아웃을 대신 실행하지 않고** `409 account_logout_unsupported`로 거절한다. 대상 계정에 실행 중 작업·승인 대기가 있으면 해당 요청만 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 보류하며, 다른 계정 B가 실행 중이어도 유휴 계정 A만 격리 로그아웃할 수 있어야 한다.
   - **이 앱의 연결 해제 (소유자 전용, 기존 `DELETE /api/provider-accounts/:id`):** Desk의 계정 등록·프로젝트 기본 지정·캐시만 해제한다(호스트 OS 자격 증명 파일 삭제나 전체 로그아웃 미실행). 대상 계정에 실행 중인 턴이나 미결 승인 대기가 있으면 개별 로그아웃과 동일하게 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 거절하고 진행 중 작업을 강제 종료하지 않는다. 유휴 상태에서 해제가 성공하면 같은 트랜잭션에서 해당 계정이 지정된 프로젝트 기본값(`projects.defaultAccounts`)을 `null`로 비우고 권한·캐시를 무효화하며, 이 계정을 명시 지정한 루틴·자동화의 다음 실행은 자동 대체 없이 §30.2 순서 6의 `account_unavailable`로 실패 종결한다. 다른 계정의 CLI와 기존 대화·계정별 사용량 기록은 보존하고 지연 응답을 재표시하지 않는다.
@@ -4307,6 +4307,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
 
 §25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
+
+### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
+
+`§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇의 일반적인 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
