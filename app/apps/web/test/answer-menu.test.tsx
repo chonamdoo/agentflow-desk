@@ -178,6 +178,35 @@ describe("asking on the side from the input tools", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["registered and can only read", true, "false"],
+    ["registered and cannot only read", false, "true"],
+    ["not registered", undefined, "false"],
+  ] as const)("goes by the capability for an unknown AI that is %s", async (_name, can, closed) => {
+    const { client, session } = await setup();
+    const unknown = { ...session, provider: "acme" };
+    const base = await client.getSnapshot();
+    const [first] = base.runner.providers;
+    const added =
+      can === undefined || !first
+        ? []
+        : [{ ...first, id: "acme", capabilities: { ...first.capabilities, readOnly: can } }];
+    renderWithClient(
+      <SessionComposer session={unknown} running={false} />,
+      {
+        ...client,
+        getSnapshot: async () => ({
+          ...base,
+          runner: { ...base.runner, providers: [...base.runner.providers, ...added] },
+        }),
+      },
+      { withRouter: true },
+    );
+    await openMenu("입력 도구");
+    const entry = await item(/잠깐 물어보기/);
+    await waitFor(() => expect(entry.getAttribute("aria-disabled") ?? "false").toBe(closed));
+  });
+
   it("stays hidden where the side panel can't show it", async () => {
     const { client, session } = await setup();
     useLayoutStore.setState({ activeRightSessionId: "another" });
