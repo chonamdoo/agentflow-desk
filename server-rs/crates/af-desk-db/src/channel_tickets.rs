@@ -1246,6 +1246,7 @@ impl DeskDb {
                 if !matches!(checked_mode, "send_with_approval" | "owner_chat") {
                     void_pending_outbound_sends_for_bot_connector_on_tx(tx, &canonical, connector_id)?;
                 }
+                crate::telegram_receive::note_bot_bound_on_tx(tx, connector_id, now)?;
                 let base = json!({
                     "botId": canonical,
                     "connectorId": connector_id,
