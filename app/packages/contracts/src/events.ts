@@ -545,7 +545,13 @@ export const PersonalAssistNoticeEnvelope = z.object({
 });
 export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEnvelope>;
 
+export const TurnProgressEnvelope = z.object({
+  type: z.literal("agent.turn.progress"),
+  payload: z.object({ sessionId: Id, turnId: z.string().min(1).max(128) }),
+});
+
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
+  "agent.turn.progress",
   "bot.chat.progress",
   ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
 ]);
@@ -691,7 +697,7 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
   }
 
   if (env.type === "bot.approval.created") {
-    const { actor: _actor, ...rest } = body;
+    const { actor: _actor, actionId: _actionId, ...rest } = body;
     return { ...env, type: "bot.approval_created", payload: rest };
   }
 
@@ -709,19 +715,21 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     const {
       actionId: _actionId,
       callId: _callId,
+      reason: _reason,
+      actor,
       approvedBy,
       deniedBy,
-      resolvedBy,
+      resolvedBy: answeredBy,
       ...rest
     } = body;
-    const actor = resolvedBy ?? approvedBy ?? deniedBy;
+    const resolvedBy = answeredBy ?? approvedBy ?? deniedBy ?? actor;
     return {
       ...env,
       type: "bot.approval_resolved",
       payload: {
         ...rest,
         status: rest.status ?? status,
-        ...(actor !== undefined ? { resolvedBy: actor } : {}),
+        ...(resolvedBy !== undefined ? { resolvedBy } : {}),
       },
     };
   }

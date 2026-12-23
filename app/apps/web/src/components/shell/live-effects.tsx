@@ -83,7 +83,14 @@ export function LiveEffects() {
     };
     const offBot = onBotEvent(refreshBots);
     const offLive = onLiveEvent((env) => {
-      if (isBotEnvelope(env)) refreshBots();
+      if (
+        isBotEnvelope(env) ||
+        env.type === "room.updated" ||
+        env.type === "room.completed" ||
+        env.type === "room.chain_completed"
+      ) {
+        refreshBots();
+      }
       if (
         isAgentEnvelope(env) &&
         env.payload.type === "turn.failed" &&
