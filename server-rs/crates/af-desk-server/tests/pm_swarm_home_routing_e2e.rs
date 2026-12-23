@@ -238,6 +238,24 @@ impl Harness {
         serde_json::from_str(&raw).expect("call json")
     }
 
+    async fn wait_for_call(&self, idx: usize) -> Value {
+        let path = self.log_dir.join(format!("call-{idx}.json"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(call) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+            {
+                return call;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "call {idx} was never logged"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     fn set_probe(&self, project_ref: &str) {
         fs::write(self.log_dir.join("probe"), project_ref).expect("probe");
     }
@@ -696,6 +714,7 @@ async fn interrupt_drops_the_wake_parked_for_a_queued_role_turn() {
 async fn compact_sends_the_queued_role_turn_with_its_wake() {
     let h = Harness::start("compact-drain").await;
     let pm_sid = queue_behind_slow_role_turn(&h).await;
+    let first = h.wait_for_call(1).await;
     let (st, out) = h
         .req(
             Method::POST,
@@ -713,8 +732,9 @@ async fn compact_sends_the_queued_role_turn_with_its_wake() {
         .collect();
     assert_eq!(statuses, ["interrupted", "completed"], "{detail}");
     assert_eq!(h.call_count(), 2, "{detail}");
-    let servers = &h.call(2)["servers"];
-    assert_eq!(servers, &h.call(1)["servers"]);
+    let sent = h.wait_for_call(2).await;
+    let servers = &sent["servers"];
+    assert_eq!(servers, &first["servers"]);
     assert!(
         servers
             .as_array()
