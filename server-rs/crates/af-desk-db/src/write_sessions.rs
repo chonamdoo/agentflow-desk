@@ -1711,7 +1711,7 @@ pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
     }
 }
 
-pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
+pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
     match raw {
         Value::Null => None,
         Value::String(s) => {
@@ -3539,11 +3539,10 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
-                    record_dropped_turns(tx, &sid, &now)?;
                     let last_open_turn: Option<(String, String)> = tx
                         .query_row(
                             "SELECT id, thread_id FROM turns \
-                             WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                             WHERE session_id = ?1 AND status IN ('running', 'starting') \
                              ORDER BY started_at DESC, rowid DESC LIMIT 1",
                             [&sid],
                             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3551,12 +3550,17 @@ impl DeskDb {
                         .optional()?;
                     tx.execute(
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
-                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                         WHERE session_id = ?1 AND status IN ('running', 'starting')",
                         params![sid, now],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     tx.execute(
-                        "UPDATE sessions SET status = 'idle', resume_token = NULL, updated_at = ?2 WHERE id = ?1",
+                        "UPDATE sessions SET \
+                         status = CASE \
+                         WHEN status != 'idle' \
+                         AND EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         ELSE 'idle' END, \
+                         resume_token = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
                     let anchor_key = format!("session_resume_anchor:{sid}");
@@ -3610,7 +3614,7 @@ impl DeskDb {
                         "threadId": eff_thread_id,
                         "turnId": turn_id_val,
                         "itemId": Value::Null,
-                        "status": "idle"
+                        "status": updated.status
                     }));
                 }
 
@@ -6296,7 +6300,7 @@ mod tests {
 
     #[test]
     fn queued_owner_turn_drops_cancel_only_undelivered_inputs() {
-        for action in ["interrupt", "stop", "compact", "messages"] {
+        for action in ["interrupt", "stop", "messages"] {
             let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
             let (session, _) = db
                 .create_session(
@@ -7559,11 +7563,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_marks_open_turns_interrupted_and_preserves_completed_turns() {
+    fn compact_interrupts_the_running_turn_and_keeps_completed_and_queued_turns() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
             .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                &json!({ "provider": "first-seen-provider", "cwd": "/tmp/ws" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
@@ -7604,8 +7608,12 @@ mod tests {
         let compact = db
             .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
             .expect("compact session");
-        assert_eq!(compact["status"], "idle");
-        assert_eq!(db.get_session(&session.id).expect("session").status, "idle");
+        assert_eq!(compact["status"], "queued");
+        assert_eq!(compact["turnId"], running["turnId"]);
+        assert_eq!(
+            db.get_session(&session.id).expect("session").status,
+            "queued"
+        );
 
         let turns = db.list_turns(&session.id).expect("list turns");
         let status_for = |id: &str| {
@@ -7616,7 +7624,17 @@ mod tests {
         };
         assert_eq!(status_for(finished_id), Some(("completed", true)));
         assert_eq!(status_for(running_id), Some(("interrupted", true)));
-        assert_eq!(status_for(queued_id), Some(("interrupted", true)));
+        assert_eq!(status_for(queued_id), Some(("queued", false)));
+
+        let again = db
+            .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("compact a resting session");
+        assert!(again["turnId"].is_null(), "{again}");
+        let next = db
+            .next_queued_session_turn(&session.id)
+            .expect("next queued")
+            .expect("still queued");
+        assert_eq!(next.1, queued_id);
     }
 
     #[test]
