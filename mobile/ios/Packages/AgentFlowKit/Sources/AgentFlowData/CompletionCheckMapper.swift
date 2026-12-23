@@ -53,6 +53,28 @@ enum CompletionCheckMapper {
         return order.compactMap { checks[$0] }
     }
 
+    static func automaticReturns(
+        _ sortedItems: [SessionItemDTO],
+        messageIds: [String?],
+        automaticTurnIds: Set<String>,
+        sessionId: String
+    ) -> [AutomaticReturn] {
+        let orders = sortedItems.compactMap(checkObject).map(autoTurnIds)
+        var returns: [AutomaticReturn] = []
+        var seen: Set<String> = []
+        var lastMessageId: String?
+        for (entry, messageId) in zip(sortedItems, messageIds) {
+            lastMessageId = messageId ?? lastMessageId
+            if let owner = entry.sessionId, !owner.isEmpty, owner != sessionId { continue }
+            guard isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) else { continue }
+            let id = text(entry.item?.objectValue?["id"]) ?? "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
+            guard seen.insert(id).inserted else { continue }
+            let place = entry.turnId.flatMap { turnId in orders.compactMap { $0.firstIndex(of: turnId) }.last }
+            returns.append(AutomaticReturn(id: id, number: place.map { $0 + 1 }, afterMessageId: lastMessageId))
+        }
+        return returns
+    }
+
     private static func checkObject(_ entry: SessionItemDTO) -> [String: JsonValue]? {
         guard let object = entry.item?.objectValue, text(object["kind"]) == kind else { return nil }
         return object

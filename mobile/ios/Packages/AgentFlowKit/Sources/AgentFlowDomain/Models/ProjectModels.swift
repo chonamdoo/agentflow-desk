@@ -569,6 +569,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
     public let completionChecks: [CompletionCheck]
+    public let automaticReturns: [AutomaticReturn]
 
     public init(
         session: ProjectSessionSummary,
@@ -576,7 +577,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
         observedSubagents: [SessionObservedSubagent] = [],
-        completionChecks: [CompletionCheck] = []
+        completionChecks: [CompletionCheck] = [],
+        automaticReturns: [AutomaticReturn] = []
     ) {
         self.session = session
         self.messages = messages
@@ -584,6 +586,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
         self.completionChecks = completionChecks
+        self.automaticReturns = automaticReturns
     }
 }
 

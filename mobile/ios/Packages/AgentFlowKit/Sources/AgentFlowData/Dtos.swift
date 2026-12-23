@@ -2027,6 +2027,12 @@ extension DtoMapper {
                 sortedItems,
                 messageIds: mappedMessages.map { $0?.id },
                 sessionId: session.id
+            ),
+            automaticReturns: CompletionCheckMapper.automaticReturns(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                automaticTurnIds: automaticTurnIds,
+                sessionId: session.id
             )
         )
     }
