@@ -125,6 +125,16 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
             XCTAssertEqual(session["lens"] as? String, "free_brainstorm", "\(session)")
             let after = try await sessionCount(base, admin: admin)
             XCTAssertEqual(after, before + 1)
+
+            _ = try await profiles.selectProfile(id: readonly.id)
+            let seen = try await repository.fetchProjectDirectory()
+            XCTAssertEqual(seen.thinkSessions.first?.id, sessionId)
+            let viewed = try await repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertTrue(viewed.messages.contains { $0.content.contains("메모에서 시작한 생각") })
+            let (archived, _) = try await Self.call(base, "POST", "/api/sessions/\(sessionId)/archive", [:], token: admin)
+            XCTAssertEqual(archived, 200)
+            let emptied = try await repository.fetchProjectDirectory()
+            XCTAssertFalse(emptied.thinkSessions.contains { $0.id == sessionId })
         } catch {
             caught = error
         }
