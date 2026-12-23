@@ -7,7 +7,7 @@ import {
 } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Folder, GripVertical, Plus, Trash2 } from "lucide-react";
 import { type CSSProperties, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -40,6 +40,8 @@ import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { sessionMenuEntries } from "./session-menu";
 import { waitsForConfirmation } from "./sidebar-bots";
+
+const COMPACT_PROJECT_LIMIT = 4;
 
 type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
 
@@ -553,8 +555,6 @@ export function ProjectGroup({
   const { t } = useI18n();
   const navigate = useNavigate();
   const active = useIsActive(`/projects/${project.id}`, false);
-  const { projectId, sessionId } = useParams({ strict: false });
-  const opened = projectId === project.id || sessions.some((s) => s.id === sessionId);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
   const scrollTop = useRef(0);
@@ -563,7 +563,7 @@ export function ProjectGroup({
   }, []);
   const storedExpanded = useLayoutStore((s) => s.expandedProjects[project.id]);
   const toggleProject = useLayoutStore((s) => s.toggleProject);
-  const collapsed = !(storedExpanded ?? opened);
+  const collapsed = !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
 
   const afState = useSnapshotData((s) => s.af, undefined);
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
@@ -590,6 +590,7 @@ export function ProjectGroup({
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
   const childTasks = buildChildTasks(project.id, agents, runs, afCards);
+  const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
   const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
@@ -670,27 +671,29 @@ export function ProjectGroup({
           <GripVertical className="size-3" />
         </button>
       )}
-      <button
-        type="button"
-        data-testid={`sidebar-project-toggle-${project.id}`}
-        aria-expanded={!collapsed}
-        aria-label={`${project.name} ${collapsed ? "작업 펼치기" : "작업 접기"}`}
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          toggleProject(project.id, collapsed);
-        }}
-        className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
-      >
-        {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-      </button>
+      {hasChildTasks && (
+        <button
+          type="button"
+          data-testid={`sidebar-project-toggle-${project.id}`}
+          aria-expanded={!collapsed}
+          aria-label={`${project.name} ${collapsed ? "작업 펼치기" : "작업 접기"}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleProject(project.id, collapsed);
+          }}
+          className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+        >
+          {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+        </button>
+      )}
       <Link
         to="/projects/$projectId"
         params={{ projectId: project.id }}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-[var(--s2u)] text-left outline-none pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:basis-auto pointer-coarse:flex-wrap pointer-coarse:gap-[var(--s1u)]",
-          "pointer-coarse:max-w-[calc(100%-var(--sz-control-lg))]",
+          hasChildTasks && "pointer-coarse:max-w-[calc(100%-var(--sz-control-lg))]",
         )}
       >
         <span className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] pointer-coarse:basis-auto pointer-coarse:gap-[var(--s1u)]">
@@ -715,7 +718,7 @@ export function ProjectGroup({
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (storedExpanded === false) toggleProject(project.id, true);
+            toggleProject(project.id, true);
             void navigate({ to: "/projects/$projectId/new", params: { projectId: project.id } });
           }}
           className="text-muted-foreground hover:bg-[var(--s3)] hover:text-foreground"
@@ -768,7 +771,7 @@ export function ProjectGroup({
       ) : (
         head
       )}
-      {!collapsed && (
+      {hasChildTasks && !collapsed && (
         <div
           ref={restoreScroll}
           data-testid={`sidebar-project-tasks-${project.id}`}
@@ -780,14 +783,6 @@ export function ProjectGroup({
           {childTasks.map((task) => (
             <ChildTaskRow key={task.id} task={task} />
           ))}
-          {childTasks.length === 0 && (
-            <p
-              data-testid={`sidebar-project-empty-${project.id}`}
-              className="px-[var(--s2u)] py-[var(--s1_5u)] text-xs text-muted-foreground"
-            >
-              {t("footer.emptyRecent")}
-            </p>
-          )}
         </div>
       )}
       {automationsEnabled && <ProjectAutomations projectId={project.id} />}

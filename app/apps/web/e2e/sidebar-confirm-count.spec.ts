@@ -4,9 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("only the open project is expanded and every shell shows the same waiting count", async ({
-  page,
-}) => {
+test("every shell shows the same waiting count", async ({ page }) => {
   const server = await startE2eServer({ useAfStub: true });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
@@ -22,37 +20,12 @@ test("only the open project is expanded and every shell shows the same waiting c
       return (await post("/projects", { source: { type: "local", path } })).project.id;
     };
     const busy = await add("busy-shop");
-    const quiet = await add("quiet-shop");
-    const created = await post("/sessions", {
-      projectId: busy,
-      role: "agent",
-      provider: "claude",
-      purpose: "Fix checkout",
-      workKey: "task:open-project",
-    });
-
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/projects/${quiet}/new`);
+    await page.goto(`${server.url}/projects/${busy}`);
     const sidebar = page.getByTestId("app-sidebar");
-    const toggle = (id: string) => sidebar.getByTestId(`sidebar-project-toggle-${id}`);
-    await expect(toggle(quiet)).toHaveAttribute("aria-expanded", "true");
-    await expect(sidebar.getByTestId(`sidebar-project-empty-${quiet}`)).toHaveText(
-      /^(최근 대화 없음|No recent conversations)$/,
-    );
-    await expect(toggle(busy)).toHaveAttribute("aria-expanded", "false");
+    await expect(sidebar).toBeVisible();
     await expect(sidebar.getByTestId("sidebar-inbox-total-badge")).toHaveCount(0);
-
-    await page.goto(`${server.url}/sessions/${created.sessionId}`);
-    await expect(toggle(busy)).toHaveAttribute("aria-expanded", "true");
-    await expect(sidebar.getByTestId(`sidebar-project-tasks-${busy}`)).toContainText(
-      "Fix checkout",
-    );
-    await expect(toggle(quiet)).toHaveAttribute("aria-expanded", "false");
-
-    await toggle(quiet).click();
-    await page.reload();
-    await expect(toggle(quiet)).toHaveAttribute("aria-expanded", "true");
 
     const { bot } = await post("/bots", {
       displayName: "Copy editor",

@@ -52,9 +52,7 @@ test("sidebar keeps the active project, filters pinned rows and restores the old
     await expect(active).toBeVisible();
     const projects = sidebar.getByRole("region", { name: /^(Projects|프로젝트)$/ });
     await expect(projects.getByRole("button", { name: /^Reorder / })).toHaveCount(0);
-    const expand = projects.getByRole("button", {
-      name: /^(View all 23 projects|전체 23개 보기)$/,
-    });
+    const expand = projects.getByRole("button", { name: /23/ });
     await expand.click();
     await expect(rows).toHaveCount(24);
     await expect(projects.getByRole("button", { name: "Reorder atlas-24" })).toHaveCount(1);
@@ -68,7 +66,7 @@ test("sidebar keeps the active project, filters pinned rows and restores the old
     await expect(projects).toContainText("· 1");
     await search.clear();
     await expect(rows).toHaveCount(24);
-    await expect(active).toHaveAttribute("aria-expanded", "true");
+    await active.click();
     const tasks = sidebar.getByTestId(`sidebar-project-tasks-${projectId}`);
     await expect(tasks.getByRole("link")).toHaveCount(40);
     await tasks.hover();

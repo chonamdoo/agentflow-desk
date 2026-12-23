@@ -8,7 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -58,18 +58,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   useLayoutStore.setState({ expandedProjects: {} });
-});
-
-beforeEach(() => {
-  useLayoutStore.setState({
-    expandedProjects: {
-      "proj-tasks": true,
-      "proj-toggle": true,
-      "proj-overflow": true,
-      "proj-del-task": true,
-      "proj-run-truth": true,
-    },
-  });
 });
 
 describe("ProjectGroup sidebar narrow layout", () => {
@@ -133,13 +121,8 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(titleSpan.className).toContain("truncate");
     expect(titleSpan.className).toContain("min-w-0");
     expect(titleSpan.className).toContain("flex-1");
-    const toggle = screen.getByTestId(`sidebar-project-toggle-${project.id}`);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId(`sidebar-project-toggle-${project.id}`)).toBeNull();
     expect(screen.queryByTestId(`sidebar-project-tasks-${project.id}`)).toBeNull();
-    fireEvent.click(toggle);
-    expect(screen.getByTestId(`sidebar-project-empty-${project.id}`).textContent).toBe(
-      "No recent conversations",
-    );
     expect(screen.queryByTestId("sidebar-af-kit-version")).toBeNull();
     expect(screen.queryByTestId("sidebar-af-card")).toBeNull();
   });
