@@ -334,7 +334,6 @@ design/SPEC/M1.md apps/server/src/services/sessions/lifecycle.ts:174
 design/SPEC/M1.md apps/server/src/services/sessions/recovery.ts:62-110
 design/SPEC/M1.md auto-retry.ts:230
 design/SPEC/M1.md cd:packages/providers/src/claude/options.ts:59-68
-design/SPEC/M1.md features/af_cli/cli.rs:271-285
 design/SPEC/M1.md packages/providers/src/codex/one-shot.ts:47
 design/SPEC/M1.md packages/providers/src/codex/process.ts:25
 design/SPEC/M1.md packages/providers/src/codex/session.ts:472
