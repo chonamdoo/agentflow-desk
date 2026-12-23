@@ -238,7 +238,6 @@ function Questions({ target }: { target: Target }) {
   };
 
   if (open && ready.isError) return <Retry onRetry={() => void ready.refetch()} />;
-  if (open && ready.data === undefined) return null;
   const found = open ? (ready.data ?? null) : null;
   const preparing = found !== null && !found.online;
   return (
@@ -258,6 +257,7 @@ function Questions({ target }: { target: Target }) {
             help={t(item.help)}
             target={target}
             ready={found}
+            checking={open && ready.data === undefined}
             refresh={refresh}
           />
         ))}
@@ -272,6 +272,7 @@ function Question({
   help,
   target,
   ready,
+  checking,
   refresh,
 }: {
   kind: DeviceQueryKind;
@@ -279,6 +280,7 @@ function Question({
   help: string;
   target: Target;
   ready: DeviceDiscoveryResponse | null;
+  checking: boolean;
   refresh: () => Promise<void>;
 }) {
   const client = useClient();
@@ -345,7 +347,7 @@ function Question({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {state}
-          {!allowed && (
+          {!allowed && !checking && (
             <Button
               type="button"
               size="sm"

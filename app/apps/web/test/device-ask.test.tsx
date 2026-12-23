@@ -78,7 +78,11 @@ function show(
   return renderWithClient(<DeviceAsk />, client, { withRouter: true });
 }
 
-const row = (kind: string) => screen.findByTestId(`device-ask-${kind}`);
+const row = async (kind: string) => {
+  const node = await screen.findByTestId(`device-ask-${kind}`);
+  await within(node).findAllByRole("button");
+  return node;
+};
 const button = (node: HTMLElement, name: string) => within(node).queryByRole("button", { name });
 
 beforeEach(() => {
@@ -188,9 +192,9 @@ describe("asking a phone once", () => {
     await waitFor(() => expect(button(calendar, "Turn on")).not.toBeNull());
     expect(screen.queryByTestId("device-ask-answer-calendar_busy")).toBeNull();
     await waitFor(() =>
-      expect(view.queryClient.getQueryData<Snapshot>(["snapshot"])?.capabilities?.items[FLAG]).toEqual(
-        CLOSED,
-      ),
+      expect(
+        view.queryClient.getQueryData<Snapshot>(["snapshot"])?.capabilities?.items[FLAG],
+      ).toEqual(CLOSED),
     );
     const calls = discoverDeviceQueries.mock.calls.length;
     await view.queryClient.invalidateQueries({ queryKey: ["personal-connections"] });
