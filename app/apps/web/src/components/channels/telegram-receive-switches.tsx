@@ -7,7 +7,6 @@ import {
   configureChannelConnector,
   type ExternalConnectorStatus,
   MESSENGER_PROVIDER_LABELS,
-  type MessengerAdapterStatus,
 } from "./channels-api";
 
 type SwitchableConnector = ExternalConnectorStatus & { readonly autoReceive: boolean };
@@ -20,11 +19,11 @@ function hasReceiveSwitch(connector: ExternalConnectorStatus): connector is Swit
   );
 }
 
-function receiveBadge(autoReceive: boolean, pollingActive: boolean | undefined) {
+function receiveBadge({ autoReceive, pollingActive }: SwitchableConnector) {
   if (!autoReceive) {
     return { tone: "idle", icon: "idle", label: "channels.receive.off" } as const;
   }
-  if (pollingActive === undefined) return null;
+  if (typeof pollingActive !== "boolean") return null;
   return pollingActive
     ? ({ tone: "done", icon: "check", label: "channels.receive.on" } as const)
     : ({ tone: "idle", icon: "queued", label: "channels.receive.notYet" } as const);
@@ -32,11 +31,9 @@ function receiveBadge(autoReceive: boolean, pollingActive: boolean | undefined) 
 
 export function TelegramReceiveSwitches({
   connectors,
-  adapters,
   onReload,
 }: {
   readonly connectors: readonly ExternalConnectorStatus[];
-  readonly adapters: readonly MessengerAdapterStatus[];
   readonly onReload: () => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -68,10 +65,7 @@ export function TelegramReceiveSwitches({
         const name = rows.length > 1 ? connector.label : channel;
         const shared = rows.filter((other) => other.label === connector.label).length > 1;
         const detail = connector.accountLabel || (shared ? connector.id : null);
-        const badge = receiveBadge(
-          connector.autoReceive,
-          adapters.find((adapter) => adapter.connectorId === connector.id)?.pollingActive,
-        );
+        const badge = receiveBadge(connector);
         return (
           <div
             key={connector.id}
@@ -105,6 +99,11 @@ export function TelegramReceiveSwitches({
                 />
               </SettingRow>
             </div>
+            {connector.lastError ? (
+              <p role="status" className="t-2xs text-fg3 [overflow-wrap:anywhere]">
+                {t("channels.receive.lastError", { reason: connector.lastError })}
+              </p>
+            ) : null}
             {failure?.id === connector.id ? (
               <p role="alert" className="t-2xs text-[var(--failed)] [overflow-wrap:anywhere]">
                 {t("channels.receive.failed", { reason: failure.reason })}

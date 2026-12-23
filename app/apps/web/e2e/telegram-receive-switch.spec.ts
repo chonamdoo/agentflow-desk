@@ -33,7 +33,8 @@ test("a Telegram connection's receive switch saves through the server", async ({
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-checked", "true");
     await expect.poll(stored).toBe(true);
-    await expect(row.getByText("아직 받지 않아요")).toBeVisible();
+    await expect(row.getByText("보내기만")).toHaveCount(0);
+    await expect(row.getByText("받는 중", { exact: true })).toHaveCount(0);
 
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-checked", "false");

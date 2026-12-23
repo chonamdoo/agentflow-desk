@@ -431,6 +431,7 @@ export const enPages = {
   "channels.receive.on": "Receiving",
   "channels.receive.off": "Send only",
   "channels.receive.notYet": "Not receiving yet",
+  "channels.receive.lastError": "Last error: {reason}",
   "channels.receive.label": "Receive messages",
   "channels.receive.offHelp": "It's off. Only what the bot sends goes out.",
   "channels.receive.failed": "Not changed: {reason}",

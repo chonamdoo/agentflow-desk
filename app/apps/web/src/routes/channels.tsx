@@ -308,11 +308,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
                 return res;
               }}
             />
-            <TelegramReceiveSwitches
-              connectors={unifiedConnectors}
-              adapters={connectors}
-              onReload={reloadAll}
-            />
+            <TelegramReceiveSwitches connectors={unifiedConnectors} onReload={reloadAll} />
             <EmailSocialCards
               disconnectLocked={disconnectLocked}
               connectors={unifiedConnectors}

@@ -423,6 +423,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.receive.on": "받는 중",
   "channels.receive.off": "보내기만",
   "channels.receive.notYet": "아직 받지 않아요",
+  "channels.receive.lastError": "최근 오류: {reason}",
   "channels.receive.label": "메시지 받기",
   "channels.receive.offHelp": "꺼져 있어요. 봇이 보내는 글만 올라가요.",
   "channels.receive.failed": "바꾸지 못했어요: {reason}",
