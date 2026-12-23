@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -965,6 +966,51 @@ class AppViewModelsTest {
             advanceTimeBy(15_000L)
             runCurrent()
             assertEquals(countAtCompletion + 1, loadCount)
+        } finally {
+            vm.setVisible(false)
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun aChoiceSentPastAWaitingMessageIsRememberedForItsAnswer() = runTest(mainDispatcher) {
+        val repo = object : TestQuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> =
+                Result.success(ProjectSessionSummary("orch-1", "", "홈", "idle"))
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId, "", "홈", "idle"),
+                    messages = listOf(
+                        ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "골라 주세요"),
+                        ProjectSessionMessage("u2", BotChatRole.USER, "줄 선 말", delivery = MessageDelivery.HELD),
+                    ).toImmutableList(),
+                ),
+            )
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt("running", "orch-1"))
+        }
+        val vm = BriefingViewModel(
+            quickInstruction = repo,
+            realtimeRepository = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = MutableSharedFlow()
+            },
+            activePollIntervalMs = 2_000L,
+            idlePollIntervalMs = 5_000L,
+            maxActivePolls = 10,
+        )
+
+        try {
+            vm.syncSession(connected = true, snapshotSessionId = null)
+            runCurrent()
+            vm.submitChoice(null, "안 A")
+            runCurrent()
+
+            assertEquals("a1", vm.state.value.submittedChoiceMessageId)
         } finally {
             vm.setVisible(false)
             runCurrent()

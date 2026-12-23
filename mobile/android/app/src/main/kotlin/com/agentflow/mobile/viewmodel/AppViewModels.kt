@@ -159,6 +159,7 @@ import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiEffect
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.lastBeforeWaiting
 import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
@@ -2861,7 +2862,7 @@ class BriefingViewModel internal constructor(
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId ?: return
         val trimmedChoice = choiceText.trim()
-        val lastMessageId = current.messages.lastOrNull()?.id ?: return
+        val lastMessageId = current.messages.lastBeforeWaiting?.id ?: return
         if (trimmedChoice.isEmpty() || !current.canSubmitChoice) return
         val sendId = ++nextSendId
         activeSendId = sendId

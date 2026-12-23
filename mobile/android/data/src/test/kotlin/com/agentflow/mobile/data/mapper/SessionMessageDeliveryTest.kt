@@ -11,10 +11,15 @@ import org.junit.Test
 class SessionMessageDeliveryTest {
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun messages(sessionStatus: String, secondTurn: String, secondItem: String = "completed"): List<ProjectSessionMessage> =
+    private fun messages(
+        sessionStatus: String,
+        secondTurn: String,
+        secondItem: String = "completed",
+        archivedAt: String = "",
+    ): List<ProjectSessionMessage> =
         DeskMappers.mapSessionDetail(
             json.decodeFromString<SessionDetailResponseDto>(
-                """{"session":{"id":"s1","status":"$sessionStatus"},
+                """{"session":{"id":"s1","status":"$sessionStatus","archivedAt":"$archivedAt"},
                 "turns":[{"id":"t1","status":"running"},{"id":"t2","status":"$secondTurn"}],
                 "items":[
                 {"sessionId":"s1","turnId":"t1","position":1,"item":{"id":"one","kind":"user_message","status":"completed","input":{"text":"첫 말"}}},
@@ -43,6 +48,14 @@ class SessionMessageDeliveryTest {
     @Test
     fun aMessageLeftBehindByArchivingDoesNotPromiseAnAnswer() {
         listOf("archived", "idle").forEach { assertEquals(MessageDelivery.HELD, messages(it, "queued").last().delivery) }
+    }
+
+    @Test
+    fun anArchivedConversationThatStillReadsAsRunningDoesNotPromiseAnAnswer() {
+        listOf("queued", "running").forEach {
+            val mapped = messages(it, "queued", archivedAt = "2026-12-23T00:00:00Z")
+            assertEquals(MessageDelivery.HELD, mapped.last().delivery)
+        }
     }
 
     @Test

@@ -412,7 +412,7 @@ internal fun ProjectSessionScreen(
                     provider = session?.provider,
                     usageLimit = usageLimit.takeIf { state.messages[index].messageId == lastSentId && !isTurnActive && !state.isSending },
                     onReturnToDraft = onReturnToDraft?.takeIf { keepsReturnButton && state.messages[index].canReturnToDraft },
-                    canReturnNow = canSendRole && !state.isSending,
+                    canReturnNow = canSendRole && !state.isSending && !state.recall.isVerifyingForSend,
                 )
             }
             if (state.isSending) {
