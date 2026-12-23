@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
@@ -47,30 +48,37 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
+import com.agentflow.mobile.data.repository.AfParityRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.nio.file.Files
 import java.security.Security
@@ -130,6 +138,8 @@ class AndroidWiringServerTest {
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
+        val workspace = WorkspaceRepository(hosts, registry, NetworkModule.provideWorkspaceApi(retrofit), expiry, { error("unused") })
+        val projects = AfParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val rooms = RoomRepositoryImpl(
             hosts,
             api,
@@ -193,7 +203,7 @@ class AndroidWiringServerTest {
         startDesk()
     }
 
-    private fun startDesk(): LiveDesk {
+    private fun startDesk(fakeAf: String? = null): LiveDesk {
         val bin = File(requireNotNull(System.getenv("AF_DESK_SERVER_BIN")) { "Missing required env var: AF_DESK_SERVER_BIN" })
         require(bin.canExecute()) { "Executable af-desk-server not found at $bin" }
         val root = Files.createTempDirectory("af-2559-android-server-").toFile()
@@ -216,6 +226,12 @@ class AndroidWiringServerTest {
             )
             setExecutable(true)
         }
+        val af = fakeAf?.let { script ->
+            File(root, "bin/af").apply {
+                writeText(script)
+                setExecutable(true)
+            }
+        }
         val process = ProcessBuilder(
             bin.absolutePath,
             "--host", "127.0.0.1",
@@ -236,6 +252,7 @@ class AndroidWiringServerTest {
                 "AFDESK_TEST" to "1",
                 "AFDESK_ISOLATED_BIN_DIR" to File(root, "bin").absolutePath,
             )
+            af?.let { environment()["AF_BIN"] = it.absolutePath }
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
@@ -515,6 +532,59 @@ class AndroidWiringServerTest {
         val route = compose.runOnIdle { opened.single() } as NotificationEntryRoute.ProjectSession
         assertEquals(sessionId, route.sessionId)
         assertEquals("배포", runBlocking { owner.sessions.loadSession(route.sessionId).getOrThrow() }.session.title)
+    }
+
+    @Test
+    fun theNameTypedOnTheScreenIsStoredOnTheRealServer() {
+        stopServer()
+        desks.clear()
+        startDesk(
+            listOf(
+                "#!/bin/sh",
+                "[ \"\$1 \$2\" = 'project add' ] || exit 1",
+                "printf '{\"project\":{\"id\":\"proj-named\",\"path\":\"%s\"},\"added\":true}\\n' \"\$3\"",
+            ).joinToString("\n", postfix = "\n"),
+        )
+        val folder = File(root, "work/plain-folder").apply { mkdirs() }
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        fun load(): DeskSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+
+        assertTrue(runBlocking { staleReadonly.projects.addProject(staleReadonly.host, folder.absolutePath) }.isFailure)
+        assertTrue(load().projects.none { it.projectId == "proj-named" })
+
+        val adder = AfParityViewModel(owner.projects).apply { bind(owner.host) }
+        val workspace = WorkspaceViewModel(owner.workspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+        var snapshot by mutableStateOf(load())
+        var selected by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme {
+                WorkspaceScreen(
+                    host = owner.host, snapshot = snapshot, splitProjects = false,
+                    selected = selected, onSelectProject = { selected = it },
+                    online = true, scope = owner.host.scope, workspace = workspace,
+                    onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> }, onEvidence = {},
+                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    onAddProjectAf = adder::addProjectAwait,
+                )
+            }
+        }
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithText("프로젝트 이름").performTextInput("광고 문구")
+        compose.onNodeWithText("연결된 컴퓨터의 폴더 절대 경로").performTextInput(folder.absolutePath)
+        compose.onNodeWithText("추가").performClick()
+
+        await { selected == "proj-named" }
+        await { load().projects.singleOrNull { it.projectId == "proj-named" }?.name == "광고 문구" }
+        compose.runOnIdle { snapshot = load() }
+        compose.onNodeWithText("광고 문구").assertIsDisplayed()
+
+        val refused = runBlocking {
+            staleReadonly.workspace.edit(staleReadonly.host, WorkspaceEdit.Name("proj-named", "바꾼 이름"))
+        }
+        assertEquals("이 기기에는 권한이 없습니다.", refused.exceptionOrNull()?.message)
+        assertEquals("광고 문구", load().projects.single { it.projectId == "proj-named" }.name)
     }
 
     @Test
