@@ -19,7 +19,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { AutonomyPicker, PlanToggle } from "./pickers";
-import { addSession, applySession, confirmAccount } from "./session-account";
+import { applySession, switchAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   if (patch.planMode !== undefined)
@@ -87,24 +87,7 @@ export function SessionOptions({
     mutationKey: ["session-account", session.id],
     networkMode: "always",
     retry: false,
-    mutationFn: async (id: string) => {
-      const sessionId = session.id;
-      const outcome = await client.setSessionAccount(sessionId, id).then(
-        (updated) => ({ ok: true as const, updated }),
-        (error: unknown) => ({ ok: false as const, error }),
-      );
-      if (outcome.ok) {
-        if (outcome.updated.id === sessionId) {
-          applySession(queryClient, outcome.updated);
-          await confirmAccount(client, queryClient, sessionId);
-        } else {
-          addSession(queryClient, outcome.updated);
-        }
-        return outcome.updated;
-      }
-      await confirmAccount(client, queryClient, sessionId);
-      throw outcome.error;
-    },
+    mutationFn: (id: string) => switchAccount(client, queryClient, session.id, id),
     onSuccess: (updated, id) => {
       if (updated.id !== session.id) {
         toast.success("새 계정으로 대화를 열었습니다. 기존 대화와 초안은 원래 계정에 보존됩니다.");

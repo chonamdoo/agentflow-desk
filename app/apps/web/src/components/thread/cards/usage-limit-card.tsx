@@ -9,7 +9,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { addSession } from "@/components/composer/session-account";
+import { switchAccount } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
@@ -18,6 +18,7 @@ import {
   effectiveAccountDisplayName,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import {
@@ -78,19 +79,29 @@ export function UsageLimitCard({
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
   const [picked, setPicked] = useState<string | null>(null);
 
+  const opensNew = isCapabilityAvailable(useCapabilities(), "providers.multi_account_login");
+
   const start = useMutation({
+    scope: { id: `session-options-${sessionId}` },
+    mutationKey: ["session-account", sessionId],
     networkMode: "always",
     retry: false,
     mutationFn: (accountId: string) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return client.setSessionAccount(sessionId, accountId, { startNewSession: true });
+      return switchAccount(client, queryClient, sessionId, accountId);
     },
-    onSuccess: (created) => {
-      addSession(queryClient, created);
+    onSuccess: (updated) => {
+      if (updated.id === sessionId) {
+        toast.success(t("limit.switched"));
+        return;
+      }
       toast.success(t("limit.started"), { description: t("limit.startedHint") });
-      void navigate({ to: "/sessions/$sessionId", params: { sessionId: created.id } });
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
     },
-    onError: (e) => toast.error(t("limit.startError"), { description: e.message }),
+    onError: (e) =>
+      toast.error(t(opensNew ? "limit.startError" : "limit.switchError"), {
+        description: e.message,
+      }),
   });
 
   const provider = session?.provider ?? "";
@@ -98,10 +109,14 @@ export function UsageLimitCard({
   const siblings = accounts.filter((entry) => entry.account.providerKind === provider);
   const nameOf = (entry: ProviderAccountWithStatus) =>
     `${providerName} · ${effectiveAccountDisplayName(entry, siblings)}`;
-  const limitedId = live?.accountId ?? session?.accountId ?? `default:${provider}`;
-  const limited = siblings.find((entry) => entry.account.id === limitedId);
-  const quota = limited ? accountQuotaSummary(limited) : null;
+  const currentId = session?.accountId ?? `default:${provider}`;
+  const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
+  const switched = live !== undefined && limitedId !== currentId;
+  const known = siblings.find((entry) => entry.account.id === limitedId);
+  const quota = known ? accountQuotaSummary(known) : null;
+  const limited = live || quota?.isLimited ? known : undefined;
   const windowId = quota?.isLimited ? quota.limitingWindowId : null;
+  const current = siblings.find((entry) => entry.account.id === currentId);
   const account = limited ? nameOf(limited) : providerName;
   const title =
     active && windowId && windowId !== "account"
@@ -115,7 +130,9 @@ export function UsageLimitCard({
     autoRetry,
   });
   const targets =
-    active && session?.role === "agent" ? switchTargets(accounts, session, limitedId) : [];
+    active && session && !switched && (!opensNew || session.role === "agent")
+      ? switchTargets(accounts, session, limitedId)
+      : [];
   const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];
   const busy = Boolean(session && isActiveSession(session));
 
@@ -128,16 +145,18 @@ export function UsageLimitCard({
         <strong>{title}</strong>
         {active && (
           <p data-testid="usage-limit-outlook">
-            {t(`limit.outlook.${outlook}`, {
-              when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
-            })}
+            {switched
+              ? t("limit.switchedOutlook", { account: current ? nameOf(current) : providerName })
+              : t(`limit.outlook.${outlook}`, {
+                  when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
+                })}
           </p>
         )}
         {target && (
           <>
-            <p>{t("limit.otherAccount")}</p>
+            <p>{t(opensNew ? "limit.otherAccount" : "limit.otherAccountHere")}</p>
             <fieldset
-              aria-label={t("limit.pick")}
+              aria-label={t(opensNew ? "limit.pick" : "limit.pickHere")}
               className="mb-[var(--s3u)] grid gap-[var(--s2u)] sm:grid-cols-2"
             >
               {targets.map((entry) => {
@@ -183,10 +202,11 @@ export function UsageLimitCard({
                 disabled={offline || busy || start.isPending}
                 onClick={() => start.mutate(target.account.id)}
               >
-                {t("limit.start")}
+                {t(opensNew ? "limit.start" : "limit.switch")}
               </Button>
             )}
-            {(outlook === "unknown" || outlook === "passed") && item.error.retryable && (
+            {(switched ||
+              (item.error.retryable && (outlook === "unknown" || outlook === "passed"))) && (
               <Button
                 variant="outline"
                 className="pointer-coarse:min-h-11"

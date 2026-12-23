@@ -804,6 +804,13 @@ export const enPages = {
   "limit.startedHint":
     "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
   "limit.startError": "Couldn't start a new conversation",
+  "limit.otherAccountHere":
+    "To continue now, switch this conversation to another account. It continues here. Send the stopped request again after you switch.",
+  "limit.pickHere": "Account for this conversation",
+  "limit.switch": "Switch to this account",
+  "limit.switched": "Switched the account for this conversation",
+  "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
+  "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",
   "setup.details": "Troubleshooting details",

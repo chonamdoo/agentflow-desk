@@ -800,6 +800,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.startedHint":
     "이전 대화 내용은 넘어가지 않았어요. 이전 대화는 그대로 남아 있고, 바뀐 파일은 같은 폴더에 있어요.",
   "limit.startError": "새 대화를 시작하지 못했어요",
+  "limit.otherAccountHere":
+    "기다리지 않으려면 이 대화의 계정을 바꾸세요. 대화는 여기서 이어지고, 멈춘 요청은 바꾼 뒤에 직접 다시 보내야 해요.",
+  "limit.pickHere": "이 대화에서 쓸 계정",
+  "limit.switch": "이 계정으로 바꾸기",
+  "limit.switched": "이 대화의 계정을 바꿨어요",
+  "limit.switchedOutlook":
+    "이 대화의 계정을 바꿨어요: {account}. 멈춘 요청은 직접 다시 보내 주세요.",
+  "limit.switchError": "계정을 바꾸지 못했어요",
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",
   "setup.details": "문제 해결 정보",

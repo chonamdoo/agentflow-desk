@@ -17,7 +17,7 @@ export function applySession(queryClient: QueryClient, updated: Session) {
   );
 }
 
-export function addSession(queryClient: QueryClient, session: Session) {
+function addSession(queryClient: QueryClient, session: Session) {
   queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
     s
       ? {
@@ -43,6 +43,28 @@ export async function confirmAccount(client: CodeDenClient, queryClient: QueryCl
     void queryClient.invalidateQueries({ queryKey: sessionRecordKey(id) });
     throw error;
   }
+}
+
+export async function switchAccount(
+  client: CodeDenClient,
+  queryClient: QueryClient,
+  sessionId: string,
+  accountId: string,
+) {
+  let updated: Session;
+  try {
+    updated = await client.setSessionAccount(sessionId, accountId);
+  } catch (error) {
+    await confirmAccount(client, queryClient, sessionId);
+    throw error;
+  }
+  if (updated.id === sessionId) {
+    applySession(queryClient, updated);
+    await confirmAccount(client, queryClient, sessionId);
+  } else {
+    addSession(queryClient, updated);
+  }
+  return updated;
 }
 
 export function useAccountRecovery(id: string) {

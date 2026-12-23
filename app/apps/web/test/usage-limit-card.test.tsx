@@ -1,7 +1,8 @@
-import type {
-  ItemOf,
-  ProviderAccountWithStatus,
-  ProviderLimitReachedPayload,
+import {
+  CAPABILITIES_SCHEMA,
+  type ItemOf,
+  type ProviderAccountWithStatus,
+  type ProviderLimitReachedPayload,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -19,16 +20,21 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 
 const live = vi.hoisted(() => ({
   switchAccount: vi.fn(),
+  getSessions: vi.fn(),
   send: vi.fn(),
   navigate: vi.fn(),
   autoRetry: true,
   role: "agent",
+  provider: "claude",
+  accountId: "a1",
+  multiAccount: true,
   accounts: [] as unknown[],
 }));
 
 vi.mock("@/lib/api", () => ({
   useClient: () => ({
     setSessionAccount: live.switchAccount,
+    getSessions: live.getSessions,
     sendMessage: live.send,
     providerAccounts: { list: async () => ({ accounts: live.accounts }) },
   }),
@@ -37,20 +43,32 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => live.navigate,
   Link: ({ children }: { children: ReactNode }) => <a href="/settings/general">{children}</a>,
 }));
+vi.mock("@/lib/capabilities", async (original) => ({
+  ...(await original<typeof import("@/lib/capabilities")>()),
+  useCapabilities: () => ({
+    schema: CAPABILITIES_SCHEMA,
+    items: {
+      "providers.multi_account_login": { state: live.multiAccount ? "available" : "disabled" },
+    },
+  }),
+}));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/lib/queries", async (original) => ({
   ...(await original<typeof import("@/lib/queries")>()),
   useProjectArchived: () => false,
   useSetupStatus: () => ({ data: undefined }),
   useSnapshotData: () => live.autoRetry,
-  useEnabledProviders: () => [{ id: "claude", displayName: "Claude" }],
+  useEnabledProviders: () => [
+    { id: "claude", displayName: "Claude" },
+    { id: "acme", displayName: "Acme" },
+  ],
   useSession: () => ({
     id: "s1",
-    provider: "claude",
+    provider: live.provider,
     role: live.role,
     status: "idle",
     projectId: "p1",
-    accountId: "a1",
+    accountId: live.accountId,
   }),
 }));
 
@@ -100,13 +118,19 @@ const reached = (resetsAt: string | null): ProviderLimitReachedPayload => ({
 });
 
 let queries: QueryClient;
-function show(latest = true) {
+function show(latest = true, retryable = true) {
   queries = new QueryClient();
   queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
-  queries.setQueryData(snapshotKey, { sessions: [{ id: "s1", title: "earlier" }] });
+  queries.setQueryData(snapshotKey, {
+    sessions: [{ id: "s1", title: "earlier", updatedAt: "2026-12-23T00:00:00Z" }],
+  });
   render(
     <QueryClientProvider client={queries}>
-      <ErrorCard item={item} sessionId="s1" retryTurnId={latest ? "t1" : null} />
+      <ErrorCard
+        item={{ ...item, error: { ...item.error, retryable } }}
+        sessionId="s1"
+        retryTurnId={latest ? "t1" : null}
+      />
     </QueryClientProvider>,
   );
 }
@@ -119,6 +143,9 @@ beforeEach(() => {
   useTranscriptsStore.setState({ byId: {} });
   live.autoRetry = true;
   live.role = "agent";
+  live.provider = "claude";
+  live.accountId = "a1";
+  live.multiAccount = true;
   live.accounts = [
     account("a1", "계정 1", limited()),
     account("a2", "계정 2", { limitingWindowId: "weekly", limitingRemainingPercent: 41 }),
@@ -190,7 +217,7 @@ describe("usage limit card", () => {
     await waitFor(() => expect(live.send).toHaveBeenCalledTimes(1));
   });
 
-  it("offers only verified accounts of the same provider and always starts a new session", async () => {
+  it("offers only verified accounts of the same provider and opens the new session the server made", async () => {
     const created = { id: "s2", accountId: "a3" };
     live.switchAccount.mockResolvedValue(created);
     show();
@@ -202,29 +229,85 @@ describe("usage limit card", () => {
     fireEvent.click(screen.getByRole("button", { name: /계정 3/ }));
     fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
     await waitFor(() => expect(live.navigate).toHaveBeenCalled());
-    expect(live.switchAccount).toHaveBeenCalledExactlyOnceWith("s1", "a3", {
-      startNewSession: true,
-    });
+    expect(live.switchAccount).toHaveBeenCalledExactlyOnceWith("s1", "a3");
     expect(live.navigate).toHaveBeenCalledWith({
       to: "/sessions/$sessionId",
       params: { sessionId: "s2" },
     });
     expect(live.send).not.toHaveBeenCalled();
-    expect(queries.getQueryData(snapshotKey)).toEqual({
+    expect(queries.getQueryData(snapshotKey)).toMatchObject({
       sessions: [created, { id: "s1", title: "earlier" }],
     });
     expect(queries.getQueryData(sessionRecordKey("s2"))).toEqual(created);
   });
 
+  it.each(["claude", "acme"])(
+    "changes the account of the same %s conversation while multi-account login is off",
+    async (provider) => {
+      live.multiAccount = false;
+      live.provider = provider;
+      live.accounts = [
+        account("a1", "계정 1", limited(), { provider }),
+        account("a2", "계정 2", {}, { provider }),
+      ];
+      const updated = { id: "s1", accountId: "a2", updatedAt: "2026-12-23T00:00:01Z" };
+      live.switchAccount.mockResolvedValue(updated);
+      live.getSessions.mockResolvedValue([updated]);
+      useSessionLimitsStore.getState().record({ ...reached(inHours(2)), provider }, true);
+      show();
+      expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
+      expect(screen.getByRole("group", { name: "이 대화에서 쓸 계정" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "이 계정으로 바꾸기" }));
+      await waitFor(() => expect(toast.success).toHaveBeenCalled());
+      expect(live.switchAccount).toHaveBeenCalledExactlyOnceWith("s1", "a2");
+      expect(live.navigate).not.toHaveBeenCalled();
+      expect(live.send).not.toHaveBeenCalled();
+      expect(queries.getQueryData(snapshotKey)).toMatchObject({ sessions: [updated] });
+      cleanup();
+
+      live.accountId = "a2";
+      show(true, false);
+      const name = provider === "acme" ? "Acme" : "Claude";
+      expect(screen.getByText(`${name} · 계정 1의 5시간 한도가 찼어요`)).toBeTruthy();
+      expect(outlook()).toBe(
+        `이 대화의 계정을 바꿨어요: ${name} · 계정 2. 멈춘 요청은 직접 다시 보내 주세요.`,
+      );
+      expect(screen.queryByRole("button", { name: "이 계정으로 바꾸기" })).toBeNull();
+      live.send.mockResolvedValue({});
+      fireEvent.click(screen.getByRole("button", { name: "다시 시도하기" }));
+      await waitFor(() => expect(live.send).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it("follows the server when it opens a new session although the app expected the same one", async () => {
+    live.multiAccount = false;
+    live.switchAccount.mockResolvedValue({ id: "s2", accountId: "a2" });
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "이 계정으로 바꾸기" }));
+    await waitFor(() =>
+      expect(live.navigate).toHaveBeenCalledWith({
+        to: "/sessions/$sessionId",
+        params: { sessionId: "s2" },
+      }),
+    );
+  });
+
+  it("does not blame an account it cannot tie to the limit after a reload", () => {
+    live.accountId = "a3";
+    show();
+    expect(screen.getByText("Claude의 사용 한도가 찼어요")).toBeTruthy();
+  });
+
   it("stays in place and tells why when the server refuses", async () => {
     live.switchAccount.mockRejectedValue(new Error("Target account identity must be verified"));
+    live.getSessions.mockResolvedValue([{ id: "s1", updatedAt: "2026-12-23T00:00:00Z" }]);
     show();
     fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(live.navigate).not.toHaveBeenCalled();
   });
 
-  it("has no start button without another account, in a role chat, or on an earlier turn", () => {
+  it("has no start button without another account, in a role chat that would lose its role, or on an earlier turn", () => {
     const start = () => screen.queryByRole("button", { name: "새 대화 시작하기" });
     const all = live.accounts;
     live.accounts = all.slice(0, 1);
@@ -238,6 +321,12 @@ describe("usage limit card", () => {
     expect(start()).toBeNull();
     cleanup();
 
+    live.multiAccount = false;
+    show();
+    expect(screen.getByRole("button", { name: "이 계정으로 바꾸기" })).toBeTruthy();
+    cleanup();
+
+    live.multiAccount = true;
     live.role = "agent";
     show(false);
     expect(screen.getByTestId("usage-limit-card")).toBeTruthy();

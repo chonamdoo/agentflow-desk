@@ -968,7 +968,7 @@ export function ProviderAccountsSettings({
             </SettingRow>
             <SettingRow
               label="휴대폰에서 계정 바꾸기"
-              help="연결한 휴대폰에서도 새 대화에 쓸 계정을 고를 수 있어요. 휴대폰에 허용한 프로젝트에서만 되고, 읽기 전용으로 연결한 휴대폰에서는 안 돼요."
+              help="연결한 휴대폰에서도 대화에 쓸 계정을 고를 수 있어요. 휴대폰에 허용한 프로젝트에서만 되고, 읽기 전용으로 연결한 휴대폰에서는 안 돼요."
             >
               <Switch
                 checked={allowMobileSwitch}

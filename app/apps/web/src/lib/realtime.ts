@@ -556,8 +556,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
       }
       if (env.type === "provider.limit_reached") {
-        const settings = queryClient.getQueryData<Snapshot>(snapshotKey)?.settings;
-        useSessionLimitsStore.getState().record(env.payload, settings?.sessions.autoRetry ?? false);
+        const known = queryClient.getQueryData<Snapshot>(snapshotKey);
+        const { sessionId, accountId } = env.payload;
+        const used = known?.sessions.find((s) => s.id === sessionId)?.accountId;
+        useSessionLimitsStore
+          .getState()
+          .record(
+            { ...env.payload, accountId: accountId ?? used },
+            known?.settings.sessions.autoRetry ?? false,
+          );
       }
       if (env.type === "provider.failover" || env.type === "provider.limit_reached") {
         void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
