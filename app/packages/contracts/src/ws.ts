@@ -288,10 +288,10 @@ export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabi
 export const SnapshotProviderDescriptor = z.looseObject({
   id: z.string().min(1),
   displayName: z.string().optional(),
-  aliases: z.array(z.string()).optional(),
-  enabled: z.boolean().optional(),
   loginCommand: z.string().nullable().optional(),
   loginDeferredToSession: z.boolean().optional(),
+  aliases: z.array(z.string()).optional(),
+  enabled: z.boolean().optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });
 export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;
