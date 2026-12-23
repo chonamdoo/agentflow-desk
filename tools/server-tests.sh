@@ -8,6 +8,9 @@ SERVER_FEATURE="test-support"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
+NEXTEST_EXTRA_TESTS=(
+  "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
+)
 TEST_BINS=(
   "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN"
   "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN"
@@ -228,7 +231,7 @@ collect_nextest() {
 }
 
 verify_sets() {
-  local index=0 server_count=0 other_count=0 only_cargo only_nextest twice
+  local index=0 server_count=0 other_count=0 only_cargo only_nextest stale twice extra_count
   collect_nextest
   twice="$(LC_ALL=C sort "$WORK_DIR/nextest.raw" | uniq -d)"
   if [ -n "$twice" ]; then
@@ -247,15 +250,22 @@ verify_sets() {
     || die "cargo test 가 고른 시험이 0건인 묶음이 있습니다 (server=$server_count, other=$other_count)."
 
   only_cargo="$(LC_ALL=C comm -23 "$WORK_DIR/cargo.names" "$WORK_DIR/nextest.names")"
-  only_nextest="$(LC_ALL=C comm -13 "$WORK_DIR/cargo.names" "$WORK_DIR/nextest.names")"
-  if [ -n "$only_cargo$only_nextest" ]; then
+  printf '%s\n' ${NEXTEST_EXTRA_TESTS[@]+"${NEXTEST_EXTRA_TESTS[@]}"} | sed '/^$/d' | LC_ALL=C sort -u > "$WORK_DIR/extra.names"
+  LC_ALL=C comm -13 "$WORK_DIR/cargo.names" "$WORK_DIR/nextest.names" > "$WORK_DIR/only_nextest.names"
+  only_nextest="$(LC_ALL=C comm -23 "$WORK_DIR/only_nextest.names" "$WORK_DIR/extra.names")"
+  stale="$(LC_ALL=C comm -13 "$WORK_DIR/only_nextest.names" "$WORK_DIR/extra.names")"
+  if [ -n "$only_cargo$only_nextest$stale" ]; then
     echo "--- cargo test 에만 있음 ---" >&2
     [ -z "$only_cargo" ] || printf '%s\n' "$only_cargo" >&2
     echo "--- nextest 에만 있음 ---" >&2
     [ -z "$only_nextest" ] || printf '%s\n' "$only_nextest" >&2
+    echo "--- NEXTEST_EXTRA_TESTS 에 있지만 nextest 에만 있지 않음 ---" >&2
+    [ -z "$stale" ] || printf '%s\n' "$stale" >&2
     die "cargo test 와 nextest 가 고른 시험 집합이 다릅니다."
   fi
-  echo "OK: 고른 시험 집합이 같습니다 ($((server_count + other_count))건)."
+  extra_count="$(wc -l < "$WORK_DIR/extra.names" | tr -d ' ')"
+  sed 's/^/추가 시험 (nextest 만): /' "$WORK_DIR/extra.names"
+  echo "OK: 고른 시험 집합이 같습니다 (cargo $((server_count + other_count))건, 추가 ${extra_count}건)."
 }
 
 build_bin() {

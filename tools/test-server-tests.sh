@@ -14,6 +14,7 @@ FAKE_REPO="$TMP_DIR/repo"
 FAKE_DIR="$TMP_DIR/fake"
 FAKE_BIN="$TMP_DIR/bin"
 OUT="$TMP_DIR/out"
+EXTRA_TEST="af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 CALLS="$FAKE_DIR/calls"
 RAN="$FAKE_DIR/ran"
 NESTED_BINARIES=(
@@ -158,6 +159,7 @@ af-desk-server lib - one::lib_test
 af-desk-server test qa_codemode_mcp_e2e codemode_test
 af-desk-server test qa_node_report_evidence_real_node_e2e node_test
 af-protocol lib - z_test
+af-protocol lib - feature_discovery::tests::ts_gen_declarations_emit_expected_types
 af-review-gate lib - gate_test
 af-review-gate bin af-review-gate gate_test
 af-desk-tools test feature_map_cli map_test
@@ -318,6 +320,7 @@ af-desk-server::bin/desk-doctor doctor_test
 af-desk-server::qa_codemode_mcp_e2e codemode_test
 af-desk-server::qa_node_report_evidence_real_node_e2e node_test' ] || fail "server group: $(ran_in server)"
   [ "$(ran_in other)" = 'af-desk-tools::feature_map_cli map_test
+af-protocol feature_discovery::tests::ts_gen_declarations_emit_expected_types
 af-protocol z_test
 af-review-gate gate_test
 af-review-gate::bin/af-review-gate gate_test
@@ -326,8 +329,8 @@ af-skills-sync::sync_identity identity_test
 af-skills-sync::sync_matrix matrix_test' ] || fail "other group: $(ran_in other)"
   [ "$(ran_in nested)" = 'af-desk-tools::release_audit_gate audit_test
 af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_in nested)"
-  [ "$(wc -l < "$RAN" | tr -d ' ')" = 14 ] || fail "tests lost or run twice"
-  [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 14 ] || fail "tests lost or run twice"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
+  [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
   lacks "$CALLS" "desk-protocol"
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
   lacks "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server --features"
@@ -456,6 +459,7 @@ af-desk-server qa_node_report_evidence_real_node_e2e node_test
 af-desk-tools feature_map_cli map_test
 af-desk-tools release_audit_gate audit_test
 af-desk-tools settings_effect_gate effect_test
+af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types
 af-protocol lib z_test
 af-review-gate bin/af-review-gate gate_test
 af-review-gate lib gate_test
@@ -480,7 +484,8 @@ af-skills-sync sync_matrix matrix_test'
   reset_fixtures
   run_ok "${run[@]}" verify
   has "$OUT" "OK"
-  has "$OUT" "14건"
+  has "$OUT" "cargo 14건, 추가 1건"
+  has "$OUT" "추가 시험 (nextest 만): $EXTRA_TEST"
   lacks "$CALLS" "build "
   has "$CALLS" "test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test alpha --bin desk-doctor --test qa_codemode_mcp_e2e --test qa_node_report_evidence_real_node_e2e --message-format=json-render-diagnostics -- --list"
   has "$CALLS" "test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib --message-format=json-render-diagnostics -- --list one:: two"
@@ -502,6 +507,31 @@ af-skills-sync sync_matrix matrix_test'
   echo "af-protocol lib - extra_nextest" >> "$FAKE_DIR/universe"
   run_blocked "${run[@]}" verify
   has "$OUT" "af-protocol lib extra_nextest"
+  lacks "$OUT" "$EXTRA_TEST"
+
+  CASE="verify: the allowed name in another package is still a difference"
+  reset_fixtures
+  echo "af-review-gate lib - ${EXTRA_TEST##* }" >> "$FAKE_DIR/universe"
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-review-gate lib ${EXTRA_TEST##* }"
+
+  CASE="verify: a listed extra test is gone"
+  reset_fixtures
+  drop_tests "${EXTRA_TEST##* }"
+  run_blocked "${run[@]}" verify
+  has "$OUT" "NEXTEST_EXTRA_TESTS"
+  has "$OUT" "$EXTRA_TEST"
+
+  CASE="verify: cargo also runs a listed extra test"
+  reset_fixtures
+  {
+    artifact lib af_protocol af_protocol-4
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_protocol-4)\n'
+    printf '%s: test\nz_test: test\n' "${EXTRA_TEST##* }"
+  } > "$FAKE_DIR/cargo-af-protocol"
+  run_blocked "${run[@]}" verify
+  has "$OUT" "NEXTEST_EXTRA_TESTS"
+  has "$OUT" "$EXTRA_TEST"
 
   CASE="verify: doctest is a difference"
   reset_fixtures

@@ -190,6 +190,7 @@ bash tools/server-tests.sh verify
 - 시험 중에 공유 `target`에서 `cargo`를 부르는 `settings_effect_gate`와 `release_audit_gate`는 `nested`에서 한 번에 하나씩 실행합니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
 - `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다.
 - `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르거나, 한 시험을 두 묶음이 고르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
+- `verify`는 `tools/server-tests.sh`의 `NEXTEST_EXTRA_TESTS`에 전체 이름을 적은 시험만 nextest에 더 있어도 통과시키고 출력합니다. `af-desk-tools`가 `ts-gen` 기능을 켜고 nextest는 나머지 패키지를 함께 빌드해 기능이 합쳐지므로, `cargo test -p af-protocol`에는 없는 `ts-gen` 시험 1건이 더 실행됩니다. 목록의 시험이 더는 추가 시험이 아니면 실패합니다.
 - 실행기를 고치면 `bash tools/test-server-tests.sh`로 확인합니다. 가짜 `cargo`를 써서 빌드하지 않습니다.
 
 <a id="reclaim-merged"></a>
