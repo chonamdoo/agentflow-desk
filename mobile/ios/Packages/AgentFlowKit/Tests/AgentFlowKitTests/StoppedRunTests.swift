@@ -208,9 +208,9 @@ final class StoppedRunTests: XCTestCase {
         let korean = StoppedRunCopy(english: false)
         let english = StoppedRunCopy(english: true)
 
-        XCTAssertEqual(korean.notice, "다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.")
+        XCTAssertEqual(korean.notice, "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.")
         XCTAssertEqual(korean.cancel, "실행 취소")
-        XCTAssertEqual(english.notice, "This run stopped when it was moved to another computer. To continue, ask the bot again.")
+        XCTAssertEqual(english.notice, "This run stopped when it was moved to another computer or restored from a backup. To continue, ask the bot again.")
         XCTAssertEqual(english.cancel, "Cancel run")
     }
 }

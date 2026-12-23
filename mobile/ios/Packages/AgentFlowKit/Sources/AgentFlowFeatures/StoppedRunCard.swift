@@ -7,8 +7,8 @@ struct StoppedRunCopy {
 
     var notice: String {
         english
-            ? "This run stopped when it was moved to another computer. To continue, ask the bot again."
-            : "다른 컴퓨터로 옮기면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
+            ? "This run stopped when it was moved to another computer or restored from a backup. To continue, ask the bot again."
+            : "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
     }
 
     var cancel: String { english ? "Cancel run" : "실행 취소" }
