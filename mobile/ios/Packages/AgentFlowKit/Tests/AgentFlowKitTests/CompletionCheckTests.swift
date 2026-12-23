@@ -269,7 +269,7 @@ final class CompletionCheckTests: XCTestCase {
     private func cost(_ count: String, _ amount: String) -> [CompletionCheckRow] {
         [
             CompletionCheckRow("저절로 이어 한 횟수", value: count),
-            CompletionCheckRow("그동안 쓴 양", note: amount == "모름" ? "아직 받지 못한 기록이 있어요." : nil, value: amount)
+            CompletionCheckRow("그동안 쓴 양", note: amount == "모름" ? "이 대화의 합계만 알 수 있어요." : nil, value: amount)
         ]
     }
 
@@ -344,7 +344,7 @@ final class CompletionCheckTests: XCTestCase {
             sleep 900, 마지막 결과 · 시간이 넘었어요, 실패
             make, 마지막 결과, 실패
             저절로 이어 한 횟수, 1번
-            그동안 쓴 양, 아직 받지 못한 기록이 있어요., 모름
+            그동안 쓴 양, 이 대화의 합계만 알 수 있어요., 모름
             """
         )
         XCTAssertEqual(

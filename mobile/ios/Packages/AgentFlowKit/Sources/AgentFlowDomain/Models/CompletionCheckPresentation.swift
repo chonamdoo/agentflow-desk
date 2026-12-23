@@ -146,10 +146,26 @@ public struct CompletionCheckPresentation: Sendable, Equatable {
         let limit = withLimit ? check.maxReturns.map { " / 최대 \($0)번" } ?? "" : ""
         return [
             CompletionCheckRow("저절로 이어 한 횟수", value: check.returnedCount.map { "\($0)번" + limit } ?? unknown),
-            check.returnedCount == 0
-                ? CompletionCheckRow("그동안 쓴 양", value: "없음")
-                : CompletionCheckRow("그동안 쓴 양", note: "아직 받지 못한 기록이 있어요.", value: unknown)
+            usageRow(check)
         ]
+    }
+
+    private static func usageRow(_ check: CompletionCheck) -> CompletionCheckRow {
+        let title = "그동안 쓴 양"
+        guard check.returnedCount != 0 else { return CompletionCheckRow(title, value: "없음") }
+        guard let usage = check.usage else {
+            return CompletionCheckRow(title, note: "이 대화의 합계만 알 수 있어요.", value: unknown)
+        }
+        guard let tokens = usage.totalTokens else {
+            return CompletionCheckRow(title, note: "아직 받지 못한 기록이 있어요.", value: unknown)
+        }
+        let amount = tokens.formatted(.number.locale(Locale(identifier: "en_US")))
+        return CompletionCheckRow(title, value: "토큰 \(amount) · \(costText(usage.costUsd))")
+    }
+
+    private static func costText(_ costUsd: Double?) -> String {
+        guard let costUsd else { return "금액 모름" }
+        return costUsd > 0 && costUsd < 0.01 ? "$0.01 미만" : "약 \(UsageFormat.usd(costUsd))"
     }
 
     private static func timesText(_ check: CompletionCheck) -> String? {

@@ -1880,7 +1880,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
             try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
         }
-        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+        let detail = try await DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+            .withCompletionCheckUsage(api: apiClient, baseURL: profile.baseURL, token: token, sessionId: sessionId)
         guard let afRun = detail.session.afRun, !afRun.isEmpty else {
             return ProjectSessionDetail(
                 session: detail.session,

@@ -12,6 +12,16 @@ public struct CompletionCheckFailure: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+package struct CompletionCheckUsage: Codable, Sendable, Equatable, Hashable {
+    package let totalTokens: Int?
+    package let costUsd: Double?
+
+    package init(totalTokens: Int? = nil, costUsd: Double? = nil) {
+        self.totalTokens = totalTokens
+        self.costUsd = costUsd
+    }
+}
+
 public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let state: String?
@@ -24,6 +34,7 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
     public let failures: [CompletionCheckFailure]
     public let autoTurnIds: [String]
     public let afterMessageId: String?
+    package var usage: CompletionCheckUsage?
 
     public init(
         id: String,
