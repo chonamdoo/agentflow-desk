@@ -81,6 +81,7 @@
 |---|---|---|---|
 | Web (봇 역할·지침·말투) | `testid:bot-c10-global-settings-link`, `testid:bot-c10-role-input`, `testid:bot-c10-instructions-input`, `testid:bot-c10-persona-save-btn`, `testid:bot-c10-tone-filename`, `testid:bot-c10-tone-content`, `testid:bot-c10-tone-save-btn`, `testid:bot-c10-tone-delete-btn` | `/bots`에서 1:1 봇 선택, E-Stop 해제 (`bot-c10-persona-panel.tsx`) | 사용자 공통 지침 분리 안내에서 `testid:bot-c10-global-settings-link`로 `/settings`로 이동한다. `testid:bot-c10-role-input`과 `testid:bot-c10-instructions-input`을 수정해 `testid:bot-c10-persona-save-btn`으로 저장하면 서버 응답 일치 검증 후 다음 턴부터 적용됨을 표시한다. `testid:bot-c10-tone-filename`과 `testid:bot-c10-tone-content`를 입력해 `testid:bot-c10-tone-save-btn`으로 저장(빈 본문 차단)하고, 활성 말투가 있을 때 `testid:bot-c10-tone-delete-btn`으로 제거한다. |
 | Web (봇 아바타) | `testid:edit-bot-avatar` | `/bots/$botId`에서 봇 인스펙터를 연다. 잠금 상태에서는 버튼이 비활성화된다. | ‘아바타 변경’을 눌러 ‘봇 프로필 편집’ 창을 연다. 아바타 16개 중 현재 아바타가 선택되어 있고 ‘적용’은 비활성이다. 다른 아바타를 고른 뒤 ‘취소’하면 저장 요청 없이 닫히고 포커스가 버튼으로 돌아온다. ‘적용’하면 헤더·인스펙터·사이드바 아바타가 바뀌고 새로고침 뒤에도 유지된다. 저장에 실패하면 창에 오류를 보이고 기존 아바타를 유지한다. |
+| Web (봇의 잊은 기억 되살리기) | `testid:bot-forgotten-memory`, `testid:bot-forgotten-list` | 설정의 `잊은 기억 복구 검토` 켬, 이 컴퓨터에서 연 소유자 화면, 백업 뒤에 잊은 기억(`bot-forgotten-memory.tsx`) | 봇 설정 패널의 메모리 칸에서 `testid:bot-forgotten-memory`를 펼친다. `testid:bot-forgotten-list`에 이 봇의 잊은 기억만 나온다. `되살리기`를 누르면 그 기억만 메모리 목록에 돌아오고 나머지는 잊은 상태로 남는다. 설정이 꺼져 있으면 칸이 보이지 않는다. |
 | Web (봇 고정 스킬) | `testid:bot-skills-refresh-btn`, `testid:bot-skill-zip-input`, `testid:bot-skill-id-input`, `testid:bot-skill-import-btn` | 봇 인스펙터 고정 스킬 섹션(`bot-pinned-skills-section.tsx`) | `testid:bot-skills-refresh-btn`으로 서버의 명시적 고정 스킬 목록을 다시 조회한다. `testid:bot-skill-zip-input`으로 `.zip` 스킬 번들을 고르고 교체 시 선택적으로 `testid:bot-skill-id-input`에 기존 ID를 입력한 뒤 `testid:bot-skill-import-btn`으로 등록·고정한다(파일 미선택 또는 잠금 시 비활성, 등록·교체 시 이전 정책 승인 세대는 자동 무효화된다). |
 
 ---
@@ -156,6 +157,7 @@
 |---|---|---|---|
 | 봇별 중지 | `testid:bot-pause-confirm` | 격리된 시험 봇 두 개 | 창에서 대상 이름을 확인한다. 취소 후 두 봇이 유지되고 다시 열어 확인하면 선택한 봇만 중지되는지 관찰한다. |
 | 봇 첨부 | `testid:bot-attach-btn`, `testid:bot-attach-input` | 첨부 가능한 대화 | 시험 파일을 선택한 뒤 전송 전에 첨부 상태를 확인한다. |
+| 봇이 보내려는 메시지 승인 | `testid:bot-inline-approvals`, `testid:send-preview-target-*`, `testid:bots-dispatch-error` | 보낼 내용이 보이는 승인 카드, 가짜 메신저 | 승인을 한 번 누르면 메신저에 한 번 나가고 카드가 사라진다. 거절하면 나가지 않는다. 메신저가 받지 않으면 보냈다고 알리지 않고 오류를 보인다. |
 | 봇 전송 오류 | `testid:bots-dispatch-error-more`, `testid:bots-dispatch-error-text` | 긴 전송 오류 | 전체 보기를 열고 기존 오류와 본문을 대조한다. |
 | 연결 | `testid:connection-today` | 연결 메뉴 열림 | 오늘 사용량으로 이동하고 기존 메뉴가 닫히는지 확인한다. |
 | 화면 판단 | `testid:decision-mode`, `testid:decision-bot`, `testid:decision-model`, `testid:decision-effort`, `testid:decision-goal`, `testid:decision-run` | 격리된 시험 페이지와 가짜 제공자 | 모드별 선택 항목을 확인한다. 실행 뒤 목표와 실제 시험 페이지의 상태를 대조한다. |
@@ -426,7 +428,7 @@
 | 작업판 취소 요청 배너 | `testid:af-request-banner-retry`, `testid:af-request-banner-reread` | 배너 제목이 "이번 요청 거절됨" 또는 "접수 여부 미확인"일 때만 표시. 연결 끊김, 같은 대상 취소 처리 중, 변경 잠금이면 비활성 | "같은 대상으로 다시 누르기"는 같은 대상에 취소를 다시 보내고 배너가 "요청 중"으로 바뀐다. "보드 다시 읽기"는 토스트 없이 작업판 스냅샷을 다시 읽는다. |
 | 작업판 보장 한계 안내 | `testid:af-best-effort-dismiss` | 보장 한계 환경에서 시작 요청이 처음 받아들여졌거나 취소 요청이 종료 코드 0·4를 받았을 때만 표시 | 닫기 버튼을 누른다. 안내가 사라진다. |
 | 작업판 카드 PR 만들기 | `testid:af-action-publish` | 실행 완료 확인, 상태 READY_TO_MERGE. 변경 잠금이나 처리 중이면 비활성 | "PR 만들기"를 누른다. "PR 작성을 요청했습니다." 토스트가 뜬다. |
-| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. 병합 결과를 확인하지 못하면(종료 코드 4) "병합됐는지 확인하지 못했어요" 토스트가 뜬다. |
 | 작업판 카드 PR 표시 | `testid:af-card-pr-link` | 실행 완료 확인, 상태 PR_OPEN 또는 MERGED, PR 정보 있음 | 누르지 않고 표시만 확인한다. "PR" 또는 "PR 머지됨"과 커밋 앞 7자리가 보인다. 주소가 http나 https로 시작할 때만 새 탭 링크다. |
 | 작업판 카드 정리 다시 하기 | `testid:af-action-reconcile` | 실행 번호 있음, 또는 요청 번호와 정리 대기 항목 있음. 변경 잠금이나 처리 중이면 비활성 | "정리 다시 하기"를 누른다. 실행이 있으면 정리 요청, 없으면 요청 번호로 취소 요청이 나가고 "정리 다시 하기를 요청했습니다." 토스트가 뜬다. |
 | 작업판 카드 여기에 연결 | `testid:af-action-claim` | 출처가 카드 출처. 변경 잠금이나 처리 중이면 비활성 | "여기에 연결"을 누른다. "작업을 이 호스트에 연결했습니다." 토스트가 뜬다. |
@@ -440,7 +442,7 @@
 | 앱 상단 미등록 저장소 배너 | `testid:af-unregistered-scope-register` | 미등록 저장소에 살아 있는 범위가 있을 때 배너 표시. 경로 있는 항목에만 표시, 그 경로 등록 중 비활성 | 테스트용 경로의 "등록"을 누른다. "저장소가 등록되었습니다." 또는 "저장소 등록 실패" 토스트가 뜬다. |
 | 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
-| 사이드바 대화 삭제 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 휴지통으로 "대화 삭제" 창 열림. 삭제 처리 중 "삭제"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "삭제"를 누른다. 매니저 대화는 기록 비움 문구와 "새 대화가 시작되었습니다", 그 밖은 대화만 삭제 문구와 "대화가 삭제되었습니다" 토스트가 뜨고 창이 닫힌다. 진행 중 대화나 대기 요청이면 "대화를 새로 시작할 수 없습니다", 그 밖 실패는 "대화를 삭제하지 못했습니다" 토스트가 뜬다. |
+| 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `Unarchive`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
 | 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
@@ -529,7 +531,7 @@
 | 브라우저 화면 캡처 | `testid:bot-browser-screenshot-trigger`, `testid:bot-browser-screenshot-lightbox`, `testid:bot-browser-lightbox-close-btn` | 테스트 페이지 캡처가 있는 봇 대화 | 캡처 이미지를 누른다. 크게 보기 창이 열린다. 창은 표시 영역이라 누르지 않는다. "닫기"나 창 안 Escape 키로 닫힌다. |
 | 브라우저 조작 승인 | `testid:bot-browser-approve-btn` | 테스트 페이지 클릭·입력 승인 카드 | "승인"을 누른다. 카드 식별 정보가 모두 있을 때만 승인 요청을 보낸다. 카드는 바로 사라지지 않는다. 전체 봇 멈춤·시작 확인 중·처리 중이면 비활성이다. |
 | 브라우저 거절과 보류 | `testid:bot-browser-reject-btn`, `testid:bot-browser-later-btn` | 테스트 페이지 클릭·입력 승인 카드 | "거절"을 누른다. 카드가 바로 사라지고, 카드 식별 정보가 모두 있을 때만 거절 요청을 보낸다. "나중에"는 요청 없이 카드만 숨긴다. 처리 중이면 둘 다 비활성이다. |
-| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-later-btn` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "나중에"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 설정 탭 내장 브라우저 영역에 오류가 나온다. 처리 중이면 비활성이다. |
+| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-abort-btn`, `testid:bot-browser-wall-later-btn`, `testid:bot-browser-wall-later-note` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "그만두기"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 카드 안에 오류가 나온다. "나중에"는 요청 없이 카드를 한 줄로 접고, 그 줄을 누르면 다시 펼친다. 새로 고쳐도 봇이 기다리는 동안 카드가 다시 나온다. 처리 중이면 단추가 비활성이다. |
 | 그룹 대화 보내기 | `testid:room-composer-input`, `testid:room-composer-submit-btn` | 테스트 봇만 있는 격리 그룹 대화, 연결됨 | 테스트 문장을 넣고 Shift 없이 Enter를 누른다. 메시지를 보낸다. 한글 조합 중 Enter는 보내지 않는다. 실패하면 입력창 아래 오류가 나온다. 글·첨부 없음, 연결 끊김, 전체 봇 멈춤, 보기 전용, 방 중단·보관이면 보내기가 비활성이다. 예산·반복 멈춤 방은 다른 버튼이 대신 나온다. |
 | 그룹 대화 입력 잠김 | `testid:room-composer-form` | 전송 중, 재시도 대기, 전체 봇 멈춤, 보기 전용 연결 중 하나 | 폼 위로 테스트 파일을 끌어 놓는다. 놓기가 막히고 입력창이 비활성이다. 폼은 묶음 영역이라 직접 누르지 않는다. |
 | 그룹 대화 멈추기 | `testid:room-composer-stop-btn` | 봇이 답하는 중, 입력창·첨부 비어 있음 | 보내기 자리의 멈춤 버튼을 누른다. 현재 대화 차례를 멈추는 요청을 보낸다. 보기 전용 연결이면 비활성이다. |
@@ -580,6 +582,8 @@
 | 설정 "네트워크 접근" 섹션 | `testid:network-password-input` | 이 컴퓨터에서 연 설정. 원격 기기에서는 칸 없음 | 시험 값을 넣는다. 규칙에 어긋나면 아래 문구가 붉은 경고로 바뀌고 제출 버튼이 비활성이 된다. 비밀번호가 이미 있으면 변경 시 모든 휴대폰과 태블릿이 로그아웃된다는 안내가 보인다. |
 | 설정 "네트워크 접근" 섹션 | `testid:network-toggle` | 이 컴퓨터, 비밀번호 설정됨. 원격 기기, 비밀번호 없음, 전환 요청 중이면 비활성 | "네트워크 접근 허용"을 켜거나 끈다. 결과가 알림으로 뜬다. 켜면 다른 기기 접속 허용을 요청하므로 확인 뒤 다시 끈다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-copy-uri`, `testid:tailscale-copy-deeplink` | 이 컴퓨터, 서버 기능 켜짐, 모바일 인그레스 스위치 켬, "페어링 QR 생성"으로 카드 표시. 모바일 링크 복사는 앱 링크가 있을 때만 | "URI 복사"나 "모바일 링크 복사"를 누른다. 클립보드에 넣고 성공 알림을 띄운다. 실패하면 실패 알림이 뜬다. 복사한 값은 공유하지 않는다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-recheck` | 이 컴퓨터, 서버 기능 켜짐. 확인하는 동안 비활성 | "다시 확인"을 누른다. Tailscale 상태와 VPN 상태를 다시 읽어 화면을 바꾼다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-pairing-expired` | 서버가 준 `expiresAt`이 지남 | QR과 주소가 사라지고 "이 QR 코드는 이제 쓸 수 없어요."가 보인다. "새로 만들기"를 누르면 새 QR이 나온다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-dismiss-pairing` | 페어링 카드 표시 | "숨기기"를 누른다. 페어링 카드가 사라진다. 인그레스 스위치를 꺼도 카드가 사라진다. |
 | 설정 "HTTP 엔드포인트 허용 호스트" 섹션 | `testid:http-endpoint-host-input`, `testid:http-endpoint-host-add` | 저장 중이면 "추가" 비활성 | 틀린 형식이나 이미 있는 호스트로 "추가"를 누르면 오류 문구가 뜬다. 칸을 고치면 사라진다. 시험용 호스트를 추가하면 저장을 요청한다. 성공하면 칸이 비고 호스트 칩이 생긴다. |
 | 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn` | 연결 계정 섹션 열림 | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 실제 계정 로그인은 진행하지 않는다. |
@@ -594,14 +598,14 @@
 | 명령 팔레트 열기 | `testid:ambient-palette-trigger`, `testid:sidebar-search-btn` | 상단 바는 md 이상 너비에서만 나오고, 휴대폰 화면과 설정 화면에는 없다. | 상단 바 "검색"이나 사이드바 필터 칸의 돋보기를 누른다. 명령 팔레트가 열린다. |
 | 상단 바 확인 필요 알약 | `testid:ambient-needs-you` | 상단 바 표시 중, 열린 받은편지함 항목 1개 이상. | "확인 필요 · N"을 누른다. 받은편지함으로 이동한다. |
 | 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+"(툴팁 "봇 추가"). | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
-| 전체 봇 멈춤 해제 1단계 | `testid:ambient-estop-step1` | 범위는 모든 봇이다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. "..." 메뉴의 "전체 봇 다시 켜기"로 창을 연다. 꺼져 있으면 단계 버튼 없이 "취소"와 "전체 봇 멈춤"만 있다. | "1단계 — 멈춤 해제 의도 확인"을 누른다. 문구가 "1단계 확인됨 — 해제 의도 검증 완료"로 바뀐다. 다시 누르면 확인이 풀린다. |
-| 전체 봇 멈춤 해제 2단계 | `testid:ambient-estop-step2` | 1단계 확인 전과 요청 처리 중에는 비활성이다. | "2단계 — 전체 봇 다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇 멈춤이 해제되었습니다" 알림이 뜬다. 실패하면 "전체 봇 멈춤을 해제할 수 없습니다" 알림이 뜨고 창은 남는다. |
+| 전체 봇 멈춤 해제, 첫 확인 | `testid:ambient-estop-step1` | 범위는 봇, 예약, 팩토리, 직접 시작한 대화다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. 상단 바 "..." 메뉴의 "전체 봇 다시 켜기"나 설정의 "열기"로 창을 연다. 봇 화면의 단추는 창 없이 바로 멈추고 바로 다시 켠다. 멈춤이 꺼져 있으면 창에 "취소"와 "전체 봇 멈춤"만 있고 초점은 "취소"에 있다. | "전체 봇 다시 켜기"를 누른다. "다시 켜면 기다리던 작업이 바로 시작될 수 있어요."가 보이고 버튼이 "다시 켜기"로 바뀐다. 초점은 "취소"로 간다. |
+| 전체 봇 멈춤 해제, 마지막 확인 | `testid:ambient-estop-step2` | 첫 확인을 누른 뒤에만 나온다. 요청 처리 중에는 비활성이다. | "다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇을 다시 켰어요" 알림이 뜬다. 실패하면 창이 남고 창 안에 오류 문구가 보인다. |
 | 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
 | 상태 바 계정 전환 알약 | `testid:statusbar-failover-pill` | 한도 정보가 있고, 앱을 연 뒤 계정 전환 이벤트를 받았을 때만 나온다. | "전환됨: A → B"를 누른다. 설정 화면으로 이동한다. |
 | 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |
 | 상태 바 전체 작업 멈춤 메뉴 | `testid:statusbar-stop-trigger` | 범위는 등록된 모든 저장소의 자동 작업이다. 요청 처리 중에는 버튼이 비활성이다. | 오른쪽 끝 일시정지 아이콘을 누른다. 실행과 잠금이 없으면 "Nothing running to stop" 안내만 있다. 실행 중이면 "Pause new work only"와 "Stop active runs too"가 있다. 잠금 중이면 "Resume all work"가 있고, 멈춤 잠금이면 "Stop active runs too"도 있다. 자동 작업 상태가 없으면 세션 수 안내만 있다. "Stop active runs too"는 확인 창을 먼저 띄우고 "닫기"는 요청하지 않는다. |
 | 호스트 연결 다시 확인 | `testid:host-disconnect-retry` | "연결 끊김 — 시각 기준" 배너가 보일 때만 나온다. | "다시 확인"을 누른다. 확인이 끝날 때까지 아이콘이 돌고 버튼이 비활성이다. |
-| 호스트 재개 | `testid:host-mode-resume-button` | 재부팅 뒤 멈춤 배너에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 격리 배너와 복원 볼륨 배너에는 버튼이 없다. 연결이 끊기면 비활성이다. | "재개"를 누른다. 요청 중에는 "재개 요청 중…"과 비활성이다. 성공하면 "호스트 재개를 요청했습니다. 서버가 일반 모드로 다시 시작됩니다." 알림이 뜬다. 배너는 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 "호스트 재개 실패" 알림이 뜬다. |
+| 호스트 재개 | `testid:host-mode-resume-button` | 컴퓨터를 다시 켠 뒤 멈춘 알림에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 읽기만 되는 알림과 데이터를 확인하는 알림에는 버튼이 없다. 연결이 끊기면 비활성이다. | "다시 시작"을 누른다. 요청 중에는 "다시 시작하는 중…"과 비활성이다. 성공하면 "다시 시작을 요청했어요."로 시작하는 알림이 뜬다. 멈춘 알림은 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 멈춘 알림 안에 까닭이 나오고 버튼은 남는다. "멈춘 채로 두기"를 누르면 한 줄로 줄고, 버튼은 그대로 보인다. "펼치기"로 되돌린다. |
 | 팩토리 마무리 후 중지 | `testid:kill-switch-drain` | 팩토리 패널이나 팩토리 뷰 머리글이다. 범위는 이 프로젝트 팩토리다. "Kill switch" 메뉴는 중지 설정이 꺼져 있고 마무리 중이 아닐 때만 나온다. | "Kill switch"에서 "Finish current work, then stop"을 고른다. "Finish current work, then stop?" 창과 시간 제한 선택(기본 "No time limit")이 뜬다. "Cancel"은 요청 없이 닫는다. |
 | 팩토리 즉시 중지 | `testid:kill-switch-now` | "Kill switch" 메뉴가 보일 때다. 마무리 중에는 메뉴 대신 별도 "Stop now" 버튼이 있다. | "Stop now"를 고른다. "Stop this factory now?" 창이 뜬다. "Cancel"은 요청 없이 닫는다. 중지 설정이 켜지면 "Kill switch"와 "Resume" 없이 "Release kill switch"만 남는다. |
 | 팩토리 마무리 재개 | `testid:factory-drain-resume` | 마무리가 진행 중일 때만 나온다. 팩토리 뷰 머리글의 루프 일시정지용 "Resume"은 마무리 중에 숨는다. | "Resume"을 누른다. 확인 창 없이 바로 요청한다. 루프가 일시정지면 루프 재개를, 아니면 마무리 취소를 요청한다. 요청 중에는 비활성이다. 성공 알림은 "Factory resumed"나 "Project stop setting is off"다. |
@@ -703,7 +707,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 에이전트 메모리 탭 | `testid:agent-config-sync-cli-btn`, `testid:agent-config-sync-cli-confirm-btn` | 데스크톱 폭에서만 보인다. 휴대폰 폭에서는 동기화 막대가 없다. | 동기화 버튼을 누르면 확인 문구와 확인 버튼이 나온다. 확인을 누르면 진행 중 비활성이 되고, 끝나면 결과 목록이나 오류 문구를 본다. |
+| 에이전트 메모리 탭 | `testid:cli-guides`, `testid:cli-guides-idle`, `testid:agent-config-sync-cli-btn`, `testid:cli-guides-dialog`, `testid:agent-config-sync-cli-confirm-btn` | 데스크톱 폭에서만 보인다. 휴대폰 폭에서는 없다. 도구마다 "같음", "다름", "파일 없음", "확인 못 함"이 뜬다. 모두 확인했고 바뀔 도구가 없으면 버튼 대신 이유가 뜬다. 확인 못 한 도구가 있으면 버튼이 그대로 있다. 상태를 읽지 못하면 버튼이 그대로 있고, 누르면 설치한 모든 도구를 바꾼다고 알린다. | "지침 맞추기"를 누르면 확인 창에 도구별로 바뀔 내용이 나온다. "취소"는 아무것도 쓰지 않는다. "바꾸기"를 누르면 진행 중 비활성이 되고, 끝나면 "같음"과 원래 파일 이름이나 오류 문구를 본다. |
 | 자동화 상세 분류 신고 | `testid:automation-triage-report-trigger`, `testid:triage-issue-number-input`, `testid:triage-issue-title-input`, `testid:triage-decision-select`, `testid:triage-duplicate-of-input`, `testid:triage-summary-input` | 프로젝트 자동화 상세 화면을 연다. 중복 대상 칸은 결정이 중복일 때만 보인다. | 신고 버튼으로 대화상자를 연다. 이슈 번호, 제목, 요약을 입력한다. 결정을 중복으로 바꾸면 중복 대상 번호 칸이 나타난다. |
 | 자동화 상세 분류 신고 | `testid:triage-allow-start-checkbox`, `testid:triage-report-submit` | 시작 허용 체크는 결정이 준비됨일 때만 보인다. 격리 환경에서만 제출한다. | 양의 정수 번호와 요약이 있어야 제출이 켜진다. 중복이면 대상 번호도 필요하다. 제출하면 대화상자가 닫히고 알림이, 실패하면 오류 문구가 나온다. |
 | 결정 카드 머리 | `testid:decision-metrics-trigger` | 지표 열기 처리기가 있을 때만 보인다. 서버가 지표 비활성으로 응답하면 이후 사라진다. | 버튼을 누르면 결정 지표 대화상자가 열린다. |
