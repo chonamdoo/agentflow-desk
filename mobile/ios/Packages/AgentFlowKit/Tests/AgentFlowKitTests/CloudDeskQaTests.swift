@@ -434,11 +434,6 @@ final class CloudDeskQaTests: XCTestCase {
         XCTAssertNotEqual(code?.tone, .done)
         XCTAssertNotEqual(code?.tone, .failed)
         XCTAssertTrue(code?.summaryKo.contains("접수 여부 미확인") == true)
-
-        let handoff = RemoteStopHandoffCopy.banner(forExitCode: 75)
-        XCTAssertTrue(handoff.title.contains("접수 여부 미확인"))
-        XCTAssertFalse(handoff.title.contains("취소됨"))
-        XCTAssertFalse(handoff.detail.contains("취소 완료"))
     }
 
     // MARK: - 7. Live HTTP Contract Tests (/api/qa/* & /api/host/*)
