@@ -10,7 +10,7 @@ use crate::features::af_cli::compositions;
 
 const ROW_KIND: &str = "workflow";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
-const NOT_SHOWN: &str = "this plan chooses a workflow and this app does not show it; update the app and approve again, or reject the plan";
+const NOT_SHOWN: &str = "이 화면이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 화면을 새로고침하거나 앱을 업데이트한 뒤 다시 승인해 주세요.";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Agent Flow kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
 

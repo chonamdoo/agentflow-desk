@@ -292,6 +292,11 @@ async fn plan_with_a_workflow_waits_for_an_app_that_shows_it() {
             "{}",
             answer.1
         );
+        let shown_by_an_old_page = answer.1["error"]["message"].as_str().expect("message");
+        assert!(
+            shown_by_an_old_page.contains("새로고침"),
+            "{shown_by_an_old_page}"
+        );
         assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
         assert_eq!(proposed_slices(&fx, &seeded).await.len(), 2);
     }
