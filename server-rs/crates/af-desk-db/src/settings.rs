@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 
 use crate::migrate::DbError;
 
+pub use af_protocol::providers::{
+    ACCOUNT_FAILOVER_PROVIDERS, CLI_AUTO_UPDATE_PROVIDERS, KNOWN_PROVIDER_IDS, TRANSIT_PROVIDER_IDS,
+};
 pub use af_protocol::settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
     AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
@@ -16,14 +19,10 @@ pub use af_protocol::settings::{
     RESPONSE_STYLE_PRESETS,
 };
 
-pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
-pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-pub const CLI_AUTO_UPDATE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
-pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1838,14 +1837,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
 }
 
 pub fn normalize_provider_id(id: &str) -> &str {
-    let trimmed = id.trim();
-    if trimmed.eq_ignore_ascii_case("claude-code") {
-        "claude"
-    } else if trimmed.eq_ignore_ascii_case("antigravity") {
-        "agy"
-    } else {
-        trimmed
-    }
+    af_protocol::providers::canonical_provider_id(id)
 }
 
 pub fn is_direct_api_runtime_id(id: &str) -> bool {
@@ -2010,50 +2002,8 @@ pub fn parse_session_auto_compact_override(start_meta: Option<&str>) -> SessionA
     SessionAutoCompactOverride::Inherit
 }
 
-pub fn resolve_known_model_context_window(provider: &str, model: Option<&str>) -> Option<i64> {
-    let raw = model?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("[1m]") || lower.contains("-1m") || lower.contains("gemini") {
-        return Some(1_000_000);
-    }
-    if lower.starts_with("claude-")
-        || matches!(lower.as_str(), "fable" | "opus" | "sonnet" | "haiku")
-    {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6-astra-mini")
-        || lower.starts_with("gpt-6-nova")
-        || lower.starts_with("gpt-5.6-luna")
-        || lower.starts_with("gpt-5.4-mini")
-    {
-        return Some(272_000);
-    }
-    if lower.starts_with("gpt-5.5-terra") {
-        return Some(200_000);
-    }
-    if lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5.6")
-        || lower.starts_with("gpt-5.5")
-        || lower.starts_with("gpt-5.4")
-        || lower.starts_with("gpt-5.3")
-        || lower.starts_with("gpt-5.2")
-        || lower.starts_with("gpt-5.1")
-        || lower.starts_with("gpt-5")
-    {
-        return Some(400_000);
-    }
-    if lower.starts_with("gpt-4o")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        return Some(128_000);
-    }
-    let _ = provider;
-    None
+pub fn resolve_known_model_context_window(_provider: &str, model: Option<&str>) -> Option<i64> {
+    af_protocol::providers::model_traits(model?).context_window
 }
 
 pub fn resolve_effective_compaction_threshold(

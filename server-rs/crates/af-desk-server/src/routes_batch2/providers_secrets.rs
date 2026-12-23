@@ -1566,7 +1566,10 @@ pub async fn handle(
                                 return Some(json_error_opts(
                                     StatusCode::BAD_REQUEST,
                                     "unknown_provider",
-                                    "Unsupported provider for login command",
+                                    &crate::setup_status::login_command_refusal(
+                                        kind,
+                                        "Unsupported provider for login command",
+                                    ),
                                     ctx.csp_host,
                                     ctx.skip_csp,
                                 ));
@@ -1939,7 +1942,7 @@ pub async fn handle(
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "unknown_tool",
-                "Unknown tool",
+                &crate::setup_status::login_command_refusal(tool, "Unknown tool"),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -3248,6 +3251,16 @@ async fn probe_subscription_cli_account(
                 .await
                 .snapshot
         }
+        #[cfg(feature = "synthetic-provider")]
+        _ => AccountProbeSnapshot {
+            auth_state: "unknown".to_string(),
+            last_checked_at: now_iso(),
+            quota_status: Some("manual_only".to_string()),
+            verification_state: Some("unverified".to_string()),
+            isolation_status: Some("host_shared".to_string()),
+            identity_source: Some("none".to_string()),
+            ..AccountProbeSnapshot::default()
+        },
     }
 }
 
@@ -4875,6 +4888,7 @@ fn build_login_command_payload(
 ) -> Option<Value> {
     let provider = SupportedProvider::from_id(provider_kind).ok()?;
     let desc = provider.descriptor();
+    let login_command = desc.setup.sign_in_command()?;
     let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
     argv.push(desc.binary_name);
     argv.extend_from_slice(desc.setup.login_args);
@@ -4896,7 +4910,7 @@ fn build_login_command_payload(
                 let command = format!(
                     "{} {} {} {} {} {}",
                     assignments,
-                    desc.setup.login_command,
+                    login_command,
                     args[0],
                     quote(&args[1]),
                     args[2],
@@ -4918,7 +4932,7 @@ fn build_login_command_payload(
                 resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), None);
             Some(json!({
                 "accountId": account_id,
-                "command": desc.setup.login_command,
+                "command": login_command,
                 "argv": argv,
                 "envKeys": [desc.account_env.profile_dir.env_var_name()],
                 "env": resolved.env,
@@ -4934,7 +4948,7 @@ fn build_login_command_payload(
                 &home_dir,
             )
         }
-        ProfileDirEnv::CodexHome => {
+        _ => {
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
@@ -4945,16 +4959,16 @@ fn build_login_command_payload(
                 let cmd = if desc.account_env.profile_dir == ProfileDirEnv::CodexHome {
                     crate::providers::codex_auth::format_codex_isolated_login_command(
                         pdir,
-                        desc.setup.login_command,
+                        login_command,
                     )
                 } else {
-                    desc.setup.login_command.to_string()
+                    login_command.to_string()
                 };
                 (s, cmd)
             } else {
                 (
                     resolve_user_home_dir(data_dir).display().to_string(),
-                    desc.setup.login_command.to_string(),
+                    login_command.to_string(),
                 )
             };
             Some(json!({
@@ -4967,8 +4981,6 @@ fn build_login_command_payload(
                 "profileDir": dir,
             }))
         }
-        #[cfg(test)]
-        ProfileDirEnv::Custom(_) => None,
     }
 }
 

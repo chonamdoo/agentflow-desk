@@ -787,18 +787,8 @@ pub fn resolve_session_cwd_from_project(
 /// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
 pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    let normalized = match normalize_provider_id(&lower) {
-        "antigravity" => "agy",
-        other => other,
-    };
-    if is_known_provider_id(normalized) || normalized == "agy" {
-        Some(normalized.to_string())
-    } else {
-        None
-    }
+    let normalized = normalize_provider_id(&lower);
+    is_known_provider_id(normalized).then(|| normalized.to_string())
 }
 
 fn patch_optional_nullable_text(
