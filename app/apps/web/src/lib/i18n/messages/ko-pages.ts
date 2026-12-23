@@ -203,7 +203,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "factory.spec.viewOnly": "보기 전용 연결이에요. 컴퓨터의 앱에서 결정해 주세요.",
   "factory.spec.loadFailed": "계획을 불러오지 못했어요.",
   "factory.spec.notWaiting": "승인을 기다리는 계획이 없어요.",
-  "factory.spec.asksAgain": "차례가 되면 다시 승인을 물어요.",
+  "factory.spec.asksAgain":
+    "차례가 되면 다시 승인을 물어요. 그때 계획 승인이 꺼져 있으면 바로 시작해요.",
+  "factory.spec.startedWithout":
+    "계획 승인이 꺼져 있어서 다시 묻지 않았어요. 요청한 내용은 전달되지 않은 채 에이전트가 시작했어요.",
   "factory.spec.changesPlaceholder": "무엇을 바꿔야 하나요?",
   "factory.spec.changesSaved":
     "요청은 저장됐어요. 아직 에이전트에게 자동으로 전달되지 않아요. 작업 상세에서 Retry를 누르면 다시 승인을 물어요.",
