@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
-use desk_protocol::work_tasks::{UnfinishedWork, WorkTaskControl, unfinished_work_titles};
+use desk_protocol::work_tasks::WorkTaskControl;
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -578,7 +578,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), ArchiveFailure>,
+        result: Result<(), String>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -4422,35 +4422,24 @@ impl BackendController {
         });
     }
 
-    pub fn archive_session(
-        &self,
-        project_id: String,
-        session_id: String,
-        unfinished: Option<UnfinishedWork>,
-    ) {
+    pub fn archive_session(&self, project_id: String, session_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
-                result: Err(ArchiveFailure::Refused(
-                    "Desk 서버에 연결되지 않았습니다.".to_string(),
-                )),
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let archived = match unfinished {
-                Some(choice) => client.archive_session_with_work(&session_id, choice).await,
-                None => client.archive_session(&session_id, false).await.map(|_| ()),
-            };
-            let result = match archived {
-                Ok(()) => {
+            let result = match client.archive_session(&session_id, false).await {
+                Ok(_) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(())
                 }
-                Err(err) => Err(archive_failure(&err, unfinished)),
+                Err(err) => Err(format_archive_session_error(&err)),
             };
             let _ = tx
                 .send(BackendMsg::SessionArchived {
@@ -12027,21 +12016,6 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArchiveFailure {
-    WorkUnfinished,
-    WorkNotStopped(Vec<String>),
-    Refused(String),
-}
-
-fn archive_failure(err: &DeskError, asked: Option<UnfinishedWork>) -> ArchiveFailure {
-    match (unfinished_work_titles(err), asked) {
-        (Some(titles), Some(_)) => ArchiveFailure::WorkNotStopped(titles),
-        (Some(_), None) => ArchiveFailure::WorkUnfinished,
-        (None, _) => ArchiveFailure::Refused(format_archive_session_error(err)),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeFailure {
     NothingToResume(&'static str),
     Refused(&'static str),
@@ -16237,30 +16211,6 @@ Idle: 2
             status: 409,
             message: body.to_string(),
         }
-    }
-
-    #[test]
-    fn unfinished_work_is_asked_once_and_then_only_what_could_not_stop_is_named() {
-        let shared: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../design/fixtures/pm-work-tasks/responses.json"
-        ))
-        .expect("shared responses");
-        let row = shared["list"]["tasks"][0].clone();
-        let title = row["title"].as_str().expect("title").to_string();
-        let left = conflict(serde_json::json!({
-            "error": {"code": "work_tasks_active", "message": "Some work tasks are not finished"},
-            "tasks": [row],
-        }));
-        assert_eq!(archive_failure(&left, None), ArchiveFailure::WorkUnfinished);
-        assert_eq!(
-            archive_failure(&left, Some(UnfinishedWork::Stop)),
-            ArchiveFailure::WorkNotStopped(vec![title])
-        );
-        let other = conflict(serde_json::json!({"error": {"code": "af_run_not_ended"}}));
-        assert!(matches!(
-            archive_failure(&other, Some(UnfinishedWork::Stop)),
-            ArchiveFailure::Refused(reason) if reason.contains("진행 중인 작업")
-        ));
     }
 
     #[test]

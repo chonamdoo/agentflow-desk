@@ -19,43 +19,6 @@ impl WorkTaskControl {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnfinishedWork {
-    Keep,
-    Stop,
-}
-
-impl UnfinishedWork {
-    const fn wire(self) -> &'static str {
-        match self {
-            Self::Keep => "keep",
-            Self::Stop => "stop",
-        }
-    }
-}
-
-pub fn unfinished_work_titles(err: &DeskError) -> Option<Vec<String>> {
-    let DeskError::HttpStatus {
-        status: 409,
-        message,
-    } = err
-    else {
-        return None;
-    };
-    let body: Value = serde_json::from_str(message).ok()?;
-    if body["error"]["code"] != "work_tasks_active" {
-        return None;
-    }
-    let titles = body["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|task| task["title"].as_str())
-        .map(str::to_string)
-        .collect();
-    Some(titles)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkTasksUpdated {
     pub session_id: String,
@@ -102,22 +65,6 @@ impl DeskClient {
     ) -> Result<(), DeskError> {
         let url = self.work_tasks_url(session_id, &[task_id, control.path_segment()])?;
         self.bots_send_json::<Value, Value>(Method::POST, url, Some(&serde_json::json!({})))
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn archive_session_with_work(
-        &self,
-        session_id: &str,
-        unfinished: UnfinishedWork,
-    ) -> Result<(), DeskError> {
-        let mut url = self.work_tasks_url(session_id, &[])?;
-        url.path_segments_mut()
-            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
-            .pop()
-            .push("archive");
-        let body = serde_json::json!({"force": false, "workTasks": unfinished.wire()});
-        self.bots_send_json::<Value, Value>(Method::POST, url, Some(&body))
             .await
             .map(|_| ())
     }

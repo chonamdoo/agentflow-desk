@@ -29,9 +29,7 @@ use crate::thread_pane::slash_commands::{
 use crate::work_panel::WorkPanelEvent;
 use crate::work_request::{WorkAnswer, WorkRequestBody};
 use crate::work_request_card::WorkRequestAction;
-use crate::{
-    CenterMode, DeskApp, PendingDeleteConfirm, build_app_keybindings, platform_titlebar_options,
-};
+use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 const WAIT: Duration = Duration::from_secs(20);
 const WINDOW_HEIGHT: f32 = 900.0;
@@ -1124,7 +1122,7 @@ async fn finished_work_is_told_and_not_resumed(
     )
 }
 
-async fn deleting_the_conversation_asks_about_unfinished_work(
+async fn deleting_the_conversation_leaves_its_work_going(
     stage: &mut Stage<'_>,
     world: &World<'_>,
 ) -> Result<(), String> {
@@ -1134,26 +1132,6 @@ async fn deleting_the_conversation_asks_about_unfinished_work(
         let project = app.active_project_id.clone().unwrap_or_default();
         app.open_task_delete_confirm(&project, &pm, cx);
     })?;
-    stage.press("delete-confirm-submit", |app, cx| {
-        app.confirm_pending_delete(cx);
-    })?;
-    stage
-        .until("the question about unfinished work", |app, _| {
-            matches!(
-                app.pending_delete_confirm,
-                Some(PendingDeleteConfirm::UnfinishedWork { .. })
-            )
-        })
-        .await?;
-    check(
-        world.server.session(&world.pm)["archivedAt"].is_null(),
-        "asking must not archive the conversation",
-    )?;
-    stage.shows(
-        &["작업을 어떻게 할까요?", "작업은 계속", "모두 멈추기"],
-        &[],
-    )?;
-    stage.capture("8-unfinished-work")?;
     stage.press("delete-confirm-submit", |app, cx| {
         app.confirm_pending_delete(cx);
     })?;
@@ -1174,10 +1152,10 @@ async fn deleting_the_conversation_asks_about_unfinished_work(
         world.pm,
         post["id"].as_str().unwrap_or_default()
     );
-    let stopped = server.ok("GET", &path, None);
+    let kept = server.ok("GET", &path, None);
     check(
-        stopped["task"]["status"] == "paused" && stopped["task"]["reason"] == "user",
-        &format!("the unfinished task must be stopped by the person: {stopped}"),
+        kept["task"]["id"] == post["id"] && kept["task"]["reason"] != "user",
+        &format!("deleting the conversation must not touch its work: {kept}"),
     )
 }
 
@@ -1244,7 +1222,7 @@ async fn run_journey(
     println!("work_panel_journey: finished work PASSED");
     narrow_window_folds_the_panel(stage).await?;
     println!("work_panel_journey: narrow window PASSED");
-    deleting_the_conversation_asks_about_unfinished_work(stage, world).await?;
+    deleting_the_conversation_leaves_its_work_going(stage, world).await?;
     println!("work_panel_journey: delete with unfinished work PASSED");
     Ok(())
 }
