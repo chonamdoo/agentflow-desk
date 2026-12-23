@@ -514,7 +514,7 @@ public struct ConnectionReducer: MviReducer {
             next.isCheckingHealth = false
             next.isSigningOut = false
             next.health = nil
-            next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
+            next.errorMessage = ExpiredLinkCopy.message
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):

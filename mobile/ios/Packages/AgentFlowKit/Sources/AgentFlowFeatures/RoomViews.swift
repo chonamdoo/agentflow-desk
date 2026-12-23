@@ -360,6 +360,7 @@ public struct EditRoomMembersSheetView: View {
 /// Multi-bot group room detail screen with live WebSocket events, per-bot provider/model badges,
 /// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
 public struct RoomDetailView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let roomId: String
     private let initialRoomName: String
@@ -481,10 +482,16 @@ public struct RoomDetailView: View {
             } trailing: {
                 if let onOpenConnection {
                     AgentFlowCircleIconButton(
-                        systemName: "laptopcomputer",
-                        accessibilityLabel: "기기 연결",
+                        systemName: expiredLink == nil ? "laptopcomputer" : "wifi.slash",
+                        accessibilityLabel: expiredLink == nil ? "기기 연결" : ExpiredLinkCopy.accessibilityLabel,
                         accessibilityIdentifier: "room-connection-button",
-                        action: onOpenConnection
+                        action: {
+                            if let expiredLink {
+                                expiredLink.reconnect()
+                            } else {
+                                onOpenConnection()
+                            }
+                        }
                     )
                 } else if canMutate, room != nil {
                     AgentFlowCircleIconButton(
@@ -549,7 +556,7 @@ public struct RoomDetailView: View {
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                                .disabled(state.isSending || state.isLoading)
+                                .disabled(state.isSending || state.isLoading || expiredLink != nil)
                                 .accessibilityIdentifier("room-resume-button")
                             }
                         }
@@ -656,7 +663,7 @@ public struct RoomDetailView: View {
                                    state.heldExecutions[id] != .accepted {
                                     HeldExecutionCard(
                                         status: state.heldExecutions[id],
-                                        enabled: canMutate && state.canStartDelivery && !state.isLoading &&
+                                        enabled: canMutate && state.canStartDelivery && !state.isLoading && expiredLink == nil &&
                                             !Self.isOfflineConnectionError(state.errorMessage)
                                     ) { resume in
                                         store.send(.checkExecution(context, id, resume: resume))
@@ -752,14 +759,20 @@ public struct RoomDetailView: View {
             }
             if let onOpenConnection {
                 ToolbarItem(placement: .primaryAction) {
-                    Button(action: onOpenConnection) {
-                        Image(systemName: "laptopcomputer")
+                    Button {
+                        if let expiredLink {
+                            expiredLink.reconnect()
+                        } else {
+                            onOpenConnection()
+                        }
+                    } label: {
+                        Image(systemName: expiredLink == nil ? "laptopcomputer" : "wifi.slash")
                             .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                             .foregroundStyle(palette.fg)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Circle())
                     }
-                    .accessibilityLabel("기기 연결")
+                    .accessibilityLabel(expiredLink == nil ? "기기 연결" : ExpiredLinkCopy.accessibilityLabel)
                     .accessibilityIdentifier("room-connection-button")
                 }
             } else if canMutate, room != nil {
@@ -1146,7 +1159,7 @@ public struct RoomDetailView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(AchromaticPrimaryButtonStyle())
-                        .disabled(store.state.isSending || store.state.isLoading)
+                        .disabled(store.state.isSending || store.state.isLoading || expiredLink != nil)
                         .accessibilityIdentifier("room-owner-card-resume-\(card.cardId)")
                     } else {
                         Text(room.isEstopped ? "전체 정지가 해제된 뒤 다시 실행할 수 있습니다." : "현재 상태에서는 다시 실행할 수 없습니다.")
@@ -1256,6 +1269,7 @@ public struct RoomDetailView: View {
                         .opacity(isCommitting ? 0.55 : 1)
                         .accessibilityIdentifier("room-owner-card-dismiss-\(card.cardId)")
                     }
+                    .disabled(expiredLink != nil)
 
                 case .askOwner:
                     Text("아래 입력창에 답변을 보내면 대화가 이어집니다.")
@@ -1511,7 +1525,7 @@ public struct RoomDetailView: View {
                 .padding(.top, AgentFlowSpace.u2)
             }
 
-            if isOfflineError && store.state.pending == nil {
+            if isOfflineError && store.state.pending == nil && expiredLink == nil {
                 RoomOfflineReconnectButton(
                     hasDraft: hasDraft,
                     palette: palette,

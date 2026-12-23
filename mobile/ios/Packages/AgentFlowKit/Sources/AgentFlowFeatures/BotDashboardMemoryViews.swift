@@ -1850,6 +1850,7 @@ public struct BotDashboardSectionView: View {
 }
 
 public struct BotDetailWorkspaceSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let botId: String
@@ -2325,7 +2326,7 @@ public struct BotDetailWorkspaceSheet: View {
                             pendingConfirmation = .approveMemory(note)
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle())
-                        .disabled(!canMutate || viewModel.isMutating)
+                        .disabled(!canMutate || viewModel.isMutating || expiredLink != nil)
                         .accessibilityIdentifier("bot-memory-approve-\(note.noteId)")
                     }
                     if effectiveStatus.canForget {

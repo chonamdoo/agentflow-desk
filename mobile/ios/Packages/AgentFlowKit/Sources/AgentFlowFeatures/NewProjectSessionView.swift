@@ -703,6 +703,9 @@ public struct NewProjectSessionView: View {
     }
 
     private var composerFooterLabel: String {
+        if connection.state.isLinkExpired {
+            return ""
+        }
         if !isConnected {
             return "오프라인 상태입니다. 연결 후 직접 전송할 수 있습니다."
         }

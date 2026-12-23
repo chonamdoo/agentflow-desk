@@ -56,6 +56,7 @@ public struct BoardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     chips(state: state)
+                    ExpiredLinkLine()
 
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(

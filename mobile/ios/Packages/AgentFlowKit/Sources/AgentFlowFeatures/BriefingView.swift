@@ -597,6 +597,7 @@ public struct BriefingView: View {
                 Group {
                     if message.isError {
                         RefusalNoticeBanner(title: "실행 오류", detail: message.text)
+                            .environment(\.hidesRefusalNotices, false)
                     } else if message.role == .user {
                         HomeUserBubble(text: message.text)
                     } else {
@@ -638,6 +639,7 @@ public struct BriefingView: View {
     private var footer: String? {
         if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
         if estopActive { return "긴급 중지 중입니다." }
+        if connection.state.isLinkExpired { return nil }
         if !connection.state.canEditWorkspace { return "연결 상태와 쓰기 권한을 확인하세요." }
         if pickedBotUnavailable {
             return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."

@@ -223,6 +223,7 @@ public struct EvidenceListView: View {
                             action: onPair
                         )
                     } else {
+                        ExpiredLinkLine()
                         if let projError = projects?.state.errorMessage, activeSelection == nil || projectListWidth == nil {
                             RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
                         }
