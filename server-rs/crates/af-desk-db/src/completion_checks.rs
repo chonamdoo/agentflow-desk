@@ -5,14 +5,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::models::serialize_session_record_value;
 use crate::project_config::{CHECK_DEFAULT_TIMEOUT_SEC, ProjectCheckConfig};
+use crate::read::get_session_on_conn;
 use crate::settings::{is_provider_disabled, try_read_persisted_settings_json};
 use crate::write::{
     append_event_on_conn, new_uuid, now_iso, persist_settings_on_conn, set_policy_flag_on_tx,
     sha256_lower_hex, with_write_tx,
 };
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
-use crate::write_sessions::NEXT_ITEM_POSITION_SQL;
+use crate::write_sessions::{NEXT_ITEM_POSITION_SQL, record_delivered_input};
 
 pub const COMPLETION_CHECK_MAX_RETURNS: i64 = 3;
 pub const COMPLETION_CHECK_TURN_KIND: &str = "completion_check";
@@ -312,6 +314,7 @@ pub enum TryStartAutoTurnOutcome {
     Stale,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletionCheckUsageSummary {
@@ -719,6 +722,17 @@ pub(crate) fn upsert_completion_check_item_on_conn(
     Ok(item_json)
 }
 
+fn record_session_updated_on_conn(conn: &Connection, session_id: &str) -> Result<(), DbError> {
+    let session = serialize_session_record_value(&get_session_on_conn(conn, session_id)?)?;
+    append_event_on_conn(
+        conn,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": session }),
+    )?;
+    Ok(())
+}
+
 fn delete_waiting_auto_turn_on_conn(
     conn: &Connection,
     chain: &CompletionCheckChainRecord,
@@ -743,13 +757,16 @@ fn delete_waiting_auto_turn_on_conn(
         "DELETE FROM desk_flags WHERE key = ?1",
         [queued_provenance_key(&chain.session_id, &turn_id)],
     )?;
-    conn.execute(
+    let became_idle = conn.execute(
         "UPDATE sessions SET status = 'idle', updated_at = ?2 \
          WHERE id = ?1 AND status = 'queued' \
            AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 \
                            AND status IN ('running', 'starting', 'queued'))",
         params![chain.session_id, now_iso()],
     )?;
+    if became_idle > 0 {
+        record_session_updated_on_conn(conn, &chain.session_id)?;
+    }
     Ok(())
 }
 
@@ -757,7 +774,7 @@ fn load_queued_turn_payload_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
-) -> Result<Option<(String, String)>, DbError> {
+) -> Result<Option<(String, String, Value)>, DbError> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT t.thread_id, \
@@ -774,16 +791,14 @@ fn load_queued_turn_payload_on_conn(
     let Some((thread_id, raw_item)) = row else {
         return Ok(None);
     };
-    let prompt = raw_item
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("input")
-                .and_then(|i| i.get("text"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
-        .unwrap_or_default();
-    Ok(Some((thread_id, prompt)))
+    let Some(user_item) = raw_item.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        return Ok(None);
+    };
+    let prompt = user_item["input"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    Ok(Some((thread_id, prompt, user_item)))
 }
 
 fn clear_pending_meta_on_conn(conn: &Connection, chain_id: &str) -> Result<(), DbError> {
@@ -1216,21 +1231,6 @@ impl DeskDb {
         self.with_conn(|conn| is_completion_check_turn_on_conn(conn, session_id, turn_id))
     }
 
-    pub fn list_open_completion_check_chains(
-        &self,
-    ) -> Result<Vec<CompletionCheckChainRecord>, DbError> {
-        self.with_conn(|conn| {
-            if !table_ready(conn)? {
-                return Ok(Vec::new());
-            }
-            let sql = format!("{CHAIN_SELECT} WHERE state <> 'reported' ORDER BY created_at ASC");
-            let mut stmt = conn.prepare(&sql)?;
-            stmt.query_map([], row_to_chain)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(DbError::from)
-        })
-    }
-
     pub fn try_start_completion_check(
         &self,
         chain_id: &str,
@@ -1551,7 +1551,10 @@ impl DeskDb {
         session_id: &str,
         turn_id: &str,
     ) -> Result<Option<(String, String)>, DbError> {
-        self.with_conn(|conn| load_queued_turn_payload_on_conn(conn, session_id, turn_id))
+        self.with_conn(|conn| {
+            Ok(load_queued_turn_payload_on_conn(conn, session_id, turn_id)?
+                .map(|(thread_id, prompt, _)| (thread_id, prompt)))
+        })
     }
 
     pub fn running_auto_turn_origin_autonomy(
@@ -1834,7 +1837,7 @@ impl DeskDb {
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 }
-                let Some((thread_id, prompt)) =
+                let Some((thread_id, prompt, user_item)) =
                     load_queued_turn_payload_on_conn(tx, &chain.session_id, auto_turn_id)?
                 else {
                     let updated = tx.execute(
@@ -1908,6 +1911,14 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                record_delivered_input(
+                    tx,
+                    &chain.session_id,
+                    &thread_id,
+                    auto_turn_id,
+                    &user_item,
+                )?;
+                record_session_updated_on_conn(tx, &chain.session_id)?;
                 Ok(TryStartAutoTurnOutcome::Started {
                     chain: fresh,
                     turn_id: auto_turn_id.to_string(),
@@ -2119,7 +2130,7 @@ impl DeskDb {
                                 load_queued_turn_payload_on_conn(tx, &chain.session_id, &tid)
                                     .ok()
                                     .flatten()
-                                    .map(|(thread_id, prompt)| (tid, thread_id, prompt))
+                                    .map(|(thread_id, prompt, _)| (tid, thread_id, prompt))
                             }) {
                                 Some((turn_id, thread_id, prompt)) => {
                                     queued_recoveries.push(QueuedAutoTurnRecovery {
@@ -2152,6 +2163,7 @@ impl DeskDb {
                             tx.execute(
                                 "UPDATE completion_check_chains \
                                  SET state = 'reported', status = 'failed', reason = 'interrupted', \
+                                     stop_detail = NULL, \
                                      check_pgid = NULL, check_boot_id = NULL, check_leader_lstart = NULL, \
                                      check_restore_generation = NULL, check_unverified_since = NULL, \
                                      updated_at = ?2, reported_at = ?2 \
@@ -2178,20 +2190,7 @@ impl DeskDb {
         })
     }
 
-    pub fn record_completion_check_stop_for_project(
-        &self,
-        project_id: &str,
-        stopped_by: &str,
-        stop_detail: Option<&str>,
-    ) -> Result<Vec<InterruptedCompletionCheck>, DbError> {
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                record_stop_for_project_on_conn(tx, project_id, stopped_by, stop_detail, &now)
-            })
-        })
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn completion_check_usage_summary(
         &self,
         session_id: &str,

@@ -1152,7 +1152,7 @@ pub(crate) fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
-fn record_delivered_input(
+pub(crate) fn record_delivered_input(
     tx: &Connection,
     sid: &str,
     thread_id: &str,

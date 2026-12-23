@@ -18,6 +18,7 @@ use af_desk_db::completion_checks::{
     TryStartAutoTurnOutcome, TryStartCheckOutcome, build_completion_check_item_json,
     compute_commands_hash, read_project_completion_checks_setting,
 };
+use af_desk_db::models::EventRecord;
 use af_desk_db::project_config::{ProjectCheckConfig, ProjectCheckSpec};
 use af_desk_db::rusqlite::params;
 use af_desk_db::write_sessions::TurnOrigin;
@@ -823,6 +824,7 @@ fn k2_restart_keeps_the_returned_count_and_never_resends_the_same_failure() {
         assert_eq!(closed.state, STATE_REPORTED);
         assert_eq!(closed.status.as_deref(), Some(STATUS_FAILED));
         assert_eq!(closed.reason.as_deref(), Some(REASON_INTERRUPTED));
+        assert_eq!(closed.stop_detail, None);
         assert_eq!(closed.returned_count, 1);
     }
     let again = reopened
@@ -1193,6 +1195,42 @@ fn a_waiting_retry_turn_does_not_make_the_session_busy_or_start_by_a_generic_pat
         load(&db, &seed.chain).stopped_by.as_deref(),
         Some(STOP_USER_MESSAGE)
     );
+}
+
+#[test]
+fn a_started_retry_turn_announces_its_message_and_the_running_session() {
+    let root = TempDirGuard::new("retry-events");
+    let (_, db) = open_db(root.path());
+    let seed = seed_chain(&db, root.path());
+    start_check(&db, &seed.chain);
+    let is_message = |event: &EventRecord, turn: &str| {
+        event.event_type == "agent.item.completed"
+            && event.payload["turnId"] == turn
+            && event.payload["item"]["kind"] == "user_message"
+    };
+    let before_queue = db.head_seq().expect("seq");
+    let auto_turn = queue_retry(&db, &seed, 0);
+    let queued = db.list_events_after(before_queue, 100).expect("events");
+    assert!(!queued.iter().any(|event| is_message(event, &auto_turn)));
+
+    let before_start = db.head_seq().expect("seq");
+    start_retry(&db, &seed, &auto_turn);
+    let started = db.list_events_after(before_start, 100).expect("events");
+    let messages: Vec<_> = started
+        .iter()
+        .filter(|event| is_message(event, &auto_turn))
+        .collect();
+    assert_eq!(messages.len(), 1, "{started:?}");
+    assert_eq!(messages[0].payload["threadId"], seed.thread);
+    let input = &messages[0].payload["item"]["input"];
+    assert_eq!(input["text"], "fix the failure");
+    assert_eq!(input["origin"], COMPLETION_CHECK_USAGE_ORIGIN);
+    let session = started
+        .iter()
+        .find(|event| event.event_type == "session.updated")
+        .expect("session.updated");
+    assert_eq!(session.payload["session"]["id"], seed.session);
+    assert_eq!(session.payload["session"]["status"], "running");
 }
 
 #[test]
