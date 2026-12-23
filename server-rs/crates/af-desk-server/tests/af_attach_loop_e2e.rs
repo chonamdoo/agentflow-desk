@@ -2437,6 +2437,28 @@ async fn attach_no_human_marker_and_first_input() {
 
 #[tokio::test]
 async fn attach_worker_gets_ci_only_while_the_board_project_keeps_it_on() {
+    const PROBE: &str = "AF_ATTACH_CI_ENV_PROBE";
+    const NAME: &str = "attach_worker_gets_ci_only_while_the_board_project_keeps_it_on";
+    if std::env::var_os(PROBE).is_none() {
+        for server_ci in [Some("owner-value"), None] {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", NAME])
+                .env(PROBE, "1")
+                .env_remove("CI");
+            if let Some(value) = server_ci {
+                child.env("CI", value);
+            }
+            let out = child.output().expect("respawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "server CI {server_ci:?}: {stdout}"
+            );
+        }
+        return;
+    }
     let record_dir = temp_root("ci-rec");
     fs::create_dir_all(&record_dir).expect("create record dir");
     let record = record_dir.join("ci.log");

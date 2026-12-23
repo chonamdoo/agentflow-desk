@@ -108,8 +108,9 @@ impl Harness {
             data_dir,
             server: Some(server),
         };
-        harness.install_provider(&bin_dir, SupportedProvider::Codex);
-        harness.install_provider(&bin_dir, SupportedProvider::Claude);
+        for provider in SupportedProvider::ALL {
+            harness.install_provider(&bin_dir, provider);
+        }
         harness
     }
 
@@ -126,6 +127,23 @@ case "$*" in *HOLDPROBE*)
   printf 'held-end:%s\n' "${{CI-{UNSET}}}" >> '{log}'
   ;;
 esac
+if [ "${{1:-}}" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | /usr/bin/sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+      *'"method":"session/new"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-s-1"}}}}\n' "$id" ;;
+      *'"method":"session/prompt"'*)
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-s-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{REPLY}"}}}}}}}}'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+      *)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    esac
+  done
+  exit 0
+fi
 if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
   printf '%s\n' '{{"type":"thread.started","thread_id":"codex-th-1"}}'
   printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"{REPLY}"}}}}'
@@ -434,7 +452,7 @@ async fn project_agent_ci_env_reaches_only_runs_of_projects_that_keep_it_on() {
     let kept_on = harness.create_project("ci-on", true).await;
     let turned_off = harness.create_project("ci-off", false).await;
 
-    for provider in ["codex", "claude"] {
+    for provider in SupportedProvider::ALL.map(|provider| provider.descriptor().id) {
         let lines = harness.session_run_env(&turned_off, provider).await;
         assert_ci_absent(&lines, &format!("{provider} in the off project"));
         let lines = harness.session_run_env(&kept_on, provider).await;

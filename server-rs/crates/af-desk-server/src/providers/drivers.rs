@@ -429,7 +429,7 @@ impl ProviderCli {
                 .get_envs()
                 .any(|(key, value)| key == "CI" && value.is_some())
         {
-            let inherited = (!used_test_exec_env)
+            let inherited = (!self.clear_inherited_env)
                 .then(|| std::env::var_os("CI"))
                 .flatten();
             cmd.env("CI", inherited.unwrap_or_else(|| "true".into()));
