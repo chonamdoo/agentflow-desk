@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 mod common;
+#[path = "combo_e2e_matrix/compact_keeps_waiting_messages.rs"]
+mod compact_keeps_waiting_messages;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{
