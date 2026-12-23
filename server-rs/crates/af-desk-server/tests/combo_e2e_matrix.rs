@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 mod common;
+#[path = "combo_e2e_matrix/compact_keeps_waiting_messages.rs"]
+mod compact_keeps_waiting_messages;
 #[path = "support/fake_push.rs"]
 mod fake_push;
 #[path = "combo_e2e_matrix/phone_push_events.rs"]
