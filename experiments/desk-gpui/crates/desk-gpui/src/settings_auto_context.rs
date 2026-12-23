@@ -72,7 +72,9 @@ impl SettingsPane {
         let mut card = Self::render_section_card(
             palette,
             "기억과 스킬 자동 사용",
-            Some("대화에 무엇을 저절로 넣을지 정해요. 다음 답변부터 적용돼요."),
+            Some(
+                "대화에 무엇을 저절로 넣을지 정해요. 승인한 기억은 새 대화부터, 나머지는 다음 답변부터 적용돼요.",
+            ),
         );
         for choice in AutoContext::ALL {
             let on = *choice.value(&mut self.settings);

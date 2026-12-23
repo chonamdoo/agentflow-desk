@@ -20,6 +20,8 @@ pub struct ScheduleWords {
     pub day_of_month: Option<u8>,
     #[serde(default)]
     pub relative_minutes: Option<i64>,
+    #[serde(default)]
+    pub deep_drill: bool,
 }
 
 impl DeskClient {

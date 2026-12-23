@@ -9,7 +9,7 @@ use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::routine_modal::{RoutineModal, SchedulePresetMode};
 
-const SOURCES: &[&str] = &["routine_modal.rs"];
+const SOURCES: &[&str] = &["routine_modal.rs", "routine_modal/words.rs"];
 
 const LONG_WORKFLOW_NAME: &str = "매우긴연결워크플로우이름-배포전회귀검증및보안감사파이프라인-01";
 const LONG_WORKFLOW_LABEL: &str =

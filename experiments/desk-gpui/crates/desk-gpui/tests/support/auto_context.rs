@@ -55,6 +55,27 @@ impl Screen<'_> {
             .expect("press the switch");
     }
 
+    async fn press_refused(&self, cx: &mut AsyncApp, choice: AutoContext) {
+        let kept = self.shown(cx);
+        self.app
+            .update(cx, |app, cx| {
+                app.settings_pane.update(cx, |pane, _| pane.notice = None);
+            })
+            .expect("clear the notice");
+        self.press(cx, choice);
+        wait_for(cx, "switch refused with a reason", WAIT, |cx| {
+            let refused = self
+                .app
+                .read_with(cx, |app, cx| {
+                    let notice = &app.settings_pane.read(cx).notice;
+                    notice.as_ref().is_some_and(|(_, failed)| *failed)
+                })
+                .unwrap_or(false);
+            refused && self.shown(cx) == kept
+        })
+        .await;
+    }
+
     fn routines(&self, base_url: &str) -> Vec<Value> {
         let path = format!("/api/bots/{}/routines", self.bot_id);
         let (status, body) = http_json(base_url, "GET", &path, Some(self.token), None);
@@ -165,6 +186,11 @@ impl Screen<'_> {
         assert!(prompt.contains("PR"), "{prompt}");
         assert_eq!(cron.replace("1,2,3,4,5", "1-5"), "0 9 * * 1-5");
         assert!(self.routines(base_url).is_empty(), "reading must not save");
+        let deep = self
+            .read_words(cx, "평일 아침 9시에 딥드릴로 검토할 PR 알려 줘")
+            .await;
+        assert!(deep.is_ok(), "{deep:?}");
+        let (title, _, _) = self.form(cx);
 
         self.enter(cx, RoutineField::Title, None);
         wait_for(cx, "schedule saved", WAIT, |cx| {
@@ -178,11 +204,9 @@ impl Screen<'_> {
     }
 
     pub(super) async fn refuse_while_cut_off(&self, cx: &mut AsyncApp) {
-        self.press(cx, AutoContext::Quote);
-        wait_for(cx, "switch returned to the saved value", WAIT, |cx| {
-            self.shown(cx) == (true, true, false)
-        })
-        .await;
+        for choice in [AutoContext::Quote, AutoContext::Recall, AutoContext::Skills] {
+            self.press_refused(cx, choice).await;
+        }
         self.open_new_schedule(cx).await;
         let empty = self.form(cx);
         let cut = self.read_words(cx, WORDS).await;
@@ -242,24 +266,7 @@ impl Screen<'_> {
         .await;
 
         for choice in [AutoContext::Quote, AutoContext::Recall, AutoContext::Skills] {
-            self.app
-                .update(cx, |app, cx| {
-                    app.settings_pane.update(cx, |pane, _| pane.notice = None);
-                })
-                .expect("clear the notice");
-            self.press(cx, choice);
-            assert_ne!(self.shown(cx), (true, true, false), "{choice:?}");
-            wait_for(cx, "view only switch refused", WAIT, |cx| {
-                let refused = self
-                    .app
-                    .read_with(cx, |app, cx| {
-                        let notice = &app.settings_pane.read(cx).notice;
-                        notice.as_ref().is_some_and(|(_, failed)| *failed)
-                    })
-                    .unwrap_or(false);
-                refused && self.shown(cx) == (true, true, false)
-            })
-            .await;
+            self.press_refused(cx, choice).await;
             assert_eq!(self.saved(base_url), (true, true, false), "{choice:?}");
         }
 
@@ -288,6 +295,7 @@ impl Screen<'_> {
         let routines = self.routines(base_url);
         assert_eq!(routines.len(), 1, "{routines:?}");
         assert_eq!(routines[0]["title"], title, "{routines:?}");
+        assert_eq!(routines[0]["deepDrill"], true, "{routines:?}");
         assert!(title.contains("PR"), "{title}");
     }
 }

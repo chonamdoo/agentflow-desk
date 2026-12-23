@@ -696,6 +696,7 @@ impl RoutineModalState {
                     critical: Some(self.critical),
                     skill_ids: None,
                     workflow_id: self.selected_workflow_id.clone(),
+                    deep_drill: self.words.deep_drill.then_some(true),
                 },
             })
         }

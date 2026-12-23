@@ -2,6 +2,7 @@ use super::*;
 use crate::backend::{BackendController, format_automation_api_error_ko};
 use crate::ui_components::render_secondary_button;
 use desk_protocol::schedule_words::ScheduleWords;
+use std::sync::atomic::Ordering;
 
 const HINT: &str = "적은 말로 날짜와 시각을 채워요. 만들기 전에 고칠 수 있어요.";
 const READING: &str = "적은 말을 읽고 있어요.";
@@ -9,6 +10,10 @@ const NOT_READ: &str = "언제 할지 읽지 못했어요. ‘평일 아침 9시
 const ONLY_ONCE: &str =
     "한 번만 하는 예약은 채우지 못해요. ‘평일 아침 9시’처럼 되풀이할 때를 적어 주세요.";
 const NOT_CONNECTED: &str = "Desk 서버에 연결되지 않았습니다.";
+const RECONNECTED: &str = "읽는 동안 연결이 바뀌었어요. 다시 눌러 주세요.";
+const EDITED: &str = "읽는 동안 고친 내용이 있어서 채우지 않았어요. 다시 눌러 주세요.";
+const DEEP_DRILL: &str =
+    "딥 드릴(2단계 심화 분석)로 실행해요. 빼려면 그 말을 지우고 다시 채워 주세요.";
 
 type WordsRead = Result<ScheduleWords, String>;
 pub(crate) type ReadWordsHandler =
@@ -18,7 +23,13 @@ pub(crate) type ReadWordsHandler =
 pub(crate) struct Words {
     pub(crate) input: ComposerBuffer,
     pub(crate) note: Option<Result<String, String>>,
-    reading: bool,
+    pub(super) deep_drill: bool,
+    reading: Option<Arc<()>>,
+}
+
+struct Reading {
+    request: Arc<()>,
+    typed: (SchedulePresetMode, [String; 4]),
 }
 
 pub(super) fn not_connected() -> ReadWordsHandler {
@@ -29,10 +40,12 @@ pub(super) fn not_connected() -> ReadWordsHandler {
 
 impl BackendController {
     pub(crate) fn read_schedule_words(&self, text: String, done: async_channel::Sender<WordsRead>) {
+        let connection = self.connection_generation();
         let (Some(client), _) = self.scoped_client() else {
             let _ = done.try_send(Err(NOT_CONNECTED.to_string()));
             return;
         };
+        let live = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let read = client.read_schedule_words(&text).await.map_err(|err| {
                 match err.api_error_code().as_deref() {
@@ -40,6 +53,11 @@ impl BackendController {
                     _ => format_automation_api_error_ko(&err),
                 }
             });
+            let read = if live.load(Ordering::Acquire) == connection {
+                read
+            } else {
+                Err(RECONNECTED.to_string())
+            };
             let _ = done.send(read).await;
         });
     }
@@ -67,6 +85,39 @@ impl RoutineModalState {
         order[(at + step) % order.len()]
     }
 
+    fn typed(&self) -> (SchedulePresetMode, [String; 4]) {
+        let fields = [
+            &self.words.input,
+            &self.title_composer,
+            &self.prompt_composer,
+            &self.schedule_arg_composer,
+        ];
+        (self.mode, fields.map(|field| field.text().to_string()))
+    }
+
+    fn start_reading(&mut self) -> Reading {
+        let request = Arc::new(());
+        self.words.reading = Some(request.clone());
+        self.words.note = None;
+        Reading {
+            request,
+            typed: self.typed(),
+        }
+    }
+
+    fn finish_reading(&mut self, asked: Reading, read: WordsRead) {
+        let current = self.words.reading.as_ref();
+        if !current.is_some_and(|request| Arc::ptr_eq(request, &asked.request)) {
+            return;
+        }
+        self.words.reading = None;
+        self.words.note = Some(if self.submitting || self.typed() != asked.typed {
+            Err(EDITED.to_string())
+        } else {
+            read.and_then(|read| self.fill(read))
+        });
+    }
+
     fn fill(&mut self, read: ScheduleWords) -> Result<String, String> {
         if read.relative_minutes.is_some() {
             return Err(ONLY_ONCE.to_string());
@@ -92,6 +143,7 @@ impl RoutineModalState {
             composer.clear();
             composer.replace_text_in_range(None, text);
         }
+        self.words.deep_drill = read.deep_drill;
         self.error_message = None;
         Ok(if read.schedule_mode == "custom" {
             "적은 주기를 Cron 식으로 채웠어요. 확인하고 만들어 주세요.".to_string()
@@ -106,7 +158,7 @@ impl RoutineModalState {
 
 impl RoutineModal {
     pub(crate) fn fill_from_words(&mut self, cx: &mut Context<Self>) {
-        if self.state.words.reading || self.state.submitting {
+        if self.state.words.reading.is_some() || self.state.submitting {
             return;
         }
         self.state.words.input.unmark_text();
@@ -116,22 +168,16 @@ impl RoutineModal {
             cx.notify();
             return;
         }
-        self.state.words.reading = true;
-        self.state.words.note = None;
+        let reading = self.state.start_reading();
         let (done, read) = async_channel::bounded(1);
-        (self.read_words)(asked.clone(), done);
+        (self.read_words)(asked, done);
         cx.spawn(async move |this, cx| {
             let read = read
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(NOT_CONNECTED.to_string()));
             let _ = this.update(cx, |modal, cx| {
-                let state = &mut modal.state;
-                state.words.reading = false;
-                if state.words.input.text().trim() == asked && !state.submitting {
-                    let note = read.and_then(|read| state.fill(read));
-                    state.words.note = Some(note);
-                }
+                modal.state.finish_reading(reading, read);
                 cx.notify();
             });
         })
@@ -149,7 +195,7 @@ impl RoutineModal {
         let words = &self.state.words;
         let active = self.state.active_field == RoutineField::Words;
         let (note, failed) = match &words.note {
-            _ if words.reading => (READING.to_string(), false),
+            _ if words.reading.is_some() => (READING.to_string(), false),
             Some(Ok(note)) => (note.clone(), false),
             Some(Err(note)) => (note.clone(), true),
             None => (HINT.to_string(), false),
@@ -216,6 +262,14 @@ impl RoutineModal {
                     .text_color(rgb(if failed { palette.needs } else { palette.fg3 }))
                     .child(note),
             )
+            .when(words.deep_drill, |column| {
+                column.child(
+                    div()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.fg3))
+                        .child(DEEP_DRILL),
+                )
+            })
     }
 }
 

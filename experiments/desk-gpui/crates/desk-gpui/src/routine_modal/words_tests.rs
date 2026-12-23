@@ -118,3 +118,66 @@ fn tab_reaches_the_words_only_when_making_a_new_schedule() {
     state.active_field = RoutineField::QuietEnd;
     assert_eq!(state.next_field(false), RoutineField::Title);
 }
+
+fn weekday_morning() -> ScheduleWords {
+    read(serde_json::json!({
+        "title": "검토할 PR 알려 줘",
+        "promptMd": "평일 아침 9시에 검토할 PR 알려 줘",
+        "scheduleMode": "weekdays",
+        "scheduleSummary": "평일 09:00",
+        "cron": "0 9 * * 1-5",
+        "timeOfDay": "09:00",
+        "deepDrill": false
+    }))
+}
+
+#[test]
+fn a_deep_drill_request_is_sent_with_the_schedule() {
+    let mut state = RoutineModalState {
+        bot_id: "bot".to_string(),
+        ..Default::default()
+    };
+    for (deep, sent) in [(true, Some(true)), (false, None)] {
+        let mut words = weekday_morning();
+        words.deep_drill = deep;
+        state.fill(words).expect("fill the form");
+        let Ok(RoutineSavePayload::Create { request, .. }) = state.build_payload() else {
+            panic!("the filled form must be ready to create");
+        };
+        assert_eq!(request.deep_drill, sent);
+    }
+}
+
+#[test]
+fn a_late_answer_does_not_touch_a_reopened_form() {
+    let mut state = RoutineModalState::default();
+    let first = state.start_reading();
+    state.reset_for_bot(
+        "other".to_string(),
+        None,
+        Vec::new(),
+        HostMode::Normal,
+        false,
+    );
+    let second = state.start_reading();
+    state.finish_reading(first, Ok(weekday_morning()));
+    assert!(state.words.reading.is_some());
+    assert!(state.words.note.is_none());
+    assert!(state.title_composer.text().is_empty());
+    state.finish_reading(second, Ok(weekday_morning()));
+    assert!(state.words.reading.is_none());
+    assert_eq!(state.title_composer.text(), "검토할 PR 알려 줘");
+}
+
+#[test]
+fn a_late_answer_keeps_what_was_typed_meanwhile() {
+    let mut state = RoutineModalState::default();
+    let reading = state.start_reading();
+    state
+        .title_composer
+        .replace_text_in_range(None, "내가 적은 이름");
+    state.finish_reading(reading, Ok(weekday_morning()));
+    assert_eq!(state.title_composer.text(), "내가 적은 이름");
+    assert!(state.prompt_composer.text().is_empty());
+    assert_eq!(state.words.note, Some(Err(EDITED.to_string())));
+}
