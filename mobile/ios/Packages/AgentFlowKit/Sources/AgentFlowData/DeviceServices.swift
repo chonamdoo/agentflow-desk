@@ -185,6 +185,7 @@ public final class SpeechReader {
     public static let shared = SpeechReader()
     private let driver: any SpeechSynthesizerDriver
     private var playbackToken: UInt64 = 0
+    private var queued: [String] = []
     public private(set) var state: SpeechPlaybackState = .idle
     public private(set) var isRecordingSuppressed: Bool = false
     #if os(iOS)
@@ -206,6 +207,7 @@ public final class SpeechReader {
             if case .speaking = self.state {
                 self.state = .idle
             }
+            if !self.queued.isEmpty { self.start(self.queued.removeFirst()) }
         }
         #if os(iOS)
         if driver == nil {
@@ -232,6 +234,7 @@ public final class SpeechReader {
 
     public func setRecordingActive(_ active: Bool) {
         isRecordingSuppressed = active
+        if active { queued = [] }
         if active && (isSpeaking || driver.isSpeaking) {
             playbackToken &+= 1
             driver.stopImmediate()
@@ -242,6 +245,17 @@ public final class SpeechReader {
     public func speak(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !isRecordingSuppressed else { return }
+        queued = []
+        start(cleaned)
+    }
+
+    public func enqueue(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSpeaking else { return speak(cleaned) }
+        if !cleaned.isEmpty { queued.append(cleaned) }
+    }
+
+    private func start(_ cleaned: String) {
         playbackToken &+= 1
         let token = playbackToken
         if isSpeaking || driver.isSpeaking {
@@ -252,6 +266,7 @@ public final class SpeechReader {
     }
 
     public func stop() {
+        queued = []
         let wasActive = isSpeaking || driver.isSpeaking
         playbackToken &+= 1
         driver.stopImmediate()
@@ -261,6 +276,7 @@ public final class SpeechReader {
     }
 
     public func handleAudioRouteDisconnect() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
@@ -268,6 +284,7 @@ public final class SpeechReader {
     }
 
     public func handleAudioInterruptionBegan() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
@@ -275,6 +292,7 @@ public final class SpeechReader {
     }
 
     public func handleDidEnterBackground() {
+        queued = []
         guard isSpeaking || driver.isSpeaking else { return }
         playbackToken &+= 1
         driver.stopImmediate()
