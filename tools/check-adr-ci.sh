@@ -118,6 +118,7 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
+DESK_SERVER_TEST_FEATURES=(--features test-support)
 PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
@@ -142,55 +143,125 @@ STAGE10_DESK_PROTOCOL_UNIT_TARGETS=(
   "realtime_sync_regressions"
 )
 STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
+  "account_failover_bot_e2e"
+  "account_failover_session_e2e"
+  "af_abort_target"
+  "af_review_q2_e2e"
   "agent_config_unified_api"
+  "agy_model_discovery"
+  "agy_usage_probe"
   "artifact_security"
   "automations_engine_g05_g59_e2e"
   "automations_starter_templates_upcoming_e2e"
   "batch1_reads"
+  "batch2_control_crud"
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
   "bot_channel_owner_only"
+  "bot_genui_g66_e2e"
+  "bot_message_phase_e2e"
+  "bot_runner_mcp_4axis"
   "bot_runtime_4axis_routes"
   "bot_skill_health_api"
+  "bot_skills_g4_e2e"
+  "bot_skills_g67_e2e"
+  "bot_subagents_e2e"
   "bot_templates_g15_e2e"
+  "bot_tone_g1_e2e"
   "bot_workflows_g11_g39_e2e"
   "bots_backup_onboarding_e2e"
   "bots_fail_closed"
   "bots_library_integrity"
+  "browser_core_w14"
+  "browser_live_e2e"
+  "capability_contract"
   "channel_pairings_security"
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
+  "claude_session_isolation"
+  "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
   "codeden_684_project_config_http"
+  "combo_e2e_matrix"
   "dark_factory_integration"
   "decision_evidence_e2e"
+  "deep_drill_bot_e2e"
   "derived_sessions_e2e"
+  "desk_doctor_cli"
+  "desk_ux_reliability_wave_b"
+  "everyday_think_sessions"
+  "external_mcp_installs_e2e"
   "factory_admit_issue_key"
+  "factory_followups_set_type_e2e"
+  "factory_loop_e2e"
   "fix_rust_agy_codex_audit"
   "fix_rust_effort_validation"
   "gap_closure_integration"
+  "github_cli_g34_g35_e2e"
   "history_paging"
+  "host_boot_hold_and_adopt"
+  "host_cli"
+  "leader_ro_pm_e2e"
   "market_research_skill_e2e"
+  "mcp_endpoint_spec"
+  "mcp_p1_runtime_and_diff_e2e"
   "mcp_png_boundary"
   "mcp_security_p0"
   "mobile_auth_surface"
+  "mobile_bot_chat_tailscale_e2e"
+  "mobile_pair_e2e"
   "mobile_parity_e2e"
   "mobile_qa_contract"
+  "model_switch_and_realtime_fixes"
+  "no_comment_policy_e2e"
+  "pm_session_perf_and_display"
+  "proc_profiles_hardening"
+  "progress_heartbeats_e2e"
   "project_add_diagnostic"
+  "project_brief_mcp_e2e"
+  "project_settings_clone_e2e"
   "projects_create_contract_e2e"
+  "provider_account_probe_e2e"
+  "publish_credential"
+  "qa_arm_b_synthetic_verdicts"
+  "qa_browser_cdp"
   "qa_build_binding_regression"
   "qa_commit_sha_and_artifact_g4"
   "qa_evidence_strict_contract"
+  "qa_mobile_local_e2e"
   "qa_node_lease_and_room_dedup"
   "qa_node_security_and_artifacts"
   "qa_summary_e2e"
+  "runtime_reliability_hardening"
   "schedule_calendar"
   "security_fs_cors_repairing"
+  "self_improvement_api"
+  "session_chat_runner"
+  "session_tool_approval_e2e"
   "settings_g48_e2e"
+  "settings_g49_e2e"
+  "setup_onboarding_api"
+  "skills_auto_loader_e2e"
+  "slash_commands_g54_e2e"
+  "smalls_parity_e2e"
+  "ssh_attach_security"
+  "stream_drain_resilience"
+  "tailscale_desired"
+  "tailscale_serve_pairing"
+  "usage_initiator_kind_journey_e2e"
+  "usage_ledger_e2e"
+  "user_regression_cases"
+  "vault_crypto_opt_a"
+  "voice_g55_e2e"
+  "w7c_tier1_e2e"
   "w8_ux_2b_e2e"
+  "wave0_integration"
   "work_board_snapshot_e2e"
+  "work_items_compaction_e2e"
+  "workbench_git_ahead_behind_and_turns"
+  "workbench_git_write_lease"
 )
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
@@ -230,6 +301,7 @@ SERVER_TEST_TARGETS=(
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "af_op_permissions_e2e"
   "af_start_model_selection"
   "af_cli_dynamic_capabilities_e2e"
   "usage_af_run_breakdown_e2e"
@@ -360,6 +432,7 @@ STAGE10_SERVER_ISOLATED_E2E_SUMMARY="$(join_by '+' ${STAGE10_SERVER_ISOLATED_E2E
 ci_test_run() {
   local manifest="$1" pkg="$2"
   shift 2
+  [ "$pkg" != "$DESK_SERVER_PKG" ] || set -- "${DESK_SERVER_TEST_FEATURES[@]}" ${1+"$@"}
   CI_TEST_RUNS+=("${manifest}|${pkg}|flags:$(join_by '+' ${1+"$@"})")
 }
 
@@ -521,8 +594,12 @@ EOF
   fi
 }
 
+desk_server_test() {
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
+}
+
 run_stage_4() {
-  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests -- -D warnings
+  cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests --features "$DESK_SERVER_PKG/test-support" -- -D warnings
 }
 
 run_stage_5() {
@@ -572,7 +649,7 @@ run_stage_7() {
 run_stage_8() {
   local filter listed
   for filter in "${SERVER_LIB_TEST_FILTERS[@]}"; do
-    listed="$(cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --lib -- "$filter" --list)"
+    listed="$(desk_server_test --lib -- "$filter" --list)"
     case "$listed" in
       *": test"*) ;;
       *)
@@ -581,8 +658,8 @@ run_stage_8() {
         ;;
     esac
   done
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_TEST_ARGS[@]}"
+  desk_server_test "${SERVER_LIB_TEST_ARGS[@]}"
 }
 
 run_stage_9() {
@@ -620,7 +697,9 @@ run_stage_10() {
     if [ -n "$extra_flags" ]; then
       flag_arr=()
       read -r -a flag_arr <<< "$extra_flags"
-      if [ "${#flag_arr[@]}" -gt 0 ]; then
+      if [ "$pkg" = "$DESK_SERVER_PKG" ]; then
+        desk_server_test "${flag_arr[@]}"
+      elif [ "${#flag_arr[@]}" -gt 0 ]; then
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg" "${flag_arr[@]}"
       else
         cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$pkg"
@@ -630,7 +709,7 @@ run_stage_10() {
     fi
   done
 
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test provider_conformance -- property_routes:: || return 1
+  desk_server_test --test provider_conformance -- property_routes:: || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}" || return 1
   pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1
@@ -644,7 +723,7 @@ run_stage_10() {
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
   AFDESK_SERVER_BIN="$desk_server_bin" \
     cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
+  desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-ts-contracts \
@@ -730,7 +809,7 @@ run_stage_10() {
 }
 
 run_stage_11() {
-  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
+  desk_server_test "${STAGE11_SERVER_TEST_ARGS[@]}"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- settings-effect-gate --repo-root "$REPO_ROOT"
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
@@ -989,7 +1068,7 @@ main() {
 
   if [ "$ONLY_STAGE" = "pinned-af" ]; then
     echo "[pinned-af] Verifying the pinned host binary"
-    cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
+    desk_server_test --test "$PINNED_AF_TEST_TARGET"
     return
   fi
 
