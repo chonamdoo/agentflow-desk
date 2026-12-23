@@ -239,8 +239,29 @@ case "$command" in
   test)
     echo "test $args" >> "$FAKE_DIR/calls"
     pkg="$(printf '%s\n' "$args" | sed -n 's/.* -p \([^ ]*\).*/\1/p')"
-    cat "$FAKE_DIR/cargo-$pkg"
-    [ "${FAKE_FAIL_LIST:-}" != "$pkg" ] || exit 101
+    case " $args " in
+      *" -- --list "*)
+        case "$args" in
+          *"--features synthetic-provider"* | *"--features extra"*)
+            echo "listdir $pkg $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+            cat "$FAKE_DIR/feature-$pkg"
+            ;;
+          *) cat "$FAKE_DIR/cargo-$pkg" ;;
+        esac
+        [ "${FAKE_FAIL_LIST:-}" != "$pkg" ] || exit 101
+        ;;
+      *)
+        echo "featureenv $pkg target=$CARGO_TARGET_DIR binaries=${AFDESK_TEST_BINARIES:-} server=${AFDESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
+        step "feature-$pkg"
+        passed=1 failed=0 status=0
+        [ "${FAKE_EMPTY_FEATURE:-}" != "$pkg" ] || passed=0
+        [ "${FAKE_FAIL_FEATURE:-}" != "$pkg" ] || { failed=1 status=101; }
+        echo "fake feature output $pkg"
+        echo "test result: ok. $passed passed; $failed failed; 1 ignored; 0 measured; 0 filtered out"
+        finished "feature-$pkg"
+        exit "$status"
+        ;;
+    esac
     ;;
 esac
 SH
@@ -362,6 +383,16 @@ UNIVERSE
     printf 'z_test: test\n   Doc-tests af_protocol\n'
   } > "$FAKE_DIR/cargo-af-protocol"
   {
+    artifact test gated gated-20
+    printf '     Running tests/gated.rs (t/debug/deps/gated-20)\n'
+    printf 'gated_test: test\n'
+  } > "$FAKE_DIR/feature-af-desk-server"
+  {
+    artifact lib af_protocol af_protocol-21
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_protocol-21)\n'
+    printf 'one::extra_test: test\n'
+  } > "$FAKE_DIR/feature-af-protocol"
+  {
     artifact lib af_review_gate af_review_gate-5
     artifact bin af-review-gate af_review_gate-6
     printf '     Running unittests src/lib.rs (t/debug/deps/af_review_gate-5)\n'
@@ -369,6 +400,31 @@ UNIVERSE
     printf '     Running unittests src/main.rs (t/debug/deps/af_review_gate-6)\n'
     printf 'gate_test: test\n'
   } > "$FAKE_DIR/cargo-af-review-gate"
+}
+
+add_ssot_line() {
+  printf 'TEST|server-rs/Cargo.toml|%s\n' "$1" >> "$FAKE_DIR/ssot"
+}
+
+feature_fixtures() {
+  reset_fixtures
+  add_ssot_line "af-desk-server|flags:--features+test-support+--features+synthetic-provider+--test+gated"
+  add_ssot_line "af-protocol|flags:--features+extra+--lib+--+one::"
+}
+
+SETUP=reset_fixtures
+FEATURE_HEAD="test --no-fail-fast --locked --manifest-path server-rs/Cargo.toml -p"
+SERVER_FEATURE_CALL="$FEATURE_HEAD af-desk-server --features test-support --features synthetic-provider --test gated"
+PROTOCOL_FEATURE_CALL="$FEATURE_HEAD af-protocol --features extra --lib -- one::"
+
+called() {
+  grep -qxF -- "$1" "$CALLS" || fail "missing call: $1"
+}
+
+no_cargo_test() {
+  if grep -q '^test ' "$CALLS"; then
+    fail "cargo test must not run"
+  fi
 }
 
 CASE=""
@@ -442,7 +498,7 @@ ran_groups() {
 interrupted() {
   local signal="$1" expected="$2" hang="$3" count=0 name pid job rc=0 waited=0
   shift 3
-  reset_fixtures
+  "$SETUP"
   for name in $hang; do
     count=$((count + 2))
   done
@@ -513,10 +569,11 @@ drop_tests() {
 bad_ssot_line() {
   CASE="bad SSOT: $1"
   reset_fixtures
-  printf 'TEST|server-rs/Cargo.toml|%s\n' "$1" >> "$FAKE_DIR/ssot"
+  add_ssot_line "$1"
   run_blocked "${run[@]}" run
   lacks "$CALLS" "nextest run"
   lacks "$CALLS" "build "
+  no_cargo_test
 }
 
 config_has() {
@@ -584,6 +641,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   [ "$(wc -l < "$RAN" | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
   [ "$(cut -d' ' -f2- "$RAN" | LC_ALL=C sort -u | wc -l | tr -d ' ')" = 15 ] || fail "tests lost or run twice"
   lacks "$CALLS" "desk-protocol"
+  no_cargo_test
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
   lacks "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server --features"
   for name in desk-skills af-journey-runner qa-node metadata; do
@@ -905,7 +963,16 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   bad_ssot_line "af-desk-server|flags:--features+test-support+--lib+--+--skip"
   bad_ssot_line "af-desk-server|flags:--features+test-support+--lib+--+a)|all("
   bad_ssot_line "af-desk-server|flags:--features+other+--lib"
-  bad_ssot_line "af-protocol|flags:--features+test-support"
+  has "$OUT" "--features test-support 가 없습니다"
+  bad_ssot_line "af-desk-server|flags:--features+synthetic-provider+--test+gated"
+  has "$OUT" "--features test-support 가 없습니다"
+  bad_ssot_line "af-desk-server|flags:--features+test-support+--features+synthetic-provider"
+  has "$OUT" "--test 가 없습니다"
+  bad_ssot_line "af-protocol|flags:--features"
+  bad_ssot_line "af-protocol|flags:--features+a)|all("
+  bad_ssot_line "af-protocol|flags:--features+extra+--doc"
+  has "$OUT" "--doc"
+  bad_ssot_line "af-protocol|flags:--features+extra+--lib+--+--skip"
   bad_ssot_line "af-desk-server|flags:--lib"
   bad_ssot_line "af-desk-server|flags:--features+test-support"
   has "$OUT" "--test 가 없습니다"
@@ -1112,6 +1179,107 @@ af-skills-sync sync_matrix matrix_test'
     lacks "$CALLS" "nextest run"
   done
 
+  CASE="extra feature lines run one by one after nested, with the SSOT arguments"
+  feature_fixtures
+  run_ok "${run[@]}" run
+  called "$SERVER_FEATURE_CALL"
+  called "$PROTOCOL_FEATURE_CALL"
+  [ "$(grep -c '^test ' "$CALLS")" = 2 ] || fail "each feature line must run once"
+  has "$CALLS" "nextest build server $base $server_select $list_args"
+  has "$CALLS" "nextest build other $base $other_select $list_args"
+  has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
+  has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 15 ] || fail "nextest tests changed"
+  before run-nested feature-af-desk-server
+  before feature-af-desk-server feature-af-protocol
+  for pkg in af-desk-server af-protocol; do
+    called "featureenv $pkg target=$TMP_DIR/target/nested binaries= server="
+    has "$OUT" "fake feature output $pkg"
+  done
+  has "$OUT" "nested 끝: 종료값 0"
+
+  CASE="a feature on another package is run separately even when it is test-support"
+  reset_fixtures
+  add_ssot_line "af-review-gate|flags:--features+test-support+--lib"
+  run_ok "${run[@]}" run
+  called "$FEATURE_HEAD af-review-gate --features test-support --lib"
+
+  for pkg in af-desk-server af-protocol; do
+    CASE="feature line fails: $pkg"
+    feature_fixtures
+    run_blocked FAKE_FAIL_FEATURE="$pkg" "${run[@]}" run
+    has "$OUT" "FAIL: 기능 줄 종료값 101: -p $pkg"
+    has "$OUT" "FAIL: 단계 nested: fail"
+    called "$SERVER_FEATURE_CALL"
+    called "$PROTOCOL_FEATURE_CALL"
+
+    CASE="feature line runs no test: $pkg"
+    feature_fixtures
+    run_blocked FAKE_EMPTY_FEATURE="$pkg" "${run[@]}" run
+    has "$OUT" "FAIL: 기능 줄이 실행한 시험이 0건입니다: -p $pkg"
+    has "$OUT" "FAIL: 단계 nested: fail"
+    called "$SERVER_FEATURE_CALL"
+    called "$PROTOCOL_FEATURE_CALL"
+  done
+
+  CASE="feature lines still run when the nested group fails"
+  feature_fixtures
+  run_blocked FAKE_FAIL_GROUP=nested "${run[@]}" run
+  has "$OUT" "nextest 묶음 nested 종료값 100"
+  has "$OUT" "nested 끝: 종료값 100"
+  called "$SERVER_FEATURE_CALL"
+  called "$PROTOCOL_FEATURE_CALL"
+
+  CASE="feature lines that could not run are named"
+  feature_fixtures
+  run_blocked FAKE_FAIL_BUILD_GROUP=other "${run[@]}" run
+  has "$OUT" "FAIL: 기능 줄을 돌리지 못했습니다: -p af-desk-server --features test-support --features synthetic-provider --test gated"
+  has "$OUT" "FAIL: 기능 줄을 돌리지 못했습니다: -p af-protocol --features extra --lib"
+  no_cargo_test
+
+  for stop in INT=130 TERM=143; do
+    CASE="${stop%%=*} while a feature line runs"
+    SETUP=feature_fixtures
+    interrupted "${stop%%=*}" "${stop#*=}" "feature-af-desk-server"
+    SETUP=reset_fixtures
+    lacks "$CALLS" "$PROTOCOL_FEATURE_CALL"
+  done
+
+  CASE="list includes feature line tests"
+  feature_fixtures
+  run_ok "${run[@]}" list
+  [ "$(grep -c . "$OUT")" = 17 ] || fail "list count differs"
+  [ "$(tail -2 "$OUT")" = 'af-desk-server gated gated_test [features: synthetic-provider]
+af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests missing from list"
+  called "listdir af-desk-server $TMP_DIR/target/nested"
+  called "listdir af-protocol $TMP_DIR/target/nested"
+  lacks "$CALLS" "test --no-fail-fast"
+
+  CASE="verify includes feature line tests"
+  feature_fixtures
+  run_ok "${run[@]}" verify
+  has "$OUT" "기능 시험 (cargo test 로 따로): af-desk-server gated gated_test [features: synthetic-provider]"
+  has "$OUT" "기능 시험 (cargo test 로 따로): af-protocol lib one::extra_test [features: extra]"
+  has "$OUT" "cargo 14건, 추가 1건"
+  list_head="test --locked --manifest-path server-rs/Cargo.toml -p"
+  list_tail="--message-format=json-render-diagnostics -- --list"
+  called "$list_head af-desk-server --features test-support --features synthetic-provider --test gated $list_tail"
+  called "$list_head af-protocol --features extra --lib $list_tail one::"
+
+  for command in list verify; do
+    CASE="$command: a feature line selects nothing"
+    feature_fixtures
+    { artifact test gated gated-20; printf '     Running tests/gated.rs (t/debug/deps/gated-20)\n'; } \
+      > "$FAKE_DIR/feature-af-desk-server"
+    run_blocked "${run[@]}" "$command"
+    has "$OUT" "기능 줄이 고른 시험이 0건입니다: -p af-desk-server"
+  done
+
+  CASE="list: cargo cannot list a feature line"
+  feature_fixtures
+  run_blocked FAKE_FAIL_LIST=af-protocol "${run[@]}" list
+  has "$OUT" "cargo test --list 가 실패했습니다 (af-protocol)"
+
   CASE="live SSOT and live merged list select every server test once"
   reset_fixtures
   real="$REPO_ROOT/$SERVER_CRATE_REL"
@@ -1122,6 +1290,7 @@ af-skills-sync sync_matrix matrix_test'
   drop_tests '^af-desk-server test '
   names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {
     count = split($4, flag, "+")
+    for (i = 1; i < count; i++) if (flag[i] ~ /--features$/ && flag[i + 1] != "test-support") next
     for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
   }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
   total=0
@@ -1136,6 +1305,19 @@ af-skills-sync sync_matrix matrix_test'
   [ "$total" -gt 0 ] || fail "live SSOT names no server test file"
   run_ok "${run[@]}" run
   [ "$(grep -cE '( |::)live_test$' "$RAN")" = "$total" ] || fail "live server tests lost or run twice"
+  awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" {
+    spec = substr($4, 7)
+    count = split(spec, flag, "+")
+    for (i = 1; i < count; i++)
+      if (flag[i] == "--features" && ($3 != "af-desk-server" || flag[i + 1] != "test-support")) {
+        gsub(/\+/, " ", spec)
+        print $3 " " spec
+        next
+      }
+  }' "$FAKE_DIR/ssot" > "$TMP_DIR/live.features"
+  while read -r line; do
+    called "$FEATURE_HEAD $line"
+  done < "$TMP_DIR/live.features"
   run_ok "${run[@]}" list
   for name in $names; do
     grep -qxF -- "af-desk-server $name live_test" "$OUT" || fail "live SSOT does not select $name"

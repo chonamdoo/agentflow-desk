@@ -196,6 +196,7 @@ bash tools/server-tests.sh verify
 - `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.
 - `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
 - 시험 중에 `cargo`를 부르는 `settings_effect_gate`와 `release_audit_gate`는 `nested`에서 실행합니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
+- `af-desk-server`에 `test-support` 말고 다른 기능을 켜는 시험 줄(다른 패키지는 `--features`가 있는 줄)은 다른 시험과 기능이 섞이지 않게 `nested` 뒤에서 `cargo test`로 한 줄씩 따로 돌립니다. 실행한 시험이 0건이면 실패하고, `list`와 `verify`에도 `[features: …]`로 나옵니다.
 - `af-desk-server`의 통합 시험 파일은 `server-rs/crates/af-desk-server/tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. 목록에 없는 파일은 따로 빌드합니다. 새 시험 파일은 목록에도 넣으세요. `cargo test --test <파일>`은 그대로 씁니다.
 - 자기 실행 파일을 `--exact`로 다시 부르는 시험은 목록에 넣지 않습니다. 합치면 시험 이름 앞에 파일 이름이 붙어 0건을 실행하고 통과합니다. 목록에 있으면 실행기가 멈춥니다. `all`은 `cargo test`와 CI가 빌드하지 않으므로, 합친 빌드만 깨지는 오류는 이 실행기에서 드러납니다.
 - `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다. 합친 시험은 실행파일 자리에 원래 파일 이름을 씁니다.
