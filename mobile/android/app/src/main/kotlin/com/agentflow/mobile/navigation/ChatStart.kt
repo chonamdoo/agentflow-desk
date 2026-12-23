@@ -15,6 +15,6 @@ internal fun resolveChatStart(projects: List<RegisteredProject>, last: LastChat?
         project.activeProjectSessions().map { ChatStart(project, it) }
     }
     return sessions.firstOrNull { it.session?.sessionId == last?.sessionId }
-        ?: sessions.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
+        ?: sessions.filter { it.session?.sideChatOf == null }.maxByOrNull { it.session?.updatedAtEpochMs ?: 0L }
         ?: (lastProject ?: projects.firstOrNull())?.let { ChatStart(it, null) }
 }

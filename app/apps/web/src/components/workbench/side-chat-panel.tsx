@@ -6,7 +6,6 @@ import { SessionComposer } from "@/components/composer/composer";
 import { Transcript } from "@/components/thread/transcript";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { activeTurn } from "@/lib/transcript/reducer";
@@ -38,7 +37,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
             <Lock className="size-2.5" />
             <span>{t("sideChat.readOnly")}</span>
-            {session && <span>· {statusLabel[session.status]}</span>}
+            {session && <span>· {t(`details.status.${session.status}`)}</span>}
           </div>
         </div>
         <Button

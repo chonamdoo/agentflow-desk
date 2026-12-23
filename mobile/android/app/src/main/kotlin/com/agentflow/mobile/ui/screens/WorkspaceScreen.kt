@@ -354,7 +354,11 @@ internal fun WorkspaceScreen(
                                         host = host,
                                         project = project.projectId,
                                         workspace = workspace,
-                                        writable = writable,
+                                        blockedReason = when {
+                                            writable -> null
+                                            !online -> "연결이 끊겨 보관을 해제할 수 없어요."
+                                            else -> "이 기기는 보기만 할 수 있어요. 보관을 해제하려면 승인·검토 권한으로 다시 연결해 주세요."
+                                        },
                                         busy = busy,
                                         open = { onSession(it.sessionId, project.name) },
                                         restore = { apply(WorkspaceEdit.Archive(it.sessionId, restore = true), restoring = it) },
@@ -403,7 +407,7 @@ private fun ArchiveList(
     host: HostProfile,
     project: String,
     workspace: WorkspaceViewModel,
-    writable: Boolean,
+    blockedReason: String?,
     busy: Boolean,
     open: (ProjectSessionSummary) -> Unit,
     restore: (ProjectSessionSummary) -> Unit,
@@ -429,14 +433,15 @@ private fun ArchiveList(
                 SettingsRow(session.title, subtitle = "보관됨")
                 Row {
                     TextButton({ open(session) }, Modifier.testTag("archived-open-${session.sessionId}")) { Text("열기") }
-                    if (writable) {
-                        TextButton({ restore(session) }, Modifier.testTag("archived-restore-${session.sessionId}"), enabled = !busy) {
-                            Text("보관 해제")
-                        }
-                    }
+                    TextButton(
+                        { restore(session) },
+                        Modifier.testTag("archived-restore-${session.sessionId}"),
+                        enabled = blockedReason == null && !busy,
+                    ) { Text("보관 해제") }
                 }
             }
         }
+        if (rows.isNotEmpty()) blockedReason?.let { Text(it) }
         when {
             loading -> Text("보관함을 불러오는 중")
             error != null -> SettingsRow(error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })

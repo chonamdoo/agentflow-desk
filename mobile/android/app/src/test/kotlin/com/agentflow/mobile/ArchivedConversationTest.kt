@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -166,6 +167,7 @@ class ArchivedConversationTest {
     fun aReadonlyPhoneCanOnlyReadAnArchivedConversation() {
         openArchive(MobileScope.MOBILE_READONLY)
         composeRule.onNodeWithTag("archived-open-s-pm").assertExists()
-        composeRule.onNodeWithTag("archived-restore-s-pm").assertDoesNotExist()
+        composeRule.onNodeWithTag("archived-restore-s-pm").assertIsNotEnabled()
+        composeRule.onNodeWithText("보관을 해제하려면 승인·검토 권한으로 다시 연결해 주세요.", substring = true).assertExists()
     }
 }
