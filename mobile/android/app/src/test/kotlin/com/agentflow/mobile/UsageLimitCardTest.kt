@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.data.mapper.DeskMappers
@@ -28,6 +29,8 @@ import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.UsageLimitUi
 import com.agentflow.mobile.ui.screens.canStartWithAnotherAccount
 import com.agentflow.mobile.ui.screens.usageLimitBody
+import com.agentflow.mobile.ui.screens.usageLimitReset
+import com.agentflow.mobile.ui.screens.usageLimitTitle
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import java.time.Instant
 import java.time.ZoneId
@@ -69,12 +72,12 @@ class UsageLimitCardTest {
     private fun messages(vararg items: SessionItemDto): List<ProjectSessionMessage> =
         DeskMappers.mapSessionDetail(SessionDetailResponseDto(items = items.toList()), "s-1").messages
 
-    private fun show(messages: List<ProjectSessionMessage>, status: String = "idle") = compose.setContent {
+    private fun show(messages: List<ProjectSessionMessage>, status: String = "idle", provider: String = "claude") = compose.setContent {
         AgentFlowTheme {
             ProjectSessionScreen(
                 state = ProjectSessionUiState(
                     sessionId = "s-1",
-                    session = ProjectSessionSummary(sessionId = "s-1", projectId = "p", title = "대화", status = status, provider = "claude"),
+                    session = ProjectSessionSummary(sessionId = "s-1", projectId = "p", title = "대화", status = status, provider = provider),
                     messages = messages.toImmutableList(),
                 ),
                 scope = MobileScope.MOBILE_STANDARD.wire,
@@ -146,21 +149,67 @@ class UsageLimitCardTest {
     @Test
     fun anotherAccountIsOfferedOnlyWhenTheNewConversationWouldUseIt() {
         val two = accounts(account("a"), account("b"))
-        assertTrue(canStartWithAnotherAccount(two, "claude", "claude"))
-        assertTrue(canStartWithAnotherAccount(two, "claude", null))
-        assertFalse(canStartWithAnotherAccount(two, "claude", "codex"))
-        assertFalse(canStartWithAnotherAccount(two, "codex", "codex"))
-        assertFalse(canStartWithAnotherAccount(two, null, null))
-        assertFalse(canStartWithAnotherAccount(accounts(account("a")), "claude", "claude"))
-        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b", "needs_login")), "claude", "claude"))
-        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b"), allowed = false), "claude", "claude"))
+        assertTrue(canStartWithAnotherAccount(two, "claude", project("claude")))
+        assertTrue(canStartWithAnotherAccount(two, "claude", project(null)))
+        assertFalse(canStartWithAnotherAccount(two, "claude", null))
+        assertFalse(canStartWithAnotherAccount(two, "claude", project("codex")))
+        assertFalse(canStartWithAnotherAccount(two, "codex", project("codex")))
+        assertFalse(canStartWithAnotherAccount(two, null, project(null)))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a")), "claude", project("claude")))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b", "needs_login")), "claude", project("claude")))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b"), allowed = false), "claude", project("claude")))
         assertFalse(
             canStartWithAnotherAccount(
                 two.copy(selectedNewChatAccounts = persistentMapOf(AccountFailoverProvider.CODEX to "c")),
                 "claude",
-                null,
+                project(null),
             ),
         )
+    }
+
+    private fun project(defaultProvider: String?) = RegisteredProject("p", "Alpha", defaultProvider = defaultProvider)
+
+    @Test
+    fun everyRegisteredProviderIsNamedAndOffersItsOwnSecondAccount() {
+        AccountFailoverProvider.entries.forEach { provider ->
+            assertEquals("${provider.displayName} 사용 한도가 찼어요", usageLimitTitle(provider.wire))
+            val two = AccountFailoverUiState(
+                slices = persistentListOf(
+                    ProviderFailoverSlice(
+                        provider,
+                        availableAccounts = persistentListOf(
+                            account("a").copy(provider = provider),
+                            account("b").copy(provider = provider),
+                        ),
+                    ),
+                ),
+                allowConversationAccountSwitch = true,
+            )
+            assertTrue(provider.wire, canStartWithAnotherAccount(two, provider.wire, project(provider.wire)))
+        }
+    }
+
+    @Test
+    fun anUnknownProviderKeepsItsNameAndIsOfferedNoAccount() {
+        show(messages(failure("e-1", 1, "usage_limit_reached")), provider = "local-llm")
+        compose.onNodeWithText("local-llm 사용 한도가 찼어요").assertIsDisplayed()
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b")), "local-llm", project(null)))
+        assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b")), "local-llm", project("local-llm")))
+    }
+
+    @Test
+    fun aResetTimeThatIsNotATimestampIsShownAsSent() {
+        listOf("Monday 00:00 UTC", "3am").forEach { sent ->
+            assertEquals("다시 쓸 수 있는 시각: $sent.", usageLimitReset(now, null, sent, seoul))
+        }
+    }
+
+    @Test
+    fun theServersOwnErrorTextCanBeOpenedOnTheCard() {
+        show(messages(failure("e-1", 1, "usage_limit_reached")))
+        compose.onAllNodesWithText("Claude 사용 한도에 도달했습니다").assertCountEquals(0)
+        compose.onNodeWithText("서버 오류 글").performClick()
+        compose.onNodeWithText("Claude 사용 한도에 도달했습니다").assertIsDisplayed()
     }
 
     @Test
@@ -209,7 +258,7 @@ class UsageLimitCardTest {
         )
         assertEquals(at("2027-01-02T03:00:00Z"), notice.resetsAtEpochMs)
         assertEquals(null, notice.copy(resetsAt = "16:20").resetsAtEpochMs)
-        compose.setContent { AgentFlowTheme { LimitNoticeDialog(notice, now, { opened += 1 }, {}) } }
+        compose.setContent { AgentFlowTheme { LimitNoticeDialog(notice, now, hasCard = true, { opened += 1 }, {}) } }
         compose.onNodeWithText("Codex 사용 한도가 찼어요").assertIsDisplayed()
         compose.onNodeWithText("에 다시 쓸 수 있어요.", substring = true).assertIsDisplayed()
         compose.onAllNodesWithTag("limit-modal-do-not-ask").assertCountEquals(0)

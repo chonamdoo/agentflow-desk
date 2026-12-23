@@ -12,7 +12,7 @@ enum class AnswerTonePreset(val wire: String, val label: String, val detail: Str
     DEFAULT("default", "쉬운 설명 · 간결체", "쉬운 말로 짧게 답해요. 기본값이에요."),
     CONCISE("concise", "실용 · 핵심형", "결론, 근거, 다음 행동만 답해요."),
     FRIENDLY("friendly", "친근 · 협업형", "부드러운 말투로 맥락과 선택지를 함께 알려 줘요."),
-    CUSTOM("custom", "직접 쓰기", "내가 적은 말투로 답해요."),
+    CUSTOM("custom", "직접 입력", "내가 적은 말투로 답해요."),
     NONE("none", "사용 안 함", "말투를 따로 정하지 않아요."),
 }
 

@@ -676,7 +676,7 @@ internal fun SessionMessageRow(
                 }
             }
         }
-        message.isUsageLimit && usageLimit != null -> UsageLimitCard(provider, usageLimit)
+        message.isUsageLimit && usageLimit != null -> UsageLimitCard(provider, usageLimit, message.content)
         message.isError -> {
             NoticeBox(
                 title = "실행 오류",
