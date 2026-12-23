@@ -1419,16 +1419,6 @@ async fn handle_workbench(
     let b1 = ctx.as_batch1();
     let rest = path.strip_prefix("/sessions/")?;
     let (sid, sub) = rest.split_once('/')?;
-    if *method == Method::POST
-        && matches!(sub, "git/commit" | "git/push")
-        && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
-    {
-        return Some(ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the owner can commit or push from a session",
-        ));
-    }
     let diff_body = (sub == "diff" && *method == Method::POST).then(|| ctx.parse_json_or_empty());
     if let Some(Ok(body)) = &diff_body
         && matches!(body["kind"].as_str(), Some("turn" | "session"))
@@ -1445,6 +1435,16 @@ async fn handle_workbench(
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
+    if *method == Method::POST
+        && matches!(sub, "git/commit" | "git/push")
+        && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+            session.project_id.as_deref().unwrap_or_default(),
+            &ctx.as_batch2(),
+        )
+        .await
+    {
+        return Some(refusal);
+    }
     let raw_workdir =
         match crate::session_runner::resolve_effective_session_cwd(ctx.db, ctx.data_dir, &session)
             .await
@@ -1892,6 +1892,47 @@ async fn workbench_git_commit(
     }
 }
 
+type GitRefusal = (StatusCode, &'static str, String);
+
+fn git_push_failed(detail: String) -> GitRefusal {
+    (StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", detail)
+}
+
+async fn require_registered_remote(workdir: &Path, remote: &str) -> Result<(), GitRefusal> {
+    let listed = run_git_readonly(workdir, &["remote", "-v"])
+        .await
+        .map_err(git_push_failed)?;
+    let registered = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" (push)")?.split_once('\t'))
+        .any(|(name, address)| name == remote || address == remote);
+    if registered {
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "unregistered_remote",
+        "Push only to a remote registered in this repository".to_string(),
+    ))
+}
+
+async fn current_branch(workdir: &Path) -> Result<String, GitRefusal> {
+    let head = run_git_readonly(workdir, &["symbolic-ref", "--quiet", "HEAD"])
+        .await
+        .map_err(git_push_failed)?;
+    String::from_utf8_lossy(&head.stdout)
+        .trim()
+        .strip_prefix("refs/heads/")
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "detached_head",
+                "Check out a branch before pushing".to_string(),
+            )
+        })
+}
+
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -1915,7 +1956,7 @@ async fn workbench_git_push(
             "Invalid remote name",
         );
     }
-    let branch = body
+    let mut branch = body
         .get("branch")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1945,6 +1986,7 @@ async fn workbench_git_push(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
+    let from_phone = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
@@ -1957,6 +1999,14 @@ async fn workbench_git_push(
             .await
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+            }
+            if from_phone {
+                require_registered_remote(&workdir, &remote).await?;
+                if branch.is_none() {
+                    let current = current_branch(&workdir).await?;
+                    args.push(format!("refs/heads/{current}:refs/heads/{current}"));
+                    branch = Some(current);
+                }
             }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git(&workdir, &arg_refs).await {
@@ -2694,69 +2744,6 @@ mod workbench_subpath_tests {
         }
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn only_owner_actors_reach_session_git_commit_and_push() {
-        let migrations = af_desk_db::test_support::migrations_dir();
-        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
-        let base = std::env::temp_dir().join(format!("af-session-git-actor-{}", new_uuid()));
-        let model_discovery = ModelDiscoveryCache::new(None);
-        let b2 = Arc::new(Batch2State::default());
-        let b3 = Arc::new(Batch3State::default());
-        let b4 = Arc::new(Batch4State::default());
-        let host_state = HostRuntimeState::new(HostMode::Normal);
-        let ingress = IngressMode::Local;
-        let refused = (StatusCode::FORBIDDEN, "owner_required");
-        let reached = (StatusCode::NOT_FOUND, "session_not_found");
-
-        for (actor, expected) in [
-            ("bot:b", refused),
-            ("session:s", refused),
-            ("qa:node", refused),
-            ("ws_ticket:authenticated", refused),
-            ("anonymous", refused),
-            ("mobile:standard", refused),
-            ("mobile:readonly", refused),
-            ("desktop_owner:local-human", reached),
-            ("ssh_attach:s", reached),
-        ] {
-            let ctx = Batch3Context {
-                model_discovery: &model_discovery,
-                db: &db,
-                b2: &b2,
-                state: &b3,
-                realtime: &b4,
-                data_dir: &base,
-                host_state: &host_state,
-                ingress_mode: &ingress,
-                actor,
-                install_token: "tok",
-                version: "0.1.0",
-                port: 0,
-                csp_host: None,
-                skip_csp: true,
-                bearer_token: None,
-                raw_query: None,
-                body: b"{",
-            };
-            for action in ["commit", "push"] {
-                let path = format!("/api/sessions/missing-session/git/{action}");
-                let resp = try_handle_batch3(&Method::POST, &path, &ctx)
-                    .await
-                    .unwrap_or_else(|| panic!("expected a response for {actor} {action}"));
-                let status = resp.status();
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .expect("collect body")
-                    .to_bytes();
-                let body: Value = serde_json::from_slice(&bytes).expect("json body");
-                let code = body["error"]["code"].as_str().expect("error code");
-                assert_eq!((status, code), expected, "{actor} {action}");
-            }
-        }
     }
 
     #[tokio::test]

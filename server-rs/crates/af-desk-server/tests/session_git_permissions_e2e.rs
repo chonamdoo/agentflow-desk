@@ -21,6 +21,12 @@ struct Caller {
     headers: Vec<(&'static str, String)>,
 }
 
+enum Want<'a> {
+    Refused(StatusCode, &'a str),
+    Committed,
+    Pushed { main: &'a str, feat: &'a str },
+}
+
 struct Reply {
     status: StatusCode,
     cookie: Option<String>,
@@ -235,13 +241,17 @@ impl Desk {
         });
         desk.project_a = desk.create_project("proj-a").await;
         desk.project_b = desk.create_project("proj-b").await;
-        let body = json!({ "role": "worker", "projectId": desk.project_b, "cwd": desk.work });
-        let created = desk.owner_post("/api/sessions", body).await;
-        desk.session = created["session"]["id"]
+        desk.session = desk.create_session().await;
+        desk
+    }
+
+    async fn create_session(&self) -> String {
+        let body = json!({ "role": "worker", "projectId": self.project_b, "cwd": self.work });
+        let created = self.owner_post("/api/sessions", body).await;
+        created["session"]["id"]
             .as_str()
             .expect("session id")
-            .to_string();
-        desk
+            .to_string()
     }
 
     fn bearer(&self, token: &str) -> Caller {
@@ -333,6 +343,12 @@ impl Desk {
             &self.work,
             &["checkout", "-q", "-f", "-B", "feat", &self.ahead],
         );
+        git(&self.work, &["update-ref", "refs/heads/main", &self.base]);
+        git(&self.work, &["config", "push.default", "simple"]);
+        git(
+            &self.work,
+            &["config", "branch.feat.merge", "refs/heads/feat"],
+        );
         let remote = [
             ("main", remote_main),
             ("feat", remote_feat),
@@ -360,10 +376,46 @@ impl Desk {
     }
 
     fn origin_branch(&self, name: &str) -> String {
+        let name = format!("refs/heads/{name}");
         git(
             &self.root.join("origin.git"),
-            &["rev-parse", &format!("refs/heads/{name}")],
+            &["for-each-ref", "--format=%(objectname)", &name],
         )
+    }
+
+    fn problem(&self, label: &str, reply: &Reply, before: &Repos, want: &Want) -> Option<String> {
+        let after = self.repos();
+        let (fine, expected) = match want {
+            Want::Refused(status, code) => (
+                reply.status == *status && reply.code() == *code && after == *before,
+                format!("{} {code}, nothing changed", status.as_u16()),
+            ),
+            Want::Committed => (
+                reply.status == StatusCode::OK
+                    && git(&self.work, &["rev-parse", "HEAD^"]) == self.ahead
+                    && after.changes == " staged:"
+                    && after.origin == before.origin
+                    && after.second == before.second,
+                "200, one new commit, remotes unchanged".to_string(),
+            ),
+            Want::Pushed { main, feat } => (
+                reply.status == StatusCode::OK
+                    && self.origin_branch("main") == *main
+                    && self.origin_branch("feat") == *feat
+                    && self.origin_branch("diverged") == self.diverged
+                    && after.head == before.head
+                    && after.second == before.second,
+                format!("200, origin main [{main:.7}] feat [{feat:.7}]"),
+            ),
+        };
+        (!fine).then(|| {
+            format!(
+                "{label} | {} {} | expected {expected} | {}",
+                reply.status.as_u16(),
+                reply.code(),
+                after.changed_from(before)
+            )
+        })
     }
 }
 
@@ -410,10 +462,62 @@ async fn send(caller: &Caller, path: &str, body: String) -> Reply {
     }
 }
 
+struct GitRequest {
+    action: &'static str,
+    body: String,
+    remote_main: String,
+    remote_feat: String,
+}
+
+impl Desk {
+    fn requests(&self) -> Vec<GitRequest> {
+        let (base, diverged) = (self.base.as_str(), self.diverged.as_str());
+        let second = json!({ "remote": self.root.join("second.git"), "branch": "feat" });
+        [
+            ("commit", r#"{"message":"phone commit"}"#, base, base),
+            ("commit", r#"{"message""#, base, base),
+            ("push", "{}", base, base),
+            ("push", r#"{"branch":"feat"}"#, base, base),
+            ("push", r#"{"branch":"HEAD:main"}"#, base, base),
+            ("push", r#"{"branch":":main"}"#, base, base),
+            ("push", r#"{"branch":"+HEAD:main"}"#, diverged, base),
+            (
+                "push",
+                r#"{"remote":"origin","branch":"feat","forceWithLease":true}"#,
+                base,
+                diverged,
+            ),
+            ("push", second.to_string().as_str(), base, base),
+            ("push", r#"{"branch""#, base, base),
+        ]
+        .into_iter()
+        .map(|(action, body, remote_main, remote_feat)| GitRequest {
+            action,
+            body: body.to_string(),
+            remote_main: remote_main.to_string(),
+            remote_feat: remote_feat.to_string(),
+        })
+        .collect()
+    }
+}
+
+fn assert_no_problems(problems: &[String]) {
+    assert!(
+        problems.is_empty(),
+        "{} requests did not follow the rule:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+const UNREGISTERED: Want<'static> = Want::Refused(StatusCode::BAD_REQUEST, "unregistered_remote");
+const BROKEN_JSON: Want<'static> = Want::Refused(StatusCode::BAD_REQUEST, "invalid_json");
+
 #[tokio::test]
-async fn only_owner_connections_commit_and_push_from_a_session() {
+async fn owners_keep_commit_and_push_and_refused_connections_change_nothing() {
     let desk = Desk::start().await;
-    let (base, diverged) = (desk.base.as_str(), desk.diverged.as_str());
+    let base = desk.base.as_str();
+    let mut problems = Vec::new();
 
     for (who, owner) in [
         ("desktop owner", desk.bearer(OWNER_TOKEN)),
@@ -441,35 +545,29 @@ async fn only_owner_connections_commit_and_push_from_a_session() {
         assert_eq!(desk.origin_branch("feat"), desk.ahead, "{who}");
         assert_eq!(desk.origin_branch("main"), base, "{who}");
         assert_eq!(desk.repos().second, second, "{who}");
+
+        desk.reset(base, base);
+        let before = desk.repos();
+        let body = json!({ "remote": desk.root.join("second.git"), "branch": "feat" });
+        let reply = desk.session_git(&owner, "push", body).await;
+        let label = format!("{who} | push to an unregistered address");
+        assert_eq!(reply.status, StatusCode::OK, "{label}: {}", reply.body);
+        assert_ne!(desk.repos().second, before.second, "{label}");
     }
 
-    let forbidden = StatusCode::FORBIDDEN;
     let unauthorized = StatusCode::UNAUTHORIZED;
     let callers = [
-        (
-            "phone, any project",
-            desk.phone("mobile:standard", None).await,
-            forbidden,
-            "owner_required",
-        ),
         (
             "phone, only proj-a",
             desk.phone("mobile:standard", Some(json!([desk.project_a])))
                 .await,
-            forbidden,
-            "owner_required",
-        ),
-        (
-            "phone, only proj-b",
-            desk.phone("mobile:standard", Some(json!([desk.project_b])))
-                .await,
-            forbidden,
-            "owner_required",
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
         ),
         (
             "phone, readonly",
             desk.phone("mobile:readonly", None).await,
-            forbidden,
+            StatusCode::FORBIDDEN,
             "forbidden",
         ),
         (
@@ -486,47 +584,112 @@ async fn only_owner_connections_commit_and_push_from_a_session() {
         ),
         ("no token", desk.bearer(""), unauthorized, "unauthorized"),
     ];
-    let second_push =
-        json!({ "remote": desk.root.join("second.git"), "branch": "feat" }).to_string();
-    let requests = [
-        ("commit", r#"{"message":"phone commit"}"#, base, base),
-        ("commit", r#"{"message""#, base, base),
-        ("push", "{}", base, base),
-        ("push", r#"{"branch":"feat"}"#, base, base),
-        ("push", r#"{"branch":"HEAD:main"}"#, base, base),
-        ("push", r#"{"branch":":main"}"#, base, base),
-        ("push", r#"{"branch":"+HEAD:main"}"#, diverged, base),
-        (
-            "push",
-            r#"{"remote":"origin","branch":"feat","forceWithLease":true}"#,
-            base,
-            diverged,
-        ),
-        ("push", second_push.as_str(), base, base),
-        ("push", r#"{"branch""#, base, base),
-    ];
-    let mut leaks = Vec::new();
     for (who, caller, status, code) in &callers {
-        for (action, body, remote_main, remote_feat) in &requests {
-            desk.reset(remote_main, remote_feat);
+        for request in desk.requests() {
+            desk.reset(&request.remote_main, &request.remote_feat);
             let before = desk.repos();
-            let reply = desk.session_git_raw(caller, action, body).await;
-            let after = desk.repos();
-            if reply.status != *status || reply.code() != *code || after != before {
-                leaks.push(format!(
-                    "{who} | {action} {body} | {} {}, expected {} {code} | {}",
-                    reply.status.as_u16(),
-                    reply.code(),
-                    status.as_u16(),
-                    after.changed_from(&before)
-                ));
-            }
+            let reply = desk
+                .session_git_raw(caller, request.action, &request.body)
+                .await;
+            let label = format!("{who} | {} {}", request.action, request.body);
+            let want = Want::Refused(*status, code);
+            problems.extend(desk.problem(&label, &reply, &before, &want));
         }
     }
-    assert!(
-        leaks.is_empty(),
-        "{} requests got through:\n{}",
-        leaks.len(),
-        leaks.join("\n")
-    );
+    assert_no_problems(&problems);
+}
+
+#[tokio::test]
+async fn phones_commit_and_push_in_allowed_projects() {
+    let desk = Desk::start().await;
+    let (base, ahead) = (desk.base.as_str(), desk.ahead.as_str());
+    let pushed = |main, feat| Want::Pushed { main, feat };
+    let mut problems = Vec::new();
+
+    for (who, phone) in [
+        ("any project", desk.phone("mobile:standard", None).await),
+        (
+            "only proj-b",
+            desk.phone("mobile:standard", Some(json!([desk.project_b])))
+                .await,
+        ),
+    ] {
+        let wanted = [
+            Want::Committed,
+            BROKEN_JSON,
+            pushed(base, ahead),
+            pushed(base, ahead),
+            pushed(ahead, base),
+            pushed("", base),
+            pushed(ahead, base),
+            pushed(base, ahead),
+            UNREGISTERED,
+            BROKEN_JSON,
+        ];
+        let requests = desk.requests();
+        assert_eq!(requests.len(), wanted.len());
+        for (request, want) in requests.iter().zip(&wanted) {
+            desk.reset(&request.remote_main, &request.remote_feat);
+            let before = desk.repos();
+            let reply = desk
+                .session_git_raw(&phone, request.action, &request.body)
+                .await;
+            let label = format!("{who} | {} {}", request.action, request.body);
+            problems.extend(desk.problem(&label, &reply, &before, want));
+        }
+
+        desk.reset(base, base);
+        let before = desk.repos();
+        let body = json!({ "remote": "nowhere" });
+        let reply = desk.session_git(&phone, "push", body).await;
+        assert_eq!(reply.code(), "unregistered_remote", "{who}: {}", reply.body);
+        let label = format!("{who} | push to a remote name that does not exist");
+        problems.extend(desk.problem(&label, &reply, &before, &UNREGISTERED));
+
+        desk.reset(base, base);
+        git(&desk.work, &["tag", "-f", "feat", base]);
+        let before = desk.repos();
+        let reply = desk.session_git(&phone, "push", json!({})).await;
+        git(&desk.work, &["tag", "-d", "feat"]);
+        let label = format!("{who} | push without a branch while a tag has the same name");
+        problems.extend(desk.problem(&label, &reply, &before, &pushed(base, ahead)));
+
+        desk.reset(base, base);
+        git(&desk.work, &["config", "push.default", "upstream"]);
+        git(
+            &desk.work,
+            &["config", "branch.feat.merge", "refs/heads/main"],
+        );
+        let before = desk.repos();
+        let reply = desk.session_git(&phone, "push", json!({})).await;
+        assert_eq!(reply.body["branch"], "feat", "{who}: {}", reply.body);
+        let label = format!("{who} | push without a branch, git config points feat at main");
+        problems.extend(desk.problem(&label, &reply, &before, &pushed(base, ahead)));
+
+        for body in [json!({}), json!({ "branch": "main" })] {
+            desk.reset(base, base);
+            git(&desk.work, &["checkout", "-q", "-f", "-B", "main", ahead]);
+            let before = desk.repos();
+            let reply = desk.session_git(&phone, "push", body.clone()).await;
+            let label = format!("{who} | push {body} from main");
+            problems.extend(desk.problem(&label, &reply, &before, &pushed(ahead, base)));
+        }
+
+        desk.reset(base, base);
+        let before = desk.repos();
+        let body = json!({ "remote": desk.root.join("origin.git"), "branch": "feat" });
+        let reply = desk.session_git(&phone, "push", body).await;
+        let label = format!("{who} | push to the address of a registered remote");
+        problems.extend(desk.problem(&label, &reply, &before, &pushed(base, ahead)));
+
+        desk.reset(base, base);
+        git(&desk.work, &["checkout", "-q", "-f", "--detach", ahead]);
+        let before = desk.repos();
+        let reply = desk.session_git(&phone, "push", json!({})).await;
+        assert_eq!(reply.code(), "detached_head", "{who}: {}", reply.body);
+        let label = format!("{who} | push without a branch from a detached HEAD");
+        let want = Want::Refused(StatusCode::CONFLICT, "detached_head");
+        problems.extend(desk.problem(&label, &reply, &before, &want));
+    }
+    assert_no_problems(&problems);
 }
