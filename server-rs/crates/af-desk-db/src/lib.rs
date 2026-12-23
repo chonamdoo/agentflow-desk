@@ -4,6 +4,7 @@ pub mod af_delegations;
 pub mod approved_recall;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
+pub mod bot_answer_source;
 pub mod bot_approvals;
 pub mod bot_browser_db;
 pub mod bot_dashboard;

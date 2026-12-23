@@ -1093,7 +1093,7 @@ pub fn resolve_bot_provider(
         .map(read_disabled_providers)
         .unwrap_or_default();
     gated_bot_provider(db, bot_id, Some(disabled.as_slice()), || {
-        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_with(db, pref, &disabled)
     })
 }
@@ -1103,12 +1103,12 @@ pub fn resolve_bot_provider_target(
     bot_id: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
     gated_bot_provider(db, bot_id, None, || {
-        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_target_with(db, pref)
     })
 }
 
-fn resolve_bot_provider_target_with(
+pub(crate) fn resolve_bot_provider_target_with(
     db: &DeskDb,
     pref: BotProviderPreference,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {

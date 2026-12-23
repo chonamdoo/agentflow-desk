@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
+use af_desk_db::bot_answer_source::BindingWriteMode;
 use af_desk_db::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, DecisionEffect, TargetKind, ToolRoute,
 };
@@ -50,6 +51,7 @@ use crate::room_runner::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_binding::{handle_binding_switch, handle_installed_binding_write};
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -5162,17 +5164,23 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        let bid = binding_id.to_string();
-        let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
-            .then(|| ctx.actor.trim().to_string());
-        let res = run_db(ctx.db, move |db| {
-            db.upsert_provider_binding_as(&bid, &body, binding_actor.as_deref())
-        })
-        .await;
-        return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(err) => db_error_response(err, &b1),
-        });
+        return Some(
+            handle_installed_binding_write(ctx, binding_id, body, BindingWriteMode::Save).await,
+        );
+    }
+
+    if let Some(binding_id) = sub
+        .strip_prefix("/provider-bindings/")
+        .and_then(|rest| rest.strip_suffix("/preview"))
+        && *method == Method::POST
+    {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        return Some(
+            handle_installed_binding_write(ctx, binding_id, body, BindingWriteMode::Preview).await,
+        );
     }
 
     if let Some(wf_rest) = sub.strip_prefix("/workflows/") {
@@ -6769,47 +6777,10 @@ async fn handle_bot_subroute(
     }
 
     if tail == "binding" && matches!(*method, Method::PUT | Method::POST) {
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let binding_id = body
-            .get("bindingId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let expected_gen = body
-            .get("expectedBindingGeneration")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if binding_id.trim().is_empty() || expected_gen < 1 {
-            return Some(ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "bindingId and positive expectedBindingGeneration are required",
-            ));
-        }
-        let switch_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
-            .then(|| ctx.actor.trim().to_string());
-        let res = run_db(ctx.db, move |db| {
-            let bot = db.switch_bot_binding_as(
-                &bot_id,
-                &binding_id,
-                expected_gen,
-                switch_actor.as_deref(),
-            )?;
-            crate::bot_write_scope::with_effective_write_scope(db, bot)
-        })
-        .await;
-        return Some(match res {
-            Ok(bot) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "bot": bot }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+        return Some(handle_binding_switch(ctx, bot_id, BindingWriteMode::Save).await);
+    }
+    if tail == "binding/preview" && *method == Method::POST {
+        return Some(handle_binding_switch(ctx, bot_id, BindingWriteMode::Preview).await);
     }
 
     if tail == "memory" {
