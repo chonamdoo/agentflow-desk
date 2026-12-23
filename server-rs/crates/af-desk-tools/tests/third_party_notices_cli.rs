@@ -418,3 +418,379 @@ fn cli_reports_errors_and_usage_with_expected_exit_codes() {
     assert_eq!(non_utf8.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&non_utf8.stderr).contains("UTF-8"));
 }
+
+#[cfg(unix)]
+struct AppFixture {
+    tmp: TempDir,
+    repo: PathBuf,
+    app: PathBuf,
+    stub_bin: PathBuf,
+}
+
+#[cfg(unix)]
+fn write_file(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().expect("parent dir")).expect("mkdir parent");
+    fs::write(path, content).expect("write fixture file");
+}
+
+#[cfg(unix)]
+fn cargo_fixture(name: &str, license: Option<&str>) -> String {
+    let license = license.map_or_else(|| "null".to_string(), |value| format!("\"{value}\""));
+    format!(
+        r#"{{"packages":[{{"name":"{name}","version":"1.0.0","license":{license},"source":"registry+x"}}]}}"#
+    )
+}
+
+#[cfg(unix)]
+fn write_dep_info(repo: &Path, binary: &str, sources: &[&str]) {
+    let escape = |path: PathBuf| path.display().to_string().replace(' ', "\\ ");
+    let listed = sources
+        .iter()
+        .map(|source| escape(repo.join(source)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let content = format!("{}: {listed}\n", escape(repo.join(binary)));
+    write_file(&repo.join(format!("{binary}.d")), &content);
+}
+
+#[cfg(unix)]
+fn app_fixture(label: &str) -> AppFixture {
+    let tmp = TempDir::new(label);
+    let repo = tmp.path().join("repo root");
+    let app = tmp.path().join("out dir").join("AgentFlow.app");
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+
+    let sources = [
+        (
+            "app/LICENSE",
+            "MIT License\n\nCopyright (c) 2026 Leon van Zyl\n",
+        ),
+        ("app/apps/web/public/favicon.svg", "<svg/>"),
+        ("app/apps/web/src/assets/brands/Chat.svg", "<svg/>"),
+        (
+            "app/apps/web/src/assets/brands/credits.json",
+            r#"{"Chat":{"owner":"Chat Owner","source":"https://chat.example","license":"Chat mark terms"}}"#,
+        ),
+        (
+            "app/apps/web/src/marks.tsx",
+            "/**\n * @license MIT\n * Copyright (c) 2023 Inline Mark Author\n */\nexport const mark = 1;\n",
+        ),
+        ("design/ui/agentflow/assets/profiles/preset-0.svg", "<svg/>"),
+        ("design/ui/agentflow/assets/brands/Maker.png", "png"),
+        (
+            "design/ui/agentflow/assets/brands/credits.json",
+            r#"{"Maker":{"owner":"Maker Inc","source":"https://maker.example","license":"Maker mark terms"}}"#,
+        ),
+        ("design/ui/agentflow/icons/macos/AgentFlow.icns", "icns"),
+        ("experiments/desk-gpui/assets/icons/home.svg", "<svg/>"),
+        (
+            "native/computer-use-macos/Package.swift",
+            "let package = Package(name: \"Helper\")\n",
+        ),
+        (
+            "THIRD_PARTY_NOTICES.md",
+            "Copyright (c) 2026 Adapted Work Author\n",
+        ),
+    ];
+    for (relative, content) in sources {
+        write_file(&repo.join(relative), content);
+    }
+    write_dep_info(
+        &repo,
+        "experiments/desk-gpui/target/release/desk-gpui",
+        &[
+            "experiments/desk-gpui/crates/desk-gpui/src/main.rs",
+            "experiments/desk-gpui/crates/desk-gpui/src/../../../assets/icons/home.svg",
+            "design/ui/agentflow/assets/brands/Maker.png",
+        ],
+    );
+    write_dep_info(
+        &repo,
+        "server-rs/target/release/af-desk-server",
+        &["server-rs/crates/af-desk-server/src/main.rs"],
+    );
+
+    let core = tmp.path().join("agentFlow");
+    write_file(
+        &core.join("LICENSE"),
+        "MIT License\n\nCopyright (c) 2026 조남두\n",
+    );
+    write_file(&core.join("Cargo.toml"), "[workspace]\n");
+
+    for relative in [
+        "Contents/MacOS/desk-gpui",
+        "Contents/Resources/bin/af-desk-server",
+        "Contents/Resources/bin/af",
+        "Contents/Resources/web/index.html",
+        "Contents/Helpers/AgentFlowComputerUse.app/Contents/MacOS/AgentFlowComputerUse",
+    ] {
+        write_file(&app.join(relative), "");
+    }
+
+    write_file(
+        &tmp.path().join("npm.json"),
+        r#"{"MIT":[{"name":"web-part","versions":["1.0.0"],"license":"MIT"}]}"#,
+    );
+    write_file(
+        &tmp.path().join("gpui.json"),
+        &cargo_fixture("gpui-part", Some("Apache-2.0")),
+    );
+    write_file(
+        &tmp.path().join("server.json"),
+        &cargo_fixture("server-part", Some("MIT")),
+    );
+    write_file(
+        &tmp.path().join("core.json"),
+        &cargo_fixture("core-part", Some("MIT")),
+    );
+    write_executable(
+        &stub_bin.join("pnpm"),
+        &format!(
+            "#!/bin/sh\ncat \"{}\"\n",
+            tmp.path().join("npm.json").display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\ncase \"$7\" in\n  */desk-gpui/Cargo.toml) cat \"{0}/gpui.json\" ;;\n  */server-rs/Cargo.toml) cat \"{0}/server.json\" ;;\n  */agentFlow/Cargo.toml) cat \"{0}/core.json\" ;;\n  *) echo \"unexpected manifest: $7\" >&2; exit 19 ;;\nesac\n",
+            tmp.path().display()
+        ),
+    );
+
+    AppFixture {
+        tmp,
+        repo,
+        app,
+        stub_bin,
+    }
+}
+
+#[cfg(unix)]
+fn run_add_notices(fixture: &AppFixture) -> Output {
+    Command::new("sh")
+        .arg(repo_root().join("experiments/desk-gpui/scripts/add-macos-notices.sh"))
+        .arg(&fixture.app)
+        .arg(env!("CARGO_BIN_EXE_af-desk-tools"))
+        .arg(&fixture.repo)
+        .arg(fixture.repo.join("app"))
+        .current_dir(fixture.tmp.path())
+        .env("PATH", path_with_stub_bin(&fixture.stub_bin))
+        .env_remove("AGENTFLOW_CORE_DIR")
+        .output()
+        .expect("execute add-macos-notices.sh")
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_carries_license_and_notices_built_from_the_shipped_parts() {
+    let fixture = app_fixture("app-notices");
+    let run = run_add_notices(&fixture);
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let resources = fixture.app.join("Contents/Resources");
+    let license = fs::read_to_string(resources.join("LICENSE")).expect("read bundled LICENSE");
+    assert!(license.contains("Copyright (c) 2026 Leon van Zyl"));
+    let notices = fs::read_to_string(resources.join("THIRD_PARTY_NOTICES.txt"))
+        .expect("read bundled notices");
+    for expected in [
+        "Copyright (c) 2026 Leon van Zyl",
+        "Copyright (c) 2026 조남두",
+        "Copyright (c) 2026 Adapted Work Author",
+        "Copyright (c) 2023 Inline Mark Author",
+        "- web-part@1.0.0 (MIT)",
+        "- gpui-part@1.0.0 (Apache-2.0)",
+        "- server-part@1.0.0 (MIT)",
+        "- core-part@1.0.0 (MIT)",
+        "- experiments/desk-gpui/assets/icons/home.svg (project artwork)",
+        "- design/ui/agentflow/icons/macos/AgentFlow.icns (project artwork)",
+        "- design/ui/agentflow/assets/profiles/preset-0.svg (project artwork)",
+        "- app/apps/web/public/favicon.svg (project artwork)",
+        "- design/ui/agentflow/assets/brands/Maker.png (Maker mark terms) - Maker Inc, https://maker.example",
+        "- app/apps/web/src/assets/brands/Chat.svg (Chat mark terms) - Chat Owner, https://chat.example",
+    ] {
+        assert!(notices.contains(expected), "missing {expected}\n{notices}");
+    }
+    assert!(!notices.contains(&fixture.tmp.path().display().to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_and_name_every_part_without_a_known_license() {
+    let fixture = app_fixture("app-notices-unknown");
+    write_file(
+        &fixture.tmp.path().join("npm.json"),
+        r#"{"Unknown":[{"name":"mystery-web","versions":["2.0.0"],"license":"Unknown"}]}"#,
+    );
+    write_file(
+        &fixture.tmp.path().join("gpui.json"),
+        &cargo_fixture("mystery-crate", None),
+    );
+    write_file(
+        &fixture
+            .repo
+            .join("experiments/desk-gpui/assets/Mystery.ttf"),
+        "font",
+    );
+    write_file(
+        &fixture
+            .repo
+            .join("design/ui/agentflow/assets/brands/Stranger.png"),
+        "png",
+    );
+    write_dep_info(
+        &fixture.repo,
+        "experiments/desk-gpui/target/release/desk-gpui",
+        &[
+            "experiments/desk-gpui/assets/Mystery.ttf",
+            "design/ui/agentflow/assets/brands/Stranger.png",
+        ],
+    );
+
+    let run = run_add_notices(&fixture);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "stderr: {stderr}");
+    for name in [
+        "npm:mystery-web@2.0.0",
+        "cargo:mystery-crate@1.0.0",
+        "asset:experiments/desk-gpui/assets/Mystery.ttf",
+        "asset:design/ui/agentflow/assets/brands/Stranger.png",
+    ] {
+        assert!(stderr.contains(name), "missing {name}: {stderr}");
+    }
+    assert!(
+        !fixture
+            .app
+            .join("Contents/Resources/THIRD_PARTY_NOTICES.txt")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_when_bundled_af_has_no_source_to_read() {
+    let fixture = app_fixture("app-notices-no-core");
+    fs::remove_dir_all(fixture.tmp.path().join("agentFlow")).expect("remove agentFlow");
+
+    let run = run_add_notices(&fixture);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("cannot bundle: af"), "stderr: {stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_without_web_or_af_lists_only_what_it_ships() {
+    let fixture = app_fixture("app-notices-minimal");
+    fs::remove_dir_all(fixture.app.join("Contents/Resources/web")).expect("remove web");
+    fs::remove_file(fixture.app.join("Contents/Resources/bin/af")).expect("remove af");
+    fs::remove_dir_all(fixture.tmp.path().join("agentFlow")).expect("remove agentFlow");
+    write_executable(&fixture.stub_bin.join("pnpm"), "#!/bin/sh\nexit 1\n");
+
+    let run = run_add_notices(&fixture);
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let notices = fs::read_to_string(
+        fixture
+            .app
+            .join("Contents/Resources/THIRD_PARTY_NOTICES.txt"),
+    )
+    .expect("read bundled notices");
+    assert!(notices.contains("- server-part@1.0.0 (MIT)"));
+    for absent in [
+        "JavaScript / Node Packages",
+        "agentFlow Core Notice",
+        "core-part",
+        "favicon.svg",
+        "Inline Mark Author",
+    ] {
+        assert!(!notices.contains(absent), "unexpected {absent}\n{notices}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_on_a_swift_package_dependency() {
+    let fixture = app_fixture("app-notices-swift");
+    write_file(
+        &fixture.repo.join("native/computer-use-macos/Package.swift"),
+        ".package(url: \"https://example.com/mystery-swift.git\", from: \"1.0.0\")\n",
+    );
+
+    let run = run_add_notices(&fixture);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("mystery-swift"), "stderr: {stderr}");
+    assert!(
+        !fixture
+            .app
+            .join("Contents/Resources/THIRD_PARTY_NOTICES.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn every_image_the_mac_app_takes_from_this_repository_has_a_known_license() {
+    let root = repo_root();
+    let tmp = TempDir::new("repo-assets");
+    let mut args = vec![
+        "gen-third-party-notices".to_string(),
+        "--require-licenses".to_string(),
+        "--without-web".to_string(),
+        "--without-agentflow".to_string(),
+        format!("--app-root={}", root.join("app").display()),
+        format!("--out={}", tmp.path().join("notices.txt").display()),
+    ];
+    for relative in [
+        "experiments/desk-gpui/assets",
+        "design/ui/agentflow/icons",
+        "design/ui/agentflow/assets/brands",
+        "design/ui/agentflow/assets/profiles",
+        "app/apps/web/public",
+        "app/apps/web/src",
+    ] {
+        let path = root.join(relative).display().to_string();
+        args.push(format!("--asset={path}"));
+        args.push(format!("--own-assets={path}"));
+    }
+
+    let run = Command::new(env!("CARGO_BIN_EXE_af-desk-tools"))
+        .args(&args)
+        .output()
+        .expect("execute af-desk-tools");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn mac_bundle_script_writes_notices_before_it_signs() {
+    let scripts = repo_root().join("experiments/desk-gpui/scripts");
+    let bundle =
+        fs::read_to_string(scripts.join("bundle-macos-app.sh")).expect("read bundle script");
+    let notices_at = bundle
+        .find("add-macos-notices.sh")
+        .expect("bundle script adds notices");
+    let signing_at = bundle
+        .find("sign-macos-app.sh")
+        .expect("bundle script signs the app");
+    assert!(notices_at < signing_at);
+    for script in ["bundle-macos-app.sh", "add-macos-notices.sh"] {
+        let status = Command::new("sh")
+            .arg("-n")
+            .arg(scripts.join(script))
+            .status()
+            .expect("run sh -n");
+        assert!(status.success(), "{script} failed sh -n");
+    }
+}
