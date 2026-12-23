@@ -7,12 +7,31 @@ const TEST_REPO: &str = "example/repo";
 const KEPT_SUMMARY: &str = "연결이 끊긴 뒤 답이 오지 않음";
 const UNREPORTED: &str = "아직 등록하지 않은 다른 장애";
 
-pub(super) fn fake_gh(root: &Path) -> PathBuf {
-    root.join("fake-gh/gh")
+static FAKE_GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(super) struct Server {
+    pub(super) client: DeskClient,
+    pub(super) runtime: Arc<tokio::runtime::Runtime>,
 }
 
-fn gh_calls(root: &Path) -> Vec<String> {
-    std::fs::read_to_string(root.join("fake-gh/calls.log"))
+impl Server {
+    fn ask<T>(
+        &self,
+        what: &str,
+        request: impl Future<Output = Result<T, desk_protocol::DeskError>>,
+    ) -> T {
+        self.runtime
+            .block_on(request)
+            .unwrap_or_else(|error| panic!("{what}: {error:?}"))
+    }
+}
+
+pub(super) fn fake_gh() -> PathBuf {
+    FAKE_GH.get().expect("fake gh is written first").clone()
+}
+
+fn gh_calls() -> Vec<String> {
+    std::fs::read_to_string(fake_gh().with_file_name("calls.log"))
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
@@ -20,27 +39,27 @@ fn gh_calls(root: &Path) -> Vec<String> {
 }
 
 pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
-    let gh = fake_gh(root);
-    let dir = gh.parent().expect("fake gh folder").to_path_buf();
+    let dir = root.join("fake-gh");
+    let gh = FAKE_GH.get_or_init(|| dir.join("gh"));
     std::fs::create_dir_all(&dir).expect("create fake gh folder");
     let log = dir.join("calls.log");
     std::fs::write(
-        &gh,
+        gh,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
             log.display()
         ),
     )
     .expect("write fake gh");
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
     let rest = std::env::var_os("PATH").unwrap_or_default();
     std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&rest)))
         .expect("PATH with fake gh")
 }
 
-pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient, root: &Path) {
-    let kept = report(client, KEPT_SUMMARY).await;
-    let other = report(client, "답이 두 번 보임").await;
+pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server) {
+    let kept = report(server, KEPT_SUMMARY);
+    let other = report(server, "답이 두 번 보임");
     pane.update(cx, |pane, _, cx| {
         pane.set_tab(FactoryIncidentsTab::Incidents, cx);
         pane.reload(cx);
@@ -52,7 +71,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .await;
 
-    let before = draft(client, &kept).await;
+    let before = draft(server, &kept);
     for (action, typed, reason) in [
         ("link", "", "소유자/저장소#번호"),
         ("link", "12", "소유자/저장소#번호"),
@@ -68,7 +87,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     ] {
         refused(cx, pane, action, &kept, typed, reason).await;
         assert_eq!(
-            draft(client, &kept).await,
+            draft(server, &kept),
             before,
             "{action} {typed:?} changed the draft"
         );
@@ -86,11 +105,16 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
         "이제 없어요",
     )
     .await;
-    assert!(client.get_incident_draft("no-such-draft").await.is_err());
+    assert!(
+        server
+            .runtime
+            .block_on(server.client.get_incident_draft("no-such-draft"))
+            .is_err()
+    );
 
     saved(cx, pane, "link", &kept, "acme/app#12").await;
     assert_eq!(
-        draft(client, &kept).await["linked_issue"],
+        draft(server, &kept)["linked_issue"],
         "acme/app#12",
         "the server did not keep the linked issue"
     );
@@ -103,25 +127,27 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     )
     .await;
     assert_eq!(
-        draft(client, &kept).await["tracking"]["pullRequest"]["url"],
+        draft(server, &kept)["tracking"]["pullRequest"]["url"],
         "https://github.com/acme/app/pull/3"
     );
     for repo in ["core", "desk"] {
         saved(cx, pane, "reassign", &kept, repo).await;
-        assert_eq!(draft(client, &kept).await["owner_repo"], repo);
+        assert_eq!(draft(server, &kept)["owner_repo"], repo);
     }
     saved(cx, pane, "tracking", &kept, "민지").await;
-    let tracking = draft(client, &kept).await["tracking"].clone();
+    let tracking = draft(server, &kept)["tracking"].clone();
     assert_eq!(tracking["assigned"], true);
     assert_eq!(tracking["assignedBy"], "민지");
     saved(cx, pane, "evaluate-reopen", &kept, "abcdef1234").await;
-    assert_eq!(
-        draft(client, &kept).await["data"]["recurrenceSha"],
-        "abcdef1234"
-    );
+    assert_eq!(draft(server, &kept)["data"]["recurrenceSha"], "abcdef1234");
     saved(cx, pane, "merge", &kept, &other).await;
-    assert_eq!(draft(client, &kept).await["aliases"], json!([other]));
-    assert!(client.get_incident_draft(&other).await.is_err());
+    assert_eq!(draft(server, &kept)["aliases"], json!([other]));
+    assert!(
+        server
+            .runtime
+            .block_on(server.client.get_incident_draft(&other))
+            .is_err()
+    );
 
     let shown = [
         "연결한 이슈: acme/app#12",
@@ -136,14 +162,14 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .await;
 
-    assert_eq!(draft(client, &kept).await["summary"], KEPT_SUMMARY);
-    client
-        .post_incident_action(
+    assert_eq!(draft(server, &kept)["summary"], KEPT_SUMMARY);
+    server.ask(
+        "change the assignee elsewhere",
+        server.client.post_incident_action(
             "tracking",
             &json!({ "id": kept, "draftId": kept, "assigned": true, "assignedBy": "지민" }),
-        )
-        .await
-        .expect("change the assignee elsewhere");
+        ),
+    );
     pane.update(cx, |pane, _, cx| pane.reload(cx))
         .expect("press reload");
     wait_for_ui(cx, "the new assignee after a reload", |cx| {
@@ -155,18 +181,18 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .await;
 
-    client
-        .get_setup_status(true)
-        .await
-        .expect("the server looks for gh");
-    assert!(
-        gh_calls(root).iter().any(|call| call == "--version"),
-        "the server did not use the fake gh: {:?}",
-        gh_calls(root)
+    server.ask(
+        "the server looks for gh",
+        server.client.get_setup_status(true),
     );
-    let before_publish = gh_calls(root).len();
-    publish_with_approval(cx, pane, client, &kept).await;
-    let sent: Vec<_> = gh_calls(root)
+    assert!(
+        gh_calls().iter().any(|call| call == "--version"),
+        "the server did not use the fake gh: {:?}",
+        gh_calls()
+    );
+    let before_publish = gh_calls().len();
+    publish_with_approval(cx, pane, server, &kept).await;
+    let sent: Vec<_> = gh_calls()
         .into_iter()
         .skip(before_publish)
         .filter(|call| call != "--version" && !call.starts_with("auth status"))
@@ -176,7 +202,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
         Vec::<String>::new(),
         "pressing publish must not call gh"
     );
-    assert_eq!(draft(client, &kept).await["summary"], KEPT_SUMMARY);
+    assert_eq!(draft(server, &kept)["summary"], KEPT_SUMMARY);
 
     pane.update(cx, |pane, _, cx| {
         clear(pane, cx);
@@ -186,7 +212,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .expect("leave the project while the link is being saved");
     let started = Instant::now();
-    while draft(client, &kept).await["linked_issue"] != "acme/app#14" {
+    while draft(server, &kept)["linked_issue"] != "acme/app#14" {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "link not saved"
@@ -208,7 +234,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .expect("read the other project's screen");
 
-    let before = draft(client, &kept).await;
+    let before = draft(server, &kept);
     pane.update(cx, |pane, _, cx| {
         pane.set_context(None, Some("proj-nav-1".into()), None, None, cx);
         clear(pane, cx);
@@ -226,11 +252,11 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     cx.background_executor()
         .timer(Duration::from_millis(200))
         .await;
-    assert_eq!(draft(client, &kept).await, before);
+    assert_eq!(draft(server, &kept), before);
     println!("incident_values: PASSED");
 }
 
-async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient, id: &str) {
+async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server, id: &str) {
     pane.update(cx, |pane, _, cx| {
         clear(pane, cx);
         pane.type_incident(UNREPORTED, TEST_REPO);
@@ -239,7 +265,7 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
     })
     .expect("press approve twice");
     outcome(cx, pane, "approve").await.expect("approve");
-    let approved = draft(client, id).await;
+    let approved = draft(server, id);
     let approvals = approved["history"]
         .as_array()
         .expect("history")
@@ -250,18 +276,16 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
     assert_eq!(approved["summary"], KEPT_SUMMARY);
 
     refused(cx, pane, "publish", id, "", "꺼져").await;
-    client
-        .post_incident_action(
+    server.ask(
+        "turn on publishing",
+        server.client.post_incident_action(
             "publish-config",
             &json!({ "enabled": true, "targetRepo": TEST_REPO, "targetEnabled": true }),
-        )
-        .await
-        .expect("turn on publishing");
+        ),
+    );
     refused(cx, pane, "publish", id, "", "연결이 아직 없어").await;
-    let approval = client
-        .get_incident_approval(id)
-        .await
-        .expect("read the approval")
+    let approval = server
+        .ask("read the approval", server.client.get_incident_approval(id))
         .expect("the approval is kept");
     assert_eq!(approval.target_repo, TEST_REPO);
     assert!(!approval.used);
@@ -274,16 +298,18 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
     refused(cx, pane, "publish", id, "", "다시 승인").await;
 }
 
-async fn report(client: &DeskClient, summary: &str) -> String {
-    client
-        .post_incident_action("report", &json!({ "summary": summary }))
-        .await
-        .expect("report an incident")
+fn report(server: &Server, summary: &str) -> String {
+    let body = json!({ "summary": summary });
+    server
+        .ask(
+            "report an incident",
+            server.client.post_incident_action("report", &body),
+        )
         .id
 }
 
-async fn draft(client: &DeskClient, id: &str) -> Value {
-    client.get_incident_draft(id).await.expect("read the draft")
+fn draft(server: &Server, id: &str) -> Value {
+    server.ask("read the draft", server.client.get_incident_draft(id))
 }
 
 fn clear(pane: &mut FactoryIncidentsPane, cx: &mut gpui::Context<FactoryIncidentsPane>) {

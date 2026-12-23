@@ -217,7 +217,7 @@ fn start_isolated_desk_server(
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("HOME", fake_host_home)
         .env("PATH", incident_values::path_with_fake_gh(root))
-        .env("AFDESK_TEST_GH_BIN", incident_values::fake_gh(root))
+        .env("AFDESK_TEST_GH_BIN", incident_values::fake_gh())
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("AGY_HOME")
@@ -932,10 +932,13 @@ async fn verify_factory_readouts(
     runtime: Arc<tokio::runtime::Runtime>,
     client: DeskClient,
     bounds: Bounds<gpui::Pixels>,
-    root: &Path,
 ) {
     let labels = ui_components::ChildLayoutProbe::default();
     let connected = client.clone();
+    let server = incident_values::Server {
+        client,
+        runtime: Arc::clone(&runtime),
+    };
     let factory_win = cx
         .open_window(
             WindowOptions {
@@ -999,7 +1002,7 @@ async fn verify_factory_readouts(
             labels.borrow()
         );
     }
-    incident_values::verify(cx, factory_win, &client, root).await;
+    incident_values::verify(cx, factory_win, &server).await;
 }
 
 pub fn run() {
@@ -1424,7 +1427,7 @@ pub fn run() {
                 }).await;
                 verify_wave2_2368_live_server(&client, &oldest_archive).await;
                 verify_wave3_2373_live_server(&client).await;
-                verify_factory_readouts(cx, runtime, client, bounds, &root).await;
+                verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());
