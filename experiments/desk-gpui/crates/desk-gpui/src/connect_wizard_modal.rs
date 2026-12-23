@@ -27,6 +27,9 @@ use crate::theme::{
 
 actions!(desk_connect_wizard, [WizardPaste]);
 
+#[path = "connect_wizard_signing.rs"]
+mod signing;
+
 const MAX_CREDENTIALS_JSON_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +123,7 @@ pub enum WizardField {
     Account,
     PrimarySecret,
     SecondarySecret,
+    SigningSecret,
     AllowlistSenders,
     OAuthCode,
 }
@@ -137,6 +141,7 @@ pub struct ConnectWizardState {
     pub account_composer: ComposerBuffer,
     pub primary_secret_composer: ComposerBuffer,
     pub secondary_secret_composer: ComposerBuffer,
+    pub signing_secret_composer: ComposerBuffer,
     pub allowlist_composer: ComposerBuffer,
     pub oauth_code_composer: ComposerBuffer,
     pub oauth_configured_providers: Vec<String>,
@@ -163,6 +168,7 @@ impl Default for ConnectWizardState {
             account_composer: ComposerBuffer::default(),
             primary_secret_composer: ComposerBuffer::default(),
             secondary_secret_composer: ComposerBuffer::default(),
+            signing_secret_composer: ComposerBuffer::default(),
             allowlist_composer: ComposerBuffer::default(),
             oauth_code_composer: ComposerBuffer::default(),
             oauth_configured_providers: Vec::new(),
@@ -205,6 +211,7 @@ impl ConnectWizardState {
     pub fn clear_secrets(&mut self) {
         self.primary_secret_composer.clear();
         self.secondary_secret_composer.clear();
+        self.signing_secret_composer.clear();
         self.oauth_code_composer.clear();
         self.loaded_credentials_filename = None;
         self.pending_oauth_state = None;
@@ -266,6 +273,7 @@ impl ConnectWizardState {
             WizardField::Account => &self.account_composer,
             WizardField::PrimarySecret => &self.primary_secret_composer,
             WizardField::SecondarySecret => &self.secondary_secret_composer,
+            WizardField::SigningSecret => &self.signing_secret_composer,
             WizardField::AllowlistSenders => &self.allowlist_composer,
             WizardField::OAuthCode => &self.oauth_code_composer,
         }
@@ -277,6 +285,7 @@ impl ConnectWizardState {
             WizardField::Account => &mut self.account_composer,
             WizardField::PrimarySecret => &mut self.primary_secret_composer,
             WizardField::SecondarySecret => &mut self.secondary_secret_composer,
+            WizardField::SigningSecret => &mut self.signing_secret_composer,
             WizardField::AllowlistSenders => &mut self.allowlist_composer,
             WizardField::OAuthCode => &mut self.oauth_code_composer,
         }
@@ -304,7 +313,7 @@ impl ConnectWizardState {
         let secondary = self.secondary_secret_composer.text().trim().to_string();
         let id = self.connector_id();
 
-        let secrets = match self.kind {
+        let mut secrets = match self.kind {
             ExternalConnectorKind::Slack => {
                 if primary.is_empty() || secondary.is_empty() {
                     return Err(
@@ -374,6 +383,8 @@ impl ConnectWizardState {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+
+        signing::add_to(self.kind, self.signing_secret_composer.text(), &mut secrets);
 
         Ok(UpsertConnectorRequest {
             id,
@@ -499,8 +510,8 @@ pub struct ConnectWizardModal {
     pub state: ConnectWizardState,
     server_oauth_providers_synced: bool,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 6],
-    field_caret_x: [Option<Pixels>; 6],
+    field_bounds: [Option<Bounds<Pixels>>; 7],
+    field_caret_x: [Option<Pixels>; 7],
     pub(crate) scroll: ScrollHandle,
     callbacks: ConnectWizardCallbacks,
 }
@@ -524,6 +535,7 @@ fn field_index(field: WizardField) -> usize {
         WizardField::SecondarySecret => 3,
         WizardField::AllowlistSenders => 4,
         WizardField::OAuthCode => 5,
+        WizardField::SigningSecret => 6,
     }
 }
 
@@ -537,8 +549,8 @@ impl ConnectWizardModal {
             state: ConnectWizardState::default(),
             server_oauth_providers_synced: false,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None; 6],
-            field_caret_x: [None; 6],
+            field_bounds: [None; 7],
+            field_caret_x: [None; 7],
             scroll: ScrollHandle::new(),
             callbacks,
         }
@@ -692,7 +704,12 @@ impl ConnectWizardModal {
                 WizardField::Label => WizardField::Account,
                 WizardField::Account => WizardField::PrimarySecret,
                 WizardField::PrimarySecret => WizardField::SecondarySecret,
-                WizardField::SecondarySecret => WizardField::AllowlistSenders,
+                WizardField::SecondarySecret if signing::field(self.state.kind).is_some() => {
+                    WizardField::SigningSecret
+                }
+                WizardField::SecondarySecret | WizardField::SigningSecret => {
+                    WizardField::AllowlistSenders
+                }
                 WizardField::AllowlistSenders => WizardField::OAuthCode,
                 WizardField::OAuthCode => WizardField::Label,
             };
@@ -745,6 +762,7 @@ impl ConnectWizardModal {
             WizardField::Account => &self.state.account_composer,
             WizardField::PrimarySecret => &self.state.primary_secret_composer,
             WizardField::SecondarySecret => &self.state.secondary_secret_composer,
+            WizardField::SigningSecret => &self.state.signing_secret_composer,
             WizardField::AllowlistSenders => &self.state.allowlist_composer,
             WizardField::OAuthCode => &self.state.oauth_code_composer,
         };
@@ -1814,6 +1832,8 @@ impl Render for ConnectWizardModal {
                             cx,
                         ));
                     }
+
+                    content = content.children(self.render_signing_field(palette, cx));
 
                     let advanced_open = self.state.show_advanced;
                     content = content.child(
