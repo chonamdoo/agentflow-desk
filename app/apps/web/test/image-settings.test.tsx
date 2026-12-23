@@ -59,6 +59,32 @@ describe("image generation settings", () => {
     );
   });
 
+  const pressedQuality = () =>
+    ["Auto", "Low", "Medium", "High"].filter(
+      (name) => screen.getByRole("button", { name }).getAttribute("aria-pressed") === "true",
+    );
+
+  it("shows low quality when none is saved", async () => {
+    const { updateSettings } = setup();
+    await screen.findByText("Unseen Engine");
+    await waitFor(() => expect(pressedQuality()).toEqual(["Low"]));
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["auto", "Auto"],
+    ["high", "High"],
+  ] as const)("shows the saved %s quality", async (quality, label) => {
+    const client = createMockClient();
+    await client.updateSettings({ imageGeneration: { quality } });
+    Object.assign(client, {
+      images: { ...client.images, engines: async () => ImageEnginesSchema.parse(ENGINES) },
+    });
+    renderWithClient(<ImageSettings />, client);
+    await screen.findByText("Unseen Engine");
+    await waitFor(() => expect(pressedQuality()).toEqual([label]));
+  });
+
   it("offers the server's engines and saves the choice once", async () => {
     const { updateSettings } = setup();
     await screen.findByText("Unseen Engine");

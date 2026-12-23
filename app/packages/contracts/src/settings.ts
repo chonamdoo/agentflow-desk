@@ -369,7 +369,7 @@ const SettingsObject = z.object({
       /** `auto`: Codex when logged in, else the first engine with a key; `none` hides the tool. */
       engine: ImageEngineSetting.default("auto"),
       defaultSize: z.string().default("1024x1024"),
-      quality: z.enum(["auto", "low", "medium", "high"]).default("auto"),
+      quality: z.enum(["auto", "low", "medium", "high"]).default("low"),
       /** Images per day across all projects (0 turns generation off). */
       dailyCap: z.int().nonnegative().default(50),
       /** Overrides by project id. */

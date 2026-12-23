@@ -516,6 +516,10 @@ describe("settings", () => {
     expect(s.autonomy.default).toBe("supervised");
     expect(s.voice.readAloud.enabled).toBe(false);
     expect(s.imageGeneration.engine).toBe("auto");
+    expect(s.imageGeneration.quality).toBe("low");
+    expect(Settings.parse({ imageGeneration: { quality: "auto" } }).imageGeneration.quality).toBe(
+      "auto",
+    );
     expect(s.utilityModel.jobs.followups).toBe(true);
     expect(s.providers.agent.provider).toBe("auto");
     roundTrip(Settings, s);

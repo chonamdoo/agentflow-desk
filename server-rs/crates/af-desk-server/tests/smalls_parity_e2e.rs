@@ -312,7 +312,14 @@ async fn images_test_asks_for_the_saved_size_and_quality() {
     });
     let unknown = json!({ "defaultSize": "9x9" });
     for (settings, request, size, quality, aspect_ratio) in [
-        (json!({}), json!({}), "1024x1024", "auto", "1:1"),
+        (json!({}), json!({}), "1024x1024", "low", "1:1"),
+        (
+            json!({ "quality": "auto" }),
+            json!({}),
+            "1024x1024",
+            "auto",
+            "1:1",
+        ),
         (saved.clone(), json!({}), "1536x1024", "high", "3:2"),
         (
             saved,
@@ -321,7 +328,7 @@ async fn images_test_asks_for_the_saved_size_and_quality() {
             "medium",
             "2:3",
         ),
-        (unknown, json!({}), "1024x1024", "auto", "1:1"),
+        (unknown, json!({}), "1024x1024", "low", "1:1"),
     ] {
         fs::write(
             h.data_dir.join("settings.json"),

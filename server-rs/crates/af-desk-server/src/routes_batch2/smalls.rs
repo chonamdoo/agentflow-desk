@@ -395,10 +395,10 @@ impl ImageOutput {
             _ => ("1024x1024", "1:1"),
         };
         let quality = match stored("quality") {
-            Some("low") => "low",
+            Some("auto") => "auto",
             Some("medium") => "medium",
             Some("high") => "high",
-            _ => "auto",
+            _ => "low",
         };
         Self {
             size,
