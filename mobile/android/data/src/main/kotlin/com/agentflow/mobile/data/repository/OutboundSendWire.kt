@@ -28,7 +28,8 @@ internal object OutboundSendWire {
         val code = error.text("code")
         if (delivery != null) {
             val answeredBefore = code == CLOSED_CODE
-            val reason = error.text("message").takeUnless { answeredBefore }
+            val reason = delivery.text("reasonCode")?.let(DELIVERY_REASONS_KO::get)
+                ?: error.text("message").takeUnless { answeredBefore }
                 ?: delivery.text("reason")
                 ?: delivery.text("reasonCode")
                 ?: code.takeUnless { answeredBefore }
@@ -48,6 +49,7 @@ internal object OutboundSendWire {
         val reason = reasonKo(httpCode, code, error.text("message"))
         return when {
             code == CLOSED_CODE -> OutboundSendResult.NotSent(CLOSED_REASON_KO)
+            code == EXPIRED_CODE -> OutboundSendResult.NotSent(EXPIRED_REASON_KO)
             code != null && (code in NEVER_LEFT_CODES || code.startsWith("egress_")) -> OutboundSendResult.NotSent(reason)
             httpCode >= 500 -> OutboundSendResult.Unknown(reason)
             else -> OutboundSendResult.Refused(reason)
@@ -66,6 +68,13 @@ internal object OutboundSendWire {
     private val NEVER_LEFT_CODES = setOf("upstream_resolve_failed", "ssrf_blocked")
     private const val CLOSED_CODE = "approval_already_consumed"
     private const val CLOSED_REASON_KO = "이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."
+    private const val EXPIRED_CODE = "approval_expired"
+    private const val EXPIRED_REASON_KO = "유효 시간이 지나 보내지 않았습니다. 새 요청이 필요해요."
+    private val DELIVERY_REASONS_KO = mapOf(
+        "approval_closed" to CLOSED_REASON_KO,
+        "result_not_recorded" to "보내기를 시작했지만 결과가 기록되지 않았습니다.",
+        "gate_closed_before_dispatch" to "보내기 직전에 보낼 수 없게 되어 보내지 않았습니다.",
+    )
     private val SEND_REASONS_KO = mapOf(
         "approval_not_approved" to "승인된 요청이 아니라 보내지 않았습니다.",
         "approval_scope_mismatch" to "승인한 봇이나 받는 곳과 달라 보내지 않았습니다.",

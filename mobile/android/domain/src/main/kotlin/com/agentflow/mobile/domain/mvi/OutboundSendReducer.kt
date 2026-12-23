@@ -1,10 +1,18 @@
 package com.agentflow.mobile.domain.mvi
 
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.OutboundSendCard
 import com.agentflow.mobile.core.model.OutboundSendPhase
 import com.agentflow.mobile.core.model.OutboundSendResult
+
+fun InboxUiState.hasLeftSendList(item: BotApprovalItem, latest: List<BotApprovalItem> = approvals): Boolean {
+    val card = outboundSends[item.approvalId] ?: return false
+    return card.approved && card.item == item &&
+        !isLoading && readState == ApprovalScreenReadState.Authoritative &&
+        (approvals + latest).none { it.approvalId == item.approvalId }
+}
 
 internal object OutboundSendReducer {
     fun handles(intent: InboxUiIntent.RequestDecision): Boolean =
@@ -16,7 +24,7 @@ internal object OutboundSendReducer {
         val settledElsewhere = id in state.terminalApprovalIds && card == null && !item.awaitingSend
         if (id in state.pendingApprovalIds || id in state.awaitingSnapshotIds || settledElsewhere) return Reduction(state)
         if (card != null && card.result !is OutboundSendResult.Refused) return Reduction(state)
-        if (!InboxReducer.matchesCurrentApproval(state, item)) {
+        if (!state.hasLeftSendList(item) && !InboxReducer.matchesCurrentApproval(state, item)) {
             return Reduction(
                 state,
                 listOf(InboxUiEffect.ShowMessage("승인 요청이 바뀌었습니다. 목록에서 다시 확인하세요.", isRefusal = true)),
