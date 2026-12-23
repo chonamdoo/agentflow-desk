@@ -47,8 +47,8 @@ import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { sessionMenuEntries } from "./session-menu";
+import { waitsForConfirmation } from "./sidebar-bots";
 
-const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 const COMPACT_PROJECT_LIMIT = 4;
 
 type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
@@ -525,13 +525,7 @@ export function ProjectGroup({
   const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
   const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
   const actionableInbox = useSnapshotData(
-    (s) =>
-      s.inbox.filter(
-        (item) =>
-          item.status === "open" &&
-          item.projectId === project.id &&
-          !NON_ACTIONABLE_INBOX_KINDS.has(item.kind),
-      ),
+    (s) => s.inbox.filter((item) => item.projectId === project.id && waitsForConfirmation(item)),
     [],
   );
 
