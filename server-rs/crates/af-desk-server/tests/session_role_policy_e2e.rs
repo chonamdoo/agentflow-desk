@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "session-role-policy-e2e-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
+const BACKGROUND_EVENT_TYPES: [&str; 2] = ["project.created", "providers.updated"];
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -59,16 +60,11 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf) -> Config {
     }
 }
 
-fn session_events_after(db: &DeskDb, after_seq: i64, session_ids: &[&str]) -> Vec<EventRecord> {
+fn foreground_events_after(db: &DeskDb, after_seq: i64) -> Vec<EventRecord> {
     db.list_events_after(after_seq, 2000)
         .expect("list events")
         .into_iter()
-        .filter(|ev| {
-            let payload = ev.payload.to_string();
-            ev.session_id.is_some()
-                || ev.event_type.starts_with("session.")
-                || session_ids.iter().any(|id| payload.contains(id))
-        })
+        .filter(|ev| !BACKGROUND_EVENT_TYPES.contains(&ev.event_type.as_str()))
         .collect()
 }
 
@@ -233,10 +229,10 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"]["code"], "invalid_session_role");
     }
-    let leaked = session_events_after(&db, seq_before_invalid, &[]);
+    let leaked = foreground_events_after(&db, seq_before_invalid);
     assert!(
         leaked.is_empty(),
-        "rejected creations wrote session events: {leaked:?}"
+        "rejected creations wrote events: {leaked:?}"
     );
 
     let (st, web_session, _) = http_req(
@@ -356,14 +352,10 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         );
     }
 
-    let leaked = session_events_after(
-        &db,
-        head_before_rejected_writes,
-        &[&web_id, &worker_seed_id, &legacy_id],
-    );
+    let leaked = foreground_events_after(&db, head_before_rejected_writes);
     assert!(
         leaked.is_empty(),
-        "rejected writes wrote session events: {leaked:?}"
+        "rejected writes wrote events: {leaked:?}"
     );
     let legacy_row = db.get_session(&legacy_id).expect("legacy row preserved");
     assert_eq!(legacy_row.role, "legacy-custom");
