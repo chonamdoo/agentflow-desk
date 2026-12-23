@@ -98,14 +98,12 @@ private extension WorkTasksResponseDTO.Task {
     }
 }
 
-struct OpenWorkTasksDTO: Decodable, Sendable {
-    let tasks: [WorkTasksResponseDTO.Task]
-
-    func toDomain() -> [WorkTask] { tasks.map { $0.toDomain() } }
+struct WorkTasksNotStoppedDTO: Decodable, Sendable {
+    let openCount: Int
 }
 
 struct ArchiveRequestDTO: Encodable, Sendable {
-    let workTasks: OpenTasksChoice?
+    let workTasks: String?
 }
 
 struct WorkTaskDetailDTO: Decodable, Sendable {

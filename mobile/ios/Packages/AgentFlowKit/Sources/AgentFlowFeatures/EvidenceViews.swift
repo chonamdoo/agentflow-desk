@@ -403,7 +403,8 @@ public struct EvidenceListView: View {
                                         SessionActions(
                                             session: session,
                                             connection: connection,
-                                            onArchiveNotice: { archiveNotice = $0 }
+                                            onArchiveNotice: { archiveNotice = $0 },
+                                            readsWorkTasks: projects.state.serverCapabilities.supportsWorkTasks
                                         ) { projects.send(.load) }
                                     }
                                 }

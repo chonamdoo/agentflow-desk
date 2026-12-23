@@ -140,6 +140,10 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
 
     public var startIsUnknown: Bool { reason == "start_unknown" }
 
+    public var isUnfinished: Bool {
+        status != .done && status != .notStarted && !["withdrawn", "cancelled", "run_failed"].contains(reason ?? "")
+    }
+
     public var awaitsPlanApproval: Bool { status == .notStarted && reason == "plan_not_approved" }
 
     public var progressLabel: String? {
@@ -190,14 +194,14 @@ public struct WorkTask: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
-public enum OpenTasksChoice: String, Encodable, Sendable {
+public enum OpenTasksChoice: Sendable {
     case keep
     case stop
 }
 
 public enum SessionArchiveAttempt: Sendable, Equatable {
     case archived(SessionArchiveOutcome)
-    case openTasks([WorkTask])
+    case notStopped(openCount: Int)
 }
 
 public struct WorkTaskBoard: Sendable, Equatable, Hashable {

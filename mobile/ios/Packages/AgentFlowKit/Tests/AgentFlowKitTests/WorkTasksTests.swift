@@ -383,7 +383,7 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertEqual(answers, [.approve, .deny(nil)])
     }
 
-    func testAProposedPlanCanBeReadButNotApprovedOnThePhone() async throws {
+    func testAProposedPlanCanBeReadWithoutAnApprovalButton() async throws {
         let desk = try await ScreenActionDesk()
         desk.server.reply(list, plannedJSON())
         desk.server.reply(plans, #"""
@@ -618,47 +618,59 @@ final class WorkTasksTests: XCTestCase {
         XCTAssertNil(screen.element("work-tasks-strip"))
     }
 
-    func testArchivingAsksAboutOpenTasksAndLeavesTheOnesThatCannotBeStopped() async throws {
+    private let archiveRoute = "POST /api/sessions/s-pm/archive"
+    private let archivedReply = #"""
+    {"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"idle","archivedAt":"2026-12-23T00:00:00Z"},
+     "worktree":{"status":"none","message":null},"seq":3}
+    """#
+
+    func testArchivingAsksAboutOpenTasksFirstAndAsksAgainWhenOneDoesNotStop() async throws {
         let (desk, stores, _, app) = try await openApp(capability: "available")
         defer { app.close() }
         await waitForScreen("프로젝트") { stores.projects.state.projects.first?.sessions.isEmpty == false && stores.connection.state.canEditWorkspace }
         let session = try XCTUnwrap(stores.projects.state.projects.first?.sessions.first)
-        let route = "POST /api/sessions/s-pm/archive"
-        let stuck = #"{"id":"t-poster","title":"포스터 시안","status":"needs_review","reason":"start_unknown"}"#
-        func refusal(_ tasks: String) -> String {
-            #"{"error":{"code":"work_tasks_active","message":"Some work tasks are not finished"},"tasks":[\#(tasks)]}"#
-        }
         let archiving = SessionArchiving()
         var notes: [String?] = []
         func archive(_ choice: OpenTasksChoice?) {
-            archiving.archive(session, choice: choice, connection: stores.connection) { _, note in notes.append(note) }
+            archiving.archive(session, choice: choice, readsWorkTasks: true, connection: stores.connection) { _, note in notes.append(note) }
         }
 
-        desk.server.reply(route, status: 409, refusal(#"{"id":"t-copy","title":"모집 문구","status":"running","activity":"두 번째 문구 쓰는 중"},"# + stuck))
+        desk.server.reply(list, tasksJSON())
         archive(nil)
-        await waitForScreen("남은 작업") { archiving.prompt?.tasks.count == 2 }
+        await waitForScreen("남은 작업") { archiving.prompt != nil && !archiving.action.busy }
         let asked = try XCTUnwrap(archiving.prompt)
-        XCTAssertEqual(asked.title, "끝나지 않은 작업이 2개 있어요")
-        XCTAssertEqual(asked.note(after: .stop), "작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
-        XCTAssertEqual(asked.note(after: .keep), "작업 2개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요.")
-        await waitForScreen("요청 끝") { !archiving.action.busy }
+        XCTAssertEqual(asked.title, "끝나지 않은 작업이 4개 있어요")
+        XCTAssertEqual(asked.tasks.map(\.id), ["t-copy", "t-poster", "t-dev", "t-post"])
+        XCTAssertEqual(asked.note(after: .stop), "작업 4개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
+        XCTAssertEqual(asked.note(after: .keep), "작업 4개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요.")
 
-        desk.server.reply(route, status: 409, refusal(stuck))
         let choice = HostedScreen(
-            ArchiveTasksSheet(prompt: asked, busy: false, failure: nil, choose: archive, close: {}), width: 320
+            ArchiveTasksSheet(prompt: asked, busy: false, failure: nil, choose: archive, close: { archiving.prompt = nil }), width: 320
         )
         defer { choice.close() }
         XCTAssertNotNil(choice.element("archive-task-t-copy"))
+        XCTAssertTrue(choice.press("archive-tasks-cancel"))
+        await waitForScreen("취소") { archiving.prompt == nil }
+        XCTAssertTrue(desk.server.requests(archiveRoute).isEmpty)
+
+        archive(nil)
+        await waitForScreen("다시 묻기") { archiving.prompt != nil && !archiving.action.busy }
+        desk.server.reply(archiveRoute, status: 409, #"{"error":{"code":"work_tasks_not_stopped","message":"left"},"openCount":1}"#)
+        desk.server.reply(list, #"""
+        {"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"0000000000000002","pm":{"answerCount":1},"tasks":[
+        {"id":"t-copy","ref":"copy","title":"모집 문구","sessionId":"s-copy","status":"paused","reason":"user"},
+        {"id":"t-poster","ref":"poster","title":"포스터 시안","sessionId":null,"status":"needs_review","reason":"start_unknown"}]}
+        """#)
         XCTAssertTrue(choice.press("archive-tasks-stop"))
         await waitForScreen("멈추지 못한 작업") { archiving.prompt?.stopFailed == true && !archiving.action.busy }
         let left = try XCTUnwrap(archiving.prompt)
+        XCTAssertEqual(left.title, "작업 1개를 멈추지 못했어요")
         XCTAssertEqual(left.tasks.map(\.id), ["t-poster"])
         XCTAssertEqual(left.detail, "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.")
+        XCTAssertEqual(desk.server.requests(archiveRoute).count, 1)
+        XCTAssertTrue(notes.isEmpty)
 
-        desk.server.reply(route, #"""
-        {"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"idle","archivedAt":"2026-12-23T00:00:00Z"},
-         "worktree":{"status":"none","message":null},"seq":3}
-        """#)
+        desk.server.reply(archiveRoute, archivedReply)
         let leave = HostedScreen(ArchiveTasksSheet(prompt: left, busy: false, failure: nil, choose: archive, close: {}), width: 320)
         defer { leave.close() }
         XCTAssertNil(leave.element("archive-tasks-stop"))
@@ -666,7 +678,61 @@ final class WorkTasksTests: XCTestCase {
         await waitForScreen("보관") { !notes.isEmpty }
         XCTAssertEqual(notes, ["확인하지 못한 작업 1개는 그대로 뒀어요."])
         XCTAssertNil(archiving.prompt)
-        XCTAssertEqual(desk.server.requests(route).map(\.body), ["{}", #"{"workTasks":"stop"}"#, #"{"workTasks":"keep"}"#])
+        XCTAssertEqual(desk.server.requests(archiveRoute).map(\.body), [#"{"workTasks":"stop"}"#, "{}"])
+    }
+
+    func testArchivingGoesStraightThroughWhenThereIsNothingToAsk() async throws {
+        let (desk, stores, _, app) = try await openApp(capability: "available")
+        defer { app.close() }
+        await waitForScreen("프로젝트") { stores.projects.state.projects.first?.sessions.isEmpty == false && stores.connection.state.canEditWorkspace }
+        let session = try XCTUnwrap(stores.projects.state.projects.first?.sessions.first)
+        desk.server.reply(archiveRoute, archivedReply)
+        let finished = #"""
+        {"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"0000000000000003","pm":{"answerCount":1},"tasks":[
+        {"id":"t-old","ref":"old","title":"자료 조사","sessionId":null,"status":"done","reason":null},
+        {"id":"t-gone","ref":"gone","title":"취소한 일","sessionId":null,"status":"failed","reason":"withdrawn"},
+        {"id":"t-later","ref":"later","title":"계획만 있는 일","sessionId":null,"status":"not_started","reason":"plan_not_approved"}]}
+        """#
+        let notPm = #"{"error":{"code":"work_tasks_not_found","message":"no"}}"#
+        for (readsWorkTasks, status, reply) in [(true, 200, finished), (true, 404, notPm), (false, 200, tasksJSON())] {
+            desk.server.reply(list, status: status, reply)
+            let reads = desk.server.requests(list).count
+            let archiving = SessionArchiving()
+            var notes: [String?] = []
+            archiving.archive(session, choice: nil, readsWorkTasks: readsWorkTasks, connection: stores.connection) { _, note in notes.append(note) }
+            await waitForScreen("바로 보관") { !notes.isEmpty }
+            XCTAssertEqual(notes, [nil])
+            XCTAssertNil(archiving.prompt)
+            XCTAssertEqual(desk.server.requests(list).count - reads, readsWorkTasks ? 1 : 0)
+        }
+        XCTAssertEqual(desk.server.requests(archiveRoute).map(\.body), ["{}", "{}", "{}"])
+    }
+
+    func testAnUnreadTaskListIsSaidAndStillLetsTheOwnerChoose() async throws {
+        let (desk, stores, _, app) = try await openApp(capability: "available")
+        defer { app.close() }
+        await waitForScreen("프로젝트") { stores.projects.state.projects.first?.sessions.isEmpty == false && stores.connection.state.canEditWorkspace }
+        let session = try XCTUnwrap(stores.projects.state.projects.first?.sessions.first)
+        let archiving = SessionArchiving()
+        var notes: [String?] = []
+        func archive(_ choice: OpenTasksChoice?) {
+            archiving.archive(session, choice: choice, readsWorkTasks: true, connection: stores.connection) { _, note in notes.append(note) }
+        }
+        desk.server.reply(list, status: 500, #"{"error":{"code":"internal","message":"boom"}}"#)
+        desk.server.reply(archiveRoute, archivedReply)
+        archive(nil)
+        await waitForScreen("읽지 못함") { archiving.prompt != nil && !archiving.action.busy }
+        let asked = try XCTUnwrap(archiving.prompt)
+        XCTAssertEqual(asked.title, "작업 목록을 읽지 못했어요")
+        XCTAssertTrue(asked.detail.hasPrefix("끝나지 않은 작업이 있는지 알 수 없어요."))
+        XCTAssertTrue(desk.server.requests(archiveRoute).isEmpty)
+        let choice = HostedScreen(ArchiveTasksSheet(prompt: asked, busy: false, failure: nil, choose: archive, close: {}), width: 320)
+        defer { choice.close() }
+        XCTAssertNotNil(choice.element("archive-tasks-stop"))
+        XCTAssertTrue(choice.press("archive-tasks-keep"))
+        await waitForScreen("보관") { !notes.isEmpty }
+        XCTAssertEqual(notes, ["끝나지 않은 작업이 있었다면 계속해요. 확인할 일이 생기면 확인 화면에 나와요."])
+        XCTAssertEqual(desk.server.requests(archiveRoute).map(\.body), ["{}"])
     }
 
     func testARequestOfAnArchivedConversationIsConfirmedInItsOwnSession() async throws {
@@ -782,16 +848,11 @@ final class WorkTasksTests: XCTestCase {
         defer { app.close() }
         await waitForScreen("프로젝트") { stores.projects.state.projects.first?.sessions.isEmpty == false && stores.connection.state.canEditWorkspace }
         let session = try XCTUnwrap(stores.projects.state.projects.first?.sessions.first)
-        for (reply, message) in [
-            (#"{"error":{"code":"task_already_done","message":"done"}}"#, "이미 끝난 작업이에요."),
-            (#"{"error":{"code":"work_tasks_active","message":"open"},"tasks":[]}"#, "끝나지 않은 작업이 있어서 보관하지 않았어요. 작업이 끝난 뒤 다시 보관해 주세요."),
-        ] {
-            desk.server.reply("POST /api/sessions/s-pm/archive", status: 409, reply)
-            let archiving = SessionArchiving()
-            archiving.archive(session, choice: nil, connection: stores.connection) { _, _ in XCTFail("보관되면 안 됩니다") }
-            await waitForScreen("거절 이유") { archiving.action.failure == message }
-            XCTAssertNil(archiving.prompt)
-        }
+        desk.server.reply(archiveRoute, status: 409, #"{"error":{"code":"task_already_done","message":"done"}}"#)
+        let archiving = SessionArchiving()
+        archiving.archive(session, choice: nil, readsWorkTasks: false, connection: stores.connection) { _, _ in XCTFail("보관되면 안 됩니다") }
+        await waitForScreen("거절 이유") { archiving.action.failure == "이미 끝난 작업이에요." }
+        XCTAssertNil(archiving.prompt)
     }
 
     func testAnArchivedConversationKeepsItsTasksWithinReach() async throws {

@@ -283,6 +283,7 @@ struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
     var onArchiveNotice: ((String) -> Void)? = nil
+    var readsWorkTasks = false
     let reload: @MainActor @Sendable () -> Void
     @State private var archiving = SessionArchiving()
     @State private var title = ""
@@ -349,7 +350,7 @@ struct SessionActions: View {
 
     private func archive(_ choice: OpenTasksChoice?) {
         archiveNotice = nil
-        archiving.archive(session, choice: choice, connection: connection) { outcome, tasksNote in
+        archiving.archive(session, choice: choice, readsWorkTasks: readsWorkTasks, connection: connection) { outcome, tasksNote in
             archivedLocally = true
             finish(outcome, tasksNote: tasksNote)
         }

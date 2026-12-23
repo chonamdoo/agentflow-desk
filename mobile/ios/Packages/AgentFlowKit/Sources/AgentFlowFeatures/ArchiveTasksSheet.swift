@@ -1,3 +1,4 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Observation
@@ -7,33 +8,64 @@ import SwiftUI
 @Observable
 final class SessionArchiving {
     struct Prompt: Identifiable, Equatable {
+        enum Question: Equatable {
+            case open([WorkTask])
+            case unread(String)
+            case notStopped(count: Int, tasks: [WorkTask])
+        }
+
         let id: String
-        let tasks: [WorkTask]
-        let stopFailed: Bool
+        let question: Question
+
+        var tasks: [WorkTask] {
+            switch question {
+            case .open(let tasks), .notStopped(_, let tasks): tasks
+            case .unread: []
+            }
+        }
+
+        var stopFailed: Bool {
+            if case .notStopped = question { true } else { false }
+        }
 
         var title: String {
-            stopFailed ? "작업 \(tasks.count)개를 멈추지 못했어요" : "끝나지 않은 작업이 \(tasks.count)개 있어요"
+            switch question {
+            case .open(let tasks): "끝나지 않은 작업이 \(tasks.count)개 있어요"
+            case .unread: "작업 목록을 읽지 못했어요"
+            case .notStopped(let count, _): "작업 \(count)개를 멈추지 못했어요"
+            }
         }
 
         var detail: String {
-            guard stopFailed else { return "작업을 어떻게 할지 골라 주세요." }
-            return tasks.allSatisfy(\.startIsUnknown)
-                ? "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
-                : "멈췄는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
+            switch question {
+            case .open: "작업을 어떻게 할지 골라 주세요."
+            case .unread(let reason): "끝나지 않은 작업이 있는지 알 수 없어요. \(reason)"
+            case .notStopped(_, let tasks):
+                !tasks.isEmpty && tasks.allSatisfy(\.startIsUnknown)
+                    ? "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
+                    : "멈췄는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
+            }
         }
 
         var keepLabel: String {
-            guard stopFailed else { return "작업은 계속하고 보관하기" }
-            return tasks.count == 1 ? "이 작업은 두고 보관하기" : "이 작업들은 두고 보관하기"
+            guard case .notStopped(let count, _) = question else { return "작업은 계속하고 보관하기" }
+            return count == 1 ? "이 작업은 두고 보관하기" : "이 작업들은 두고 보관하기"
         }
 
         func note(after choice: OpenTasksChoice) -> String {
-            switch choice {
-            case .stop: "작업 \(tasks.count)개를 모두 멈췄어요. 바뀐 파일은 남아 있어요."
-            case .keep where stopFailed: "확인하지 못한 작업 \(tasks.count)개는 그대로 뒀어요."
-            case .keep: "작업 \(tasks.count)개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요."
+            switch (choice, question) {
+            case (.stop, .unread): "끝나지 않은 작업이 있었다면 멈췄어요. 바뀐 파일은 남아 있어요."
+            case (.stop, _): "작업 \(tasks.count)개를 모두 멈췄어요. 바뀐 파일은 남아 있어요."
+            case (.keep, .notStopped(let count, _)): "확인하지 못한 작업 \(count)개는 그대로 뒀어요."
+            case (.keep, .unread): "끝나지 않은 작업이 있었다면 계속해요. 확인할 일이 생기면 확인 화면에 나와요."
+            case (.keep, .open(let tasks)): "작업 \(tasks.count)개는 계속하고 있어요. 확인할 일이 생기면 확인 화면에 나와요."
             }
         }
+    }
+
+    private enum Step: Sendable {
+        case ask(Prompt.Question)
+        case archived(SessionArchiveOutcome)
     }
 
     let action = WorkspaceAction()
@@ -42,19 +74,43 @@ final class SessionArchiving {
     func archive(
         _ session: ProjectSessionSummary,
         choice: OpenTasksChoice?,
+        readsWorkTasks: Bool,
         connection: ConnectionStore,
         success: @escaping @MainActor (_ outcome: SessionArchiveOutcome, _ tasksNote: String?) -> Void
     ) {
         let asked = prompt
-        action.runResult(connection, operation: { try await $0.archive(session, openTasks: choice) }, success: { [weak self] attempt in
-            switch attempt {
-            case .openTasks(let tasks):
-                self?.prompt = Prompt(id: session.id, tasks: tasks, stopFailed: choice == .stop)
+        action.runResult(connection, operation: { client -> Step in
+            if choice == nil, readsWorkTasks, let question = try await Self.question(about: session.id, client) {
+                return .ask(question)
+            }
+            switch try await client.archive(session, stoppingWorkTasks: choice == .stop) {
+            case .archived(let outcome):
+                return .archived(outcome)
+            case .notStopped(let count):
+                let board = try? await client.workTasks(sessionId: session.id)
+                let left = board?.tasks.filter { $0.isUnfinished && $0.status != .paused } ?? []
+                return .ask(.notStopped(count: count, tasks: left))
+            }
+        }, success: { [weak self] step in
+            switch step {
+            case .ask(let question):
+                self?.prompt = Prompt(id: session.id, question: question)
             case .archived(let outcome):
                 self?.prompt = nil
                 success(outcome, choice.flatMap { asked?.note(after: $0) })
             }
         })
+    }
+
+    private nonisolated static func question(about sessionId: String, _ client: WorkspaceClient) async throws -> Prompt.Question? {
+        do {
+            let open = try await client.workTasks(sessionId: sessionId)?.tasks.filter(\.isUnfinished) ?? []
+            return open.isEmpty ? nil : .open(open)
+        } catch {
+            if error is CancellationError { throw error }
+            if case DomainError.unauthorized = error { throw error }
+            return .unread(UserFacingCopy.errorMessageKo(error))
+        }
     }
 }
 
