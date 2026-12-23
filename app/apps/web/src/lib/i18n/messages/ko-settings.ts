@@ -138,9 +138,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
-  "settings.compaction.title": "대화 압축",
-  "settings.compaction.desc":
-    "대화가 길어지면 앞 내용을 요약해 문맥을 줄여요. 모든 대화에 적용되고, 대화마다 다르게 정할 수도 있어요.",
   "settings.compaction.threshold": "자동 압축 기준",
   "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
   "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",
@@ -149,7 +146,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.compaction.reset": "해제",
   "settings.compaction.idle": "쉬는 대화 미리 압축",
   "settings.compaction.idleHelp":
-    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 1시간 동안 유지되는 캐시를 쓴 기록이 있는 대화에만 적용돼요.",
+    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.",
   "settings.compaction.idleMin": "압축할 대화",
   "settings.compaction.idleMinHelp": "이보다 적게 찬 대화는 그대로 둬요.",
   "settings.compaction.idleMinInput": "압축할 대화의 최소 사용량(40~90%)",

@@ -150,8 +150,8 @@ export function GeneralSettings() {
             onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
           />
         </SettingRow>
+        <CompactionSettings />
       </SettingsSection>
-      <CompactionSettings />
       <GeneralFeatureControls />
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />

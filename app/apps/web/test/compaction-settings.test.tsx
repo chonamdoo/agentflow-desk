@@ -124,11 +124,9 @@ describe("idle compaction settings", () => {
 });
 
 describe("idle compaction wording", () => {
-  it("names the cache condition and no provider", () => {
+  it("says that only conversations with a one-hour cache are compacted", () => {
     for (const messages of [koSettings, enSettings]) {
-      const help = messages["settings.compaction.idleHelp"];
-      expect(help).toMatch(/캐시|cache/);
-      expect(help).not.toMatch(/claude|codex|gemini/i);
+      expect(messages["settings.compaction.idleHelp"]).toMatch(/1시간 캐시|one-hour cache/);
     }
   });
 });
