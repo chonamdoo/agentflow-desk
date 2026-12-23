@@ -1810,6 +1810,13 @@ async fn attach_skips_no_host_and_other_host() {
         "claude",
         &["--permission-mode", "auto"],
     );
+    let gone = fx.start_fake_run(
+        "card:t2gone",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    fs::remove_dir_all(fx.af.worktree(&gone)).expect("remove the work folder");
 
     let attach = fx.server().af_attach().expect("attach supervisor");
     let report = attach.tick_once().await;
@@ -1817,6 +1824,9 @@ async fn attach_skips_no_host_and_other_host() {
     assert!(fx.af.calls_of(("scope", "exec")).is_empty());
     assert_eq!(fx.af.board_run(&hostless)["turns"], 0);
     assert_eq!(fx.af.board_run(&other)["turns"], 0);
+    assert_eq!(attach.skipped_run_code(&hostless), Some("no_host"));
+    assert_eq!(attach.skipped_run_code(&other), Some("other_host"));
+    assert_eq!(attach.skipped_run_code(&gone), Some("missing_worktree"));
     fx.shutdown_server().await;
 }
 

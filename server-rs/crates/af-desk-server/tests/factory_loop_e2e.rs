@@ -5936,3 +5936,63 @@ async fn paused_factory_keeps_the_pause_reason_and_does_not_judge_the_worker() {
     assert!(env.starts().is_empty());
     env.finish().await;
 }
+
+#[tokio::test]
+async fn paused_factory_clears_a_refusal_that_no_longer_applies() {
+    let env =
+        BuildEnv::new_with_db_inbox("worker-paused-clear", json!({ "dailyBudgetUsd": 20.0 })).await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    env.gh
+        .upsert_issue(&env.repo, issue(748, "maintainer", "Paused", 1_764_892_810));
+    env.pass().await;
+    assert_eq!(
+        factory_status(&env).await["workerRefusal"]["code"],
+        "unknown_provider"
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            21.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    env.pass().await;
+    let paused = factory_status(&env).await;
+    assert_eq!(paused["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(paused["workerRefusal"]["code"], "unknown_provider");
+
+    set_default_provider(&env, Some(coding_providers()[0]));
+    env.pass().await;
+    let cleared = factory_status(&env).await;
+    assert_eq!(cleared["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(cleared["workerRefusal"], Value::Null);
+    let open = get_inbox(&env, "open").await;
+    assert!(
+        open.iter().all(|entry| !entry["title"]
+            .as_str()
+            .is_some_and(|title| title.contains(UNSEEN_PROVIDER))),
+        "{open:?}"
+    );
+    assert!(env.starts().is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn an_item_waiting_for_plan_approval_is_not_refused_yet() {
+    let env = BuildEnv::new(
+        "worker-spec-wait",
+        json!({ "dailyBudgetUsd": 20.0, "specApproval": true }),
+    )
+    .await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    env.gh
+        .upsert_issue(&env.repo, issue(749, "maintainer", "Plan", 1_764_892_810));
+    env.pass().await;
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    env.pass().await;
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    assert!(env.starts().is_empty());
+    env.finish().await;
+}

@@ -6934,8 +6934,12 @@ mod tests {
 
     async fn switch_factory_off(
         supervisor: Arc<FactorySupervisor>,
+        db: Arc<DeskDb>,
         project_id: String,
+        at: Timestamp,
     ) -> Result<(), String> {
+        db.set_project_factory_mode_at(&project_id, "manual", None, at)
+            .map_err(|err| err.to_string())?;
         supervisor.retire_manual_project(&project_id).await
     }
 
@@ -7051,11 +7055,11 @@ mod tests {
             .await
             .expect("the pass reaches the held inbox call");
 
-        h.db.set_project_factory_mode_at(&h.project_id, "manual", None, base_ts + 20)
-            .expect("set manual");
         let mut close = tokio::spawn(switch_factory_off(
             Arc::clone(&supervisor),
+            Arc::clone(&h.db),
             h.project_id.clone(),
+            base_ts + 20,
         ));
         let closed_early = tokio::time::timeout(Duration::from_millis(500), &mut close).await;
         gated.release.notify_one();
@@ -7083,6 +7087,14 @@ mod tests {
             "{}",
             row.loop_data
         );
+        assert_eq!(row.loop_data["mode"], "manual", "{}", row.loop_data);
+        assert_eq!(
+            row.loop_data["factoryEnabledAt"],
+            Value::Null,
+            "{}",
+            row.loop_data
+        );
+        assert_eq!(row.loop_data["worker"], Value::Null, "{}", row.loop_data);
     }
 
     #[tokio::test]

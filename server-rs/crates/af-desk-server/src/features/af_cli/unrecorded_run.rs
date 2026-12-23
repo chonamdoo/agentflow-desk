@@ -95,6 +95,9 @@ mod tests {
             "no_scope",
             "needs_interactive_session",
             "provider_not_locked",
+            "missing_worktree",
+            "other_host",
+            "no_host",
             "code_from_the_future",
         ] {
             let text = unrecorded_run_notice(worker, Some(code));
@@ -103,6 +106,11 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("주세요"), "{text}");
+            assert_eq!(
+                text.contains(code),
+                code == "code_from_the_future",
+                "{text}"
+            );
         }
     }
 }
