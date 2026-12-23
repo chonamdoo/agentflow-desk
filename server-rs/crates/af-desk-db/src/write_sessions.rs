@@ -5174,10 +5174,14 @@ impl DeskDb {
                 if let (Ok(existing_val), Some(merged_obj)) = (
                     serde_json::from_str::<Value>(&existing_raw),
                     merged.as_object_mut(),
-                ) && !merged_obj.contains_key("attachments")
-                    && let Some(existing_att) = existing_val.get("attachments")
-                {
-                    merged_obj.insert("attachments".to_string(), existing_att.clone());
+                ) {
+                    for key in ["attachments", crate::material_refs::MATERIAL_REF_KEY] {
+                        if let Some(kept) = existing_val.get(key) {
+                            merged_obj
+                                .entry(key)
+                                .or_insert_with(|| kept.clone());
+                        }
+                    }
                 }
                 let input_json = serde_json::to_string(&merged)?;
                 tx.execute(

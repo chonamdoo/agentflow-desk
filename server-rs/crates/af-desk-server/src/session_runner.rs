@@ -6297,7 +6297,7 @@ async fn run_session_bot_handoff(
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
-        let material = db.turn_material_ref(&session_id, &turn_id)?;
+        let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
         let session_initiator = db
@@ -9082,21 +9082,20 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        let turn_material =
-            match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
-                Ok(material) => material,
-                Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
-                        .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        let turn_material = match TurnMaterial::load(&db, &data_dir, &session.id, &turn_id).await {
+            Ok(material) => material,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
-            };
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
             resume_decision = SessionResumeDecision {
@@ -10254,6 +10253,9 @@ pub fn spawn_session_turn_with_provenance(
                 .lock()
                 .ok()
                 .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+            if first_zero_side_effects && let Some(material) = &turn_material {
+                material.withdraw_start(&db).await;
+            }
             let meta = SessionTurnUsageMeta {
                 resolved_account_id: resolved_account_id.as_deref(),
                 auth_generation: turn_auth_generation,
@@ -11320,7 +11322,8 @@ async fn maybe_schedule_usage_limit_auto_retry(
             if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
                 return Ok(None);
             }
-            let material = d.untouched_turn_material_ref(&sid_db, &tid_db)?;
+            let delivery = d.turn_material(&sid_db, &tid_db)?;
+            let material = delivery.as_ref().map(|found| &found.material);
             let val = d.append_session_turn_message(
                 &sid_db,
                 "messages",
@@ -11332,6 +11335,11 @@ async fn maybe_schedule_usage_limit_auto_retry(
             }
             let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
             let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
+            if delivery.is_some_and(|found| found.started())
+                && let Some(next) = d.turn_material(&sid_db, &turn_id)?
+            {
+                d.set_material_started(&next, true)?;
+            }
             if blocked_by_provider_update {
                 d.fail_session_turn(
                     &sid_db,
@@ -12142,6 +12150,9 @@ async fn execute_session_failover_attempt(
                 .lock()
                 .ok()
                 .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+            if zero_side_effects && let Some(material) = &failover_material {
+                material.withdraw_start(ctx.db).await;
+            }
             let fb = err
                 .usage
                 .as_deref()

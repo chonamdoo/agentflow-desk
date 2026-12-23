@@ -206,6 +206,10 @@ impl Registry {
         }
     }
 
+    pub fn stored_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.storage.get(id).map_or(id, String::as_str)
+    }
+
     pub fn storage_id(&self, id: &mut String) {
         if let Some(stored) = self.storage.get(id) {
             id.clone_from(stored);

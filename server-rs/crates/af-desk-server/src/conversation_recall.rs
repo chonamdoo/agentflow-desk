@@ -6,6 +6,7 @@ use af_desk_db::conversation_recall::{
     ResolvedOneShotQuote, canonicalize_quote_refs, check_client_message_idempotency,
     parse_and_validate_quote_refs,
 };
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::StatusCode;
@@ -508,6 +509,9 @@ fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value
     let mut payload = json!({ "quoteRefs": canonical_refs });
     if let Some(excludes) = body.get("excludeMemoryIds") {
         payload["excludeMemoryIds"] = excludes.clone();
+    }
+    if let Some(material) = body.get(MATERIAL_REF_KEY) {
+        payload[MATERIAL_REF_KEY] = material.clone();
     }
     payload
 }

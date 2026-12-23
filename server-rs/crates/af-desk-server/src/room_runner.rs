@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
-use af_desk_db::material_refs::MaterialRef;
+use af_desk_db::material_refs::MaterialDelivery;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
     MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomActionProposalInsert, RoomBotTurnCommit,
@@ -1585,7 +1585,7 @@ struct RoomCliRunParams<'a> {
     estop_epoch: i64,
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: &'a [SavedChatAttachment],
-    material: Option<&'a MaterialRef>,
+    material: Option<&'a MaterialDelivery>,
     extra_readable_dirs: &'a [PathBuf],
     cwd_kind: crate::workspace_isolation::BotCwdKind,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -2926,7 +2926,7 @@ struct RoomBotExecParams<'a> {
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
-    material: Option<&'a MaterialRef>,
+    material: Option<&'a MaterialDelivery>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -3676,7 +3676,7 @@ struct RoomDeepDrillEntryParams<'a> {
     run_id: &'a str,
     bot: &'a Value,
     raw_prompt: &'a str,
-    material: Option<&'a MaterialRef>,
+    material: Option<&'a MaterialDelivery>,
     effective_max_hops: usize,
     estop_epoch: i64,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -4012,7 +4012,7 @@ async fn execute_room_chain(
     let mut trigger_message_id = req.trigger_message_id.clone();
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
-    let mut material: Option<MaterialRef> = None;
+    let mut material: Option<MaterialDelivery> = None;
 
     let (mut active_members, mut active_bots, mut bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
@@ -4214,7 +4214,7 @@ async fn execute_room_chain(
             Some(message_id) => {
                 let rid = req.room_id.clone();
                 let loaded = run_db(&runtime.db, move |db| {
-                    db.room_message_material_ref(&rid, &message_id)
+                    db.room_message_material(&rid, &message_id)
                 })
                 .await;
                 let Ok(material) = loaded else {
@@ -4493,7 +4493,7 @@ async fn execute_room_chain(
                         &rid,
                         &message_id,
                     )?;
-                    let material = db.room_message_material_ref(&rid, &message_id)?;
+                    let material = db.room_message_material(&rid, &message_id)?;
                     Ok((message_id, files, material))
                 })
                 .await;

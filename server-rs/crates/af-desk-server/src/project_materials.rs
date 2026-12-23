@@ -1533,10 +1533,21 @@ fn verify_recipient_match_on_db(
             msg.to_string(),
         )
     };
+    let aliases = Registry::aliases(db).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            err.to_string(),
+        )
+    })?;
+    let material_project_id = aliases.stored_id(material_project_id);
+    let is_other_project = |id: &str| aliases.stored_id(id) != material_project_id;
     match target {
         MaterialSendTarget::SessionCreate { target_project_id } => {
-            if target_project_id.map(str::trim).filter(|s| !s.is_empty())
-                != Some(material_project_id)
+            if target_project_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(is_other_project)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the target session project.",
@@ -1549,7 +1560,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1563,7 +1574,12 @@ fn verify_recipient_match_on_db(
                     other.to_string(),
                 ),
             })?;
-            if session.project_id.as_deref().map(str::trim) != Some(material_project_id) {
+            if session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(is_other_project)
+            {
                 return Err(mismatch(
                     "materialRef.projectId does not match the existing session's bound project.",
                 ));
@@ -1575,7 +1591,7 @@ fn verify_recipient_match_on_db(
             project_name,
         } => {
             if let Some(tpid) = target_project_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if tpid != material_project_id {
+                if is_other_project(tpid) {
                     return Err(mismatch(
                         "materialRef.projectId does not match targetProjectId.",
                     ));
@@ -1591,7 +1607,7 @@ fn verify_recipient_match_on_db(
                     )
                 })?;
                 if let [only] = matches.as_slice()
-                    && only.id == material_project_id
+                    && !is_other_project(&only.id)
                 {
                     return Ok(());
                 }
@@ -1605,7 +1621,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1630,7 +1646,7 @@ fn verify_recipient_match_on_db(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && bot_pid != material_project_id
+                && is_other_project(bot_pid)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the target bot's bound project.",
@@ -1646,7 +1662,7 @@ fn verify_recipient_match_on_db(
             body_project_id,
         } => {
             if let Some(bp) = body_project_id.map(str::trim).filter(|s| !s.is_empty())
-                && bp != material_project_id
+                && is_other_project(bp)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the request projectId.",
@@ -1690,7 +1706,7 @@ fn verify_recipient_match_on_db(
                     ));
                 };
                 if let Some(bpid) = bound_pid
-                    && bpid != material_project_id
+                    && is_other_project(bpid)
                 {
                     return Err(mismatch(
                         "materialRef.projectId does not match the targeted room bot's project.",
@@ -1721,16 +1737,16 @@ fn verify_recipient_match_on_db(
             if let Some(coord_id) = snap.coordinator_bot_id.as_deref()
                 && let Some((_, Some(coord_pid))) =
                     active_members.iter().find(|(id, _)| id == coord_id)
-                && coord_pid != material_project_id
+                && is_other_project(coord_pid)
             {
                 return Err(mismatch(
                     "materialRef.projectId does not match the room coordinator bot's project.",
                 ));
             }
-            if active_members.iter().any(|(_, pid)| {
-                pid.as_deref()
-                    .is_some_and(|bpid| bpid != material_project_id)
-            }) {
+            if active_members
+                .iter()
+                .any(|(_, pid)| pid.as_deref().is_some_and(is_other_project))
+            {
                 return Err(mismatch(
                     "materialRef.projectId conflicts with a targeted active room bot's bound project.",
                 ));
@@ -1754,6 +1770,19 @@ pub async fn verify_material_ref_for_send(
     let Some(material_ref) = parse_material_ref(body, ctx)? else {
         return Ok(None);
     };
+    let aliases = match run_db(ctx.db, Registry::aliases).await {
+        Ok(aliases) => aliases,
+        Err(err) => {
+            return Err(Box::new(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                &err.to_string(),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+    };
+    let stored_project_id = aliases.stored_id(&material_ref.project_id).to_string();
 
     if ctx.actor == SCOPE_MOBILE_READONLY {
         return Err(Box::new(json_error_opts(
@@ -1796,7 +1825,7 @@ pub async fn verify_material_ref_for_send(
             && !verified
                 .allowed_project_ids
                 .iter()
-                .any(|allowed| allowed == &material_ref.project_id)
+                .any(|allowed| aliases.stored_id(allowed) == stored_project_id)
         {
             return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,
@@ -1827,19 +1856,17 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    let pid_lookup = material_ref.project_id.clone();
-    let (project_path, stored_project_id) = match run_db(ctx.db, move |db| {
+    let pid_lookup = stored_project_id.clone();
+    let project_path = match run_db(ctx.db, move |db| {
         let project = db.get_project(&pid_lookup)?;
         if project.archived_at.is_some() {
             return Ok(None);
         }
-        let mut stored = pid_lookup;
-        Registry::aliases(db)?.storage_id(&mut stored);
-        Ok(Some((PathBuf::from(project.path), stored)))
+        Ok(Some(PathBuf::from(project.path)))
     })
     .await
     {
-        Ok(Some(found)) => found,
+        Ok(Some(path)) => path,
         Ok(None) | Err(DbError::NotFound { .. }) => {
             return Err(Box::new(json_error_opts(
                 StatusCode::GONE,
@@ -1914,7 +1941,7 @@ pub async fn verify_material_ref_for_send(
         )));
     }
 
-    let mat_pid = material_ref.project_id.clone();
+    let mat_pid = stored_project_id.clone();
     let owned_target = OwnedSendTarget::from_ref(target);
     let recipient_res = run_db(ctx.db, move |db| {
         Ok(verify_recipient_match_on_db(

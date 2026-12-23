@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use af_desk_db::material_refs::{MATERIAL_REF_KEY, MaterialRef};
+use af_desk_db::material_refs::{MATERIAL_REF_KEY, MaterialDelivery, MaterialRef};
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
@@ -77,7 +77,8 @@ pub(crate) enum TurnRecipient<'a> {
 }
 
 pub(crate) struct TurnMaterial {
-    material: MaterialRef,
+    delivery: MaterialDelivery,
+    started_before: bool,
     session_id: String,
     block: String,
 }
@@ -90,17 +91,17 @@ impl TurnMaterial {
         turn_id: &str,
     ) -> Result<Option<Self>, CliTurnError> {
         let (sid, tid) = (session_id.to_string(), turn_id.to_string());
-        let stored = run_db(db, move |d| d.turn_material_ref(&sid, &tid))
+        let stored = run_db(db, move |d| d.turn_material(&sid, &tid))
             .await
             .map_err(|_| unreadable_reference())?;
-        let Some(material) = stored else {
+        let Some(delivery) = stored else {
             return Ok(None);
         };
-        let block =
-            verified_material_block(db, data_dir, &material, TurnRecipient::Session(session_id))
-                .await?;
+        let recipient = TurnRecipient::Session(session_id);
+        let block = material_block(db, data_dir, &delivery, recipient).await?;
         Ok(Some(Self {
-            material,
+            started_before: delivery.started(),
+            delivery,
             session_id: session_id.to_string(),
             block,
         }))
@@ -118,47 +119,61 @@ impl TurnMaterial {
         recheck_material(
             db,
             data_dir,
-            Some(&self.material),
+            Some(&self.delivery),
             TurnRecipient::Session(&self.session_id),
         )
         .await
+    }
+
+    pub(crate) async fn withdraw_start(&self, db: &Arc<DeskDb>) {
+        if self.started_before {
+            return;
+        }
+        let delivery = self.delivery.clone();
+        if let Err(err) = run_db(db, move |d| d.set_material_started(&delivery, false)).await {
+            eprintln!("material start was not withdrawn: {err}");
+        }
     }
 }
 
 pub(crate) async fn recheck_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    material: Option<&MaterialRef>,
+    delivery: Option<&MaterialDelivery>,
     recipient: TurnRecipient<'_>,
 ) -> Result<(), CliTurnError> {
-    match material {
-        Some(material) => read_unchanged_material(db, data_dir, material, recipient)
-            .await
-            .map(drop),
-        None => Ok(()),
-    }
+    let Some(delivery) = delivery else {
+        return Ok(());
+    };
+    read_deliverable_material(db, data_dir, delivery, recipient).await?;
+    let delivery = delivery.clone();
+    run_db(db, move |d| d.set_material_started(&delivery, true))
+        .await
+        .map_err(|_| unreadable_reference())
 }
 
-pub(crate) async fn verified_material_block(
+async fn material_block(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    material: &MaterialRef,
+    delivery: &MaterialDelivery,
     recipient: TurnRecipient<'_>,
 ) -> Result<String, CliTurnError> {
-    read_unchanged_material(db, data_dir, material, recipient)
-        .await
-        .map(|live| render_material_block(&live))
+    let live = read_deliverable_material(db, data_dir, delivery, recipient).await?;
+    Ok(match live {
+        Some(live) => render_material_block(&live),
+        None => render_changed_block(&delivery.material),
+    })
 }
 
 pub(crate) async fn prompt_with_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     prompt: &str,
-    material: Option<&MaterialRef>,
+    delivery: Option<&MaterialDelivery>,
     recipient: TurnRecipient<'_>,
 ) -> Result<String, CliTurnError> {
-    match material {
-        Some(material) => verified_material_block(db, data_dir, material, recipient)
+    match delivery {
+        Some(delivery) => material_block(db, data_dir, delivery, recipient)
             .await
             .map(|block| prepend_one_shot_quote_block(prompt, &block)),
         None => Ok(prompt.to_string()),
@@ -195,12 +210,13 @@ fn denied_reference() -> CliTurnError {
     )
 }
 
-async fn read_unchanged_material(
+async fn read_deliverable_material(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    material: &MaterialRef,
+    delivery: &MaterialDelivery,
     recipient: TurnRecipient<'_>,
-) -> Result<ReadMaterialSnapshot, CliTurnError> {
+) -> Result<Option<ReadMaterialSnapshot>, CliTurnError> {
+    let material = &delivery.material;
     let rel_posix = decode_material_id(&material.id).ok_or_else(denied_reference)?;
     let project_id = material.project_id.clone();
     let (session_id, bot_id) = match recipient {
@@ -238,23 +254,24 @@ async fn read_unchanged_material(
         Ok(Err(_)) | Err(_) => return Err(unreadable_reference()),
     };
     let data_dir = data_dir.to_path_buf();
-    let live = tokio::task::spawn_blocking(move || {
+    let read = tokio::task::spawn_blocking(move || {
         let scope = ProtectedScope::for_data_dir(&data_dir);
         read_safe_material_file(&project_path, &scope, &rel_posix)
     })
     .await
-    .map_err(|_| unreadable_reference())?
-    .map_err(|err| match err {
-        MaterialFsError::PermissionDenied => denied_reference(),
-        MaterialFsError::Unavailable => unreadable_reference(),
-    })?;
-    if live.sha256 != material.sha256 || live.kind.as_str() != material.kind {
-        return Err(CliTurnError::new(
+    .map_err(|_| unreadable_reference())?;
+    match read {
+        Ok(live) if live.sha256 == material.sha256 && live.kind.as_str() == material.kind => {
+            Ok(Some(live))
+        }
+        Err(MaterialFsError::PermissionDenied) => Err(denied_reference()),
+        Ok(_) | Err(MaterialFsError::Unavailable) if delivery.started() => Ok(None),
+        Ok(_) => Err(CliTurnError::new(
             "material_version_mismatch",
             "보내기 전에 자료가 바뀌어 보내지 않았어요. 자료를 다시 골라 보내 주세요.",
-        ));
+        )),
+        Err(MaterialFsError::Unavailable) => Err(unreadable_reference()),
     }
-    Ok(live)
 }
 
 fn escape_path_attr(raw: &str) -> String {
@@ -308,12 +325,33 @@ fn render_material_block(live: &ReadMaterialSnapshot) -> String {
             (if truncated { "truncated" } else { "full" }, body)
         }
     };
+    material_zone(
+        &format!(
+            "path=\"{}\" kind=\"{}\" sha256=\"{}\" size_bytes=\"{}\" content=\"{state}\"",
+            escape_path_attr(&live.rel_path),
+            live.kind.as_str(),
+            live.sha256,
+            live.size_bytes,
+        ),
+        &body,
+    )
+}
+
+fn render_changed_block(material: &MaterialRef) -> String {
+    material_zone(
+        &format!(
+            "path=\"{}\" kind=\"{}\" sha256=\"{}\" content=\"changed\"",
+            escape_path_attr(&decode_material_id(&material.id).unwrap_or_default()),
+            escape_xml_attr(&material.kind),
+            material.sha256,
+        ),
+        "This file changed after work on this request had started, so its current content is not included. The sha256 is the version the user attached.",
+    )
+}
+
+fn material_zone(attributes: &str, body: &str) -> String {
     format!(
-        "{MATERIAL_ZONE_HEADER}<material path=\"{}\" kind=\"{}\" sha256=\"{}\" size_bytes=\"{}\" content=\"{state}\">\n{body}\n</material>\n{MATERIAL_ZONE_FOOTER}",
-        escape_path_attr(&live.rel_path),
-        live.kind.as_str(),
-        live.sha256,
-        live.size_bytes,
+        "{MATERIAL_ZONE_HEADER}<material {attributes}>\n{body}\n</material>\n{MATERIAL_ZONE_FOOTER}"
     )
 }
 
@@ -337,6 +375,222 @@ mod tests {
             content: content.map(ToString::to_string),
             binary: None,
         }
+    }
+
+    const UNSEEN_PROVIDER: &str = "unknown-local-llm";
+    const DRAFT: &str = "# 초안\nfirst body\n";
+
+    struct Desk {
+        root: PathBuf,
+        db: Arc<DeskDb>,
+        session_id: String,
+        turn_id: String,
+        material: MaterialRef,
+    }
+
+    impl Desk {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "af-turn-material-{label}-{}-{}",
+                std::process::id(),
+                af_desk_db::write::new_uuid()
+            ));
+            let project_dir = root.join("project");
+            std::fs::create_dir_all(&project_dir).expect("project dir");
+            std::fs::create_dir_all(root.join("data")).expect("data dir");
+            std::fs::write(project_dir.join("draft.md"), DRAFT).expect("draft");
+            let db = DeskDb::open(
+                &root.join("data").join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db");
+            db.create_project(&json!({ "id": "stored-p", "path": project_dir }))
+                .expect("project");
+            let scope = ProtectedScope::for_data_dir(&root.join("data"));
+            let live = read_safe_material_file(&project_dir, &scope, "draft.md")
+                .unwrap_or_else(|_| panic!("read draft"));
+            let material = MaterialRef {
+                id: crate::project_materials::encode_material_id("draft.md"),
+                project_id: "stored-p".to_string(),
+                sha256: live.sha256,
+                kind: live.kind.as_str().to_string(),
+            };
+            let (session, _) = db
+                .create_session(
+                    &json!({ "projectId": "stored-p", "role": "agent", "provider": "claude", "cwd": project_dir }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("session");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET provider = ?1 WHERE id = ?2",
+                    [UNSEEN_PROVIDER, session.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("unseen provider");
+            let sent = db
+                .append_session_turn_message(
+                    &session.id,
+                    "messages",
+                    &json!({ "text": "요약해줘", "materialRef": material }),
+                    af_desk_db::write_sessions::TurnOrigin::Owner,
+                )
+                .expect("message");
+            Self {
+                turn_id: sent["turnId"].as_str().expect("turnId").to_string(),
+                session_id: session.id,
+                db: Arc::new(db),
+                material,
+                root,
+            }
+        }
+
+        fn write(&self, text: &str) {
+            std::fs::write(self.root.join("project/draft.md"), text).expect("write draft");
+        }
+
+        async fn load(&self) -> Result<TurnMaterial, CliTurnError> {
+            let data_dir = self.root.join("data");
+            TurnMaterial::load(&self.db, &data_dir, &self.session_id, &self.turn_id)
+                .await
+                .map(|found| found.expect("stored material"))
+        }
+
+        async fn recheck(&self, material: &TurnMaterial) -> Result<(), CliTurnError> {
+            material.recheck(&self.db, &self.root.join("data")).await
+        }
+
+        async fn load_error(&self) -> &'static str {
+            self.load().await.map(drop).expect_err("must not load").code
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn assert_changed_block(block: &str, sha256: &str) {
+        assert!(block.contains("path=\"draft.md\""), "{block}");
+        assert!(block.contains(sha256), "{block}");
+        assert!(block.contains("content=\"changed\""), "{block}");
+        assert!(!block.contains("first body"), "{block}");
+        assert!(!block.contains("second body"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn an_unseen_provider_gets_the_material_and_a_waiting_change_stops_it() {
+        let desk = Desk::new("unseen");
+        assert_eq!(
+            desk.db
+                .get_session(&desk.session_id)
+                .expect("session")
+                .provider,
+            UNSEEN_PROVIDER
+        );
+        let loaded = desk.load().await.expect("load");
+        let prompt = prepend_turn_references("요약해줘", None, Some(&loaded));
+        assert_eq!(prompt.matches("path=\"draft.md\"").count(), 1, "{prompt}");
+        assert_eq!(prompt.matches(&desk.material.sha256).count(), 1, "{prompt}");
+        assert_eq!(prompt.matches("first body").count(), 1, "{prompt}");
+
+        desk.write("second body\n");
+        let err = desk.recheck(&loaded).await.expect_err("changed");
+        assert_eq!(err.code, "material_version_mismatch");
+        assert_eq!(desk.load_error().await, "material_version_mismatch");
+        std::fs::remove_file(desk.root.join("project/draft.md")).expect("remove");
+        assert_eq!(desk.load_error().await, "material_unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_started_request_continues_without_the_changed_content() {
+        let desk = Desk::new("started");
+        let first = desk.load().await.expect("load");
+        desk.recheck(&first).await.expect("first delivery");
+        desk.write("second body\n");
+        desk.recheck(&first).await.expect("same turn continues");
+        let later = desk.load().await.expect("later attempt");
+        assert_changed_block(later.block(), &desk.material.sha256);
+        later.withdraw_start(&desk.db).await;
+        assert_changed_block(
+            desk.load().await.expect("start is kept").block(),
+            &desk.material.sha256,
+        );
+        std::fs::remove_file(desk.root.join("project/draft.md")).expect("remove");
+        assert_changed_block(
+            desk.load().await.expect("removed file").block(),
+            &desk.material.sha256,
+        );
+        first.withdraw_start(&desk.db).await;
+        assert_eq!(desk.load_error().await, "material_unavailable");
+        desk.write("second body\n");
+        assert_eq!(desk.load_error().await, "material_version_mismatch");
+    }
+
+    #[tokio::test]
+    async fn an_unseen_bot_provider_follows_the_same_rules() {
+        let desk = Desk::new("bot");
+        desk.db
+            .create_bot(&json!({
+                "botId": "unseen-bot",
+                "slug": "unseen-bot",
+                "displayName": "unseen-bot",
+                "agentHarness": UNSEEN_PROVIDER,
+                "projectId": "stored-p"
+            }))
+            .expect("bot");
+        let data_dir = desk.root.join("data");
+        let recipient = TurnRecipient::Bot("unseen-bot");
+        let delivery = MaterialDelivery::for_request(desk.material.clone());
+        let prompt =
+            || prompt_with_material(&desk.db, &data_dir, "요약해줘", Some(&delivery), recipient);
+        assert!(prompt().await.expect("prompt").contains("first body"));
+        desk.write("second body\n");
+        let waiting = recheck_material(&desk.db, &data_dir, Some(&delivery), recipient).await;
+        assert_eq!(
+            waiting.expect_err("changed").code,
+            "material_version_mismatch"
+        );
+        desk.write(DRAFT);
+        recheck_material(&desk.db, &data_dir, Some(&delivery), recipient)
+            .await
+            .expect("first delivery");
+        desk.write("second body\n");
+        assert_changed_block(&prompt().await.expect("next pass"), &desk.material.sha256);
+    }
+
+    #[tokio::test]
+    async fn a_public_project_id_names_the_same_project() {
+        let desk = Desk::new("alias");
+        let project_dir = std::fs::canonicalize(desk.root.join("project")).expect("canonical");
+        af_desk_db::ProjectionWriter::for_data_dir(&desk.root.join("data"))
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{ "id": "public-p", "path": project_dir, "board": { "runs": [] } }]
+            }))
+            .expect("register alias");
+        let check = |material_project: &str, body_project: &str| {
+            let target = MaterialSendTarget::SessionMessage {
+                session_id: &desk.session_id,
+                body_project_id: Some(body_project),
+            };
+            verify_recipient_match_on_db(&desk.db, material_project, target)
+                .map_err(|(_, code, _)| code)
+        };
+        for (material_project, body_project) in [
+            ("public-p", "stored-p"),
+            ("stored-p", "public-p"),
+            ("public-p", "public-p"),
+        ] {
+            assert_eq!(check(material_project, body_project), Ok(()));
+        }
+        assert_eq!(
+            check("other-p", "public-p"),
+            Err("material_recipient_mismatch")
+        );
+        desk.load().await.expect("stored material still loads");
     }
 
     #[test]

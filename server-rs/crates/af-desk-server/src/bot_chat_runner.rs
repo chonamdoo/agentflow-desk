@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use af_desk_db::material_refs::MaterialRef;
+use af_desk_db::material_refs::{MaterialDelivery, MaterialRef};
 use af_desk_db::read_bots::{
     BotProviderPreference, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_MAX_SLOTS,
     SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF,
@@ -1548,7 +1548,7 @@ pub struct BotChatTurn {
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
-    pub(crate) material: Option<MaterialRef>,
+    pub(crate) material: Option<MaterialDelivery>,
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) pinned_skills: Vec<(String, String)>,
@@ -1716,7 +1716,10 @@ fn prepare_chat_turn(
     direct: Option<af_protocol::policy::ElevationGrant>,
     mut uploads: crate::chat_attachments::PendingUploads,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
-    let material = MaterialRef::from_payload(body)?;
+    let material = match direct {
+        Some(_) => MaterialRef::from_payload(body)?.map(MaterialDelivery::for_request),
+        None => None,
+    };
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
     db.ensure_bot_exec_host_local_ready(&canonical_id)?;
@@ -4642,7 +4645,7 @@ struct BotPassCancel<'a> {
     runtime: &'a BotChatRuntime,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
-    material: Option<&'a MaterialRef>,
+    material: Option<&'a MaterialDelivery>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
 }
 

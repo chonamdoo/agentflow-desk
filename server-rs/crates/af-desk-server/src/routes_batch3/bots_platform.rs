@@ -2886,6 +2886,57 @@ async fn room_delivery_action(
     }
 }
 
+fn trimmed_str<'v>(value: Option<&'v Value>) -> Option<&'v str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+async fn verify_room_material(
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+    body: &Value,
+) -> Result<Option<crate::project_materials::VerifiedMaterial>, Box<Response<Full<Bytes>>>> {
+    let reply_target = body
+        .get("replyTarget")
+        .and_then(Value::as_object)
+        .filter(|target| target.get("mode").and_then(Value::as_str) == Some("bot"))
+        .and_then(|target| target.get("botId"));
+    let explicit_target = body
+        .get("handoffToBotId")
+        .or_else(|| body.get("toBotId"))
+        .or_else(|| body.get("targetBotId"));
+    crate::project_materials::verify_material_ref_for_send(
+        &ctx.as_material_guard(),
+        body,
+        crate::project_materials::MaterialSendTarget::RoomMessage {
+            room_id,
+            reply_target_bot_id: trimmed_str(reply_target),
+            explicit_target_bot_id: trimmed_str(explicit_target),
+            deep_drill: body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            body_project_id: trimmed_str(body.get("projectId")),
+        },
+    )
+    .await
+}
+
+pub(super) async fn accept_room_material(
+    ctx: &Batch3Context<'_>,
+    room_id: &str,
+    body: &mut Value,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    match verify_room_material(ctx, room_id, body).await? {
+        Some(verified) => verified
+            .apply(body)
+            .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1()))),
+        None => Ok(()),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -3216,44 +3267,7 @@ async fn handle_rooms_route(
                     "Room sender changed",
                 ));
             }
-            let guard_ctx = ctx.as_material_guard();
-            let deep_drill = body
-                .get("deepDrill")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let reply_target_bot_id = body
-                .get("replyTarget")
-                .and_then(Value::as_object)
-                .filter(|rt| rt.get("mode").and_then(Value::as_str) == Some("bot"))
-                .and_then(|rt| rt.get("botId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let explicit_target_bot_id = body
-                .get("handoffToBotId")
-                .or_else(|| body.get("toBotId"))
-                .or_else(|| body.get("targetBotId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let body_project_id = body
-                .get("projectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let verified_material = match crate::project_materials::verify_material_ref_for_send(
-                &guard_ctx,
-                &body,
-                crate::project_materials::MaterialSendTarget::RoomMessage {
-                    room_id: &room_id,
-                    reply_target_bot_id,
-                    explicit_target_bot_id,
-                    deep_drill,
-                    body_project_id,
-                },
-            )
-            .await
-            {
+            let verified_material = match verify_room_material(ctx, &room_id, &body).await {
                 Ok(verified) => verified,
                 Err(resp) => return Some(*resp),
             };

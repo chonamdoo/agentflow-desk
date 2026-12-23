@@ -281,12 +281,11 @@ pub fn check_client_message_idempotency(
     let incoming_excludes =
         crate::approved_recall::parse_exclude_memory_ids(incoming_payload.get("excludeMemoryIds"))?;
     let existing_material = crate::material_refs::MaterialRef::from_payload(&existing)?;
-    let material_changed = existing_material.is_some()
-        && existing_material != crate::material_refs::MaterialRef::from_payload(incoming_payload)?;
+    let incoming_material = crate::material_refs::MaterialRef::from_payload(incoming_payload)?;
     if existing_text != incoming_text
         || existing_quotes != incoming_quotes
         || existing_excludes != incoming_excludes
-        || material_changed
+        || existing_material != incoming_material
     {
         return Err(DbError::Conflict {
             code: ERR_IDEMPOTENCY_KEY_CONFLICT,

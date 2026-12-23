@@ -1,8 +1,12 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::rooms::{load_room_meta, set_room_meta_tx};
+use crate::write::{set_policy_flag_on_tx, with_write_tx};
 use crate::{DbError, DeskDb};
 
 pub const MATERIAL_REF_KEY: &str = "materialRef";
@@ -32,6 +36,50 @@ impl MaterialRef {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MaterialOwner {
+    Request,
+    Turn { session_id: String, turn_id: String },
+    RoomMessage { room_id: String, message_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct MaterialDelivery {
+    pub material: MaterialRef,
+    owner: MaterialOwner,
+    started: Arc<AtomicBool>,
+}
+
+impl MaterialDelivery {
+    pub fn for_request(material: MaterialRef) -> Self {
+        Self::stored(material, MaterialOwner::Request, false)
+    }
+
+    fn stored(material: MaterialRef, owner: MaterialOwner, started: bool) -> Self {
+        Self {
+            material,
+            owner,
+            started: Arc::new(AtomicBool::new(started)),
+        }
+    }
+
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoomMaterial {
+    #[serde(flatten)]
+    material: MaterialRef,
+    #[serde(default)]
+    started: bool,
+}
+
+fn started_turn_key(session_id: &str) -> String {
+    format!("session_material_started:{session_id}")
+}
+
 fn room_material_key(owner_id: &str) -> String {
     format!("material:{owner_id}")
 }
@@ -42,12 +90,39 @@ pub(crate) fn save_room_material_tx(
     owner_id: &str,
     material: &MaterialRef,
 ) -> Result<(), DbError> {
+    write_room_material_tx(
+        tx,
+        room_id,
+        owner_id,
+        &RoomMaterial {
+            material: material.clone(),
+            started: false,
+        },
+    )
+}
+
+fn write_room_material_tx(
+    tx: &Connection,
+    room_id: &str,
+    owner_id: &str,
+    stored: &RoomMaterial,
+) -> Result<(), DbError> {
     set_room_meta_tx(
         tx,
         room_id,
         &room_material_key(owner_id),
-        Some(&serde_json::to_string(material)?),
+        Some(&serde_json::to_string(stored)?),
     )
+}
+
+fn load_room_material(
+    conn: &Connection,
+    room_id: &str,
+    owner_id: &str,
+) -> Result<Option<RoomMaterial>, DbError> {
+    load_room_meta(conn, room_id, &room_material_key(owner_id))?
+        .map(|raw| serde_json::from_str(&raw).map_err(DbError::from))
+        .transpose()
 }
 
 pub(crate) fn delete_room_material_tx(
@@ -71,77 +146,120 @@ pub(crate) fn move_room_material_tx(
     Ok(())
 }
 
-fn material_from_item(raw: Option<String>) -> Result<Option<MaterialRef>, DbError> {
-    raw.map(|data| MaterialRef::from_payload(&serde_json::from_str(&data)?))
-        .transpose()
-        .map(Option::flatten)
+fn request_message(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<(String, String)>, DbError> {
+    let read = |sql: &str| {
+        conn.query_row(sql, params![session_id, turn_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+    };
+    let own = read(
+        "SELECT turn_id, data FROM items \
+         WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
+         ORDER BY position ASC LIMIT 1",
+    )?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    Ok(read(
+        "SELECT COALESCE(i.turn_id, ''), i.data FROM items i \
+         JOIN turns t ON t.session_id = i.session_id AND t.id = ?2 \
+         WHERE i.session_id = ?1 AND i.kind = 'user_message' \
+           AND t.kind = 'resume_recovery' AND i.created_at <= t.started_at \
+         ORDER BY i.position DESC LIMIT 1",
+    )?)
 }
 
 impl DeskDb {
-    pub fn turn_material_ref(
+    pub fn turn_material(
         &self,
         session_id: &str,
         turn_id: &str,
-    ) -> Result<Option<MaterialRef>, DbError> {
+    ) -> Result<Option<MaterialDelivery>, DbError> {
         self.with_conn(|conn| {
-            let own: Option<String> = conn
-                .query_row(
-                    "SELECT data FROM items \
-                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
-                     ORDER BY position ASC LIMIT 1",
-                    params![session_id, turn_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if own.is_some() {
-                return material_from_item(own);
-            }
-            let replayed: Option<String> = conn
-                .query_row(
-                    "SELECT i.data FROM items i \
-                     JOIN turns t ON t.session_id = i.session_id AND t.id = ?2 \
-                     WHERE i.session_id = ?1 AND i.kind = 'user_message' \
-                       AND t.kind = 'resume_recovery' AND i.created_at <= t.started_at \
-                       AND TRIM(COALESCE(json_extract(i.data, '$.input.text'), '')) <> '' \
-                     ORDER BY i.position DESC LIMIT 1",
-                    params![session_id, turn_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            material_from_item(replayed)
+            let Some((owner_turn, data)) = request_message(conn, session_id, turn_id)? else {
+                return Ok(None);
+            };
+            let Some(material) = MaterialRef::from_payload(&serde_json::from_str(&data)?)? else {
+                return Ok(None);
+            };
+            let started: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1 AND value = ?2)",
+                params![started_turn_key(session_id), owner_turn],
+                |r| r.get(0),
+            )?;
+            let owner = MaterialOwner::Turn {
+                session_id: session_id.to_string(),
+                turn_id: owner_turn,
+            };
+            Ok(Some(MaterialDelivery::stored(material, owner, started)))
         })
     }
 
-    pub fn untouched_turn_material_ref(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-    ) -> Result<Option<MaterialRef>, DbError> {
-        let answered: bool = self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM items \
-                 WHERE session_id = ?1 AND turn_id = ?2 \
-                   AND kind NOT IN ('user_message', 'error'))",
-                params![session_id, turn_id],
-                |r| r.get(0),
-            )?)
-        })?;
-        if answered {
-            return Ok(None);
-        }
-        self.turn_material_ref(session_id, turn_id)
-    }
-
-    pub fn room_message_material_ref(
+    pub fn room_message_material(
         &self,
         room_id: &str,
         message_id: &str,
-    ) -> Result<Option<MaterialRef>, DbError> {
+    ) -> Result<Option<MaterialDelivery>, DbError> {
         self.with_conn(|conn| {
-            load_room_meta(conn, room_id, &room_material_key(message_id))?
-                .map(|raw| serde_json::from_str(&raw).map_err(DbError::from))
-                .transpose()
+            Ok(
+                load_room_material(conn, room_id, message_id)?.map(|stored| {
+                    let owner = MaterialOwner::RoomMessage {
+                        room_id: room_id.to_string(),
+                        message_id: message_id.to_string(),
+                    };
+                    MaterialDelivery::stored(stored.material, owner, stored.started)
+                }),
+            )
         })
+    }
+
+    pub fn set_material_started(
+        &self,
+        delivery: &MaterialDelivery,
+        started: bool,
+    ) -> Result<(), DbError> {
+        if delivery.started() == started {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| match &delivery.owner {
+                MaterialOwner::Request => Ok(()),
+                MaterialOwner::Turn {
+                    session_id,
+                    turn_id,
+                } => {
+                    let key = started_turn_key(session_id);
+                    if started {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        return set_policy_flag_on_tx(tx, &key, turn_id, now_ms);
+                    }
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key = ?1 AND value = ?2",
+                        params![key, turn_id],
+                    )?;
+                    Ok(())
+                }
+                MaterialOwner::RoomMessage {
+                    room_id,
+                    message_id,
+                } => match load_room_material(tx, room_id, message_id)? {
+                    Some(stored) => write_room_material_tx(
+                        tx,
+                        room_id,
+                        message_id,
+                        &RoomMaterial { started, ..stored },
+                    ),
+                    None => Ok(()),
+                },
+            })
+        })?;
+        delivery.started.store(started, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -181,8 +299,14 @@ mod tests {
         .expect("finish turns");
     }
 
+    fn recover(db: &DeskDb, session_id: &str) -> String {
+        finish_turns(db, session_id);
+        let recovery = db.resume_session_recovery(session_id).expect("recovery");
+        recovery["turnId"].as_str().expect("turnId").to_string()
+    }
+
     #[test]
-    fn a_turn_and_its_recovery_keep_the_material_until_an_answer_exists() {
+    fn a_turn_and_its_recoveries_share_the_material_and_its_start() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let sid = session(&db);
         let raw = json!({ "id": "m-1", "projectId": "p-1", "sha256": "ab", "kind": "document" });
@@ -191,40 +315,89 @@ mod tests {
             &sid,
             &json!({ "text": "요약해줘", "materialRef": raw }),
         );
-        let expected = MaterialRef::from_payload(&json!({ "materialRef": raw })).expect("parse");
-        assert!(expected.is_some());
-        assert_eq!(db.turn_material_ref(&sid, &turn).expect("own"), expected);
-        assert_eq!(
-            db.untouched_turn_material_ref(&sid, &turn).expect("retry"),
-            expected
-        );
+        let expected = MaterialRef::from_payload(&json!({ "materialRef": raw }))
+            .expect("parse")
+            .expect("material");
+        let load = |turn: &str| {
+            let delivery = db.turn_material(&sid, turn).expect("load").expect("stored");
+            assert_eq!(delivery.material, expected);
+            delivery
+        };
+        let first = load(&turn);
+        assert!(!first.started());
 
-        finish_turns(&db, &sid);
-        let recovery = db.resume_session_recovery(&sid).expect("recovery");
-        let recovery = recovery["turnId"].as_str().expect("turnId");
-        assert_eq!(
-            db.turn_material_ref(&sid, recovery).expect("recovered"),
-            expected
-        );
+        let recovery = recover(&db, &sid);
+        assert!(!load(&recovery).started());
+        db.set_material_started(&load(&recovery), true)
+            .expect("start");
+        assert!(load(&turn).started());
+        let again = recover(&db, &sid);
+        assert!(load(&again).started());
 
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
-                 VALUES (?1, 'answer', ?1, ?2, 999, 'assistant_message', 'completed', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-                params![sid, turn],
-            )?;
-            Ok(())
-        })
-        .expect("insert answer");
-        assert_eq!(
-            db.untouched_turn_material_ref(&sid, &turn)
-                .expect("answered"),
-            None
-        );
+        db.set_material_started(&load(&again), false)
+            .expect("withdraw");
+        assert!(!load(&turn).started());
 
         finish_turns(&db, &sid);
         let plain = send(&db, &sid, &json!({ "text": "자료 없이" }));
-        assert_eq!(db.turn_material_ref(&sid, &plain).expect("plain"), None);
+        assert!(db.turn_material(&sid, &plain).expect("plain").is_none());
+        let newest = recover(&db, &sid);
+        assert!(db.turn_material(&sid, &newest).expect("newest").is_none());
+    }
+
+    #[test]
+    fn a_recovery_uses_the_message_that_only_had_attachments() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let sid = session(&db);
+        let material =
+            |id: &str| json!({ "id": id, "projectId": "p-1", "sha256": "ab", "kind": "image" });
+        send(
+            &db,
+            &sid,
+            &json!({ "text": "먼저", "materialRef": material("m-old") }),
+        );
+        finish_turns(&db, &sid);
+        send(
+            &db,
+            &sid,
+            &json!({
+                "text": "",
+                "attachments": [{ "name": "a.png", "path": "/tmp/a.png" }],
+                "materialRef": material("m-new")
+            }),
+        );
+        let recovery = recover(&db, &sid);
+        let found = db.turn_material(&sid, &recovery).expect("load");
+        assert_eq!(found.expect("stored").material.id, "m-new");
+    }
+
+    #[test]
+    fn a_reused_message_id_with_other_material_is_a_conflict() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let material = |sha: &str| json!({ "id": "m-1", "projectId": "p-1", "sha256": sha, "kind": "document" });
+        for (stored, incoming, same) in [
+            (json!(null), material("ab"), false),
+            (material("ab"), json!(null), false),
+            (material("ab"), material("cd"), false),
+            (material("ab"), material("ab"), true),
+        ] {
+            let sid = session(&db);
+            let body = |reference: &Value| json!({ "text": "요약해줘", "clientMessageId": "c-1", "materialRef": reference });
+            let turn = send(&db, &sid, &body(&stored));
+            let again = db.append_session_turn_message(
+                &sid,
+                "messages",
+                &body(&incoming),
+                TurnOrigin::Owner,
+            );
+            match again {
+                Ok(reply) => assert!(same && reply["turnId"] == turn, "{stored} {incoming}"),
+                Err(err) => assert!(
+                    !same && matches!(err, DbError::Conflict { .. }),
+                    "{stored} {incoming}: {err}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -268,9 +441,13 @@ mod tests {
             delete_room_material_tx(conn, "room", "queue-2")
         })
         .expect("room material");
-        let stored = |owner: &str| db.room_message_material_ref("room", owner).expect("load");
-        assert_eq!(stored("message-1"), Some(material.clone()));
-        assert_eq!(stored("queue-1"), None);
-        assert_eq!(stored("queue-2"), None);
+        let stored = |owner: &str| db.room_message_material("room", owner).expect("load");
+        let moved = stored("message-1").expect("moved");
+        assert_eq!(moved.material, material);
+        assert!(!moved.started());
+        db.set_material_started(&moved, true).expect("start");
+        assert!(stored("message-1").expect("started").started());
+        assert!(stored("queue-1").is_none());
+        assert!(stored("queue-2").is_none());
     }
 }

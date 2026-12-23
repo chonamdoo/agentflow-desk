@@ -29,6 +29,10 @@ record_line() {
 hold() {
   i=0
   while [ -f "$root/hold" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+  if [ -f "$root/edit-and-crash" ]; then
+    printf '# edited by the model\n' > "$(cat "$root/edit-and-crash")"
+    exit 1
+  fi
 }
 if [ "${1:-}" = "acp" ]; then
   while IFS= read -r line; do
@@ -419,6 +423,10 @@ async fn every_provider_receives_the_checked_material_once_on_every_send_route()
                 "/api/orchestration/home/project-request".to_string(),
                 json!({ "targetProjectId": project.id }),
             ));
+            routes.push((
+                format!("/api/orchestration/projects/{}/pm/messages", project.id),
+                json!({}),
+            ));
         } else {
             assert_eq!(
                 pm["error"]["code"], "capability_unavailable",
@@ -611,6 +619,13 @@ async fn refused_material_starts_no_provider_on_any_send_route() {
         ("/api/bots/bot-a/messages".to_string(), json!({})),
         ("/api/bots/rooms/room-a/messages".to_string(), json!({})),
         ("/api/rooms/room-a/messages".to_string(), json!({})),
+        ("/api/bots/rooms/room-a/queue".to_string(), json!({})),
+        ("/api/rooms/room-a/queue".to_string(), json!({})),
+        (format!("/api/sessions/{session}/queue"), json!({})),
+        (
+            "/api/orchestration/projects/proj-a/pm/messages".to_string(),
+            json!({}),
+        ),
     ];
     for (path, base) in &routes {
         for (token, reference, code) in [
@@ -626,6 +641,57 @@ async fn refused_material_starts_no_provider_on_any_send_route() {
             assert_eq!(reply["error"]["code"], code, "{path}: {reply}");
         }
     }
+    bed.post(
+        "/api/bots",
+        json!({
+            "botId": "bot-free",
+            "slug": "bot-free",
+            "displayName": "bot-free",
+            "role": "general",
+            "agentHarness": provider.id(),
+        }),
+    )
+    .await;
+    bed.room("room-free", &["bot-free"]).await;
+    let fresh = material_ref(&own, REL_PATH, draft.as_bytes(), "document");
+    for (token, path, reference, code) in [
+        (
+            scoped_token,
+            "/api/bots/bot-free/messages",
+            &foreign,
+            "project_forbidden",
+        ),
+        (
+            scoped_token,
+            "/api/rooms/room-free/messages",
+            &foreign,
+            "project_forbidden",
+        ),
+        (
+            scoped_token,
+            "/api/rooms/room-free/queue",
+            &foreign,
+            "project_forbidden",
+        ),
+        (
+            scoped_token,
+            "/api/bots/rooms/room-free/queue",
+            &foreign,
+            "project_forbidden",
+        ),
+        (
+            TOKEN,
+            "/api/orchestration/orchestrator/messages",
+            &fresh,
+            "material_recipient_mismatch",
+        ),
+    ] {
+        let body = json!({ "content": "행사 초안을 요약해줘", "materialRef": reference });
+        let (_, reply) = bed.send_as(token, path, &body).await;
+        assert_eq!(reply["error"]["code"], code, "{path}: {reply}");
+    }
+    let queue = bed.get("/api/rooms/room-free/queue").await;
+    assert!(!queue.to_string().contains("행사 초안"), "{queue}");
     assert_eq!(bed.harness.server.active_turn_count(), 0);
     assert!(bed.received().is_empty());
     bed.finish().await;
@@ -807,5 +873,114 @@ async fn material_text_is_bounded_checked_and_kept_as_data() {
             }
         }
     }
+    bed.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_continues_when_the_model_changed_the_material_itself() {
+    let bed = Bed::start("mat-recover", None).await;
+    let crash = bed.recorder_dir.join("edit-and-crash");
+    for (index, provider) in SupportedProvider::ALL.into_iter().enumerate() {
+        let name = provider.id();
+        let project = bed
+            .project(&format!("proj-{index}"), &format!("Project {index}"))
+            .await;
+        let draft = draft_text(&format!("r{index}"));
+        project.write(REL_PATH, draft.as_bytes());
+        let session = bed.idle_session(&project, name).await;
+        let target = project.dir.join(REL_PATH);
+        fs::write(&crash, target.display().to_string()).expect("crash marker");
+        let request = format!("초안을 다듬어줘 {index}.");
+        bed.post(
+            &format!("/api/sessions/{session}/messages"),
+            json!({
+                "content": request,
+                "materialRef": material_ref(&project, REL_PATH, draft.as_bytes(), "document")
+            }),
+        )
+        .await;
+        let snapshot = format!("/api/sessions/{session}/snapshot");
+        bed.wait_for_page(&snapshot, "\"status\":\"failed\"").await;
+        bed.wait_for(&request, |bed| {
+            !bed.received_with(&request).is_empty() && bed.harness.server.active_turn_count() == 0
+        })
+        .await;
+        fs::remove_file(&crash).expect("clear crash marker");
+        let before = bed.received_with(&request).len();
+
+        bed.post(
+            &format!("/api/sessions/{session}/resume-recovery"),
+            json!({}),
+        )
+        .await;
+        bed.wait_for(&request, |bed| {
+            bed.received_with(&request).len() > before
+                && bed.harness.server.active_turn_count() == 0
+        })
+        .await;
+        let recovered: Vec<Received> = bed
+            .received_with(&request)
+            .into_iter()
+            .filter(|call| call.text.contains("content=\"changed\""))
+            .collect();
+        assert_eq!(recovered.len(), 1, "{name}");
+        let text = &recovered[0].text;
+        assert_eq!(text.matches(&sha256_hex(draft.as_bytes())).count(), 1);
+        assert_eq!(text.matches(&format!("path=\"{REL_PATH}\"")).count(), 1);
+        assert!(bed.received_with("# edited by the model").is_empty());
+        let page = bed.get(&snapshot).await.to_string();
+        assert!(
+            !page.contains("material_version_mismatch"),
+            "{name}: {page}"
+        );
+    }
+    bed.finish().await;
+}
+
+#[tokio::test]
+async fn a_public_project_id_and_the_session_queue_deliver_the_material() {
+    let bed = Bed::start("mat-alias", None).await;
+    let provider = SupportedProvider::ALL[0];
+    let project = bed.project("proj-stored", "Stored").await;
+    let draft = draft_text("alias");
+    project.write(REL_PATH, draft.as_bytes());
+    let session = bed.idle_session(&project, provider.id()).await;
+    let canonical = fs::canonicalize(&project.dir).expect("canonical project");
+    af_desk_db::ProjectionWriter::for_data_dir(&bed.harness.data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": "proj-public",
+                "path": canonical.display().to_string(),
+                "board": { "runs": [] }
+            }]
+        }))
+        .expect("register alias");
+    let mut reference = material_ref(&project, REL_PATH, draft.as_bytes(), "document");
+    reference["projectId"] = json!("proj-public");
+    let sha256 = sha256_hex(draft.as_bytes());
+
+    let request = "공개 번호로 고른 초안을 요약해줘.";
+    bed.post(
+        &format!("/api/sessions/{session}/messages"),
+        json!({ "content": request, "projectId": "proj-public", "materialRef": reference }),
+    )
+    .await;
+    let call = bed.only_call_with(request).await;
+    assert_material_once("alias", &call, &sha256, "material-body-alias", request);
+
+    let request = "대기열에 둔 초안을 요약해줘.";
+    let queue = format!("/api/sessions/{session}/queue");
+    let queued = bed
+        .post(
+            &queue,
+            json!({ "input": { "text": request }, "materialRef": reference }),
+        )
+        .await;
+    let message = queued["message"]["id"].as_str().expect("queued id");
+    bed.post(&format!("{queue}/{message}/send-now"), json!({}))
+        .await;
+    let call = bed.only_call_with(request).await;
+    assert_material_once("queue", &call, &sha256, "material-body-alias", request);
     bed.finish().await;
 }
