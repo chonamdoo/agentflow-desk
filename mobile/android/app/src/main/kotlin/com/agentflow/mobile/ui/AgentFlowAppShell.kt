@@ -696,7 +696,9 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Search> {
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
-                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession)
+                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession) { id, name, item ->
+                                push(AppDestination.ProjectSession(id, name, item))
+                            }
                         }
                     } else {
                         androidx.compose.foundation.layout.Column {
@@ -855,6 +857,7 @@ fun AgentFlowAppShell(
                         authExpired = homeState.authExpired,
                         isOffline = sessionOffline,
                         sessionSynced = sessionSynced,
+                        focusItemId = key.focusItemId,
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,

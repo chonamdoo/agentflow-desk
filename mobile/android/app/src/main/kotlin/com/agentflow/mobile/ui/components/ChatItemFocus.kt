@@ -1,0 +1,34 @@
+package com.agentflow.mobile.ui.components
+
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+
+data class ChatFocus(val key: String, val itemsBelow: Int)
+
+@Composable
+internal fun ChatFocusEffect(
+    conversationKey: String?,
+    focus: ChatFocus?,
+    state: LazyListState,
+    follow: ChatFollowState,
+) {
+    var shown by rememberSaveable(conversationKey, focus?.key) { mutableStateOf(false) }
+    val latest by rememberUpdatedState(focus)
+    LaunchedEffect(conversationKey, focus?.key) {
+        if (latest == null || shown) return@LaunchedEffect
+        follow.onUserScroll()
+        withFrameNanos { }
+        val target = latest ?: return@LaunchedEffect
+        val index = state.layoutInfo.totalItemsCount - 1 - target.itemsBelow
+        if (index < 0) return@LaunchedEffect
+        state.scrollToItem(index)
+        shown = true
+    }
+}
