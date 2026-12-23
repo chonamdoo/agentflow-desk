@@ -727,18 +727,25 @@ class HomeProjectStarterDPhaseATest {
             )?.label,
         )
         assertEquals(
-            "승인 후 수정",
+            "승인 후 실행",
             resolveHomeComposerPermissionMode(
                 writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "supervised"),
             )?.label,
         )
         assertEquals(
-            "자동 수정",
+            "자동",
             resolveHomeComposerPermissionMode(
                 writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
             )?.label,
+        )
+        assertEquals(
+            "A는 작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
+            resolveHomeComposerPermissionMode(
+                writable = true,
+                selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
+            )?.detail,
         )
         assertEquals(
             "전체 허용",

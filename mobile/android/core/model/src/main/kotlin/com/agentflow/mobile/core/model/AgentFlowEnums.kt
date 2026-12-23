@@ -84,6 +84,31 @@ enum class ApprovalMode(val labelKo: String, val descriptionKo: String) {
     DO_NOT_ASK("바로 실행", "사전 허용한 범위는 확인을 생략하되 결제·영구 삭제·작업 맡기기 확인은 유지합니다."),
 }
 
+enum class PermissionLevel(val wire: String, val labelKo: String, val descriptionKo: String) {
+    READ_ONLY("read_only", "읽기 전용", "파일을 읽기만 해요. 고치거나 커밋하지 않아요."),
+    SUPERVISED(
+        "supervised",
+        "승인 후 실행",
+        "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
+    ),
+    AUTO(
+        "auto",
+        "자동",
+        "작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
+    ),
+    FULL("full", "전체 허용", "묻지 않고 모두 실행해요."),
+    ;
+
+    companion object {
+        fun from(raw: String?): PermissionLevel? {
+            val value = raw?.trim()?.lowercase()?.replace("-", "_")
+            return entries.firstOrNull { it.wire == value } ?: READ_ONLY.takeIf { value == "readonly" }
+        }
+
+        fun labelKo(raw: String?): String? = from(raw)?.labelKo ?: raw?.trim()?.takeIf(String::isNotEmpty)
+    }
+}
+
 object PrimaryUiLabels {
     const val VERIFIED_DONE = "완료·검증됨"
     const val READY_TO_MERGE = "머지 준비"

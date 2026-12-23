@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
@@ -268,7 +269,7 @@ internal fun AgentConfiguration(
         } else {
             if (section == "적용된 설정") {
                 items(projects) { project ->
-                    SettingsRow(project.name, subtitle = listOfNotNull(project.defaultProvider, project.defaultModel, project.autonomy).joinToString(" · ").ifBlank { "기본값" })
+                    SettingsRow(project.name, subtitle = listOfNotNull(project.defaultProvider, project.defaultModel, PermissionLevel.labelKo(project.autonomy)).joinToString(" · ").ifBlank { "기본값" })
                 }
             }
             if (section == "스킬") item { SecondaryActionButton("운영 점검", health) }
