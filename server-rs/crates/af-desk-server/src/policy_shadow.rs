@@ -560,19 +560,31 @@ pub fn remember_turn_sender_db(
     }
 }
 
+fn kept_turn_sender_db(db: &DeskDb, session_id: &str, turn_id: &str) -> Option<TurnProvenance> {
+    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    db.get_policy_flag(&key)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(TurnProvenance::decode)
+}
+
+pub fn waiting_message_sender_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<TurnProvenance> {
+    peek_queued_turn_provenance_db(db, session_id, turn_id)
+        .or_else(|| kept_turn_sender_db(db, session_id, turn_id))
+}
+
 pub fn message_sender_db(
     db: &DeskDb,
     session_id: &str,
     turn_id: &str,
     received_last: bool,
 ) -> TurnProvenance {
-    let key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
-    let kept = db
-        .get_policy_flag(&key)
-        .ok()
-        .flatten()
-        .as_deref()
-        .and_then(TurnProvenance::decode);
+    let kept = kept_turn_sender_db(db, session_id, turn_id);
     let sender = if kept.is_none() && received_last {
         get_last_turn_provenance_db(db, session_id)
     } else {

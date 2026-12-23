@@ -264,16 +264,16 @@ async fn a_retry_after_the_newest_message_is_deleted_uses_the_rights_of_the_one_
 #[tokio::test]
 async fn a_retry_after_a_delete_and_a_stop_uses_the_rights_of_the_dropped_message() {
     for provider in SupportedProvider::ALL {
-        for (stop, phone_left) in [("estop", true), ("compact", false)] {
+        for (stop, phone_left) in [("estop", true), ("interrupt", false)] {
             let case = format!("{} {stop}", provider.id());
             let chat = Chat::open(stop, provider, Some("one")).await;
             let (left, other) = chat.senders(phone_left);
             chat.queue(left, "two").await;
             chat.queue(other, "three").await;
             chat.delete(other, "three").await;
-            let compact = format!("/api/sessions/{}/compact", chat.sid);
-            let calls = if stop == "compact" {
-                vec![(compact.as_str(), json!({}))]
+            let interrupt = format!("/api/sessions/{}/interrupt", chat.sid);
+            let calls = if stop == "interrupt" {
+                vec![(interrupt.as_str(), json!({}))]
             } else {
                 vec![
                     ("/api/bots/estop", json!({ "active": true })),
@@ -367,6 +367,88 @@ async fn a_retry_after_send_now_uses_the_rights_of_the_bot_whose_message_waited(
             assert_eq!(chat.full_access_after_retry().await, full_access, "{case}");
             chat.harness.shutdown().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_message_left_after_unarchiving_still_belongs_to_its_sender() {
+    for provider in SupportedProvider::ALL {
+        for from_phone in [true, false] {
+            let case = format!("{} from phone: {from_phone}", provider.id());
+            let chat = Chat::open("unarchived", provider, Some("one")).await;
+            let (sender, _) = chat.senders(from_phone);
+            chat.queue(sender, "two").await;
+            for action in ["archive", "unarchive"] {
+                let path = format!("/api/sessions/{}/{action}", chat.sid);
+                chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+                    .await;
+            }
+            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+            let edit = json!({ "text": "two edited" });
+            let (status, answered) =
+                call_as(&chat.harness, &chat.phone, Method::PATCH, &two, edit).await;
+            assert_eq!(status.is_success(), from_phone, "{case}: {answered}");
+            if !from_phone {
+                assert_eq!(answered["error"]["code"], "owner_required", "{case}");
+            }
+            let sent = chat.send_now(&two).await;
+            assert_eq!(sent["status"], "steered", "{case}: {sent}");
+            let text = if from_phone { "two edited" } else { "two" };
+            assert_eq!(
+                chat.answers().await.last(),
+                Some(&answer(text, "completed", "reply-2")),
+                "{case}"
+            );
+            assert_eq!(chat.full_access(), [true, !from_phone], "{case}");
+            chat.harness.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retry_of_a_message_that_waited_in_a_resting_session_keeps_its_sender() {
+    for (sender, full_access) in [("desktop_owner:local", true), ("mobile:standard", false)] {
+        let chat = Chat::open("left-over", SupportedProvider::ALL[0], None).await;
+        let one = chat.append("one", TurnOrigin::Owner);
+        let two = chat.append("two", TurnOrigin::Owner);
+        chat.db
+            .complete_session_turn(
+                &chat.sid,
+                one["threadId"].as_str().expect("thread"),
+                one["turnId"].as_str().expect("turn"),
+                "done",
+                None,
+                None,
+            )
+            .expect("complete");
+        park_queued_turn_provenance_db(
+            &chat.db,
+            &chat.sid,
+            two["turnId"].as_str().expect("turn"),
+            TurnProvenance::for_actor(sender),
+        )
+        .expect("park");
+        let (_, newer) = chat.senders(!full_access);
+        chat.hold(1);
+        chat.say(newer, json!({ "text": "three" })).await;
+        chat.until_held(1).await;
+        chat.delete(newer, "three").await;
+        chat.release(1);
+        assert_eq!(
+            chat.answers().await,
+            [
+                answer("one", "completed", "done"),
+                answer("two", "completed", "reply-1"),
+                answer("", "interrupted", ""),
+            ],
+            "{sender}"
+        );
+        assert_eq!(
+            chat.full_access_after_retry().await,
+            [full_access, full_access],
+            "{sender}"
+        );
+        chat.harness.shutdown().await;
     }
 }
 

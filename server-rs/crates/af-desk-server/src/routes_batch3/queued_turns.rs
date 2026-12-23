@@ -124,7 +124,7 @@ async fn refuse_other_senders(
             Some(project) => scope.project_filter(db)?(&project),
             None => !restricted,
         };
-        let from_phone = crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid, &turn_id)
+        let from_phone = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
             .is_some_and(|sender| sender.grant == ElevationGrant::MobileStandard);
         let waits = db.is_session_turn_queued(&sid, &turn_id)?;
         Ok((allowed, from_phone || !waits))
@@ -182,7 +182,7 @@ pub(super) async fn send_now(
         let session = db.get_session(&sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;
         let selected = db.turn_subscription_model(&sid_db, &tid_db)?;
-        let sent_by = crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_db, &tid_db)
+        let sent_by = crate::policy_shadow::waiting_message_sender_db(db, &sid_db, &tid_db)
             .unwrap_or_else(TurnProvenance::narrowest);
         let provenance = crate::policy_shadow::narrow_turn_provenance(sent_by, clicked_by);
         check_send_now(
