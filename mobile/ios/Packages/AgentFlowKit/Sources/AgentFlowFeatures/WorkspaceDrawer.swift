@@ -6,7 +6,8 @@ struct WorkspaceDrawer: ViewModifier {
     @Binding var searching: Bool
     let onTarget: (ProjectSummary) -> Void
     let orchestrator: OrchestratorStore
-    var usesHomeTarget = true
+    var currentProjectId: String?
+    var waits: (ProjectSummary) -> Bool = { _ in false }
     let connection: ConnectionStore
     let projects: ProjectsStore?
     let appUpdates: AppUpdateStore?
@@ -45,6 +46,16 @@ struct WorkspaceDrawer: ViewModifier {
     func body(content: Content) -> some View {
         let state = orchestrator.state
         content
+            .background {
+                if connection.state.activeProfile != nil, projects != nil {
+                    Button("전체 검색") { searching = true }
+                        .keyboardShortcut("k")
+                        .frame(width: .zero, height: .zero)
+                        .clipped()
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityHidden(quickAccessPresented)
             .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
                 HomeQuickAccessSheet(
@@ -63,10 +74,11 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                     },
                     projects: projects?.state.projects ?? [],
-                    onTarget: usesHomeTarget && state.isSending ? nil : { project in
+                    onTarget: { project in
                         onTarget(project)
                         quickAccessPresented = false
                     },
+                    waits: waits,
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
                     availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                     onOpenAppUpdates: {
@@ -79,7 +91,7 @@ struct WorkspaceDrawer: ViewModifier {
             }
             .sheet(item: $choosingFor) { action in
                 if let projects {
-                    ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
+                    ProjectChooser(store: projects, connection: connection, selected: nil, allowsAll: false) { project in
                         if let project { open(action, for: project) }
                     }
                 }
@@ -153,7 +165,7 @@ struct WorkspaceDrawer: ViewModifier {
             guard connection.state.activeProfile != nil else { onPair(); return }
             guard let projects else { onOpenProjects(); return }
             let intent: ProjectAction = action == .changes ? .work : .newSession
-            if usesHomeTarget, let project = projects.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
+            if let project = projects.state.projects.first(where: { $0.id == currentProjectId }) {
                 open(intent, for: project)
             } else {
                 choosingFor = intent

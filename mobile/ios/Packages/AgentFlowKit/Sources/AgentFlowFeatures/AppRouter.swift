@@ -72,6 +72,7 @@ public final class AppRouter {
     }
     var projectDetailId: String?
     var openedFromArchive: [String: ProjectSessionSummary] = [:]
+    var chat: ChatRoot = .unopened
     public var projectsPath: [AppRoute] = [] {
         didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
     }
@@ -130,8 +131,36 @@ public final class AppRouter {
         }
     }
 
+    var openedSession: LastChat? {
+        guard case .projectSession(let projectId, let sessionId, _, _) = self[keyPath: selectedPath].last,
+              !projectId.isEmpty else { return nil }
+        return LastChat(projectId: projectId, sessionId: sessionId)
+    }
+
+    func showChat(_ next: ChatRoot) {
+        chat = next
+        homePath = []
+        selectedTab = .home
+    }
+
+    func openCreatedSession(_ sessionId: String, title: String, projectId: String, projectName: String) {
+        let form = AppRoute.newProjectSession(projectId: projectId, projectName: projectName)
+        let created = ChatRoot.session(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title)
+        if homePath.last == form, selectedTab == .home {
+            showChat(created)
+            return
+        }
+        replace(form, with: .projectSession(
+            projectId: projectId, sessionId: sessionId, projectName: projectName, initialTitle: title
+        ))
+        if openedSession?.sessionId == sessionId {
+            chat = created
+        }
+    }
+
     func leavePreviousComputer() {
         projectDetailId = nil
+        chat = .unopened
         homePath.removeAll { !$0.isSettings }
         confirmationsPath.removeAll { !$0.isSettings }
         projectsPath.removeAll { !$0.isSettings }
@@ -141,6 +170,9 @@ public final class AppRouter {
     func reconcileProjects(_ ids: Set<String>) {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
+        }
+        if case .session(let projectId, _, _, _) = chat, !ids.contains(projectId) {
+            chat = .unopened
         }
         homePath = reconciled(homePath, available: ids)
         projectsPath = reconciled(projectsPath, available: ids)

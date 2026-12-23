@@ -30,18 +30,13 @@ final class StateJourneyRealServerUITests: XCTestCase {
             project.tap()
             let card = app.buttons["project-start-suggestion-" + expected].firstMatch
             let visible = card.waitForExistence(timeout: 12)
-            XCTAssertTrue(app.buttons["main-tab-projects"].isSelected)
+            XCTAssertTrue(home.isSelected)
             XCTAssertTrue(app.buttons["project-start-material"].exists)
             XCTAssertTrue(app.staticTexts["project-start-title"].exists)
             save("project-" + tag)
             XCTAssertTrue(visible)
             XCTAssertGreaterThanOrEqual(card.frame.height, 44)
             XCTAssertEqual(card.frame.minX, app.windows.firstMatch.frame.maxX - card.frame.maxX, accuracy: 1.5)
-            if tag == "event" {
-                home.tap()
-                XCTAssertTrue(home.isSelected)
-                XCTAssertFalse(app.buttons["project-start-material"].exists)
-            }
             if tag == "writing" {
                 app.swipeUp()
                 save("project-scrolled")
@@ -161,6 +156,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
             back.tap()
             XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
         }
+        openOverallChat(app)
         let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 10), "Home composer field (home-composer-field) must exist")
         XCTAssertTrue(composer.isHittable, "Home composer field must be hittable")
@@ -304,6 +300,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         let homeTab = app.buttons["main-tab-home"].firstMatch
         XCTAssertTrue(homeTab.waitForExistence(timeout: 15))
         homeTab.tap()
+        openOverallChat(app)
 
         let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
@@ -460,6 +457,16 @@ final class StateJourneyRealServerUITests: XCTestCase {
 
         app.openBotsFromHomeDrawer()
         XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
+    }
+
+    @MainActor
+    private func openOverallChat(_ app: XCUIApplication) {
+        let title = app.buttons["home-project-target"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 12), "프로젝트가 하나 이상 있어야 전체 대화를 열 수 있습니다")
+        title.tap()
+        let all = app.buttons["project-choice-all"].firstMatch
+        XCTAssertTrue(all.waitForExistence(timeout: 8))
+        all.tap()
     }
 
     @MainActor
