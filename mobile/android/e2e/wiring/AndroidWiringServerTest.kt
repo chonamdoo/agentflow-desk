@@ -753,17 +753,19 @@ class AndroidWiringServerTest {
     }
 
     @Test
-    fun aConversationRemovedFromTheRealServerIsNoLongerShown() {
+    fun aConversationRemovedFromTheRealServerKeepsTheDraftAndSaysWhy() {
         val project = newProject("reading-club")
         val session = newConversation(project, "모임 준비")
         onPhone(LastChat(project, session)) { app, _ ->
             awaitText("모임 준비")
             await { compose.onAllNodesWithTag("composer-input").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("composer-input").performTextReplacement("쓰던 글")
             editDatabase("DELETE FROM sessions WHERE id = '$session';")
             app.moveToState(Lifecycle.State.CREATED)
             app.moveToState(Lifecycle.State.RESUMED)
             awaitText("이 휴대폰에서 볼 수 없거나 없어진 대화예요.")
-            compose.onAllNodesWithTag("composer-input").assertCountEquals(0)
+            compose.onNodeWithTag("composer-input").assertTextContains("쓰던 글")
+            compose.onNodeWithText("모임 준비", substring = true).assertIsDisplayed()
         }
     }
 
