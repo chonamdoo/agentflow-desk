@@ -316,10 +316,9 @@ pub(crate) async fn refuse_delete_with_open_work(
     };
     let open = snapshot.tasks.iter().any(|task| {
         snapshot.is_unfinished(task)
-            && match own_task.as_deref() {
-                Some(own) => own == task.slice.slice_id,
-                None => !task.is_paused_by_user() || task.has_active_turn(),
-            }
+            && own_task
+                .as_deref()
+                .is_none_or(|own| own == task.slice.slice_id)
     });
     open.then(|| {
         ctx.err(

@@ -1,8 +1,12 @@
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
+use crate::models::SessionRecord;
+use crate::projection::ProjectionReader;
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
@@ -40,6 +44,7 @@ pub struct DeletedSession {
 impl DeskDb {
     pub fn delete_session(&self, session_id: &str) -> Result<DeletedSession, DbError> {
         let now = now_millis();
+        let data_dir = self.data_dir();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, session_id)?;
@@ -47,12 +52,10 @@ impl DeskDb {
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(DbError::Conflict { code, message });
                 }
-                if (session.af_run_compat.is_some() || session.is_af_bound())
-                    && !matches!(session.status.as_str(), "ended" | "archived")
-                {
+                if has_unfinished_run(tx, data_dir, &session)? {
                     return Err(DbError::Conflict {
                         code: "session_has_af_run",
-                        message: "This conversation is bound to a run; archive it first".to_string(),
+                        message: "The run bound to this conversation is not finished".to_string(),
                     });
                 }
                 tx.execute(
@@ -88,6 +91,37 @@ impl DeskDb {
             Ok(ids)
         })
     }
+}
+
+fn has_unfinished_run(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    session: &SessionRecord,
+) -> Result<bool, DbError> {
+    let run = session
+        .af_run_compat
+        .as_deref()
+        .map(str::trim)
+        .filter(|run| !run.is_empty());
+    let Some(run) = run else {
+        return Ok(session.is_af_bound());
+    };
+    let project_path = match session.project_id.as_deref() {
+        Some(id) => conn
+            .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?,
+        None => None,
+    };
+    let runs = data_dir
+        .map(|dir| ProjectionReader::for_data_dir(dir).read_run_completion_map())
+        .unwrap_or_default();
+    let over = runs
+        .lookup(session.project_id.as_deref(), project_path.as_deref(), run)
+        .and_then(|run| run.state.as_deref())
+        .is_some_and(|state| matches!(state, "done" | "aborted"));
+    Ok(!over)
 }
 
 fn unfinished_session_reason(

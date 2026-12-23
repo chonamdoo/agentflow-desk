@@ -439,9 +439,14 @@ async fn conversation_with_open_server_work_is_not_deleted() {
              SET state = 'reported', status = 'not_run', stopped_by = 'cancel';
          UPDATE session_limit_resumes SET resume_at = NULL, reason = 'stopped';
          UPDATE pm_swarm_slices SET stopped_at = '2026-12-01T00:00:00Z', stop_reason = 'user'
-             WHERE slice_id = 'task-1';
-         UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = 'task-2';",
+             WHERE slice_id = 'task-1';",
     );
+    assert_eq!(refusal(port, &root, "s-pm").await, "session_has_open_work");
+    assert_eq!(
+        refusal(port, &root, "s-task").await,
+        "session_has_open_work"
+    );
+    change(&root, "UPDATE pm_swarm_slices SET state = 'withdrawn';");
     for id in ["s-check", "s-resume", "s-pm", "s-task"] {
         let (status, body) = delete(server.port(), id).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
@@ -564,5 +569,57 @@ async fn deletion_keeps_usage_totals_run_records_and_unsaved_work() {
         fs::read_to_string(folder.join(".agent-flow").join("events.jsonl")).expect("ledger"),
         "{}\n"
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
+    let root = temp_root("bound-run");
+    let server = start(&root).await;
+    Connection::open(root.join("data").join("projection.db"))
+        .expect("open projection")
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (id TEXT, path TEXT, kit_json TEXT);
+             CREATE TABLE IF NOT EXISTS runs
+                 (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT,
+                  row_json TEXT);
+             CREATE TABLE IF NOT EXISTS cards
+                 (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT,
+                  request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT);
+             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+             INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
+                 ('p-run', 'run-live', 'o', 'WORKING', 'live', '{}'),
+                 ('p-run', 'run-held', 'o', 'WAITING', 'held', '{}'),
+                 ('p-run', 'run-done', 'o', 'DONE', 'done', '{}'),
+                 ('p-run', 'run-aborted', 'o', 'ABORTED', 'aborted', '{}');",
+        )
+        .expect("seed projection");
+    let cases = [
+        ("s-live", "run-live"),
+        ("s-held", "run-held"),
+        ("s-unseen", "run-unseen"),
+        ("s-done", "run-done"),
+        ("s-aborted", "run-aborted"),
+    ];
+    for (id, run) in cases {
+        seed_conversation(&root, id);
+        change(
+            &root,
+            &format!(
+                "UPDATE sessions SET project_id = 'p-run', af_run = '{run}', status = 'archived',
+                     archived_at = '2026-12-01T00:00:00Z' WHERE id = '{id}';"
+            ),
+        );
+    }
+
+    let port = server.port();
+    assert_eq!(refusal(port, &root, "s-live").await, "session_has_af_run");
+    assert_eq!(refusal(port, &root, "s-held").await, "session_has_af_run");
+    assert_eq!(refusal(port, &root, "s-unseen").await, "session_has_af_run");
+    for id in ["s-done", "s-aborted"] {
+        let (status, body) = delete(port, id).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+    }
+    server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }
