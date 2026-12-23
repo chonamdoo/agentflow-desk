@@ -41,16 +41,16 @@ object CompletionCheckMapper {
         return if (code?.lowercase() in PERMISSION_CODES) {
             serverErrorMessageKo(code, code)
         } else {
-            error?.get("message").text()
+            serverErrorMessageKo(code, error?.get("message").text())
         }
     }
 
     fun isAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
         capabilities?.takeIf { it.schema == 1 }?.items?.get(CAPABILITY)?.state == "available"
 
-    fun automaticTurnIds(items: List<SessionItemDto>, turns: List<SessionTurnDto>): Set<String> {
+    fun automaticTurnIds(items: List<SessionItemDto>, turns: List<SessionTurnDto>, sessionId: String): Set<String> {
         val ids = turns.filter { it.kind == KIND }.mapTo(mutableSetOf()) { it.id }
-        items.forEach { entry -> checkObject(entry)?.let { ids += autoTurnIds(it) } }
+        items.forEach { entry -> checkObject(entry, sessionId)?.let { ids += autoTurnIds(it) } }
         ids.remove("")
         return ids
     }
@@ -71,9 +71,8 @@ object CompletionCheckMapper {
         var lastMessageId: String? = null
         sortedItems.forEachIndexed { index, entry ->
             lastMessageId = messageIdsByIndex[index] ?: lastMessageId
-            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) return@forEachIndexed
-            val obj = checkObject(entry) ?: return@forEachIndexed
-            val id = obj["id"].text() ?: obj["chainId"].text() ?: "${entry.turnId}-${entry.position}"
+            val obj = checkObject(entry, sessionId) ?: return@forEachIndexed
+            val id = obj["chainId"].text() ?: obj["id"].text() ?: "${entry.turnId}-${entry.position}"
             checks[id] = CompletionCheck(
                 id = id,
                 state = obj["state"].text(),
@@ -97,12 +96,12 @@ object CompletionCheckMapper {
         automaticTurnIds: Set<String>,
         sessionId: String,
     ): ImmutableList<AutomaticReturn> {
-        val orders = sortedItems.mapNotNull(::checkObject).map(::autoTurnIds)
+        val orders = sortedItems.mapNotNull { checkObject(it, sessionId) }.map(::autoTurnIds)
         val returns = linkedMapOf<String, AutomaticReturn>()
         var lastMessageId: String? = null
         sortedItems.forEachIndexed { index, entry ->
             lastMessageId = messageIdsByIndex[index] ?: lastMessageId
-            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) return@forEachIndexed
+            if (!belongsTo(entry, sessionId)) return@forEachIndexed
             if (!isAutomaticMessage(entry, automaticTurnIds)) return@forEachIndexed
             val id = (entry.item as? JsonObject)?.get("id").text() ?: "${entry.turnId}-${entry.position}"
             val place = orders.map { it.indexOf(entry.turnId) }.lastOrNull { it >= 0 }
@@ -130,8 +129,11 @@ object CompletionCheckMapper {
         )
     }
 
-    private fun checkObject(entry: SessionItemDto): JsonObject? =
-        (entry.item as? JsonObject)?.takeIf { it["kind"].text() == KIND }
+    private fun belongsTo(entry: SessionItemDto, sessionId: String): Boolean =
+        entry.sessionId.isBlank() || entry.sessionId == sessionId
+
+    private fun checkObject(entry: SessionItemDto, sessionId: String): JsonObject? =
+        (entry.item as? JsonObject)?.takeIf { belongsTo(entry, sessionId) && it["kind"].text() == KIND }
 
     private fun autoTurnIds(obj: JsonObject): List<String> =
         (obj["autoTurnIds"] as? JsonArray).orEmpty().mapNotNull { it.text() }

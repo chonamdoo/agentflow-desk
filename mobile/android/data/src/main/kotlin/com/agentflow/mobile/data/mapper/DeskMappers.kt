@@ -1058,7 +1058,7 @@ object DeskMappers {
             )
         val seenIds = mutableSetOf<String>()
         val messageIdsByIndex = mutableMapOf<Int, String>()
-        val automaticTurnIds = CompletionCheckMapper.automaticTurnIds(sortedItems, dto.turns)
+        val automaticTurnIds = CompletionCheckMapper.automaticTurnIds(sortedItems, dto.turns, session.sessionId)
         val messages = sortedItems
             .mapIndexedNotNull { index, item ->
                 if (CompletionCheckMapper.isAutomaticMessage(item, automaticTurnIds)) return@mapIndexedNotNull null
