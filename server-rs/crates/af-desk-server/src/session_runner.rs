@@ -9541,13 +9541,11 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        if session.account_id.as_deref().is_none_or(str::is_empty) {
-            let (sid, used) = (session.id.clone(), resolved_account_id.clone());
-            let _ = run_db(&db, move |d| {
-                d.set_session_login_in_use(&sid, provider.id(), used.as_deref())
-            })
-            .await;
-        }
+        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let _ = run_db(&db, move |d| {
+            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+        })
+        .await;
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10617,6 +10615,11 @@ pub fn spawn_session_turn_with_provenance(
                     output.usage.as_ref(),
                 )
                 .await;
+                let login_sid = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.confirm_session_login(&login_sid, provider.id())
+                })
+                .await;
                 let compact_boundary = output
                     .usage
                     .as_ref()
@@ -11021,7 +11024,10 @@ pub fn spawn_session_turn_with_provenance(
                     };
                 if final_error_code == "auth_required" {
                     let sid = session.id.clone();
-                    let _ = run_db(&db, move |d| d.release_unproven_session_login(&sid)).await;
+                    let _ = run_db(&db, move |d| {
+                        d.release_unproven_session_login(&sid, provider.id())
+                    })
+                    .await;
                 }
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();

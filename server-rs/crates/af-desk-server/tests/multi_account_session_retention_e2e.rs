@@ -228,6 +228,10 @@ impl ServerFx {
     }
 
     async fn send_and_wait(&self, sid: &str, text: &str) -> Value {
+        self.post_and_wait(sid, json!({ "text": text })).await
+    }
+
+    async fn post_and_wait(&self, sid: &str, message: Value) -> Value {
         let (_, before) = self
             .api(Method::GET, &format!("/api/sessions/{sid}"), None)
             .await;
@@ -236,7 +240,7 @@ impl ServerFx {
             .api(
                 Method::POST,
                 &format!("/api/sessions/{sid}/messages"),
-                Some(json!({ "text": text })),
+                Some(message),
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{out}");
@@ -1272,6 +1276,53 @@ async fn chat_without_a_chosen_account_keeps_its_login_when_an_account_is_added(
             }
         }
     }
+}
+
+#[tokio::test]
+async fn changing_the_provider_by_message_keeps_each_providers_own_login() {
+    for (first, second) in [("claude", "codex"), ("codex", "agy"), ("agy", "claude")] {
+        let fx = ServerFx::start_recording("provider-trip", false).await;
+        let project = fx.create_project("Trip", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, first).await;
+        fx.create_account("acc-second", second, "Second").await;
+        fx.create_account("acc-later", first, "Later").await;
+        for (provider, account) in [(second, "acc-second"), (first, "host")] {
+            let detail = fx
+                .post_and_wait(
+                    &chat,
+                    json!({
+                        "text": "next question",
+                        "modelSelection": { "provider": provider, "model": "default" }
+                    }),
+                )
+                .await;
+            let last = detail["turns"].as_array().expect("turns").last().cloned();
+            assert_eq!(last.expect("turn")["status"], "completed", "{detail}");
+            assert_eq!(detail["session"]["provider"], provider, "{detail}");
+            let received = fx.received();
+            let call = received.last().expect("call");
+            assert_eq!(call["cli"], provider, "{received:?}");
+            assert_eq!(call["account"], account, "{first}: {received:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_logged_out_host_is_not_kept_after_another_provider_answered() {
+    let fx = ServerFx::start_recording("logged-out-second", false).await;
+    fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+    let project = fx.create_project("Second", "proj-a").await;
+    let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    let choose = json!({ "provider": "claude", "model": "default" });
+    let failed = fx
+        .post_and_wait(&chat, json!({ "text": "hello", "modelSelection": choose }))
+        .await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fx.create_account("acc-later", "claude", "Later").await;
+    let answered = fx.send_and_wait(&chat, "hello again").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+    assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
 }
 
 #[tokio::test]
