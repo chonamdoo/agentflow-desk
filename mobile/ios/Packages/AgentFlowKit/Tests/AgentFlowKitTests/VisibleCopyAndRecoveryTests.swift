@@ -310,6 +310,17 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertTrue(message.contains("데스크톱"), message)
     }
 
+    func testReleaseAndApprovalRefusalsDoNotShowServerCodes() {
+        for code in [
+            "biometric_required", "release_challenge_invalid", "estop_not_active",
+            "ticket_already_consumed", "tool_approval_not_found", "tool_approval_actor_forbidden",
+        ] {
+            let message = UserFacingCopy.errorMessageKo(DomainError.serverRefused(code: code, message: "Server refused."))
+            assertPlain(message)
+            XCTAssertFalse(message.contains(code), message)
+        }
+    }
+
     func testMissingBotIsNotShownAsResting() {
         XCTAssertNil(BotLiveRunView.headerBadge(for: .idle, isKnownBot: false))
         XCTAssertEqual(BotLiveRunView.headerBadge(for: .idle, isKnownBot: true), .idle)
