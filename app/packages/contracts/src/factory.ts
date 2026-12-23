@@ -128,6 +128,9 @@ export const FactoryLimits = z.object({
   maxOpenPrs: z.int().nonnegative().default(2),
   maxReviewableLines: z.int().nonnegative().default(1000),
   maxReviewableFiles: z.int().nonnegative().default(50),
+  intakeBatchLimit: z.int().nonnegative().optional(),
+  ciGraceSeconds: z.int().nonnegative().optional(),
+  mainCiWatchSeconds: z.int().nonnegative().optional(),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 
