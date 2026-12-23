@@ -595,28 +595,37 @@ pub async fn handle(
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
+        let saves_usage = body.get("usage").is_some();
+        let saves_budgets = body.pointer("/usage/budgets").is_some();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
-        let saves_usage = body.get("usage").is_some();
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
             let aliases = Registry::aliases(db)?;
+            let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(usage) = body.get_mut("usage") {
                 crate::mobile_project_scope::keep_hidden_budgets(
                     &aliases,
                     &write_scope,
-                    &af_desk_db::read_settings_json(&data_dir_for_write)["usage"],
+                    &af_desk_db::settings::read_usage_settings_json(&data_dir_for_write),
                     usage,
-                );
+                )?;
             }
-            crate::personal_access::change_owner_settings(
+            let settings = crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
                 &data_dir_for_write,
                 &body,
                 writer,
-            )
+            )?;
+            if saves_budgets {
+                crate::budget_store::follow_settings_budgets(
+                    &data_dir_for_write,
+                    &settings["usage"]["budgets"],
+                )?;
+            }
+            Ok(settings)
         })
         .await;
         return Some(match res {

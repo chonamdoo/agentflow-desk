@@ -1092,3 +1092,198 @@ async fn an_ambiguous_registration_keeps_the_whole_report_and_refuses_one_projec
     assert_eq!(texts(&home["byProject"], "key"), ["unassigned"], "{home}");
     fx.stop();
 }
+
+impl TwoProjects {
+    async fn call(&self, token: &str, method: Method, path: &str, body: Option<Value>) -> Value {
+        let context = format!("{token} {method} {path}");
+        let (status, raw) = send_as(self.port, token, method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        serde_json::from_str(&raw).expect("parse answer")
+    }
+
+    async fn save_on_the_web(&self, budgets: Value) -> Value {
+        let settings = json!({
+            "budgets": budgets,
+            "prices": [{
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "inputPerMTok": 1,
+                "outputPerMTok": 1,
+                "cacheReadPerMTok": 0,
+                "cacheWritePerMTok": 0,
+                "asOf": "2026-12-10"
+            }],
+            "timezone": "Asia/Seoul"
+        });
+        self.call(
+            TEST_TOKEN,
+            Method::PUT,
+            "/api/usage/settings",
+            Some(settings),
+        )
+        .await
+    }
+
+    async fn save_on_android(&self, token: &str, limit: f64) -> Value {
+        let shown = self
+            .call(token, Method::GET, "/api/usage/settings", None)
+            .await;
+        let mut budgets = shown["settings"]["budgets"]
+            .as_array()
+            .expect("budgets")
+            .clone();
+        budgets.retain(|row| row["id"] != "mobile-daily-alert");
+        budgets.push(budget("mobile-daily-alert", Value::Null, limit));
+        self.call(
+            token,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "usage": { "budgets": budgets } })),
+        )
+        .await
+    }
+
+    async fn limits(&self) -> Vec<(String, f64)> {
+        let report = self
+            .call(TEST_TOKEN, Method::GET, "/api/usage/budgets", None)
+            .await;
+        let mut limits: Vec<(String, f64)> = report["budgets"]
+            .as_array()
+            .expect("budgets")
+            .iter()
+            .map(|row| {
+                let budget = &row["budget"];
+                (
+                    budget["id"].as_str().expect("id").to_string(),
+                    budget["limitUsd"].as_f64().expect("limitUsd"),
+                )
+            })
+            .collect();
+        limits.sort_by(|a, b| a.0.cmp(&b.0));
+        limits
+    }
+}
+
+fn budget(id: &str, project: Value, limit: f64) -> Value {
+    json!({
+        "id": id,
+        "projectId": project,
+        "period": "daily",
+        "limitUsd": limit,
+        "warnAtPercent": 80,
+        "enabled": true
+    })
+}
+
+#[tokio::test]
+async fn the_budgets_saved_last_win_whether_the_web_or_android_saved_them() {
+    let fx = TwoProjects::start("last-save", "pub-alpha").await;
+    let alert = |limit: f64| ("mobile-daily-alert".to_string(), limit);
+    let web = |limit: f64| ("web".to_string(), limit);
+
+    fx.save_on_android(TEST_TOKEN, 10.0).await;
+    assert_eq!(fx.limits().await, [alert(10.0)]);
+
+    fx.save_on_the_web(json!([
+        budget("mobile-daily-alert", Value::Null, 10.0),
+        budget("web", Value::Null, 20.0)
+    ]))
+    .await;
+    fx.save_on_android(TEST_TOKEN, 50.0).await;
+    assert_eq!(fx.limits().await, [alert(50.0), web(20.0)]);
+    let kept = fx
+        .call(TEST_TOKEN, Method::GET, "/api/usage/settings", None)
+        .await;
+    assert_eq!(kept["settings"]["timezone"], "Asia/Seoul", "{kept}");
+    assert_eq!(kept["settings"]["prices"][0]["inputPerMTok"], 1, "{kept}");
+
+    fx.save_on_the_web(json!([budget("mobile-daily-alert", Value::Null, 30.0)]))
+        .await;
+    assert_eq!(fx.limits().await, [alert(30.0)]);
+
+    let emptied = fx.save_on_the_web(json!([])).await;
+    assert_eq!(emptied["settings"]["budgets"], json!([]), "{emptied}");
+    assert!(fx.limits().await.is_empty());
+
+    fx.save_on_android(TEST_TOKEN, 5.0).await;
+    assert_eq!(fx.limits().await, [alert(5.0)]);
+    fx.stop();
+}
+
+#[tokio::test]
+async fn a_limited_phone_saving_its_alert_keeps_the_budgets_of_other_projects() {
+    let fx = TwoProjects::start("limited-alert", "pub-alpha").await;
+    for (token, own) in PHONES {
+        for other in ["pub-bravo", "stored-bravo"] {
+            fx.save_on_the_web(json!([budget("other", json!(other), 6.0)]))
+                .await;
+            let alert = budget("mobile-daily-alert", Value::Null, 7.0);
+            let change = json!({ "usage": { "budgets": [alert] } });
+            let (status, raw) =
+                send_as(fx.port, token, Method::PATCH, "/api/settings", Some(change)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token}: {raw}");
+            assert!(raw.contains("project_forbidden"), "{token}: {raw}");
+            assert!(!raw.contains(other), "{token}: {raw}");
+            assert_eq!(
+                fx.limits().await,
+                [("other".to_string(), 6.0)],
+                "{token} {other}"
+            );
+            let mine = budget("mine", json!(own), 3.0);
+            let change = json!({ "usage": { "budgets": [mine] } });
+            let answer = fx
+                .call(token, Method::PATCH, "/api/settings", Some(change))
+                .await;
+            assert!(!answer.to_string().contains(other), "{token}: {answer}");
+            let limits = fx.limits().await;
+            assert_eq!(limits.len(), 2, "{token} {other}: {limits:?}");
+            assert_eq!(limits[0].1, 3.0, "{token} {other}: {limits:?}");
+            assert_eq!(limits[1], ("other".to_string(), 6.0), "{token} {other}");
+        }
+    }
+    fx.stop();
+}
+
+#[tokio::test]
+async fn a_limited_phone_that_sends_no_budgets_or_a_foreign_one_changes_none() {
+    let fx = TwoProjects::start("limited-other-field", "pub-alpha").await;
+    let alert = || ("mobile-daily-alert".to_string(), 10.0);
+    let hidden = || ("other".to_string(), 6.0);
+    let path = "/api/usage/settings";
+    for (token, _) in PHONES {
+        fx.save_on_the_web(json!([])).await;
+        fx.save_on_android(TEST_TOKEN, 10.0).await;
+        for body in [
+            json!({ "timezone": "UTC" }),
+            json!({ "timezone": "UTC", "budgets": null }),
+        ] {
+            let saved = fx.call(token, Method::PUT, path, Some(body.clone())).await;
+            assert_eq!(saved["settings"]["timezone"], "UTC", "{token}: {saved}");
+            assert_eq!(fx.limits().await, [alert()], "{token} {body}");
+        }
+
+        fx.save_on_the_web(json!([
+            budget("mobile-daily-alert", Value::Null, 10.0),
+            budget("other", json!("pub-bravo"), 6.0)
+        ]))
+        .await;
+        let body = json!({ "timezone": "UTC" });
+        let saved = fx.call(token, Method::PUT, path, Some(body)).await;
+        assert!(!saved.to_string().contains("bravo"), "{token}: {saved}");
+        assert_eq!(fx.limits().await, [alert(), hidden()], "{token}");
+
+        for project in ["pub-bravo", "stored-bravo"] {
+            let foreign = json!({ "budgets": [budget("new", json!(project), 1.0)] });
+            for (method, path, body) in [
+                (Method::PUT, path, foreign.clone()),
+                (Method::PATCH, "/api/settings", json!({ "usage": foreign })),
+            ] {
+                let context = format!("{token} {method} {path} {project}");
+                let (status, raw) = send_as(fx.port, token, method, path, Some(body)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+                assert_eq!(fx.limits().await, [alert(), hidden()], "{context}");
+            }
+        }
+    }
+    fx.stop();
+}

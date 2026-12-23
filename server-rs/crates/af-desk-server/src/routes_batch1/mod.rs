@@ -1,3 +1,4 @@
+pub use crate::blocking_db::run_db;
 pub use crate::features::read_api::decision_metrics;
 pub use crate::features::read_api::inbox_search;
 pub use crate::features::read_api::projects;
@@ -185,17 +186,6 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             ctx.skip_csp,
         ),
     }
-}
-
-pub async fn run_db<T, F>(db: &Arc<DeskDb>, f: F) -> Result<T, DbError>
-where
-    T: Send + 'static,
-    F: FnOnce(&DeskDb) -> Result<T, DbError> + Send + 'static,
-{
-    let db_clone = Arc::clone(db);
-    tokio::task::spawn_blocking(move || f(&db_clone))
-        .await
-        .map_err(|err| DbError::Io(std::io::Error::other(err.to_string())))?
 }
 
 pub fn resolve_contained_path(root: &Path, rel: &str) -> Result<PathBuf, (&'static str, String)> {
