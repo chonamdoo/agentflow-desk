@@ -375,7 +375,7 @@ class ChannelPairingsUiTest {
         compose.onNodeWithTag("channel-pairings-empty").assertExists()
         assertEquals(0, fake.editCalls)
         assertEquals(
-            "기기 연결이 만료되었습니다. 설정에서 이 기기를 다시 연결하세요.",
+            "연결이 만료됐어요. 다시 연결해 주세요.",
             channelPairingErrorMessage(UnauthorizedSessionException()),
         )
         listOf(

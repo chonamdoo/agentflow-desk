@@ -68,6 +68,8 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 
 @Composable
@@ -389,11 +391,22 @@ fun ApprovalScreen(
     readStateOverride: ApprovalScreenReadState? = null,
     onRetry: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
+    onReconnect: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveReadState = readStateOverride ?: inbox.readState
     ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "확인") }
+        item {
+            BackHeader(
+                onBack = onBack,
+                label = "확인",
+                trailing = if (effectiveReadState == ApprovalScreenReadState.AuthExpired) {
+                    { ConnectionExpiredButton(onReconnect) }
+                } else {
+                    null
+                },
+            )
+        }
         when (effectiveReadState) {
             ApprovalScreenReadState.Disconnected -> {
                 item {
@@ -405,13 +418,7 @@ fun ApprovalScreen(
                 return@ScreenList
             }
             ApprovalScreenReadState.AuthExpired -> {
-                item {
-                    NoticeBox(
-                        title = "승인 요청",
-                        body = "인증이 만료되었습니다. 호스트에 다시 연결하세요.",
-                        tone = NoticeTone.WARN,
-                    )
-                }
+                item { ConnectionExpiredLine(onReconnect) }
                 return@ScreenList
             }
             ApprovalScreenReadState.Loading -> {

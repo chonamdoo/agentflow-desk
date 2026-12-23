@@ -31,6 +31,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -841,7 +842,9 @@ class ProjectSessionStarterViewModelAndUiTest {
         authExpired = true
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("starter_issue_card_88").assertCountEquals(0)
-        composeRule.onNodeWithTag("starter_issues_auth_locked").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertCountEquals(1)
+        composeRule.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("연결 이슈를 숨겼어요", substring = true).assertCountEquals(0)
 
         authExpired = false
         scope = MobileScope.MOBILE_STANDARD.wire

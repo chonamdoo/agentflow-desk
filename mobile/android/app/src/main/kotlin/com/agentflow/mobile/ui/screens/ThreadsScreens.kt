@@ -155,6 +155,7 @@ import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
@@ -244,15 +245,9 @@ fun ThreadsScreen(
             return@ScreenList
         }
         if (authExpired) {
-            item(key = "auth-expired", contentType = "empty") {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
-                )
+            item(key = "auth-expired", contentType = "empty") { ConnectionExpiredLine(onOpenPairing) }
+            item(key = "auth-expired-retry", contentType = "action") {
+                SecondaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
             }
             return@ScreenList
         }

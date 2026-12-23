@@ -107,6 +107,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -135,6 +136,8 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
 import com.agentflow.mobile.ui.components.MobileDrawerActions
@@ -204,7 +207,8 @@ fun BriefingScreen(
     val effectivePendingConfirmCount = if (approvalsAuthoritative) pendingConfirmCount else 0
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
-    val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
+    val connectionExpired = contentState is HomeContentState.AuthExpired
+    val isConnected = contentState != HomeContentState.Unpaired && !connectionExpired
     val hostOffline = home.isHostOffline ||
         state.connectionLost ||
         (state.resultIsError && HomeBriefingHelpers.isConnectivityError(state.resultMessage))
@@ -370,6 +374,7 @@ fun BriefingScreen(
             statusPill = topStatusPill.takeUnless { showConnectionGuide },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
+            onReconnectExpired = onOpenPairing.takeIf { connectionExpired },
         )
 
         val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
@@ -490,6 +495,13 @@ fun BriefingScreen(
                 color = tokens.fg2,
             )
         }
+        if (connectionExpired) {
+            ConnectionExpiredLine(
+                onReconnect = onOpenPairing,
+                message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
+            )
+        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
@@ -581,7 +593,7 @@ fun BriefingScreen(
             },
             errorBanner = if (botUnavailable) {
                 { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
-            } else if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
+            } else if (!connectionExpired && state.resultIsError && !state.resultMessage.isNullOrBlank()) {
                 {
                     NoticeBox(
                         title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),
@@ -731,6 +743,7 @@ private fun HomeTopChrome(
     statusPill: HomeStatusPill?,
     onOpenDrawer: () -> Unit,
     onClickStatusPill: () -> Unit,
+    onReconnectExpired: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -762,7 +775,9 @@ private fun HomeTopChrome(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (statusPill == null) {
+        if (onReconnectExpired != null) {
+            ConnectionExpiredButton(onReconnectExpired)
+        } else if (statusPill == null) {
             Text(
                 text = "연결 안 됨",
                 style = MaterialTheme.typography.labelLarge,

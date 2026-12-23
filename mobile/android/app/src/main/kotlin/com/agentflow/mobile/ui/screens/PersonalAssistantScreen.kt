@@ -42,6 +42,9 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DevicePermissionStatus
 import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
@@ -77,6 +80,7 @@ fun PersonalAssistantScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     botNames: Map<String, String> = emptyMap(),
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     fun botName(botId: String) = botNames[botId]?.takeIf { it.isNotBlank() } ?: "이름을 확인하지 못한 봇"
@@ -99,7 +103,19 @@ fun PersonalAssistantScreen(
     }
 
     ScreenList(modifier = modifier.testTag("personal_assistant_screen")) {
-        item { BackHeader(onBack = onBack) }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                BackHeader(
+                    onBack = onBack,
+                    trailing = if (onReconnectExpired != null) {
+                        { ConnectionExpiredButton(onReconnectExpired) }
+                    } else {
+                        null
+                    },
+                )
+                if (onReconnectExpired != null) ConnectionExpiredLine(onReconnectExpired)
+            }
+        }
 
         item { ScreenTitle("기기 조회 · 외부 작업 확인") }
 
@@ -143,7 +159,9 @@ fun PersonalAssistantScreen(
             }
         }
 
-        state.error?.let { err ->
+        state.error?.takeUnless {
+            onReconnectExpired != null && it == ConnectionExpiredNotice.MESSAGE_KO
+        }?.let { err ->
             item {
                 NoticeBox(
                     title = "확인 필요",
@@ -233,7 +251,7 @@ fun PersonalAssistantScreen(
                 ConsentPreviewCard(
                     preview = preview,
                     botName = botName(preview.request.botId),
-                    canShare = state.canShareDeviceData,
+                    canShare = onReconnectExpired == null && state.canShareDeviceData,
                     busy = preview.request.requestId in state.busyQueryRequestIds,
                     onConfirm = onConfirmShareConsent,
                     onCancel = onCancelConsentPreview,
@@ -360,7 +378,7 @@ fun PersonalAssistantScreen(
                 PendingDeviceQueryCard(
                     request = req,
                     botName = botName(req.botId),
-                    canShare = state.canShareDeviceData,
+                    canShare = onReconnectExpired == null && state.canShareDeviceData,
                     hasSelectedCalendar = state.selectedCalendarIds.isNotEmpty(),
                     busy = req.requestId in state.busyQueryRequestIds,
                     onPrepareCalendar = { onPrepareCalendarPreview(req) },
@@ -398,11 +416,11 @@ fun PersonalAssistantScreen(
                     },
                     feedback = state.actionFeedback[action.actionId],
                     blockReason = state.scopeBlockReason,
-                    canDecide = state.canDecideAction(action),
+                    canDecide = onReconnectExpired == null && state.canDecideAction(action),
                     busy = action.actionId in state.busyActionIds,
                     onApprove = { onRequestBiometricForAction(action) },
                     onReject = { onRejectAction(action) },
-                    canExecute = state.canExecuteAction(action),
+                    canExecute = onReconnectExpired == null && state.canExecuteAction(action),
                     canReconcile = state.canReconcileAction(action),
                     onExecute = { onExecuteAction(action) },
                     onReconcile = { onReconcileAction(action) },

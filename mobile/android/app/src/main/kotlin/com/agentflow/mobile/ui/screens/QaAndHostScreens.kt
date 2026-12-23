@@ -69,6 +69,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
+import com.agentflow.mobile.ui.components.ConnectionExpiredButton
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
@@ -610,6 +613,7 @@ fun QaListScreen(
     onOpenRequest: (QaRequest) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val allRequests = (state.requests as? Loadable.Loaded)?.value.orEmpty()
@@ -621,15 +625,28 @@ fun QaListScreen(
 
     ScreenList(modifier = modifier) {
         item {
-            BackHeader(
-                onBack = onBack,
-                label = "뒤로",
-                trailing = if (state.pendingApprovalCount > 0) {
-                    { StatusPill("${state.pendingApprovalCount}", StatusTone.NEEDS) }
-                } else {
-                    null
-                },
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                BackHeader(
+                    onBack = onBack,
+                    label = "뒤로",
+                    trailing = if (state.pendingApprovalCount > 0 || onReconnectExpired != null) {
+                        {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (state.pendingApprovalCount > 0) {
+                                    StatusPill("${state.pendingApprovalCount}", StatusTone.NEEDS)
+                                }
+                                if (onReconnectExpired != null) ConnectionExpiredButton(onReconnectExpired)
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                )
+                if (onReconnectExpired != null) ConnectionExpiredLine(onReconnectExpired)
+            }
         }
         item { ScreenTitle("모바일 QA") }
         item {
@@ -732,7 +749,9 @@ fun QaListScreen(
                 Text("QA 요청 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
             is Loadable.Failed -> {
-                item { NoticeBox("QA 요청을 불러오지 못했습니다", loadable.message, tone = NoticeTone.DANGER) }
+                if (onReconnectExpired == null || loadable.message != ConnectionExpiredNotice.MESSAGE_KO) {
+                    item { NoticeBox("QA 요청을 불러오지 못했습니다", loadable.message, tone = NoticeTone.DANGER) }
+                }
                 item { PrimaryActionButton("다시 시도", onRefresh, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> {
@@ -805,6 +824,7 @@ fun QaDetailScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDiscard: (QaRequest) -> Unit = {},
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val scope = state.activeScope
@@ -817,27 +837,45 @@ fun QaDetailScreen(
 
     ScreenList(modifier = modifier) {
         item {
-            BackHeader(
-                onBack = onBack,
-                label = "모바일 QA",
-                trailing = when {
-                    loadedReq == null -> null
-                    loadedReq.isDiscarded -> {
-                        { StatusPill("버려짐", StatusTone.IDLE) }
-                    }
-                    loadedReq.state == QaRequestState.DRAFT -> {
-                        { StatusPill("승인", StatusTone.NEEDS) }
-                    }
-                    else -> null
-                },
-            )
+            val statusPill: (@Composable () -> Unit)? = when {
+                loadedReq == null -> null
+                loadedReq.isDiscarded -> {
+                    { StatusPill("버려짐", StatusTone.IDLE) }
+                }
+                loadedReq.state == QaRequestState.DRAFT -> {
+                    { StatusPill("승인", StatusTone.NEEDS) }
+                }
+                else -> null
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                BackHeader(
+                    onBack = onBack,
+                    label = "모바일 QA",
+                    trailing = if (onReconnectExpired == null) {
+                        statusPill
+                    } else {
+                        {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                statusPill?.invoke()
+                                ConnectionExpiredButton(onReconnectExpired)
+                            }
+                        }
+                    },
+                )
+                if (onReconnectExpired != null) ConnectionExpiredLine(onReconnectExpired)
+            }
         }
         when (val detail = state.detail) {
             Loadable.Idle, Loadable.Loading -> {
                 item { Text("QA 요청을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
             }
             is Loadable.Failed -> {
-                item { NoticeBox("QA 요청을 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
+                if (onReconnectExpired == null || detail.message != ConnectionExpiredNotice.MESSAGE_KO) {
+                    item { NoticeBox("QA 요청을 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
+                }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> {
@@ -895,7 +933,7 @@ fun QaDetailScreen(
                             PrimaryActionButton(
                                 label = if (state.isMutating) "승인 요청 중" else "승인하고 실행",
                                 onClick = { onApprove(req) },
-                                enabled = !state.isMutating,
+                                enabled = !state.isMutating && onReconnectExpired == null,
                                 icon = DsIcons.Check,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -905,7 +943,7 @@ fun QaDetailScreen(
                                 SecondaryActionButton(
                                     label = "초안 버리기",
                                     onClick = { onDiscard(req) },
-                                    enabled = !state.isMutating,
+                                    enabled = !state.isMutating && onReconnectExpired == null,
                                     icon = DsIcons.Close,
                                     modifier = Modifier.fillMaxWidth(),
                                 )

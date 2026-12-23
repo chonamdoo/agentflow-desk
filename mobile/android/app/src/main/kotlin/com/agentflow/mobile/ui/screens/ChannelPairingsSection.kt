@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.repository.ChannelPairingItem
 import com.agentflow.mobile.domain.repository.ChannelPairingKind
@@ -44,7 +45,7 @@ import java.util.Locale
 import kotlinx.serialization.SerializationException
 
 internal enum class ChannelPairingsErrorKind(val messageKo: String) {
-    UNAUTHORIZED("기기 연결이 만료되었습니다. 설정에서 이 기기를 다시 연결하세요."),
+    UNAUTHORIZED(ConnectionExpiredNotice.MESSAGE_KO),
     FORBIDDEN("이 기기에서 채널 페어링 상태를 볼 권한이 없습니다."),
     HOST_CHANGED("연결된 기기가 바뀌었습니다. 다시 시도하세요."),
     OFFLINE("연결이 끊겼습니다. 네트워크를 확인하고 다시 시도하세요."),

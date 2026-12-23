@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotIntegrationSummary
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
@@ -116,7 +117,7 @@ class PairingFailedException(
 class HostNotConnectedException : IllegalStateException("연결된 Desk 호스트가 없습니다")
 
 class UnauthorizedSessionException(
-    message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+    message: String = ConnectionExpiredNotice.MESSAGE_KO,
 ) : IllegalStateException(message)
 
 interface DeskSnapshotRepository {

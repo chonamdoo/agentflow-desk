@@ -215,14 +215,14 @@ class GenUiHydration1262RealServerE2eTest {
                 completeInitialPairing()
             }
             if (expectRevoked) {
-                waitForScrollableText("기기 다시 연결", timeoutMs = 20_000L)
+                waitForScrollableText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.", timeoutMs = 20_000L)
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
                 if (hasAnyNodeWithTag("home-drawer-button")) {
                     composeRule.onNodeWithTag("home-drawer-button").performClick()
                     waitForTag("home-drawer-heading", timeoutMs = 10_000L)
                     scrollToAndClick("봇 대화")
-                    waitForScrollableText("다시 연결이 필요합니다", timeoutMs = 15_000L)
-                    waitForScrollableText("기기 다시 연결", timeoutMs = 10_000L)
+                    waitForScrollableText("연결이 만료됐어요. 다시 연결해 주세요.", timeoutMs = 15_000L)
+                    waitForScrollableText("다시 연결", timeoutMs = 10_000L)
                 }
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
                 composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)

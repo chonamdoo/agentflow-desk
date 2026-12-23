@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
@@ -55,6 +56,7 @@ import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -62,10 +64,10 @@ import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.ConnectionExpiredScreen
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
-import com.agentflow.mobile.ui.screens.ExpiredBotThreadScreen
 import com.agentflow.mobile.ui.screens.FailoverToastBanner
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
@@ -701,7 +703,7 @@ fun AgentFlowAppShell(
                     } else {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) homeState.errorMessage?.let { Text(it) }
+                            if (homeState.authExpired) ConnectionExpiredLine({ push(AppDestination.Pairing) })
                             if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
                             else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
                         }
@@ -855,6 +857,7 @@ fun AgentFlowAppShell(
                         authExpired = homeState.authExpired,
                         isOffline = sessionOffline,
                         sessionSynced = sessionSynced,
+                        onReconnect = { push(AppDestination.Pairing) },
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
@@ -967,10 +970,17 @@ fun AgentFlowAppShell(
                     val installedBots = remember(snapshot?.bots) {
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
-                    if (activeHost == null || homeState.authExpired) {
+                    if (homeState.authExpired) {
+                        ConnectionExpiredScreen(
+                            onBack = ::pop,
+                            onReconnect = { push(AppDestination.Pairing) },
+                            message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
+                        )
+                        return@entry
+                    }
+                    if (activeHost == null) {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
-                            if (homeState.authExpired) Text("세션이 만료되었습니다")
                             TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
                         }
                         return@entry
@@ -1116,6 +1126,11 @@ fun AgentFlowAppShell(
                     }
                     PersonalAssistantScreen(
                         state = personalAssistantState,
+                        onReconnectExpired = if (homeState.authExpired) {
+                            { push(AppDestination.Pairing) }
+                        } else {
+                            null
+                        },
                         botNames = snapshot?.bots.orEmpty().associate { it.botId to it.displayName },
                         onRefresh = personalAssistantViewModel::refreshAll,
                         onCalendarPermissionResult = { granted ->
@@ -1197,6 +1212,7 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
                         onRetry = homeViewModel::refresh,
+                        onReconnect = { push(AppDestination.Pairing) },
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->
@@ -1217,11 +1233,21 @@ fun AgentFlowAppShell(
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
                         onBack = ::pop,
+                        onReconnectExpired = if (homeState.authExpired) {
+                            { push(AppDestination.Pairing) }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.BotThread> { key ->
                     if (homeState.authExpired) {
-                        ExpiredBotThreadScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        ConnectionExpiredScreen(
+                            onBack = ::pop,
+                            onReconnect = { push(AppDestination.Pairing) },
+                            backLabel = "봇",
+                            message = ConnectionExpiredNotice.DRAFT_LOST_MESSAGE_KO,
+                        )
                         return@entry
                     }
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
@@ -1496,6 +1522,11 @@ fun AgentFlowAppShell(
                     }
                     QaListScreen(
                         state = qaState,
+                        onReconnectExpired = if (homeState.authExpired) {
+                            { push(AppDestination.Pairing) }
+                        } else {
+                            null
+                        },
                         connected = connected,
                         onSelectFilter = qaViewModel::selectFilter,
                         onRefresh = { qaViewModel.loadRequests() },
@@ -1520,6 +1551,11 @@ fun AgentFlowAppShell(
                     }
                     QaDetailScreen(
                         state = qaState,
+                        onReconnectExpired = if (homeState.authExpired) {
+                            { push(AppDestination.Pairing) }
+                        } else {
+                            null
+                        },
                         onSelectAttempt = qaViewModel::selectAttempt,
                         onApprove = qaViewModel::approve,
                         onCancel = qaViewModel::cancel,
@@ -1582,6 +1618,7 @@ fun AgentFlowAppShell(
                         devices = devicesState,
                         nowMs = nowMs,
                         state = connectionState,
+                        sessionExpired = homeState.authExpired,
                         installedAppVersion = appReleaseUpdateState.installedBuild.versionName,
                         availableAppVersion = appReleaseUpdateState.availableRelease?.versionName,
                         onOpenAppUpdates = { push(AppDestination.AppUpdates) },

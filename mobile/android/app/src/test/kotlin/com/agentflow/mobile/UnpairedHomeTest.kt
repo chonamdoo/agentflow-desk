@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -151,8 +152,9 @@ class UnpairedHomeTest {
         compose.onNodeWithText("오프라인").assertIsDisplayed()
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = home.copy(authExpired = true) }
-        compose.onNodeWithText("재연결 필요").assertIsDisplayed()
-        compose.onNodeWithTag("home-status-pill").performClick()
+        compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
+        compose.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("연결 만료, 다시 연결").performClick()
         compose.runOnIdle { home = HomeUiState() }
         assertGuide()
         compose.runOnIdle { assertEquals(listOf("settings", "retry", "pair"), actions) }

@@ -285,13 +285,12 @@ class BotDod894RealServerE2eTest {
             assertEquals("Revoking paired device on real server must succeed", 200, revokeOutcome.status)
             composeRule.onRoot().performTouchInput { click(sendPosition) }
 
-            waitForText("다시 연결이 필요합니다", 25_000L)
-            composeRule.onNodeWithText("다시 연결이 필요합니다").assertIsDisplayed()
-            composeRule.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
-            composeRule.onNodeWithText("기기 다시 연결").assertIsDisplayed()
+            waitForText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.", 25_000L)
+            composeRule.onNodeWithText("연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.").assertIsDisplayed()
+            composeRule.onNodeWithText("다시 연결").assertIsDisplayed()
             composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
 
-            composeRule.onNodeWithText("기기 다시 연결").performClick()
+            composeRule.onNodeWithText("다시 연결").performClick()
             waitForText("기기 연결", 15_000L)
             composeRule.onNodeWithText("기기 연결").assertIsDisplayed()
 
