@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::connectors::millis_to_iso_utc;
 use crate::migrate::{DbError, DeskDb};
-use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
+use crate::read::{
+    allowed_projects_param, bot_in_allowed_projects, get_inbox_item_on_conn, get_session_on_conn,
+};
 use crate::read_bots::get_bot_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, now_millis, with_write_tx};
 
@@ -361,7 +363,9 @@ impl DeskDb {
         bot_id: Option<&str>,
         status_filter: Option<&str>,
         default_pending_approvals: bool,
+        allowed_project_ids: Option<&[String]>,
     ) -> Result<BotApprovalCardsResult, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         let now = now_millis();
         let bid_input = bot_id.map(str::trim).filter(|s| !s.is_empty());
         let status_norm = status_filter.map(str::trim).filter(|s| !s.is_empty());
@@ -378,7 +382,7 @@ impl DeskDb {
                     .unwrap_or_else(|| raw.to_string())
             });
 
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT a.approval_id, a.bot_id, COALESCE(b.display_name, a.bot_id), a.run_id, \
                         a.action_id, a.action_class, a.reversible, a.tainted, a.payload_sha256, \
                         a.policy_epoch, a.status, a.created_at, a.expires_at, a.approved_at, \
@@ -390,11 +394,12 @@ impl DeskDb {
                  LEFT JOIN bots b ON b.bot_id = a.bot_id \
                  LEFT JOIN bot_pending_actions p ON p.approval_id = a.approval_id \
                  LEFT JOIN outbound_send_approvals o ON o.approval_id = a.approval_id \
-                 WHERE (?1 IS NULL OR a.bot_id = ?1) \
+                 WHERE (?1 IS NULL OR a.bot_id = ?1) AND {} \
                  ORDER BY a.created_at DESC LIMIT 200",
-            )?;
+                bot_in_allowed_projects("a.bot_id", 2)
+            ))?;
             let rows = stmt
-                .query_map([resolved_bid.as_deref()], |r| {
+                .query_map(params![resolved_bid, allowed], |r| {
                     Ok(ApprovalJoinRow {
                         approval_id: r.get(0)?,
                         bot_id: r.get(1)?,
@@ -464,16 +469,17 @@ impl DeskDb {
             }
 
             if matches!(status_norm, Some("all") | Some("pending") | None) {
-                let mut ny_stmt = conn.prepare(
+                let mut ny_stmt = conn.prepare(&format!(
                     "SELECT r.run_id, r.bot_id, COALESCE(b.display_name, r.bot_id), r.domain, \
                             r.policy_epoch, r.created_at \
                      FROM bot_runs r \
                      LEFT JOIN bots b ON b.bot_id = r.bot_id \
-                     WHERE r.state = 'NEEDS_YOU' AND (?1 IS NULL OR r.bot_id = ?1) \
+                     WHERE r.state = 'NEEDS_YOU' AND (?1 IS NULL OR r.bot_id = ?1) AND {} \
                      ORDER BY r.updated_at DESC LIMIT 100",
-                )?;
+                    bot_in_allowed_projects("r.bot_id", 2)
+                ))?;
                 let ny_rows = ny_stmt
-                    .query_map([resolved_bid.as_deref()], |r| {
+                    .query_map(params![resolved_bid, allowed], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,

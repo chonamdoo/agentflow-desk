@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
+use af_desk_db::{DbError, DeskDb};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
     redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, sha256_hex,
@@ -16,9 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::cli::{is_canonical_uuid_str, is_diagnostic_user_input_key, sanitize_diagnostic_str};
+use crate::approved_recall::RecallProjectScope;
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
 use crate::oncall_repro::{is_oncall_repro_disabled, is_owner_approval_actor};
+use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -1446,7 +1451,7 @@ fn read_json_object_file_strict(
     }
 }
 
-fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
+pub(crate) fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpError> {
     let path = data_dir.join("af-incidents.json");
     match fs::read_to_string(&path) {
         Ok(raw) => {
@@ -1478,6 +1483,85 @@ fn load_incidents_store_strict(data_dir: &Path) -> Result<Value, IncidentHttpErr
 #[cfg(test)]
 pub(crate) fn read_incidents_store(data_dir: &Path) -> Value {
     load_incidents_store_strict(data_dir).unwrap_or_else(|_| empty_incidents_store())
+}
+
+pub(crate) async fn foreign_incident_ids(
+    db: &Arc<DeskDb>,
+    scope: RecallProjectScope,
+    store: Value,
+) -> Result<BTreeSet<String>, IncidentHttpError> {
+    if !scope.is_restricted() {
+        return Ok(BTreeSet::new());
+    }
+    run_db(db, move |db| {
+        let aliases = Registry::aliases(db)?;
+        incidents_naming_foreign_owner(&ForeignOwners::new(db, &aliases, &scope), &store)
+    })
+    .await
+    .map_err(|err| {
+        IncidentHttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incidents_scope_check_failed",
+            format!("Failed to check the incident projects: {err}"),
+        )
+    })
+}
+
+fn incidents_naming_foreign_owner(
+    owners: &ForeignOwners<'_>,
+    store: &Value,
+) -> Result<BTreeSet<String>, DbError> {
+    let mut ids = BTreeSet::new();
+    for section in ["drafts", "tracking"] {
+        for (id, record) in store[section].as_object().into_iter().flatten() {
+            if owners.named_in(record)? {
+                ids.insert(id.clone());
+            }
+        }
+    }
+    for record in store["incidents"].as_array().into_iter().flatten() {
+        if let Some(id) = incident_entry_id(record)
+            && owners.named_in(record)?
+        {
+            ids.insert(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+fn remove_incidents(store: &mut Value, ids: &BTreeSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let is_hidden = |id: Option<&str>| id.is_some_and(|id| ids.contains(id));
+    for section in ["drafts", "tracking"] {
+        if let Some(records) = store.get_mut(section).and_then(Value::as_object_mut) {
+            records.retain(|id, _| !ids.contains(id));
+        }
+    }
+    if let Some(records) = store.get_mut("incidents").and_then(Value::as_array_mut) {
+        records.retain(|record| !is_hidden(incident_entry_id(record)));
+    }
+    if let Some(approvals) = store.get_mut("approvals").and_then(Value::as_object_mut) {
+        approvals.retain(|_, approval| !is_hidden(approval["draft_id"].as_str()));
+    }
+    let mut ledger = load_dispatch_ledger(store);
+    let (hidden, visible): (Vec<_>, Vec<_>) = std::mem::take(&mut ledger.records)
+        .into_iter()
+        .partition(|record| ids.contains(&record.draft_id));
+    for record in &hidden {
+        ledger.delivery_keys.remove(&record.delivery_key);
+    }
+    ledger.records = visible;
+    store["dispatchLedger"] = json!(ledger);
+}
+
+async fn load_visible_incidents_store(ctx: &Batch2Context<'_>) -> Result<Value, IncidentHttpError> {
+    let mut store = load_incidents_store_strict(ctx.data_dir)?;
+    let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+    let hidden = foreign_incident_ids(ctx.db, scope, store.clone()).await?;
+    remove_incidents(&mut store, &hidden);
+    Ok(store)
 }
 
 fn build_incidents_overview_from_store(store: &Value) -> Value {
@@ -4204,8 +4288,8 @@ fn next_valid_split_id(base_id: &str, store: &Value) -> String {
     format!("{prefix}-sp-{suffix}")
 }
 
-pub fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    match load_incidents_store_strict(ctx.data_dir) {
+pub async fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    match load_visible_incidents_store(ctx).await {
         Ok(store) => {
             let mut overview = build_incidents_overview_from_store(&store);
             scrub_install_token_in_value(&mut overview, ctx.install_token);
@@ -4215,7 +4299,7 @@ pub fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-pub fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Full<Bytes>> {
+pub async fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Full<Bytes>> {
     if !is_valid_incident_id(draft_id) {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -4225,7 +4309,7 @@ pub fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Ful
             ctx.skip_csp,
         );
     }
-    let store = match load_incidents_store_strict(ctx.data_dir) {
+    let store = match load_visible_incidents_store(ctx).await {
         Ok(s) => s,
         Err(err) => return err.into_response(ctx),
     };
