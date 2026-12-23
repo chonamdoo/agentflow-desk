@@ -19,6 +19,7 @@ pub mod automations;
 pub mod bindings;
 pub mod bot_guard;
 pub mod bot_pages;
+pub mod bot_subagent_edit;
 pub mod bots;
 pub mod client;
 pub mod computer;
@@ -276,7 +277,7 @@ pub use ops_studios::{
     GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
     GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
     IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
+    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
     StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
     UpsertGithubIssueRequest,
 };

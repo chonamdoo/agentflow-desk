@@ -459,6 +459,14 @@ pub struct ProjectVisionResponse {
     pub exists: Option<bool>,
     #[serde(default)]
     pub vision: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectVisionSave {
+    Saved(ProjectVisionResponse),
+    NotSaved(ProjectVisionResponse),
 }
 
 impl ProjectVisionResponse {
@@ -1580,13 +1588,37 @@ impl DeskClient {
         &self,
         project_id: &str,
         vision: &str,
+        expected_rev: Option<&str>,
     ) -> Result<ProjectVisionResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let url = self
             .config()
             .http_url(&format!("api/projects/{pid}/vision"))?;
-        let body = json!({ "vision": vision });
+        let mut body = json!({ "vision": vision });
+        if let Some(rev) = expected_rev {
+            body["expectedRev"] = json!(rev);
+        }
         self.bots_send_json(Method::PUT, url, Some(&body)).await
+    }
+
+    pub async fn save_project_vision(
+        &self,
+        project_id: &str,
+        vision: &str,
+        read: Option<&ProjectVisionResponse>,
+    ) -> Result<ProjectVisionSave, DeskError> {
+        if let Some(read) = read {
+            let saved = self
+                .update_project_vision(project_id, vision, read.rev.as_deref())
+                .await;
+            match saved {
+                Err(err) if err.api_error_code().as_deref() == Some("vision_conflict") => {}
+                saved => return saved.map(ProjectVisionSave::Saved),
+            }
+        }
+        self.get_project_vision(project_id)
+            .await
+            .map(ProjectVisionSave::NotSaved)
     }
 
     /// Fetches incidents store via `GET /api/af/incidents`.

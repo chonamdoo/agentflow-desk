@@ -14,7 +14,7 @@ use desk_protocol::ops_studios::{
 use desk_protocol::{
     DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
     FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryWorkerStatus,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse, ProjectVisionSave,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -1354,6 +1354,11 @@ pub(crate) fn is_project_vision_save_in_flight(
     vision_saving || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
 }
 
+const VISION_ROOM: usize = crate::composer::DEFAULT_COMPOSER_MAX_BYTES;
+const VISION_TOO_LONG: &str = "비전 문서가 이 화면에 다 들어가지 않습니다(최대 256KB). 저장하면 뒷부분이 사라져 저장하지 않았습니다. 문서 파일을 직접 고쳐 주세요.";
+const VISION_CHANGED_ELSEWHERE: &str = "편집하는 동안 다른 곳에서 비전 문서를 바꿨습니다. 아직 저장하지 않았습니다. 새로고침하면 바뀐 글이 보이고, 다시 저장하면 이 화면의 글로 바뀝니다.";
+const VISION_READ_LATE: &str = "저장된 비전 문서를 이제 읽었습니다. 아직 저장하지 않았습니다. 새로고침하면 저장된 글이 보이고, 다시 저장하면 이 화면의 글로 바뀝니다.";
+
 pub(crate) fn can_start_vision_save(
     loading: bool,
     busy: bool,
@@ -1666,6 +1671,7 @@ pub struct FactoryIncidentsPane {
     factory_state: Option<FactoryProjectState>,
     scorecard: Option<FactoryScorecard>,
     vision_raw: String,
+    vision_read: Option<ProjectVisionResponse>,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
     selected_draft_detail: Option<Value>,
@@ -1689,7 +1695,7 @@ pub struct FactoryIncidentsPane {
     busy: bool,
     pub(crate) vision_saving: bool,
     in_flight_vision_saves: HashSet<String>,
-    error_message: Option<FactoryBannerError>,
+    pub(crate) error_message: Option<FactoryBannerError>,
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
     admit_title: ComposerBuffer,
@@ -1757,6 +1763,7 @@ impl FactoryIncidentsPane {
             factory_state: None,
             scorecard: None,
             vision_raw: String::new(),
+            vision_read: None,
             incidents_store: None,
             selected_incident_id: None,
             selected_draft_detail: None,
@@ -1913,6 +1920,7 @@ impl FactoryIncidentsPane {
     ) {
         if self.active_project_id != project_id {
             self.vision_raw.clear();
+            self.vision_read = None;
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -1956,6 +1964,7 @@ impl FactoryIncidentsPane {
         }
         if project_changed {
             self.vision_raw.clear();
+            self.vision_read = None;
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -2120,6 +2129,7 @@ impl FactoryIncidentsPane {
         self.factory_state = factory_state;
         self.scorecard = scorecard;
         self.vision_raw = vision.to_string();
+        self.vision_read = Some(ProjectVisionResponse::default());
         self.vision_editor.reset(vision);
         self.selected_incident_id = incidents
             .as_ref()
@@ -2417,6 +2427,17 @@ impl FactoryIncidentsPane {
         section
     }
 
+    fn show_vision(&mut self, saved: &str) {
+        self.vision_editor.reset(saved);
+        self.vision_raw = self.vision_text().to_string();
+    }
+
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let saved = std::mem::take(&mut self.vision_raw);
+        self.show_vision(&saved);
+        self.reload(cx);
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.read_generation = self.read_generation.wrapping_add(1);
         let generation = self.read_generation;
@@ -2494,12 +2515,15 @@ impl FactoryIncidentsPane {
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
                         }
-                        if !pane.vision_saving
-                            && let Ok(vis) = vision_res
-                        {
-                            let text = ProjectVisionResponse::vision_text(&vis);
-                            pane.vision_raw = text.clone();
-                            pane.vision_editor.reset(&text);
+                        match vision_res {
+                            Ok(vision)
+                                if !pane.vision_saving && pane.vision_text() == pane.vision_raw =>
+                            {
+                                pane.show_vision(&vision.vision_text());
+                                pane.vision_read = Some(vision);
+                            }
+                            Ok(_) => {}
+                            Err(err) => pane.record_error(&err.to_string(), cx),
                         }
                     }
                     cx.notify();
@@ -3162,6 +3186,15 @@ impl FactoryIncidentsPane {
         if self.in_flight_vision_saves.contains(&pid) {
             return;
         }
+        let read = self.vision_read.clone();
+        let was_read = read.is_some();
+        if read
+            .as_ref()
+            .is_some_and(|read| read.vision_text().len() > VISION_ROOM)
+        {
+            self.record_error(VISION_TOO_LONG, cx);
+            return;
+        }
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
@@ -3174,7 +3207,7 @@ impl FactoryIncidentsPane {
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .update_project_vision(&pid, &req_text)
+                .save_project_vision(&pid, &req_text, read.as_ref())
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(res).await;
@@ -3189,7 +3222,20 @@ impl FactoryIncidentsPane {
                     }
                     pane.vision_saving = false;
                     match res {
-                        Ok(_) => {
+                        Ok(ProjectVisionSave::NotSaved(latest)) => {
+                            pane.vision_raw = latest.vision_text();
+                            pane.vision_read = Some(latest);
+                            pane.record_error(
+                                if was_read {
+                                    VISION_CHANGED_ELSEWHERE
+                                } else {
+                                    VISION_READ_LATE
+                                },
+                                cx,
+                            );
+                        }
+                        Ok(ProjectVisionSave::Saved(saved)) => {
+                            pane.vision_read = Some(saved);
                             let current_text = pane.vision_text().to_string();
                             if let Some(msg) = reconcile_vision_save_success(
                                 pane.vision_save_generation,
@@ -3645,7 +3691,7 @@ impl FactoryIncidentsPane {
                             .child(self.factory_stop.clone())
                             .child(
                                 render_secondary_button_frame("fi-refresh-btn", palette)
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
                                     .child(icon_svg(
                                         IconName::Refresh,
                                         12.0,
@@ -5712,7 +5758,7 @@ impl FactoryIncidentsPane {
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.reload(cx);
+                            this.refresh(cx);
                         }))
                         .child("새로고침"),
                 )

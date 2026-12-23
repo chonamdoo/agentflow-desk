@@ -768,7 +768,7 @@ async fn change_sub_agents(
     desk: &Desk,
     pane: &Entity<BotsPane>,
     most_at_once: u8,
-) {
+) -> bool {
     pane.update(cx, |pane, cx| {
         pane.mutate_bot_subagent_config(BOT, cx, |config, _| {
             config.max_concurrency = most_at_once;
@@ -785,6 +785,7 @@ async fn change_sub_agents(
             _ => None,
         })
         .await;
+    let refused = result.is_err();
     pane.update(cx, |pane, cx| {
         pane.finish_bot_settings_patch(BOT, result, cx);
         if saved.is_some() {
@@ -792,6 +793,7 @@ async fn change_sub_agents(
         }
     })
     .expect("show the saved sub-agents");
+    refused
 }
 
 async fn changing_sub_agents(cx: &mut AsyncApp, desk: &mut Desk) {
@@ -804,8 +806,8 @@ async fn changing_sub_agents(cx: &mut AsyncApp, desk: &mut Desk) {
         .new(|cx| {
             let mut pane = BotsPane::new(cx, test_callbacks());
             pane.set_registry(ProviderRegistry::from_snapshot(&snapshot), cx);
-            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
-                save.patch_bot_subagent_config(bot_id, config);
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, edit| {
+                save.patch_bot_settings(bot_id, edit);
             }));
             pane
         })
@@ -842,6 +844,29 @@ async fn changing_sub_agents(cx: &mut AsyncApp, desk: &mut Desk) {
     elsewhere["maxConcurrency"] = json!(1);
     let after = desk.sub_agents();
     desk.judge("sub-agents changed somewhere else", &elsewhere, &after);
+
+    let shown_most = |cx: &mut AsyncApp| {
+        pane.read_with(cx, |pane, _| {
+            pane.bot_subagent_config(BOT)
+                .map(|config| config.max_concurrency)
+        })
+        .expect("read the shown sub-agents")
+    };
+    elsewhere["maxConcurrency"] = json!(2);
+    desk.set_sub_agents(&elsewhere);
+    assert!(
+        change_sub_agents(cx, desk, &pane, 3).await,
+        "the same value changed somewhere else is not overwritten"
+    );
+    assert_eq!(desk.sub_agents(), elsewhere, "nothing was written");
+    assert_eq!(shown_most(cx), Some(2), "the latest value is shown");
+
+    desk.relay.refuse("GET", &format!("/api/bots/{BOT}"));
+    let refused = change_sub_agents(cx, desk, &pane, 3).await;
+    desk.relay.allow_all();
+    assert!(refused, "unread sub-agents must not be saved");
+    assert_eq!(desk.sub_agents(), elsewhere, "nothing was written");
+    assert_eq!(shown_most(cx), Some(2), "the unsaved value is not shown");
 }
 
 async fn idle_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>) {
@@ -852,13 +877,18 @@ async fn idle_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>) {
     .await;
 }
 
-async fn write_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>, text: &str) {
-    pane.update(cx, |pane, cx| {
-        pane.vision_editor.reset(text);
-        pane.save_vision(cx);
-    })
-    .expect("save the vision");
+async fn save_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>) -> bool {
+    pane.update(cx, |pane, cx| pane.save_vision(cx))
+        .expect("save the vision");
     idle_vision(cx, pane).await;
+    pane.read_with(cx, |pane, _| pane.error_message.is_some())
+        .expect("read the vision")
+}
+
+async fn write_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>, text: &str) -> bool {
+    pane.update(cx, |pane, _| pane.vision_editor.reset(text))
+        .expect("write the vision");
+    save_vision(cx, pane).await
 }
 
 async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
@@ -877,26 +907,60 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
         })
         .expect("open the vision");
     idle_vision(cx, &pane).await;
-    write_vision(cx, &pane, "# 목표\n읽지 못한 채 쓴 글").await;
+    let unread = "# 목표\n읽지 못한 채 쓴 글";
+    let shown = |cx: &mut AsyncApp| {
+        pane.read_with(cx, |pane, _| pane.vision_text().to_string())
+            .expect("read the shown vision")
+    };
+    let refused = write_vision(cx, &pane, unread).await;
     desk.relay.allow_all();
     let after = desk.vision();
     desk.judge("vision text that was never read", &json!(saved), &after);
+    assert!(refused, "the reason is shown");
+    assert!(
+        save_vision(cx, &pane).await,
+        "the first read does not overwrite the saved vision"
+    );
+    assert_eq!(desk.vision(), json!(saved), "nothing was written");
+    assert_eq!(shown(cx), unread, "the typed text stays on the screen");
+    assert!(!save_vision(cx, &pane).await, "saving again writes it");
+    assert_eq!(desk.vision(), json!(unread));
 
     desk.set_vision(saved);
-    pane.update(cx, |pane, cx| {
-        pane.vision_editor.reset("");
-        pane.reload(cx);
-    })
-    .expect("read the vision again");
+    pane.update(cx, |pane, cx| pane.refresh(cx))
+        .expect("read the vision again");
     idle_vision(cx, &pane).await;
+    assert_eq!(shown(cx), saved, "refreshing shows the saved vision");
     desk.set_vision(elsewhere);
-    write_vision(cx, &pane, "# 목표\n이 화면에서 고친 글").await;
+    let mine = "# 목표\n이 화면에서 고친 글";
+    let refused = write_vision(cx, &pane, mine).await;
     let after = desk.vision();
     desk.judge(
         "vision text changed somewhere else",
         &json!(elsewhere),
         &after,
     );
+    assert!(refused, "the reason is shown");
+    pane.update(cx, |pane, cx| pane.reload(cx))
+        .expect("another action reads the project again");
+    idle_vision(cx, &pane).await;
+    assert_eq!(shown(cx), mine, "the typed text stays on the screen");
+    assert!(!save_vision(cx, &pane).await, "saving again writes it");
+    assert_eq!(desk.vision(), json!(mine));
+
+    let long = "가".repeat(100 * 1024);
+    desk.set_vision(&long);
+    pane.update(cx, |pane, cx| pane.refresh(cx))
+        .expect("read the long vision");
+    idle_vision(cx, &pane).await;
+    let refused = save_vision(cx, &pane).await;
+    let same = desk.vision() == json!(long);
+    desk.judge(
+        "the end of a vision that does not fit",
+        &json!(true),
+        &json!(same),
+    );
+    assert!(refused, "the reason is shown");
 }
 
 pub fn run() {

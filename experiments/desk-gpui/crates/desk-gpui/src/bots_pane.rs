@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use desk_protocol::bot_subagent_edit::BotSubagentEdit;
 use desk_protocol::bots::{BotMessagePhase, BotSubagentConfig, BotSubagentSpec, is_final_phase};
 use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
@@ -2876,7 +2877,7 @@ pub struct BotsPane {
     pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentEdit) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
@@ -6348,17 +6349,41 @@ impl BotsPane {
             return;
         }
         let providers = self.effective_subagent_providers();
-        let entry = self
+        let shown = self
             .subagent_configs_by_bot
-            .entry(bot_id.to_string())
-            .or_default();
-        f(entry, &providers);
-        let updated = normalize_subagent_config_for_mode(&self.registry, entry);
-        *entry = updated.clone();
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut edited = shown.clone();
+        f(&mut edited, &providers);
+        clear_unsupported_effort(&self.registry, &mut edited.sub_agents);
+        let seen = self.raw_subagent_configs_by_bot.get(bot_id);
+        let edit = match BotSubagentEdit::new(seen, &shown, edited.normalized()) {
+            Ok(edit) => edit,
+            Err(unshown) => {
+                let names: Vec<&str> = unshown
+                    .iter()
+                    .map(|slot| {
+                        self.registry
+                            .resolve(&slot.harness)
+                            .map_or(slot.harness.as_str(), |known| known.display_name.as_str())
+                    })
+                    .collect();
+                self.error_message = Some(format!(
+                    "자동 모드에서 쓰지 않는 슬롯({})이 저장되어 있어 더 넣을 수 없습니다. 직접 지정에서 그 슬롯을 지운 뒤 다시 추가해 주세요.",
+                    names.join(", ")
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let updated = edit.applied_to(&edit.seen);
+        self.subagent_configs_by_bot
+            .insert(bot_id.to_string(), self.effective_subagent_config(&updated));
         self.raw_subagent_configs_by_bot
-            .insert(bot_id.to_string(), updated.clone());
+            .insert(bot_id.to_string(), updated);
         if let Some(save) = &self.on_save_subagent_config {
-            save(bot_id.to_string(), updated);
+            save(bot_id.to_string(), edit);
         }
         cx.notify();
     }
@@ -15891,10 +15916,14 @@ impl BotsPane {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let has_slots = this
+                            .raw_subagent_configs_by_bot
+                            .get(&bid)
+                            .is_some_and(|saved| !saved.sub_agents.is_empty());
                         this.mutate_bot_subagent_config(&bid, cx, |cfg, catalog| {
                             cfg.mode = wire.to_string();
                             if wire == "manual"
-                                && cfg.sub_agents.is_empty()
+                                && !has_slots
                                 && let Some(prov) = catalog.first()
                             {
                                 cfg.sub_agents.push(BotSubagentSpec {
@@ -19063,7 +19092,12 @@ fn normalize_subagent_config_for_mode(
             .sub_agents
             .retain(|spec| is_auto_poolable_subagent_harness(registry, &spec.harness));
     }
-    for spec in &mut normalized.sub_agents {
+    clear_unsupported_effort(registry, &mut normalized.sub_agents);
+    normalized
+}
+
+fn clear_unsupported_effort(registry: &ProviderRegistry, slots: &mut [BotSubagentSpec]) {
+    for spec in slots {
         if registry
             .resolve(&spec.harness)
             .is_some_and(|desc| !desc.capabilities.reasoning_effort)
@@ -19071,7 +19105,6 @@ fn normalize_subagent_config_for_mode(
             spec.effort = None;
         }
     }
-    normalized
 }
 
 fn find_subagent_provider<'a>(

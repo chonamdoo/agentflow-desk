@@ -13,6 +13,7 @@ pub(crate) mod bench;
 pub(crate) mod bot_avatars;
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
+pub(crate) mod bot_subagent_save;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
@@ -4436,8 +4437,8 @@ impl DeskApp {
             pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
                 backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
-            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
-                backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, edit| {
+                backend_for_bot_subagents.patch_bot_settings(bot_id, edit);
             }));
             pane.on_computer_takeover = Some(Arc::new(move |bot_id, mode| {
                 backend_for_bot_computer_takeover.set_bot_computer_takeover(bot_id, mode);
