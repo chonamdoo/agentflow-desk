@@ -362,6 +362,24 @@ fn parse_delivery_claim_state(raw: &str) -> String {
     raw.to_string()
 }
 
+fn ensure_connector_exists_on_tx(
+    tx: &rusqlite::Connection,
+    connector_id: &str,
+) -> Result<(), DbError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM external_connectors WHERE id = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    Err(DbError::NotFound {
+        code: "connector_not_found",
+        message: format!("Connector '{connector_id}' not found"),
+    })
+}
+
 fn void_pending_outbound_sends_for_bot_connector_on_tx(
     tx: &rusqlite::Connection,
     canonical_bot_id: &str,
@@ -1175,6 +1193,7 @@ impl DeskDb {
                     requires_owner_only,
                     allowlist,
                 )?;
+                ensure_connector_exists_on_tx(tx, connector_id)?;
                 let allow_json = serde_json::to_string(&normalized_allowlist)?;
                 tx.execute(
                     "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
