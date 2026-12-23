@@ -1327,6 +1327,7 @@ export const enPages = {
   "bots.dashboard.addMetric": "Record metric",
   "bots.dashboard.decisions": "Decisions",
   "bots.dashboard.addDecision": "Record decision",
+  "bots.dashboard.decisionsFull": "You can save up to 64 decisions.",
   "bots.memory.searchPlaceholder": "Search memory",
   "bots.memory.includeInactive": "Include inactive",
   "bots.memory.add": "Add memory",

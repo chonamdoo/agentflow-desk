@@ -1322,6 +1322,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.dashboard.addMetric": "지표 기록",
   "bots.dashboard.decisions": "결정 항목",
   "bots.dashboard.addDecision": "결정 기록",
+  "bots.dashboard.decisionsFull": "결정 항목은 64개까지 저장할 수 있어요.",
   "bots.memory.searchPlaceholder": "메모리 검색",
   "bots.memory.includeInactive": "비활성 포함",
   "bots.memory.add": "메모리 추가",
