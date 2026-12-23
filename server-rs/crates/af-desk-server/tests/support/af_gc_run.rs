@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::{DeskDb, UsageInitiatorKind};
@@ -195,6 +196,22 @@ fi
         session.id
     }
 
+    async fn wait_until_the_core_is_probed(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (_, snapshot) =
+                http_req(self.port, TOKEN, Method::GET, "/api/snapshot", None).await;
+            if snapshot["capabilities"]["items"]["af.gc_run"]["state"] == "available" {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "af.gc_run never became available"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn remove(&self, run: &str) -> (StatusCode, Value) {
         http_req(
             self.port,
@@ -233,6 +250,7 @@ async fn gc_run_is_refused_without_a_core_that_can_remove_one_run() {
     assert_eq!(old.pull_request_lookups(), 0);
 
     let current = Rig::start("gc-old-kit", HELP_WITH_RUN);
+    current.wait_until_the_core_is_probed().await;
     current.kit(&["afdesk/10"]);
     let (status, body) = current.remove(RUN).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -246,6 +264,7 @@ async fn gc_run_is_refused_without_a_core_that_can_remove_one_run() {
 #[tokio::test]
 async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
     let rig = Rig::start("gc-keeps", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
     let conflict = StatusCode::CONFLICT;
 
     for desired in ["live", "paused", "held", "unknown"] {
@@ -334,6 +353,7 @@ async fn gc_run_keeps_the_worktree_when_it_is_in_use_or_unknown() {
 #[tokio::test]
 async fn gc_run_calls_the_core_once_for_an_ended_run_and_passes_its_answer_on() {
     let rig = Rig::start("gc-removes", HELP_WITH_RUN);
+    rig.wait_until_the_core_is_probed().await;
     let session = rig.session_in_run_workspace();
     rig.raw_db()
         .execute(
@@ -359,11 +379,4 @@ async fn gc_run_calls_the_core_once_for_an_ended_run_and_passes_its_answer_on() 
         "{body}"
     );
     assert_eq!(rig.removals().len(), 2);
-
-    let (_, snapshot) = http_req(rig.port, TOKEN, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(
-        snapshot["capabilities"]["items"]["af.gc_run"]["state"], "available",
-        "{}",
-        snapshot["capabilities"]["items"]["af.gc_run"]
-    );
 }

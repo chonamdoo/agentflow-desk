@@ -48,6 +48,9 @@ export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
 const POST_OP_SYNC_DELAY_MS = 300;
 const BOARD_LIVE_SYNC_INTERVAL_MS = 1_500;
 
+const GC_UNSUPPORTED_MESSAGE =
+  "이 AgentFlow는 run 하나의 워크트리 정리를 지원하지 않아 아무것도 지우지 않았습니다. AgentFlow와 프로젝트 kit을 afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요.";
+
 export function AfCardList({
   projectId,
   diagnosedScope,
@@ -598,7 +601,12 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        const description = err instanceof Error ? err.message : String(err);
+        const description =
+          op === "gc" && err instanceof ApiRequestError && err.code === "capability_unavailable"
+            ? GC_UNSUPPORTED_MESSAGE
+            : err instanceof Error
+              ? err.message
+              : String(err);
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }

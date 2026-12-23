@@ -234,6 +234,41 @@ describe("AgentFlow UI operations", () => {
     expect(card.getByText("빌드 캐시도 함께 지워져요.")).toBeTruthy();
   });
 
+  it("says what to do when the server cannot clean one worktree yet", async () => {
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      runs: [{ run, worktree: "/repos/int-run-1", card_state: "DONE" }],
+      cards: [{ key: "card:task", run, card_state: "DONE" }],
+    });
+    const error = vi.spyOn(toast, "error");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json(
+          {
+            error: {
+              code: "capability_unavailable",
+              message: "A component this feature needs is not installed.",
+              capability: "af.gc_run",
+              reason: "missing_dependency",
+            },
+          },
+          { status: 503 },
+        );
+      }),
+    );
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    const card = within(await screen.findByTestId("af-card-card:task"));
+    fireEvent.click(card.getByTestId("af-action-gc"));
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("조작 실패", {
+        description: expect.stringContaining("afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요."),
+      }),
+    );
+  });
+
   it("shows a cancelled request's AF refusal from a snapshot with a missing kit", async () => {
     const snapshot = await snapshotResponse({
       ...projectState,
