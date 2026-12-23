@@ -19,6 +19,12 @@ data class AutomaticReturn(
 )
 
 @Immutable
+data class CompletionCheckUsage(
+    val totalTokens: Long? = null,
+    val costUsd: Double? = null,
+)
+
+@Immutable
 data class CompletionCheck(
     val id: String,
     val state: String? = null,
@@ -31,4 +37,5 @@ data class CompletionCheck(
     val failures: ImmutableList<CompletionCheckFailure> = persistentListOf(),
     val autoTurnIds: ImmutableList<String> = persistentListOf(),
     val afterMessageId: String? = null,
+    val usage: CompletionCheckUsage? = null,
 )

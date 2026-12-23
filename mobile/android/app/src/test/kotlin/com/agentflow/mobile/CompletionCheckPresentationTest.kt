@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.ui.screens.CompletionCheckPresentation
 import com.agentflow.mobile.ui.screens.CompletionCheckRow
@@ -40,7 +41,7 @@ class CompletionCheckPresentationTest {
 
     private fun cost(count: String, amount: String) = listOf(
         CompletionCheckRow("저절로 이어 한 횟수", null, count),
-        CompletionCheckRow("그동안 쓴 양", "아직 받지 못한 기록이 있어요.".takeIf { amount == "모름" }, amount),
+        CompletionCheckRow("그동안 쓴 양", "이 대화의 합계만 알 수 있어요.".takeIf { amount == "모름" }, amount),
     )
 
     @Test
@@ -124,6 +125,22 @@ class CompletionCheckPresentationTest {
             "세 번 고쳤지만 통과하지 못해서 멈췄어요. 어떻게 할지 말해 주세요.",
             reported("failed", "limit_reached", returned = 3).detail,
         )
+    }
+
+    @Test
+    fun theAmountIsANumberOnlyWhenTheServerKnowsAllOfIt() {
+        fun amount(usage: CompletionCheckUsage?, returned: Int? = 2) = completionCheckPresentation(
+            CompletionCheck("cc_1", state = "reported", status = "passed", returnedCount = returned, usage = usage),
+        ).cost.last()
+        val title = "그동안 쓴 양"
+        assertEquals(CompletionCheckRow(title, null, "토큰 18,400 · 약 $0.31"), amount(CompletionCheckUsage(18_400, 0.3126)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 9,100 · $0.01 미만"), amount(CompletionCheckUsage(9_100, 0.004)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 0 · 약 $0.00"), amount(CompletionCheckUsage(0, 0.0)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 9,100 · 금액 모름"), amount(CompletionCheckUsage(9_100)))
+        assertEquals(CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", "모름"), amount(CompletionCheckUsage()))
+        assertEquals(CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", "모름"), amount(null))
+        assertEquals(CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", "모름"), amount(null, returned = null))
+        assertEquals(CompletionCheckRow(title, null, "없음"), amount(null, returned = 0))
     }
 
     @Test
