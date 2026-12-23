@@ -83,7 +83,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         project,
         agent,
         defaultAutonomy,
-        checksOffered: checks.length > 0,
+        checksOffered: (checks?.length ?? 0) > 0,
       }),
     [draft.choice, providers, project, agent, defaultAutonomy, checks],
   );
@@ -298,19 +298,21 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             >
               {resolved.planMode ? t("newSession.planFirst") : t("newSession.planOff")}
             </span>
-            <span
-              className={
-                resolved.untilChecksPass
-                  ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
-                  : "chip t-3xs font-mono text-[var(--fg3)]"
-              }
-              data-preflight="checks"
-              data-active={resolved.untilChecksPass || undefined}
-            >
-              {resolved.untilChecksPass
-                ? t("newSession.checksCount", { rounds: resolved.checkRounds })
-                : t("newSession.checksOff")}
-            </span>
+            {checks && (
+              <span
+                className={
+                  resolved.untilChecksPass
+                    ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+                    : "chip t-3xs font-mono text-[var(--fg3)]"
+                }
+                data-preflight="checks"
+                data-active={resolved.untilChecksPass || undefined}
+              >
+                {resolved.untilChecksPass
+                  ? t("newSession.checksCount", { rounds: resolved.checkRounds })
+                  : t("newSession.checksOff")}
+              </span>
+            )}
           </div>
           <ProviderHeadroom
             ref={headroomRef}
@@ -403,7 +405,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             accounts={policy.accounts}
             choice={draft.choice}
             resolved={resolved}
-            checks={checks}
+            checks={checks ?? []}
             projectPath={project.path}
             onChange={(choice) => {
               const prevProvider = draft.choice.provider ?? resolved.provider?.id ?? null;

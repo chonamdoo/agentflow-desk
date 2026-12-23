@@ -28,7 +28,6 @@ export function DraftOptions({
 }: {
   providers: ProviderInfo[];
   accounts?: readonly ProviderAccountWithStatus[];
-  /** The project's checks a new session would freeze. */
   checks: ProjectCheck[];
   choice: DraftChoice;
   resolved: ResolvedDraft;

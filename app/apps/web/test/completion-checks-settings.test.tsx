@@ -185,8 +185,8 @@ describe("completion checks in project settings", () => {
 });
 
 function Draft() {
-  const checks: ProjectCheck[] = useDraftChecks("p1");
-  return <output>{checks.map((check) => check.command).join(",")}</output>;
+  const checks: ProjectCheck[] | undefined = useDraftChecks("p1");
+  return <output>{checks ? checks.map((check) => check.command).join(",") : "unknown"}</output>;
 }
 
 describe("the commands a new chat's switch offers", () => {
@@ -205,16 +205,23 @@ describe("the commands a new chat's switch offers", () => {
     expect(offered()).toBe("");
   });
 
-  it("stay as listed for someone who cannot read the approval", async () => {
+  it("are unknown to someone who cannot read the approval", async () => {
     server(refusal(403, "owner_required"));
-    renderWithClient(<Draft />, clientWithFeature(true));
-    await waitFor(() => expect(offered()).toBe("make listed"));
+    const { queryClient } = renderWithClient(<Draft />, clientWithFeature(true));
+    await waitFor(() =>
+      expect(queryClient.getQueryState(["completion-checks", "p1"])?.status).toBe("error"),
+    );
+    expect(offered()).toBe("unknown");
   });
 
-  it("stay as listed while the feature is closed", async () => {
-    const { fetch } = server(json(settings()));
-    renderWithClient(<Draft />, clientWithFeature(false));
-    await waitFor(() => expect(offered()).toBe("make listed"));
+  it("are none while the feature is closed, whatever the project lists", async () => {
+    const { fetch } = server(json(settings(approved)));
+    const client = clientWithFeature(false);
+    renderWithClient(<Draft />, client);
+    await waitFor(() => expect(client.getSnapshot).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(offered()).toBe("");
+    expect(client.listProjectChecks).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,6 @@
 import {
   type AutonomyLevel,
+  COMPLETION_CHECK_MAX_RETURNS,
   type ConflictRecord,
   DEFAULT_CHECK_ROUNDS,
   type GitHubIssueRef,
@@ -35,10 +36,6 @@ export interface DraftChoice {
    * provider reports `capabilities.planMode`.
    */
   planMode: boolean;
-  /**
-   * Keep going until checks pass (§9 Project checks); offered only when the project has checks.
-   * Absent on drafts saved before it existed: off.
-   */
   untilChecksPass?: boolean;
   /** Automatic rounds for `untilChecksPass`; absent: the default. */
   checkRounds?: number;
@@ -93,7 +90,7 @@ export interface ResolvedDraft {
   /** Off at Read-only, where the agent can't fix anything. */
   untilChecksPass: boolean;
   checkRounds: number;
-  sendChecksOff?: boolean;
+  checksInput?: Pick<StartSessionRequestInit, "untilChecksPass" | "checkRounds">;
   workspace: "worktree" | "repo_root";
 }
 
@@ -122,8 +119,18 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
   );
   const fallback = provider?.models.find((m) => m.isDefault) ?? provider?.models[0];
   const autonomy = choice.autonomy ?? project?.autonomy ?? defaults.defaultAutonomy;
-  const untilChecksPass = (choice.untilChecksPass ?? false) && autonomy !== "read_only";
-  const shownOff = defaults.checksOffered === true && !untilChecksPass && autonomy !== "read_only";
+  const offered = defaults.checksOffered === true && autonomy !== "read_only";
+  const untilChecksPass = offered && (choice.untilChecksPass ?? true);
+  const checkRounds = Math.min(
+    choice.checkRounds ?? DEFAULT_CHECK_ROUNDS,
+    COMPLETION_CHECK_MAX_RETURNS,
+  );
+  const chosen = {
+    ...(choice.untilChecksPass ? { untilChecksPass: true } : {}),
+    ...(choice.checkRounds === undefined ? {} : { checkRounds }),
+  };
+  const checksInput =
+    choice.untilChecksPass === false ? { untilChecksPass: false } : offered ? chosen : {};
   return {
     provider,
     ...(mine && choice.accountId ? { accountId: choice.accountId } : {}),
@@ -134,8 +141,8 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
     autonomy,
     planMode: choice.planMode && (provider?.capabilities.planMode ?? false),
     untilChecksPass,
-    sendChecksOff: choice.untilChecksPass === false || shownOff,
-    checkRounds: choice.checkRounds ?? DEFAULT_CHECK_ROUNDS,
+    checksInput,
+    checkRounds,
     workspace: "repo_root",
   };
 }
@@ -259,10 +266,7 @@ export function buildStartRequest(
     input,
     autonomy: resolved.autonomy,
     ...(resolved.planMode ? { planMode: true } : {}),
-    ...(resolved.untilChecksPass
-      ? { untilChecksPass: true, checkRounds: resolved.checkRounds }
-      : {}),
-    ...(resolved.sendChecksOff ? { untilChecksPass: false } : {}),
+    ...resolved.checksInput,
     ...(resolved.provider ? { provider: resolved.provider.id } : {}),
     ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
     ...(resolved.model ? { model: resolved.model } : {}),

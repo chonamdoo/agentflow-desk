@@ -2,6 +2,7 @@ import { z } from "zod";
 import { Id } from "./common";
 
 export const COMPLETION_CHECKS_CAPABILITY = "sessions.completion_checks";
+export const COMPLETION_CHECK_MAX_RETURNS = 3;
 
 export const CompletionCheckCommand = z.object({
   index: z.int().nonnegative(),

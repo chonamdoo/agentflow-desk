@@ -239,6 +239,14 @@
 |---|---|---|---|
 | Web | `testid:usage-limit-card`, `testid:usage-limit-outlook` | 마지막 턴이 `usage_limit_reached`로 실패한 대화(`/sessions/:id`). 계정 고르기는 같은 프로바이더의 확인된 다른 계정이 있을 때만 보인다 (`usage-limit-card.tsx`) | 계정을 고르고 단추를 누르면 `POST /api/sessions/:id/switch-account`를 부른다. 여러 계정 로그인(`providers.multi_account_login`)이 꺼져 있으면 같은 대화의 계정이 바뀌고 `다시 시도하기`가 나온다. 켜져 있으면 새 대화가 열리고 이전 대화는 그대로 남는다. `@봇`을 부른 턴처럼 누구의 한도인지 모르면 계정 이름, 계정 고르기, `다시 시도하기`가 없다. |
 
+### 6.7 완료 검사 켜기와 명령 승인 (#2526)
+
+프로젝트 설정에서 검사 명령을 보고 승인하면 새 대화에 "통과할 때까지 계속 진행" 스위치가 보이는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:completion-checks`, `testid:completion-checks-commands`, `testid:completion-checks-approve`, `testid:completion-checks-disable`, `testid:completion-checks-state`, `testid:completion-checks-error`, `testid:checks-menu` | 서버가 `sessions.completion_checks` 표지를 `available`로 알려 줄 때만 보인다. 닫혀 있으면 설정 칸과 스위치가 없고 조회 경로를 부르지 않는다. 켜기와 승인은 소유자만 된다 (`completion-checks/settings-section.tsx`) | 명령과 시간 제한을 보고 승인하면 `PUT /api/projects/:projectId/completion-checks`에 화면에 보인 `approvedHash`를 보낸다. 승인한 뒤 새 대화의 스위치는 켬 3번으로 보이고, 값을 고르지 않으면 `untilChecksPass`와 `checkRounds`를 보내지 않는다. 끄면 `untilChecksPass: false`를 보낸다. 횟수는 1~3번만 고른다. |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)

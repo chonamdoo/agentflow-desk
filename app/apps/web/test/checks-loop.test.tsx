@@ -1,6 +1,8 @@
 import type { CheckRunData, ItemOf, ProviderCapabilities, ProviderInfo } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ChecksToggle } from "@/components/composer/checks-toggle";
 import { CheckRunCard } from "@/components/thread/cards/check-run-card";
 import { createMockClient } from "@/lib/api/mock";
 import { buildStartRequest, emptyChoice, resolveDraftChoice } from "@/lib/new-session";
@@ -24,6 +26,7 @@ const defaults = {
   agent: null,
   defaultAutonomy: "auto" as const,
 };
+const withSwitch = { ...defaults, checksOffered: true };
 
 const data: CheckRunData = {
   round: 1,
@@ -54,55 +57,93 @@ describe("keep going until checks pass in the New session draft", () => {
   it("sends the setting with the first message, but never at Read-only", () => {
     const on = resolveDraftChoice(
       { ...emptyChoice, untilChecksPass: true, checkRounds: 5 },
-      defaults,
+      withSwitch,
     );
     expect(buildStartRequest("p1", { text: "Go" }, on, "")).toMatchObject({
       untilChecksPass: true,
-      checkRounds: 5,
+      checkRounds: 3,
     });
     const readOnly = resolveDraftChoice(
       { ...emptyChoice, untilChecksPass: true, autonomy: "read_only" },
-      defaults,
+      withSwitch,
     );
     expect(buildStartRequest("p1", { text: "Go" }, readOnly, "")).not.toHaveProperty(
       "untilChecksPass",
     );
-    // A draft saved before the setting existed starts with it off, at the default cap.
-    expect(resolveDraftChoice(emptyChoice, defaults)).toMatchObject({
-      untilChecksPass: false,
-      checkRounds: 3,
-    });
   });
 });
 
-describe("a switch shown as off in the New session draft", () => {
-  const acme: ProviderInfo = { ...provider, id: "acme", displayName: "Acme" };
-  const offered = { ...defaults, providers: [acme], checksOffered: true };
-  const start = (choice: Partial<typeof emptyChoice>, from = offered) =>
-    buildStartRequest(
-      "p1",
-      { text: "Go" },
-      resolveDraftChoice({ ...emptyChoice, ...choice }, from),
-      "",
+describe("the round count the server keeps", () => {
+  it("sends three for a draft that saved more", () => {
+    for (const saved of [5, 10]) {
+      const resolved = resolveDraftChoice(
+        { ...emptyChoice, untilChecksPass: true, checkRounds: saved },
+        defaults,
+      );
+      expect(resolved.checkRounds).toBe(3);
+    }
+  });
+
+  it("offers no count the server would lower", async () => {
+    const onChange = vi.fn();
+    render(
+      <ChecksToggle
+        checks={[{ command: "pnpm lint", timeoutSec: 600 }]}
+        value={{ untilPass: false, maxRounds: 10 }}
+        onChange={onChange}
+      />,
     );
+    await userEvent.click(screen.getByRole("button", { name: "Keep going until checks pass" }));
+    const choices = await screen.findAllByRole("menuitemradio");
+    expect(choices.map((c) => c.textContent)).toEqual(["1 round", "2 rounds", "3 roundsdefault"]);
+    expect(choices[2]?.getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(screen.getByRole("menuitemcheckbox"));
+    expect(onChange).toHaveBeenCalledWith({ untilPass: true, maxRounds: 3 });
+  });
+});
 
-  it("says so, so the server does not turn it on by itself", () => {
-    expect(start({})).toMatchObject({ provider: "acme", untilChecksPass: false });
-    expect(start({ untilChecksPass: false })).toMatchObject({ untilChecksPass: false });
-    expect(start({})).not.toHaveProperty("checkRounds");
+describe("what the New session draft shows and sends", () => {
+  const acme: ProviderInfo = { ...provider, id: "acme", displayName: "Acme" };
+  const offered = { ...withSwitch, providers: [acme] };
+  const hidden = { ...offered, checksOffered: false };
+  const draft = (choice: Partial<typeof emptyChoice>, from = offered) => {
+    const resolved = resolveDraftChoice({ ...emptyChoice, ...choice }, from);
+    const request = buildStartRequest("p1", { text: "Go" }, resolved, "");
+    return {
+      shown: [resolved.untilChecksPass, resolved.checkRounds],
+      sent: Object.fromEntries(
+        Object.entries(request).filter(
+          ([key]) => key === "untilChecksPass" || key === "checkRounds",
+        ),
+      ),
+    };
+  };
+
+  it.each([
+    ["nothing chosen", {}, [true, 3], {}],
+    ["off", { untilChecksPass: false }, [false, 3], { untilChecksPass: false }],
+    ["on", { untilChecksPass: true }, [true, 3], { untilChecksPass: true }],
+    [
+      "one round",
+      { untilChecksPass: true, checkRounds: 1 },
+      [true, 1],
+      { untilChecksPass: true, checkRounds: 1 },
+    ],
+    ["read-only", { autonomy: "read_only" as const }, [false, 3], {}],
+    [
+      "read-only and off",
+      { autonomy: "read_only" as const, untilChecksPass: false },
+      [false, 3],
+      { untilChecksPass: false },
+    ],
+  ])("%s", (_, choice, shown, sent) => {
+    expect(draft(choice)).toEqual({ shown, sent });
   });
 
-  it("keeps an explicit off even when no switch is shown", () => {
-    const none = { ...offered, checksOffered: false };
-    expect(start({ untilChecksPass: false }, none)).toMatchObject({ untilChecksPass: false });
-    expect(start({ untilChecksPass: false, autonomy: "read_only" })).toMatchObject({
-      untilChecksPass: false,
-    });
-  });
-
-  it("sends nothing when the person saw no switch and chose nothing", () => {
-    expect(start({}, { ...offered, checksOffered: false })).not.toHaveProperty("untilChecksPass");
-    expect(start({ autonomy: "read_only" })).not.toHaveProperty("untilChecksPass");
+  it("leaves the choice to the server when no switch is shown", () => {
+    expect(draft({}, hidden)).toEqual({ shown: [false, 3], sent: {} });
+    expect(draft({ untilChecksPass: true, checkRounds: 2 }, hidden).sent).toEqual({});
+    expect(draft({ untilChecksPass: false }, hidden).sent).toEqual({ untilChecksPass: false });
   });
 });
 

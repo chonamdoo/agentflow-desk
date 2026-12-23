@@ -9,7 +9,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
@@ -337,6 +337,81 @@ describe("the New session draft", () => {
  * The draft inside a router with the project page behind it, as when New session is clicked on
  * project home: the draft becomes the session in place, so Back leads to the project page.
  */
+function withCompletionChecks(client: CodeDenClient): CodeDenClient {
+  return {
+    ...client,
+    getSnapshot: async () => ({
+      ...(await client.getSnapshot()),
+      capabilities: {
+        schema: 1,
+        items: { "sessions.completion_checks": { state: "available" } },
+      },
+    }),
+  };
+}
+
+function answerSettings(status: number, body: unknown) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    ),
+  );
+}
+
+const approvedChecks = {
+  schema: 1,
+  projectId: PROJECT,
+  enabled: true,
+  approval: { state: "approved", approvedHash: "a".repeat(64), approvedAt: null },
+  current: {
+    source: ".codeden/project.json",
+    hash: "a".repeat(64),
+    checks: [{ index: 0, command: "acme-verify --all", timeoutSec: 45 }],
+  },
+  unavailableReason: null,
+  maxReturns: 3,
+  duplicateHookNotice: false,
+};
+
+describe("the checks switch of the New session draft", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const toggle = () => screen.findByRole("button", { name: "Keep going until checks pass" });
+  const chip = () => screen.getByTestId("new-session").querySelector('[data-preflight="checks"]');
+
+  async function send(box: HTMLTextAreaElement, start: ReturnType<typeof vi.fn<Start>>) {
+    fireEvent.change(box, { target: { value: "Go" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    return start.mock.calls[0]?.[0];
+  }
+
+  it("shows the server default and sends neither field while nothing is chosen", async () => {
+    answerSettings(200, approvedChecks);
+    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
+    const box = await openDraft(withCompletionChecks(clientWith(start)));
+    expect((await toggle()).getAttribute("aria-pressed")).toBe("true");
+    expect((await toggle()).textContent).toContain("×3");
+    expect(chip()?.hasAttribute("data-active")).toBe(true);
+    const request = await send(box, start);
+    expect(request).not.toHaveProperty("untilChecksPass");
+    expect(request).not.toHaveProperty("checkRounds");
+  });
+
+  it("says nothing about checks to someone who cannot read the approval", async () => {
+    answerSettings(403, { error: { code: "owner_required", message: "owner_required" } });
+    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
+    const box = await openDraft(withCompletionChecks(clientWith(start)));
+    await waitFor(() => expect(chip()).toBeNull());
+    expect(screen.queryByRole("button", { name: "Keep going until checks pass" })).toBeNull();
+    expect(await send(box, start)).not.toHaveProperty("untilChecksPass");
+  });
+});
+
 async function openDraftInHistory(client: CodeDenClient) {
   const root = createRootRoute({ component: Outlet });
   const project = createRoute({

@@ -1,4 +1,8 @@
-import { DEFAULT_CHECK_ROUNDS, type ProjectCheck } from "@codeden/contracts";
+import {
+  COMPLETION_CHECK_MAX_RETURNS,
+  DEFAULT_CHECK_ROUNDS,
+  type ProjectCheck,
+} from "@codeden/contracts";
 import { ListChecks } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,8 +18,7 @@ import {
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
 
-/** Round caps offered in the menu (the API takes 1 to 10). */
-const ROUND_CHOICES = [1, 2, 3, 5, 10];
+const ROUND_CHOICES = Array.from({ length: COMPLETION_CHECK_MAX_RETURNS }, (_, i) => i + 1);
 
 /** The loop setting the toggle edits. */
 export interface ChecksLoopValue {
@@ -40,6 +43,7 @@ export function ChecksToggle({
   disabled?: boolean;
 }) {
   const on = value.untilPass;
+  const shown = { ...value, maxRounds: Math.min(value.maxRounds, COMPLETION_CHECK_MAX_RETURNS) };
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -53,13 +57,13 @@ export function ChecksToggle({
         >
           <ListChecks className="size-3.5" />
           Checks
-          {on && <span className="tabular-nums opacity-80">×{value.maxRounds}</span>}
+          {on && <span className="tabular-nums opacity-80">×{shown.maxRounds}</span>}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="checks-menu">
         <DropdownMenuCheckboxItem
           checked={on}
-          onCheckedChange={(checked) => onChange({ ...value, untilPass: checked === true })}
+          onCheckedChange={(checked) => onChange({ ...shown, untilPass: checked === true })}
           onSelect={(e) => e.preventDefault()}
           className="items-start py-1.5"
         >
@@ -73,8 +77,8 @@ export function ChecksToggle({
         <DropdownMenuSeparator />
         <DropdownMenuLabel className="text-2xs">At most this many rounds</DropdownMenuLabel>
         <DropdownMenuRadioGroup
-          value={String(value.maxRounds)}
-          onValueChange={(v) => onChange({ ...value, maxRounds: Number(v) })}
+          value={String(shown.maxRounds)}
+          onValueChange={(v) => onChange({ ...shown, maxRounds: Number(v) })}
         >
           {ROUND_CHOICES.map((n) => (
             <DropdownMenuRadioItem
