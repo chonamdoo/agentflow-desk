@@ -41,7 +41,7 @@ use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
 #[cfg(feature = "synthetic-provider")]
-use self::synthetic::SyntheticAdapter;
+use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
 
 macro_rules! supported_providers {
     ($($(#[$meta:meta])* $variant:ident => $adapter:ident),+ $(,)?) => {
@@ -182,6 +182,8 @@ supported_providers! {
     Agy => AgyAdapter,
     #[cfg(feature = "synthetic-provider")]
     Synthetic => SyntheticAdapter,
+    #[cfg(feature = "synthetic-provider")]
+    SyntheticLocal => SyntheticLocalAdapter,
 }
 
 pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
@@ -857,9 +859,9 @@ impl ProviderDescriptor {
             enabled,
             setup_label: self.setup.label.to_string(),
             setup_subtitle: self.setup.subtitle.to_string(),
-            login_command: Some(self.setup.login_command.to_string()),
+            login_command: self.setup.sign_in_command().map(ToString::to_string),
             login_deferred_to_session: match self.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             },
             manual_refresh_only: match self.quota_refresh {
@@ -928,6 +930,15 @@ pub struct SetupSpec {
 }
 
 impl SetupSpec {
+    pub const fn sign_in_command(&self) -> Option<&'static str> {
+        match self.login_verification {
+            LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+                Some(self.login_command)
+            }
+            LoginVerification::NotRequired => None,
+        }
+    }
+
     /// Returns `true` when `raw` matches a legacy synthetic account alias for this provider.
     pub fn matches_legacy_account_alias(&self, raw: &str) -> bool {
         let key = raw.trim();
@@ -1008,6 +1019,7 @@ pub struct CliUpdateSpec {
 pub enum LoginVerification {
     CliStatusCommand,
     DeferredToSession,
+    NotRequired,
 }
 
 /// How role and shared `INSTRUCTIONS.md` prompts are injected across initial and resumed turns.
@@ -1464,9 +1476,24 @@ const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
     true
 }
 
+const fn declares_one_login_rule(setup: &SetupSpec) -> bool {
+    match setup.login_verification {
+        LoginVerification::CliStatusCommand | LoginVerification::DeferredToSession => {
+            !setup.login_command.is_empty()
+        }
+        LoginVerification::NotRequired => {
+            setup.login_command.is_empty() && setup.login_args.is_empty()
+        }
+    }
+}
+
 const _: () = {
     let mut index = 0;
     while index < SupportedProvider::ALL.len() {
+        assert!(
+            declares_one_login_rule(&SupportedProvider::ALL[index].descriptor().setup),
+            "a provider without a sign-in uses LoginVerification::NotRequired and no login command"
+        );
         assert!(
             has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
             "config_root and cli_sync must use a lowercase single-segment dot directory"
@@ -2711,7 +2738,7 @@ impl SupportedProvider {
             },
             Self::Agy => AGY_ACP_ARGS.to_vec(),
             #[cfg(feature = "synthetic-provider")]
-            Self::Synthetic => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
+            _ => synthetic::SYNTHETIC_ISOLATION_ARGS.to_vec(),
         }
     }
 }
@@ -3051,9 +3078,7 @@ pub(crate) mod tests {
                     crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
                 }
                 #[cfg(feature = "synthetic-provider")]
-                SupportedProvider::Synthetic => {
-                    crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
-                }
+                _ => crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
             };
             assert_eq!(
                 descriptor.min_usage_interval_secs,
@@ -3085,9 +3110,7 @@ pub(crate) mod tests {
                     false,
                 ),
                 #[cfg(feature = "synthetic-provider")]
-                SupportedProvider::Synthetic => {
-                    (UsageMode::PerTurnDelta, false, false, false, false, false)
-                }
+                _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
             };
             assert_eq!(descriptor.capabilities.usage_mode, expected_usage_mode);
             assert_eq!(
@@ -3268,9 +3291,7 @@ pub(crate) mod tests {
                             resumed_without_compaction_report[index]
                         }
                         #[cfg(feature = "synthetic-provider")]
-                        (SupportedProvider::Synthetic, true) => {
-                            resumed_without_compaction_report[index]
-                        }
+                        (_, true) => resumed_without_compaction_report[index],
                     };
                     assert_eq!(
                         got, want,

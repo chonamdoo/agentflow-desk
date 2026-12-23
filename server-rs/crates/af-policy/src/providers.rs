@@ -193,6 +193,22 @@ provider_registry! {
         },
         limit_scope: LimitScope::Account,
     },
+    #[cfg(feature = "synthetic-provider")]
+    SyntheticLocal => ProviderRegistration {
+        id: "synthetic-local",
+        aliases: &[],
+        bot_binding_harness: None,
+        display_name: "Synthetic Local",
+        allowlist_enrollment: AllowlistEnrollment::FillOnce,
+        managed_local_cli: false,
+        stores_account_failover: false,
+        usage_mode: UsageMode::PerTurnDelta,
+        usage_tokens: UsageTokenOverlap {
+            input_includes_cache_writes: false,
+            reasoning_outside_output: false,
+        },
+        limit_scope: LimitScope::Account,
+    },
 }
 
 impl ProviderId {
@@ -497,11 +513,12 @@ mod tests {
     #[cfg(not(feature = "synthetic-provider"))]
     #[test]
     fn synthetic_provider_is_off_in_default_builds() {
-        assert!(ProviderId::resolve("synthetic").is_none());
-        assert!(ProviderId::resolve("synthetic-cli").is_none());
-        assert!(!KNOWN_PROVIDER_IDS.contains(&"synthetic"));
-        assert!(!TRANSIT_PROVIDER_IDS.contains(&"synthetic"));
-        assert!(!CLI_AUTO_UPDATE_PROVIDERS.contains(&"synthetic"));
-        assert!(!ACCOUNT_FAILOVER_PROVIDERS.contains(&"synthetic"));
+        for id in ["synthetic", "synthetic-cli", "synthetic-local"] {
+            assert!(ProviderId::resolve(id).is_none(), "{id}");
+            assert!(!KNOWN_PROVIDER_IDS.contains(&id), "{id}");
+            assert!(!TRANSIT_PROVIDER_IDS.contains(&id), "{id}");
+            assert!(!CLI_AUTO_UPDATE_PROVIDERS.contains(&id), "{id}");
+            assert!(!ACCOUNT_FAILOVER_PROVIDERS.contains(&id), "{id}");
+        }
     }
 }

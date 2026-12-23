@@ -252,6 +252,7 @@ impl TurnLauncher for AgyAdapter {
         let fallback_prompt_with_attachments =
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
             prompt: frame_prompt(
                 &prompt_with_attachments,
                 prefixed_role_prompt,

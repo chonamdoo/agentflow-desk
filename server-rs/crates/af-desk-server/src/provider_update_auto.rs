@@ -1212,7 +1212,7 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     }
                 }
                 #[cfg(feature = "synthetic-provider")]
-                SupportedProvider::Synthetic => AccountAuthCheckState::CheckFailed {
+                _ => AccountAuthCheckState::CheckFailed {
                     reason_code: "account_auth_check_unavailable".to_string(),
                 },
             }

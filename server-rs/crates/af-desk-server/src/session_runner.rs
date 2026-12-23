@@ -2668,9 +2668,10 @@ fn provider_switch_alternatives(provider: &str) -> String {
         .join(", ")
 }
 
-fn provider_login_hint(provider: &str) -> &'static str {
-    SupportedProvider::from_id(provider)
-        .map_or("CLI 로그인", |p| p.descriptor().setup.login_command)
+fn provider_login_hint(provider: &str) -> Option<&'static str> {
+    SupportedProvider::from_id(provider).map_or(Some("CLI 로그인"), |p| {
+        p.descriptor().setup.sign_in_command()
+    })
 }
 
 pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
@@ -2683,7 +2684,11 @@ pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> 
 
 pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
     let label = provider_display_label(provider);
-    let login_hint = provider_login_hint(provider);
+    let Some(login_hint) = provider_login_hint(provider) else {
+        return format!(
+            "{label} 인증이 필요합니다: {human_reason}\n이 프로바이더는 로그인 명령이 없습니다. 모델 서버의 인증 설정을 확인한 뒤 다시 시도해주세요."
+        );
+    };
     format!(
         "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
     )

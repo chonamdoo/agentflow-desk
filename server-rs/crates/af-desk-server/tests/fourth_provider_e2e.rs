@@ -2,161 +2,22 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach_plan::exec_args_has_non_interactive_permission;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use http::{Method, StatusCode};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 
-const TOKEN: &str = "fourth-provider-token-0123456789abcdef";
+mod fourth_provider;
+
+use fourth_provider::{Install, call};
+
 const NEW: SupportedProvider = SupportedProvider::Synthetic;
-
-struct Install {
-    root: PathBuf,
-}
-
-impl Install {
-    fn existing_before_the_provider_was_registered(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("af-fourth-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        for dir in ["lock", "data", "home", "bin", "repo"] {
-            fs::create_dir_all(root.join(dir)).expect("create dir");
-        }
-        fs::write(
-            root.join("data/settings.json"),
-            json!({"providers": {"allowlist": [
-                {"provider": "claude", "model": "default", "account": "default"}
-            ]}})
-            .to_string(),
-        )
-        .expect("write settings");
-        let cli = root.join("bin").join(NEW.descriptor().binary_name);
-        fs::write(
-            &cli,
-            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"first answer\",\"session_id\":\"synthetic-s-1\"}'\n",
-        )
-        .expect("write cli");
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        Self { root }
-    }
-
-    async fn boot(&self) -> RunningServer {
-        let cfg = Config {
-            port: 0,
-            host: "127.0.0.1".to_string(),
-            token: TOKEN.to_string(),
-            allowed_origins: Vec::new(),
-            legacy_upstream: None,
-            shadow_log: None,
-            lock_home: self.root.join("lock"),
-            data_dir: Some(self.root.join("data")),
-            web_dir: None,
-            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-            version: "0.2.0-fourth".to_string(),
-            instance_id: "fourth".to_string(),
-            attach_port: None,
-            headless_host: true,
-            host_mode: HostMode::Normal,
-            resume_cmd: None,
-        };
-        let srv = spawn_server_with_isolated_discovery(
-            cfg,
-            self.root.join("home"),
-            self.root.join("bin"),
-            true,
-        )
-        .await
-        .expect("spawn server");
-        srv.set_test_provider_bin(Some(
-            self.root.join("bin").join(NEW.descriptor().binary_name),
-        ));
-        srv
-    }
-
-    fn allowlist_ids(&self) -> Vec<String> {
-        af_desk_db::settings::read_provider_allowlist(&af_desk_db::read_settings_json(
-            &self.root.join("data"),
-        ))
-        .expect("allowlist")
-        .into_iter()
-        .map(|entry| entry.provider)
-        .collect()
-    }
-}
-
-async fn call(port: u16, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .expect("connect");
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .expect("handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("content-type", "application/json")
-        .body(Full::new(bytes::Bytes::from(body.to_string())))
-        .expect("request");
-    let res = sender.send_request(req).await.expect("send");
-    let status = res.status();
-    let raw = res.into_body().collect().await.expect("body").to_bytes();
-    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
-}
-
-async fn first_answer(port: u16, repo: &Path) -> Result<String, (StatusCode, Value)> {
-    let (status, created) = call(
-        port,
-        Method::POST,
-        "/api/sessions",
-        json!({"provider": NEW.id(), "text": "hello", "cwd": repo.display().to_string()}),
-    )
-    .await;
-    if status != StatusCode::CREATED {
-        return Err((status, created["error"]["code"].clone()));
-    }
-    let sid = created["sessionId"].as_str().expect("sessionId");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, snap) = call(
-            port,
-            Method::GET,
-            &format!("/api/sessions/{sid}/snapshot"),
-            Value::Null,
-        )
-        .await;
-        let answer = snap["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| item["item"]["kind"] == "assistant_message");
-        if snap["session"]["status"] == "idle"
-            && let Some(answer) = answer
-        {
-            return Ok(answer["item"].to_string());
-        }
-        assert!(tokio::time::Instant::now() < deadline, "no answer: {snap}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
 
 #[tokio::test]
 async fn a_fourth_provider_goes_from_registration_to_its_first_answer() {
-    let install = Install::existing_before_the_provider_was_registered("answer");
-    let repo = install.root.join("repo");
+    let install = Install::existing_before_the_provider_was_registered(NEW, "answer");
     let srv = install.boot().await;
 
     let (_, snapshot) = call(srv.port(), Method::GET, "/api/snapshot", Value::Null).await;
@@ -168,9 +29,15 @@ async fn a_fourth_provider_goes_from_registration_to_its_first_answer() {
         .expect("new provider in snapshot");
     assert_eq!(sent["displayName"], NEW.descriptor().display_name);
     assert_eq!(sent["enabled"], true);
-    assert_eq!(install.allowlist_ids(), ["claude", NEW.id()]);
+    assert_eq!(
+        install.allowlist_ids(),
+        ["claude", NEW.id(), SupportedProvider::SyntheticLocal.id()]
+    );
 
-    let answer = first_answer(srv.port(), &repo).await.expect("answer");
+    let answer = install
+        .first_answer(srv.port(), NEW.id())
+        .await
+        .expect("answer");
     assert!(answer.contains("first answer"), "{answer}");
 
     let _ = fs::remove_dir_all(&install.root);
@@ -178,8 +45,7 @@ async fn a_fourth_provider_goes_from_registration_to_its_first_answer() {
 
 #[tokio::test]
 async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
-    let install = Install::existing_before_the_provider_was_registered("removed");
-    let repo = install.root.join("repo");
+    let install = Install::existing_before_the_provider_was_registered(NEW, "removed");
     let srv = install.boot().await;
     let (status, body) = call(
         srv.port(),
@@ -196,7 +62,7 @@ async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
     let srv = install.boot().await;
     assert_eq!(install.allowlist_ids(), ["claude"]);
     assert_eq!(
-        first_answer(srv.port(), &repo).await,
+        install.first_answer(srv.port(), NEW.id()).await,
         Err((StatusCode::CONFLICT, json!("model_not_allowed")))
     );
 
@@ -233,18 +99,13 @@ fn a_fourth_provider_never_receives_the_permission_flags_of_the_cli_whose_output
 #[tokio::test]
 async fn owner_enable_without_allowlist_records_seed_so_removed_fourth_provider_stays_refused_after_restart()
  {
-    let install = Install::existing_before_the_provider_was_registered("owner-enable-seed");
-    let repo = install.root.join("repo");
+    let install = Install::existing_before_the_provider_was_registered(NEW, "owner-enable-seed");
     fs::write(
         install.root.join("data/settings.json"),
         json!({"providers": {"disabled": ["codex"]}}).to_string(),
     )
     .expect("write settings without allowlist");
-    let db = af_desk_db::DeskDb::open(
-        &install.root.join("data/agentflow.db"),
-        Some(&af_desk_db::test_support::migrations_dir()),
-    )
-    .expect("open db");
+    let db = install.open_db();
     db.patch_settings_json_for_actor(
         &install.root.join("data"),
         &json!({"providers": {"disabled": []}}),
@@ -277,7 +138,7 @@ async fn owner_enable_without_allowlist_records_seed_so_removed_fourth_provider_
     let srv = install.boot().await;
     assert!(!install.allowlist_ids().contains(&NEW.id().to_string()));
     assert_eq!(
-        first_answer(srv.port(), &repo).await,
+        install.first_answer(srv.port(), NEW.id()).await,
         Err((StatusCode::CONFLICT, json!("model_not_allowed")))
     );
     srv.shutdown().await;
@@ -287,7 +148,7 @@ async fn owner_enable_without_allowlist_records_seed_so_removed_fourth_provider_
 #[tokio::test]
 async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscription_uses_registry()
 {
-    let install = Install::existing_before_the_provider_was_registered("binding-and-sub");
+    let install = Install::existing_before_the_provider_was_registered(NEW, "binding-and-sub");
     let srv = install.boot().await;
 
     let storable: Vec<&str> = SupportedProvider::ALL
@@ -343,11 +204,7 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
     }
     srv.shutdown().await;
 
-    let db = af_desk_db::DeskDb::open(
-        &install.root.join("data/agentflow.db"),
-        Some(&af_desk_db::test_support::migrations_dir()),
-    )
-    .expect("open db");
+    let db = install.open_db();
     db.create_bot(&json!({
         "botId": "bot-fourth",
         "slug": "bot-fourth",

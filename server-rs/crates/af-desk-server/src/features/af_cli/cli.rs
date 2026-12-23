@@ -3368,7 +3368,7 @@ impl WorkerAutonomyPreset {
             }
             (_, SupportedProvider::Agy) => &[],
             #[cfg(feature = "synthetic-provider")]
-            (_, SupportedProvider::Synthetic) => &[],
+            _ => &[],
         }
     }
 }

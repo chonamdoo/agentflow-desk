@@ -5,18 +5,19 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
 
 use crate::providers::drivers::frame_prompt;
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, DiscoveryContext,
-    InstallHint, InstructionChannel, InstructionPolicy, LoginVerification, ModelDiscoverer,
-    ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
-    ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ReadOnlySupport,
-    ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport,
-    VisualDecisionSupport,
+    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, ConfigRootSpec,
+    DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginStoreSpec,
+    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
+    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
+    StreamDialect, StructuredProgressSupport, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
+    TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
@@ -26,10 +27,16 @@ use crate::setup_status::{
 pub const SYNTHETIC_MODEL_ID: &str = "synthetic-1";
 pub const SYNTHETIC_ISOLATION_ARGS: &[&str] = &["--no-tools"];
 
+pub const SYNTHETIC_LOCAL_MODEL_ID: &str = "synthetic-local-1";
+
 /// Adapter for a provider that exists only in tests.
 pub struct SyntheticAdapter;
 
+pub struct SyntheticLocalAdapter;
+
 const REGISTRATION: &ProviderRegistration = ProviderId::Synthetic.registration();
+const LOCAL_REGISTRATION: &ProviderRegistration = ProviderId::SyntheticLocal.registration();
+const WITH_LOGIN: ProviderDescriptor = <SyntheticAdapter as ProviderAdapter>::DESCRIPTOR;
 
 impl ProviderAdapter for SyntheticAdapter {
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
@@ -63,8 +70,15 @@ impl ProviderAdapter for SyntheticAdapter {
         limit_scope: REGISTRATION.limit_scope,
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: None,
-        config_root: None,
-        login_store: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".synthetic",
+            blocked_files: &["synthetic-login.json"],
+            write_root: ConfigWriteRoot::Home,
+        }),
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".synthetic-store", ".config/synthetic"],
+            files: &["synthetic-store.json"],
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &[],
@@ -150,34 +164,130 @@ impl TurnLauncher for SyntheticAdapter {
 
 impl SetupProbe for SyntheticAdapter {
     async fn probe(&self, env: &SetupProbeEnv) -> SetupCheck {
-        let started = Instant::now();
-        let desc = &Self::DESCRIPTOR;
-        let mut check = base_provider_check(desc);
-        let Some(bin) = locate_provider_binary(desc, env, &mut check, started) else {
-            return check;
-        };
-        check.installed = true;
-        check.executable_path = Some(bin.display().to_string());
-        check.state = "unknown".to_string();
-        check.message = "세션 시작 시 확인".to_string();
-        check.duration_ms = elapsed_ms(started);
-        check
+        probe_installed(&Self::DESCRIPTOR, env, "unknown", "세션 시작 시 확인")
     }
 }
 
 impl ModelDiscoverer for SyntheticAdapter {
     async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-        Ok(vec![json!({
-            "id": SYNTHETIC_MODEL_ID,
-            "resolvedId": SYNTHETIC_MODEL_ID,
-            "displayName": "Synthetic 1",
-            "isDefault": true,
-            "efforts": [],
-        })])
+        Ok(vec![only_model(SYNTHETIC_MODEL_ID, "Synthetic 1")])
     }
 }
 
 impl QuotaProbe for SyntheticAdapter {
+    async fn probe_quota(
+        &self,
+        _data_dir: &Path,
+        _home: &Path,
+        _env_path: Option<&str>,
+        _account: Option<&Value>,
+    ) -> Option<Vec<CliRateLimitWindow>> {
+        None
+    }
+}
+
+fn probe_installed(
+    desc: &'static ProviderDescriptor,
+    env: &SetupProbeEnv,
+    state: &str,
+    message: &str,
+) -> SetupCheck {
+    let started = Instant::now();
+    let mut check = base_provider_check(desc);
+    let Some(bin) = locate_provider_binary(desc, env, &mut check, started) else {
+        return check;
+    };
+    check.installed = true;
+    check.executable_path = Some(bin.display().to_string());
+    check.state = state.to_string();
+    check.message = message.to_string();
+    check.duration_ms = elapsed_ms(started);
+    check
+}
+
+fn only_model(id: &str, display_name: &str) -> Value {
+    json!({
+        "id": id,
+        "resolvedId": id,
+        "displayName": display_name,
+        "isDefault": true,
+        "efforts": [],
+    })
+}
+
+impl ProviderAdapter for SyntheticLocalAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: LOCAL_REGISTRATION.id,
+        aliases: LOCAL_REGISTRATION.aliases,
+        binary_name: "synthetic-local-cli",
+        display_name: LOCAL_REGISTRATION.display_name,
+        setup: SetupSpec {
+            label: LOCAL_REGISTRATION.display_name,
+            subtitle: "시험용 로컬 모델",
+            install: InstallHint {
+                command: "synthetic-local-cli install",
+                docs_url: None,
+            },
+            login_command: "",
+            login_args: &[],
+            login_verification: LoginVerification::NotRequired,
+            legacy_account_aliases: &[],
+        },
+        limit_scope: LOCAL_REGISTRATION.limit_scope,
+        config_root: None,
+        login_store: None,
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom(""),
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            api_key: ApiKeyEnv {
+                api_key_var: "",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        },
+        capabilities: Capabilities {
+            usage_mode: LOCAL_REGISTRATION.usage_mode,
+            usage_tokens: LOCAL_REGISTRATION.usage_tokens,
+            ..WITH_LOGIN.capabilities
+        },
+        cli_update: CliUpdateSpec {
+            managed_local_cli: LOCAL_REGISTRATION.managed_local_cli,
+            ..WITH_LOGIN.cli_update
+        },
+        ..WITH_LOGIN
+    };
+}
+
+impl PermissionMapping for SyntheticLocalAdapter {
+    type Plan = ();
+
+    fn permission_plan(&self, _permission: ResolvedPermission) {}
+}
+
+impl TurnLauncher for SyntheticLocalAdapter {
+    fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
+        SyntheticAdapter.launch(request)
+    }
+}
+
+impl SetupProbe for SyntheticLocalAdapter {
+    async fn probe(&self, env: &SetupProbeEnv) -> SetupCheck {
+        probe_installed(&Self::DESCRIPTOR, env, "ok", "로그인 없이 사용")
+    }
+}
+
+impl ModelDiscoverer for SyntheticLocalAdapter {
+    async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+        Ok(vec![only_model(
+            SYNTHETIC_LOCAL_MODEL_ID,
+            "Synthetic Local 1",
+        )])
+    }
+}
+
+impl QuotaProbe for SyntheticLocalAdapter {
     async fn probe_quota(
         &self,
         _data_dir: &Path,
