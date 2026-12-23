@@ -313,6 +313,69 @@ test("work board keeps long titles and the stop notice readable on a phone at 20
   expect(title.lines).toBeGreaterThan(1);
 });
 
+test("work board stays in view when a long bot chat opens at its end", async ({ page }) => {
+  const botId = await createBot(page, "Long Chat Bot", "long-chat-bot");
+  for (let index = 0; index < 12; index += 1) {
+    await createRun(page, botId, `wb-long-${index}`, "DONE");
+  }
+  const chat = page.getByTestId("bots-content-scroll");
+  const toggle = page.getByTestId("work-board-toggle");
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect.poll(() => chat.evaluate((el) => el.scrollTop)).toBeGreaterThan(200);
+    await expect(toggle).toBeInViewport({ ratio: 1 });
+    await expect(page.getByTestId("bot-run-form")).toBeInViewport();
+
+    await toggle.click();
+    await expect(page.getByTestId("work-board-panel")).toBeInViewport();
+    expect((await chat.boundingBox())?.height).toBeGreaterThan(200);
+    const summary = page.getByTestId("work-board-fsm-summary");
+    await summary.scrollIntoViewIfNeeded();
+    await expect(summary).toBeInViewport();
+    await expect(toggle).toBeInViewport({ ratio: 1 });
+  }
+});
+
+test("work board sends no search after its page is left", async ({ page }) => {
+  await page.goto(`${server.url}/bots`);
+  await page.getByTestId("work-board-toggle").click();
+  const searches: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("search=")) searches.push(request.url());
+  });
+  await page.getByLabel("작업 검색").fill("first");
+  await expect.poll(() => searches.length).toBe(1);
+  await page.getByLabel("작업 검색").fill("second");
+  await page.evaluate(() => document.querySelector<HTMLElement>('a[href="/inbox"]')?.click());
+  await expect(page).toHaveURL(`${server.url}/inbox`);
+  await page.waitForTimeout(600);
+  expect(searches.filter((url) => url.includes("search=second"))).toEqual([]);
+});
+
+test("a stopped bot chat shows the stop number and the work board does not", async ({ page }) => {
+  const botId = await createBot(page, "Stop Number Bot", "stop-number-bot");
+  await createRun(page, botId, "wb-stop-number", "WAITING_APPROVAL");
+  const setStop = async (active: boolean) => {
+    const res = await page.request.post(`${server.url}/api/bots/estop`, {
+      headers: auth(),
+      data: { active },
+    });
+    expect(res.status(), await res.text()).toBe(200);
+  };
+  await setStop(true);
+  try {
+    await page.goto(`${server.url}/bots/${botId}`);
+    const chatNotice = page.getByTestId("bot-thread-view").getByTestId("stop-reason-estop");
+    await expect(chatNotice).toContainText(/epoch \d+/);
+    await page.getByTestId("work-board-toggle").click();
+    await expect(page.getByTestId("work-board-panel")).toBeVisible();
+    await expect(page.getByTestId("work-board-collapsible")).not.toContainText("epoch");
+  } finally {
+    await setStop(false);
+  }
+});
+
 for (const { name, width } of [
   { name: "phone", width: 390 },
   { name: "desktop", width: 1440 },

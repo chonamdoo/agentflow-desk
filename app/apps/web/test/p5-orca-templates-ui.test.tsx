@@ -609,9 +609,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
-    const estopBanner = screen.getByTestId("stop-reason-estop").textContent;
-    expect(estopBanner).toContain("All bots are stopped.");
-    expect(estopBanner).not.toContain("epoch");
+    expect(screen.getByTestId("stop-reason-estop").textContent).toContain("epoch 7");
     expect((screen.getByTestId("first-chat-accept-btn") as HTMLButtonElement).disabled).toBe(true);
 
     rerender(

@@ -1,10 +1,11 @@
 import type { StopReason } from "@codeden/contracts";
 import { useI18n } from "@/lib/i18n";
-import { ToneBadge, toneSurfaceStyle } from "./bot-design-tokens";
+import { TONE_VARS, ToneBadge, toneSurfaceStyle } from "./bot-design-tokens";
 
 export interface StopReasonBannerProps {
   readonly reason: StopReason;
   readonly asOf?: number;
+  readonly hideEpoch?: boolean;
 }
 
 const BANNER_CLASS =
@@ -33,7 +34,7 @@ function formatRetryWindow(
   return new Date(retryAtMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
 }
 
-export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {
+export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReasonBannerProps) {
   const translator = useI18n();
   const { t } = translator;
   if (reason.kind === "estop") {
@@ -50,6 +51,14 @@ export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {
         <span className={`${BANNER_TEXT_CLASS} font-medium`}>
           {t("bots.stopReason.estop.text")}
         </span>
+        {hideEpoch ? null : (
+          <span
+            className="font-mono text-[length:var(--t-3xs)]"
+            style={{ color: TONE_VARS.failed }}
+          >
+            epoch {reason.estopEpoch}
+          </span>
+        )}
       </div>
     );
   }

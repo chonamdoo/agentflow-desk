@@ -139,6 +139,8 @@ describe("BotsPage workspace visibility & launch UX", () => {
     const content = screen.getByTestId("bots-content-scroll");
     expect(within(content).getByTestId("bot-workspace")).toBeTruthy();
     expect(within(content).queryByTestId("open-create-bot-btn")).toBeNull();
+    expect(screen.getByTestId("work-board-toggle")).toBeTruthy();
+    expect(within(content).queryByTestId("work-board-toggle")).toBeNull();
 
     fireEvent.click(screen.getByTestId("open-create-bot-btn"));
     const dialog = screen.getByTestId("bot-create-modal");

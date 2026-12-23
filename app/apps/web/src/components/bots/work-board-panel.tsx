@@ -147,7 +147,7 @@ function renderTruthRow(
       </div>
 
       {row.stopReason && !endedByEstop ? (
-        <StopReasonBanner reason={row.stopReason} asOf={asOf} />
+        <StopReasonBanner reason={row.stopReason} asOf={asOf} hideEpoch />
       ) : null}
 
       <div className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)] text-muted-foreground">
@@ -488,7 +488,11 @@ export function CollapsibleWorkBoard({
         </span>
       </button>
       {open ? (
-        <div id="work-board-collapsible-body" data-testid="work-board-collapsible-body">
+        <div
+          id="work-board-collapsible-body"
+          data-testid="work-board-collapsible-body"
+          className="max-h-[50dvh] overflow-y-auto overscroll-contain scroll-thin"
+        >
           <WorkBoardPanel {...panelProps} />
         </div>
       ) : null}
@@ -507,6 +511,7 @@ export interface UseWorkBoardSnapshotResult {
   readonly refresh: () => Promise<void>;
   readonly loadMore: () => Promise<void>;
   readonly retry: () => Promise<void>;
+  readonly stop: () => void;
 }
 
 const WORK_BOARD_PAGE_SIZE = 50;
@@ -648,6 +653,8 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     [refresh],
   );
 
+  const stop = useCallback(() => clearTimeout(queueRef.current.searchTimer), []);
+
   const loadMore = useCallback(() => {
     queueRef.current.more = true;
     setRequesting(true);
@@ -688,5 +695,6 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     refresh,
     loadMore,
     retry,
+    stop,
   };
 }

@@ -334,7 +334,7 @@ function ScopedBotsPage({
   }, [botTranscriptsByBotId]);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const workBoard = useWorkBoardSnapshot();
-  const { refresh: refreshWorkBoard } = workBoard;
+  const { refresh: refreshWorkBoard, stop: stopWorkBoard } = workBoard;
   const [roomCreateOpen, setRoomCreateOpen] = useState(false);
   const [roomCreateName, setRoomCreateName] = useState("");
   const [roomCreateMembers, setRoomCreateMembers] = useState<string[]>([]);
@@ -586,6 +586,7 @@ function ScopedBotsPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopWorkBoard();
       releaseRoomCreate.current?.();
       releaseRoomCreate.current = null;
       hydrationAbortRef.current?.abort();
@@ -596,7 +597,7 @@ function ScopedBotsPage({
       roomDetailAbortRef.current.clear();
       frameBlobLru.clear();
     };
-  }, [frameBlobLru]);
+  }, [frameBlobLru, stopWorkBoard]);
 
   const loadHydration = useCallback(
     async (signal?: AbortSignal) => {
@@ -2032,11 +2033,7 @@ function ScopedBotsPage({
           ) : null}
         </div>
       ) : null}
-      <div
-        ref={pageScrollRef}
-        className={`flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
-        data-testid="bots-content-scroll"
-      >
+      <div className="shrink-0 px-[var(--s4u)] pt-[var(--s4u)]">
         <CollapsibleWorkBoard
           projection={workBoard.projection}
           filter={workBoard.filter}
@@ -2048,6 +2045,12 @@ function ScopedBotsPage({
           onLoadMore={() => void workBoard.loadMore()}
           onSelectBot={showBot}
         />
+      </div>
+      <div
+        ref={pageScrollRef}
+        className={`flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
+        data-testid="bots-content-scroll"
+      >
         {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
           <section
             data-testid="mobile-bots-list"
