@@ -818,6 +818,7 @@ impl ProviderDescriptor {
                     .copied(),
             )
             .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+            .filter(|key| !key.is_empty())
     }
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.

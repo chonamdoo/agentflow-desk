@@ -637,6 +637,14 @@ fn profile_env_dirs_stay_blocked_by_name_for_every_provider() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn with_linked_home(run: impl FnOnce(&Path)) {
+    let root = std::env::temp_dir().join(format!("af-linked-home-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("Home")).expect("mkdir home");
+    std::os::unix::fs::symlink(root.join("Home"), root.join("Home-Link")).expect("symlink home");
+    run(&root);
+    let _ = fs::remove_dir_all(&root);
+}
+
 const DEFAULT_LOGIN_DIR: &str = ".gemini/antigravity-cli";
 
 #[test]
@@ -657,27 +665,36 @@ fn default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_
         assert!(blocked_by_every_guard(&settings, root, &home));
         return;
     }
-    let root = Path::new("/af-default-login");
-    for (home, repeated_home) in [
-        ("/af-default-login/Home", "/af-default-login/Home"),
-        ("/af-default-login/Home", "/af-default-login/home"),
-        ("/var/af-default-login/Home", "/var/af-default-login/home"),
-        ("/var/af-default-login", "/private/var/af-default-login"),
-        ("/private/var/af-default-login", "/var/af-default-login"),
-        ("/tmp/af-default-login", "/private/tmp/af-default-login"),
-        ("/private/tmp/af-default-login", "/tmp/af-default-login"),
-        ("/private/tmp/af-default-login", "/TMP/AF-Default-Login"),
-    ] {
-        for (key, _) in registered_provider_home_env_vars() {
-            run_profile_env_child(
-                "default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_dir",
-                root,
-                Path::new(home),
-                key,
-                &Path::new(repeated_home).join(DEFAULT_LOGIN_DIR),
-            );
+    with_linked_home(|root| {
+        let linked_home = root.join("Home-Link");
+        let linked_homes = [
+            (linked_home.clone(), linked_home.clone()),
+            (linked_home.clone(), root.join("home-link")),
+            (linked_home, root.join("Home")),
+        ];
+        let named_homes = [
+            ("/af-default-login/Home", "/af-default-login/Home"),
+            ("/af-default-login/Home", "/af-default-login/home"),
+            ("/var/af-default-login/Home", "/var/af-default-login/home"),
+            ("/var/af-default-login", "/private/var/af-default-login"),
+            ("/private/var/af-default-login", "/var/af-default-login"),
+            ("/tmp/af-default-login", "/private/tmp/af-default-login"),
+            ("/private/tmp/af-default-login", "/tmp/af-default-login"),
+            ("/private/tmp/af-default-login", "/TMP/AF-Default-Login"),
+        ]
+        .map(|(home, repeated_home)| (PathBuf::from(home), PathBuf::from(repeated_home)));
+        for (home, repeated_home) in linked_homes.iter().chain(&named_homes) {
+            for (key, _) in registered_provider_home_env_vars() {
+                run_profile_env_child(
+                    "default_login_dir_settings_stay_writable_when_a_profile_env_var_repeats_that_dir",
+                    root,
+                    home,
+                    key,
+                    &repeated_home.join(DEFAULT_LOGIN_DIR),
+                );
+            }
         }
-    }
+    });
 }
 
 #[test]
