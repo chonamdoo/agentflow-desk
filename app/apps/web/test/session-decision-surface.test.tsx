@@ -109,6 +109,68 @@ describe("session inline decision surface from core genuiBlocks", () => {
     expect(within(past).queryByRole("button", { name: "직접 쓸게요" })).toBeNull();
   });
 
+  it("offers the same way out on a choice card written in Express", () => {
+    const surfaceOf = (): Rec => ({
+      version: "1.0",
+      surfaceId: "it-1:0",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["t0", "cp0", "btn0"] },
+        { id: "t0", component: "Text", text: "배포 전략 선택" },
+        {
+          id: "cp0",
+          component: "ChoicePicker",
+          options: [
+            { id: "canary", label: "카나리" },
+            { id: "bluegreen", label: "블루그린" },
+          ],
+          value: { "@path": "/selected" },
+        },
+        { id: "btn0", component: "Button", child: "btn0_lbl", action: { event: { name: "next" } } },
+        { id: "btn0_lbl", component: "Text", text: "계속" },
+      ],
+      dataModel: { selected: "" },
+    });
+    const blocks = [{ blockId: "it-1:0", fenceIndex: 0, a2ui: surfaceOf(), block: surfaceOf() }];
+    useComposerStore.setState({ pendingFocus: null });
+    const { sendMessage, surface } = mount(blocks);
+    fireEvent.click(within(surface).getByRole("button", { name: "직접 쓸게요" }));
+    expect(useComposerStore.getState().pendingFocus?.draftKey).toBe("s-1");
+    expect(sendMessage).not.toHaveBeenCalled();
+    cleanup();
+    const past = mount(blocks, { current: false }).surface;
+    expect(within(past).queryByRole("button", { name: "직접 쓸게요" })).toBeNull();
+  });
+
+  it("sends the shown answers when names are padded, labels are missing or defaults are not text", async () => {
+    const { sendMessage, surface } = mount([
+      {
+        blockId: "it-1:0",
+        fenceIndex: 0,
+        block: {
+          kind: "form",
+          title: "준비한 것",
+          fields: [
+            { id: " place ", label: "장소 예약", type: "checkbox", defaultValue: true },
+            { name: " ", id: "notice", label: "안내문", type: "checkbox", defaultValue: true },
+            { id: "agree", type: "checkbox" },
+            { id: "count", label: "인원", type: "number", defaultValue: 3 },
+          ],
+        },
+      },
+    ]);
+    fireEvent.click(within(surface).getByRole("button", { name: /보내기|제출/ }));
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith(
+        "s-1",
+        { text: "준비한 것\n장소 예약: 예\n안내문: 예\nagree: 아니요\n인원: 3" },
+        "send",
+      ),
+    );
+  });
+
   it("draws check boxes as check boxes and sends each one as yes or no", async () => {
     const { sendMessage, surface } = mount([
       {

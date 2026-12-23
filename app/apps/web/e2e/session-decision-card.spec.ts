@@ -42,6 +42,11 @@ const CHECKLIST = {
   ],
 };
 
+const EXPRESS_CHOICE = `<a2ui>
+$/selected = ""
+root = Card(Column([Text("배포 전략 선택", "h2"), ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected), Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))]))
+</a2ui>`;
+
 const CONV_REF_DECISION = {
   kind: "choice_list",
   title: "예산 반영 방식",
@@ -191,6 +196,8 @@ if (input.includes("skeptical refuter stance")) {
   text = ${JSON.stringify(ROOM_CONV_REF_REPLY_TEXT)};
 } else if (input.includes("장소 예약: 예")) {
   text = "ACK_CHECKED";
+} else if (input.includes("배포 카드 요청")) {
+  text = ${JSON.stringify(`골라 주세요.\n\n${EXPRESS_CHOICE}\n`)};
 } else if (input.includes("준비 카드 요청")) {
   text = ${JSON.stringify(`알려 주세요.\n\n\`\`\`a2ui\n${JSON.stringify(CHECKLIST)}\n\`\`\`\n`)};
 } else if (input.includes("안 A")) {
@@ -325,6 +332,28 @@ test.describe("session decision card on a real server", () => {
     expect(sent).toContain("장소 예약: 예\\n안내문: 예\\n다과: 아니요\\n몇 명이 오나요: 12명");
     await expect(card.getByRole("checkbox", { name: "다과" })).toBeDisabled();
     expect(pageErrors).toEqual([]);
+  });
+
+  test("a choice card written in Express can be answered in the chat box instead", async ({
+    page,
+  }) => {
+    const api = makeApi(page);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "codex",
+      purpose: "Express choice card e2e",
+      input: { text: "배포 카드 요청" },
+    });
+    await page.goto(`${server.url}/sessions/${started.sessionId}`);
+    const card = page.getByTestId("session-inline-decision");
+    await expect(card.getByRole("button", { name: "카나리 배포" })).toBeVisible();
+    await card.getByRole("button", { name: "직접 쓸게요" }).click();
+    await expect(page.getByRole("main").getByRole("combobox")).toBeFocused();
   });
 
   test("session conversation_ref populates host messageId, rejects forged quotes, and renders quote chips and suffix", async ({
