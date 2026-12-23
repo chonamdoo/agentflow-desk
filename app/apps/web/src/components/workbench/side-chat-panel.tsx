@@ -10,6 +10,8 @@ import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { activeTurn } from "@/lib/transcript/reducer";
 
+const UNTITLED = "Side chat";
+
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useI18n();
   const { session, loading } = useSessionLookup(sessionId);
@@ -31,7 +33,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
             <span className="truncate text-[13px] font-medium">
-              {session?.title ?? t("sideChat.title")}
+              {session?.title && session.title !== UNTITLED ? session.title : t("sideChat.title")}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">

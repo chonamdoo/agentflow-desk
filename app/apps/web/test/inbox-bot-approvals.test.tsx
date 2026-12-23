@@ -1,13 +1,15 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
-import { InboxBotApprovals } from "@/components/inbox/bot-approvals";
+import { type DecisionFailures, InboxBotApprovals } from "@/components/inbox/bot-approvals";
 import {
   SIDEBAR_BOTS_QUERY_KEY,
   useBotApprovals,
   useConfirmCount,
 } from "@/components/shell/sidebar/sidebar-bots";
 import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -37,6 +39,14 @@ const card = (id: string): BotCardItem => ({
   ],
 });
 
+function Approvals({ cards }: { readonly cards?: readonly BotCardItem[] }) {
+  const loaded = useBotApprovals(cards === undefined).data ?? [];
+  const [failures, setFailures] = useState<DecisionFailures>({});
+  return (
+    <InboxBotApprovals cards={cards ?? loaded} failures={failures} onFailures={setFailures} />
+  );
+}
+
 async function emptyInboxClient() {
   const client = createMockClient();
   const snapshot = await client.getSnapshot();
@@ -53,7 +63,7 @@ it("says why a decision failed inside that card only, and sends it once", async 
     return Response.json({ error: { message: "This request changed" } }, { status: 409 });
   });
   vi.stubGlobal("fetch", fetchMock);
-  renderWithClient(<InboxBotApprovals cards={[card("one"), card("two")]} />);
+  renderWithClient(<Approvals cards={[card("one"), card("two")]} />);
   const [first, second] = screen.getAllByRole("article") as [HTMLElement, HTMLElement];
   const approve = within(first).getByRole("button", { name: "Approve" });
   fireEvent.click(approve);
@@ -97,7 +107,7 @@ it.each([
 ] as const)("offers only cancel for a stopped run (%s)", async (language, label, notice) => {
   useLocaleStore.setState({ language });
   const sent = recordRequests();
-  renderWithClient(<InboxBotApprovals cards={[waitingRun("needs_you:run-1")]} />);
+  renderWithClient(<Approvals cards={[waitingRun("needs_you:run-1")]} />);
   const stopped = screen.getByRole("article");
   expect(within(stopped).getByText(notice)).toBeTruthy();
   expect(within(stopped).getAllByRole("button")).toHaveLength(1);
@@ -113,7 +123,7 @@ it("offers only cancel for a stopped run with an approval record and options", a
   useLocaleStore.setState({ language: "ko" });
   const sent = recordRequests();
   const stopped = { ...waitingRun("resume-1"), questionOptions: ["09:00", "14:00"] };
-  renderWithClient(<InboxBotApprovals cards={[stopped]} />);
+  renderWithClient(<Approvals cards={[stopped]} />);
   const view = within(screen.getByRole("article"));
   expect(view.getByText(/멈춘 실행이에요/)).toBeTruthy();
   expect(view.queryByRole("radio")).toBeNull();
@@ -133,7 +143,7 @@ it("still lets the owner answer a question that is not a stopped run", async () 
     descriptor: { tool: "ask:owner", actionClass: "read", target: "window" },
     questionOptions: ["09:00", "14:00"],
   };
-  renderWithClient(<InboxBotApprovals cards={[question]} />);
+  renderWithClient(<Approvals cards={[question]} />);
   fireEvent.click(screen.getByRole("radio", { name: "14:00" }));
   fireEvent.click(screen.getByRole("button", { name: "Answer & Resume" }));
   await waitFor(() => expect(sent).toHaveLength(1));
@@ -147,7 +157,7 @@ it("keeps approve and deny on a question card as the server sends it", async () 
     kind: "question",
     questionOptions: ["09:00", "14:00"],
   };
-  renderWithClient(<InboxBotApprovals cards={[question]} />);
+  renderWithClient(<Approvals cards={[question]} />);
   const view = within(screen.getByRole("article"));
   expect(view.getAllByRole("radio")).toHaveLength(2);
   expect(view.getAllByRole("button").map((button) => button.textContent)).toEqual([
@@ -185,4 +195,62 @@ it("keeps the last known count when the approvals stop loading", async () => {
   up = false;
   await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
   await waitFor(() => expect(screen.getByRole("status").textContent).toBe("2 failed"));
+});
+
+const slackSend: BotCardItem = {
+  ...card("send"),
+  sendPreview: {
+    connectorId: "slack-1",
+    kind: "slack",
+    accountLabel: "Shop workspace",
+    recipientsOrTarget: ["#sales"],
+    bodyPreview: "Sale starts today",
+    attachmentSha256s: [],
+    payloadSha256: "a".repeat(64),
+  },
+};
+
+it("keeps the reason of an unconfirmed send after its card is gone", async () => {
+  let consumed = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = new URL(url, "http://desk.test").pathname;
+      if (path === "/api/bots/approvals") {
+        return Response.json({ cards: consumed ? [] : [slackSend] });
+      }
+      if (path === "/api/bots/tickets/issue") return Response.json({ ticket: "ticket-1" });
+      if (path === "/api/bots/tickets/dispatch") return Response.json({ ok: true });
+      consumed = true;
+      throw new TypeError("connection lost");
+    }),
+  );
+  renderWithClient(<Approvals />);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+  await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
+  expect(screen.getByRole("alert").textContent).toBe(
+    `Copy editor · publish_post: ${t("bots.send.unconfirmed", { channel: "Slack" })}`,
+  );
+  fireEvent.click(screen.getByRole("button", { name: t("inbox.botDecisionDismiss") }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("keeps the reason when the approval was already handled elsewhere", async () => {
+  let consumed = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (new URL(url, "http://desk.test").pathname === "/api/bots/approvals") {
+        return Response.json({ cards: consumed ? [] : [card("one")] });
+      }
+      consumed = true;
+      return Response.json({ error: { message: "Already handled" } }, { status: 409 });
+    }),
+  );
+  renderWithClient(<Approvals />);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+  await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
+  expect(screen.getByRole("alert").textContent).toBe(
+    "Copy editor · publish_post: Already handled",
+  );
 });

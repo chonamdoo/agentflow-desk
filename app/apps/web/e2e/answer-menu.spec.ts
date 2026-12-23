@@ -1,0 +1,138 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { startE2eServer } from "./support/server";
+
+const SCRIPTED_CLI = `#!/bin/sh
+case "$1" in
+  --version) echo '2.1.353 (Claude Code)'; exit 0 ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"owner@example.invalid","orgId":"org-e2e"}'; exit 0 ;;
+esac
+case " $* " in
+  *" -p "*)
+    printf '%s\\n---\\n' "$*" >> "\${0%/*}/calls"
+    while IFS= read -r line; do printf '%s\\n' "$line" >> "\${0%/*}/calls"; done
+    echo '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"정원에서 신청한 사람 수를 빼요."}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"정원에서 신청한 사람 수를 빼요."}' ;;
+esac
+`;
+
+test("an answer can be quoted or asked about on the side while the chat stays as it was", async ({
+  page,
+}, info) => {
+  test.setTimeout(90_000);
+  page.setDefaultTimeout(15_000);
+  let bin = "";
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      bin = join(base, "scripted-cli");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "claude"), SCRIPTED_CLI, { mode: 0o755 });
+      return { ...env, AFDESK_ISOLATED_BIN_DIR: bin };
+    },
+  });
+  try {
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { session } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "남은 자리",
+      workKey: "task:seats",
+    });
+    const turnCount = async (id: string) => (await api("GET", `/sessions/${id}`)).turns.length;
+    const sideChats = async () =>
+      (await api("GET", "/snapshot")).sessions.filter(
+        (s: { forkedFrom?: { kind?: string } }) => s.forkedFrom?.kind === "side_chat",
+      );
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${session.id}`);
+    const main = page.getByRole("main");
+    const box = main.getByRole("combobox", { name: "메시지" });
+    await main.getByRole("button", { name: "입력 도구" }).click();
+    const early = page.getByRole("menuitem", { name: /잠깐 물어보기/ });
+    await expect(early).toBeDisabled();
+    await expect(early).toContainText("첫 답변을 받은 뒤에");
+    await page.keyboard.press("Escape");
+
+    await box.fill("남은 자리는 어떻게 계산해?");
+    await main.getByRole("button", { name: "전송", exact: true }).click();
+    const reply = main.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
+    await expect(reply).toBeVisible();
+    await expect.poll(async () => turnCount(session.id)).toBe(1);
+
+    await reply.hover();
+    await main.getByRole("button", { name: "답변 더 보기" }).click();
+    await page.screenshot({ path: info.outputPath("answer-menu.png") });
+    await page.getByRole("menuitem", { name: "이 답변으로 이어 묻기" }).click();
+    await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
+    await expect(box).toBeFocused();
+    expect(await turnCount(session.id)).toBe(1);
+
+    await reply.hover();
+    await main.getByRole("button", { name: "답변 더 보기" }).click();
+    await page.getByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" }).click();
+    const side = page.getByTestId("side-chat-panel");
+    await expect(side).toBeVisible();
+    const [asked] = await sideChats();
+    expect(asked.forkedFrom.sessionId).toBe(session.id);
+    expect(asked.forkedFrom.turnId).toBeTruthy();
+    expect(asked.autonomy).toBe("read_only");
+    const beforeAside = readFileSync(join(bin, "calls"), "utf8").length;
+    await side.getByRole("combobox", { name: "메시지" }).fill("마감일이 없으면?");
+    await side.getByRole("button", { name: "전송", exact: true }).click();
+    await expect(side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true })).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-chat.png") });
+    const asideCall = readFileSync(join(bin, "calls"), "utf8").slice(beforeAside);
+    expect(asideCall).toContain("마감일이 없으면?");
+    expect(asideCall).toContain("남은 자리는 어떻게 계산해?");
+    expect(await turnCount(session.id)).toBe(1);
+    await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
+    await expect(side.getByRole("button", { name: "입력 도구" })).toHaveCount(0);
+
+    await main.getByRole("button", { name: "입력 도구" }).click();
+    await page.getByRole("menuitem", { name: /잠깐 물어보기/ }).click();
+    await expect.poll(async () => (await sideChats()).length).toBe(2);
+    await expect(side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true })).toHaveCount(0);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-narrow.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
+    expect(titles).toHaveLength(2);
+    for (const title of titles) {
+      await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
+    }
+    await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByText(titles[0] as string)
+        .first(),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
+    await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
+  } finally {
+    if (existsSync(join(bin, "calls")))
+      appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));
+    await server.stop();
+  }
+});

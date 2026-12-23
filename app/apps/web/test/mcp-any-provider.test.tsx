@@ -138,12 +138,13 @@ describe("MCP servers of any provider", () => {
     const api = await setup(REGISTRY.slice(0, 3), ["claude", "brand-new-cli"]);
     const reason = "Unsupported MCP provider `brand-new-cli`";
     api.diffMcp.mockRejectedValue(new Error(reason));
-    api.testMcp.mockRejectedValue(new Error(reason));
+    const testReason = "No MCP server named `docs-brand-new-cli`";
+    api.testMcp.mockRejectedValue(new Error(testReason));
     const server = await row("brand-new-cli");
     expect(within(server).getByText("brand-new-cli")).toBeTruthy();
 
     fireEvent.click(within(server).getByRole("button", { name: "Test docs-brand-new-cli" }));
-    expect(await within(server).findByText(reason)).toBeTruthy();
+    expect(await within(server).findByText(testReason)).toBeTruthy();
 
     fireEvent.click(within(server).getByRole("button", { name: "Remove docs-brand-new-cli" }));
     const review = within(await screen.findByRole("dialog"));
@@ -153,6 +154,16 @@ describe("MCP servers of any provider", () => {
       true,
     );
     expect(api.removeMcp).not.toHaveBeenCalled();
+  });
+
+  it("shows the id and user scope for a provider named like a built-in property", async () => {
+    await setup([{ id: "constructor", displayName: "" }], ["constructor"]);
+    expect(within(await row("constructor")).getByText("constructor")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Add server/ }));
+    const dialog = within(await screen.findByTestId("mcp-server-dialog"));
+    const choices = within(dialog.getByTestId("mcp-provider-choice"));
+    expect(choices.getByRole("button", { name: "constructor" })).toBeTruthy();
+    expect(dialog.getByRole("button", { name: "User" })).toBeTruthy();
   });
 
   it("still offers providers when the server sends no provider list", async () => {

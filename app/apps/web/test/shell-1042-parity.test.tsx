@@ -619,7 +619,7 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     },
   );
 
-  it("links project title in AmbientTopBar back to /projects/$projectId when no session is active", async () => {
+  it("switches projects from the AmbientTopBar title, and the current one opens its project page", async () => {
     const client = createMockClient();
     const snapshot = await client.getSnapshot();
     const project = snapshot.projects[0];
@@ -652,12 +652,16 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
       </ClientProvider>,
     );
 
-    const routeTitle = await screen.findByTestId("ambient-route-title");
-    await waitFor(() => {
-      const link = routeTitle.querySelector("a");
-      expect(link?.getAttribute("href")).toBe(`/projects/${project.id}`);
-      expect(link?.getAttribute("title")).toBe(project.name);
-      expect(link?.textContent).toBe(project.name);
-    });
+    const menu = await screen.findByTestId("project-title-menu");
+    expect(menu.textContent).toBe(project.name);
+    expect(screen.getByRole("button", { name: project.name })).toBe(menu);
+    expect(menu.getAttribute("title")).toContain(project.name);
+    expect(screen.queryByTestId("ambient-route-title")).toBeNull();
+    fireEvent.pointerDown(menu, { button: 0, pointerType: "mouse" });
+    const list = await screen.findByTestId("project-title-menu-list");
+    const current = list.querySelector('[data-current="true"]');
+    expect(current?.getAttribute("href")).toBe(`/projects/${project.id}`);
+    const other = snapshot.projects.find((p) => p.id !== project.id && !p.archivedAt);
+    expect(list.querySelector(`a[href="/projects/${other?.id}/new"]`)).toBeTruthy();
   });
 });
