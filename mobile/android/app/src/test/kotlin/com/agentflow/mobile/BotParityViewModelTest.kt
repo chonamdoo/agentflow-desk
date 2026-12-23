@@ -679,12 +679,52 @@ class BotParityViewModelTest {
     }
 
     @Test
+    fun aConflictFollowedByARefusalKeepsTheRefusalNotice() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("forbidden", "이 기기 권한으로는 접근할 수 없습니다.", httpStatus = 403)
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals("이 기기 권한으로는 접근할 수 없습니다.", vm.state.value.dashboardError)
+        assertEquals("open", shownDecisions(vm).single().status)
+        assertFalse(vm.state.value.mutatingDashboard)
+    }
+
+    @Test
+    fun aConflictFollowedByAServerErrorSaysTheNewListWasNotRead() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("http_502", "대시보드를 불러오지 못했습니다 (HTTP 502)", httpStatus = 502)
+        }
+
+        vm.confirmDecision(shownDecisions(vm).first())
+        advanceUntilIdle()
+
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
+        assertEquals("open", shownDecisions(vm).single().status)
+    }
+
+    @Test
     fun aConflictWhoseNewListCannotBeReadKeepsTheShownList() = runTest {
         val repo = DecisionRepo(listOf(decision("a")))
         val vm = BotParityViewModel(repo)
         vm.bind(hostA, "b1")
         advanceUntilIdle()
-        repo.savedElsewhere = { repo.loadFailure = IllegalArgumentException("offline") }
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+        }
 
         vm.confirmDecision(shownDecisions(vm).first())
         advanceUntilIdle()

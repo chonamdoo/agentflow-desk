@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.viewmodel.BotParityUiState
 import com.agentflow.mobile.viewmodel.BotParityViewModel
@@ -194,7 +195,9 @@ class BotDecisionRenderTest {
     @Test
     fun aNewListThatCannotBeReadIsSaidOnTheScreenWithTheShownList() {
         val repo = BotParityViewModelTest.DecisionRepo(listOf(item("a", "open")))
-        repo.savedElsewhere = { repo.loadFailure = IllegalArgumentException("offline") }
+        repo.savedElsewhere = {
+            repo.loadFailure = ParityFailureException("network_error", "연결이 끊겼습니다. 다시 불러오세요.")
+        }
 
         pressOpenItemOnTheRealScreen(repo)
 
