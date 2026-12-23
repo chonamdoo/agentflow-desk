@@ -12,6 +12,7 @@ use crate::auth::try_decode_uri_component;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::skill_script_approvals::{list_scope, visible_approvals};
 use crate::routes_wave0::json_response_opts;
 
 fn parse_question_options(body: &Value) -> Vec<String> {
@@ -54,8 +55,13 @@ async fn handle_list_all_approvals(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let q = parse_query_map(ctx.raw_query);
     let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
+    let scope = list_scope(ctx);
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(bot_filter.as_deref(), status_filter.as_deref(), true)
+        let mut list =
+            db.list_bot_approval_cards(bot_filter.as_deref(), status_filter.as_deref(), true)?;
+        list.cards = visible_approvals(db, &scope, list.cards)?;
+        list.approvals = visible_approvals(db, &scope, list.approvals)?;
+        Ok(list)
     })
     .await;
     match res {
@@ -78,8 +84,12 @@ async fn handle_bot_scoped_list(bot_id: String, ctx: &Batch3Context<'_>) -> Resp
     let q = parse_query_map(ctx.raw_query);
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
     let bid = bot_id.clone();
+    let scope = list_scope(ctx);
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(Some(&bid), status_filter.as_deref(), false)
+        let mut list = db.list_bot_approval_cards(Some(&bid), status_filter.as_deref(), false)?;
+        list.cards = visible_approvals(db, &scope, list.cards)?;
+        list.approvals = visible_approvals(db, &scope, list.approvals)?;
+        Ok(list)
     })
     .await;
     match res {

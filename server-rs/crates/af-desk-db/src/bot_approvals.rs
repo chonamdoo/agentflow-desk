@@ -8,6 +8,7 @@ use crate::connectors::millis_to_iso_utc;
 use crate::migrate::{DbError, DeskDb};
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::read_bots::get_bot_on_conn;
+use crate::skill_script_approvals::card_details;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, now_millis, with_write_tx};
 
 #[derive(Debug, Clone)]
@@ -281,6 +282,9 @@ fn row_to_card_json(row: ApprovalJoinRow) -> (Value, bool, bool) {
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
     {
         card["result"] = result_val;
+    }
+    if let Some(details) = card_details(&row.action_id, args_val.as_ref()) {
+        card["skillScript"] = details;
     }
     if let Some(expl) = bot_explanation {
         card["botExplanation"] = Value::String(expl);

@@ -51,6 +51,7 @@ use crate::room_runner::{
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
+use crate::routes_batch3::skill_script_approvals;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -4794,10 +4795,15 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
-            let res = run_db(ctx.db, |db| {
+            let scope = skill_script_approvals::list_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
                 let bots =
                     crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)?;
-                let approvals = db.list_bot_approvals(None)?;
+                let approvals = skill_script_approvals::visible_approvals(
+                    db,
+                    &scope,
+                    db.list_bot_approvals(None)?,
+                )?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
             .await;
@@ -8076,7 +8082,7 @@ async fn handle_bot_subroute(
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(activation) => skill_script_approvals::activation_response(activation, ctx).await,
             Err(err) => db_error_response(err, &b1),
         });
     }
