@@ -51,6 +51,7 @@ pub(crate) struct AfCliCapabilities {
     pub(crate) effort_max: FeatureSupport,
     pub(crate) effort_max_syntax: Option<EffortMaxSyntax>,
     pub(crate) managed_cost_observation: FeatureSupport,
+    pub(crate) gc_run: FeatureSupport,
 }
 
 impl AfCliCapabilities {
@@ -60,6 +61,7 @@ impl AfCliCapabilities {
             parallel_review: self.parallel_review,
             effort_max: self.effort_max,
             managed_cost_observation: self.managed_cost_observation,
+            gc_run: self.gc_run,
         }
     }
     pub(crate) fn unavailable_all(
@@ -78,6 +80,7 @@ impl AfCliCapabilities {
             effort_max: support,
             effort_max_syntax: None,
             managed_cost_observation: support,
+            gc_run: support,
         }
     }
 
@@ -87,6 +90,7 @@ impl AfCliCapabilities {
             self.parallel_review,
             self.effort_max,
             self.managed_cost_observation,
+            self.gc_run,
         ]
         .into_iter()
         .any(|s| {
@@ -378,30 +382,36 @@ impl AfCliCapabilityProbe {
         let probe = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = guard;
-            let isolation_active = probe.publish_isolation;
-            if let Ok((exe_path, state_root)) = super::cli::resolve_af_launch_for_probe(
-                &data_dir,
-                &data_dir,
-                None,
-                isolation_active,
-            )
-            .await
-            {
-                let _ = probe
-                    .probe_or_cached_with_launch(
-                        &data_dir,
-                        &data_dir,
-                        &exe_path,
-                        state_root.as_deref(),
-                        isolation_active,
-                    )
-                    .await;
-            } else {
-                let _ = probe
-                    .probe_or_cached(&data_dir, &data_dir, isolation_active)
-                    .await;
-            }
+            probe.refresh_from(&data_dir).await;
         });
+    }
+
+    pub(crate) async fn refresh(&self) {
+        if let Some(data_dir) = self.data_dir.clone() {
+            self.refresh_from(&data_dir).await;
+        }
+    }
+
+    async fn refresh_from(&self, data_dir: &Path) {
+        let isolation_active = self.publish_isolation;
+        if let Ok((exe_path, state_root)) =
+            super::cli::resolve_af_launch_for_probe(data_dir, data_dir, None, isolation_active)
+                .await
+        {
+            let _ = self
+                .probe_or_cached_with_launch(
+                    data_dir,
+                    data_dir,
+                    &exe_path,
+                    state_root.as_deref(),
+                    isolation_active,
+                )
+                .await;
+        } else {
+            let _ = self
+                .probe_or_cached(data_dir, data_dir, isolation_active)
+                .await;
+        }
     }
 
     pub(crate) async fn probe_or_cached(
@@ -826,6 +836,7 @@ impl AfCliCapabilityProbe {
             effort_max,
             effort_max_syntax,
             managed_cost_observation: FeatureSupport::Unsupported,
+            gc_run: parse_gc_run_from_help(&top_help),
         }
     }
 }
@@ -969,6 +980,16 @@ fn parse_capabilities_json(
         Some(_) => return JsonCapsOutcome::Invalid,
     };
 
+    let gc_run = match caps_obj.get("gc_run") {
+        None => FeatureSupport::Unsupported,
+        Some(Value::Object(entry)) => match entry.get("supported").and_then(Value::as_bool) {
+            Some(true) => FeatureSupport::Supported,
+            Some(false) => FeatureSupport::Unsupported,
+            None => return JsonCapsOutcome::Invalid,
+        },
+        Some(_) => return JsonCapsOutcome::Invalid,
+    };
+
     JsonCapsOutcome::Parsed(AfCliCapabilities {
         executable_path: executable_path.to_path_buf(),
         executable_sha256: sha256.to_string(),
@@ -979,6 +1000,7 @@ fn parse_capabilities_json(
         effort_max,
         effort_max_syntax,
         managed_cost_observation,
+        gc_run,
     })
 }
 
@@ -1031,6 +1053,20 @@ fn segment_has_exact_flag(segment: &str, flag: &str) -> bool {
     segment
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .any(|word| word == flag)
+}
+
+fn parse_gc_run_from_help(out: &AfProbeOutput) -> FeatureSupport {
+    if out.timed_out || out.truncated {
+        return FeatureSupport::ProbeFailed;
+    }
+    let listed = usage_segments(help_text_for_usage(out), "gc")
+        .iter()
+        .any(|segment| segment_has_exact_flag(segment, "--run"));
+    if listed {
+        FeatureSupport::Supported
+    } else {
+        FeatureSupport::Unsupported
+    }
 }
 
 fn parse_parallel_review_from_help(out: &AfProbeOutput) -> FeatureSupport {
@@ -1711,5 +1747,21 @@ mod tests {
         }
         assert_eq!(caps_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_run_is_supported_only_when_the_usage_lists_the_run_flag() {
+        let listed = ok_out("usage: af gc [--apply] | af gc --run <uuidv7> | af doctor");
+        assert_eq!(parse_gc_run_from_help(&listed), FeatureSupport::Supported);
+        let unlisted = ok_out("usage: af gc [--apply] | af start --run <uuidv7> | af doctor");
+        assert_eq!(
+            parse_gc_run_from_help(&unlisted),
+            FeatureSupport::Unsupported
+        );
+        let cut = AfProbeOutput {
+            truncated: true,
+            ..ok_out("usage: af gc [--apply]")
+        };
+        assert_eq!(parse_gc_run_from_help(&cut), FeatureSupport::ProbeFailed);
     }
 }
