@@ -3025,7 +3025,7 @@ where
     Err(DbError::Poisoned)
 }
 
-async fn drain_next_queued_turn(
+pub(crate) async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
@@ -3118,7 +3118,7 @@ async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
+pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
     state.bump_session_limit_retry_epoch(session_id);
     let handle = {
         let mut guard = state
@@ -3127,10 +3127,12 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(session_id)
     };
-    if let Some(handle) = handle {
-        state.unregister_active_account_turn(session_id);
-        let _ = handle.cancel_tx.send(());
-    }
+    let Some(handle) = handle else {
+        return false;
+    };
+    state.unregister_active_account_turn(session_id);
+    let _ = handle.cancel_tx.send(());
+    true
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
@@ -3319,6 +3321,12 @@ struct ActiveTurnSlotGuard {
     state: Arc<Batch3State>,
     session_id: String,
     turn_id: String,
+}
+
+impl ActiveTurnSlotGuard {
+    fn leave_to_next_turn(mut self) {
+        self.turn_id.clear();
+    }
 }
 
 impl Drop for ActiveTurnSlotGuard {
@@ -8411,6 +8419,23 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
     spawn_session_turn_with_provenance(params, provenance);
 }
 
+fn keep_turn_rights_until_start(
+    params: &SpawnTurnParams,
+    provenance: crate::policy_shadow::TurnProvenance,
+) {
+    let (session_id, turn_id) = (&params.session.id, &params.turn_id);
+    if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
+        &params.db, session_id, turn_id, provenance,
+    ) {
+        eprintln!("Failed to keep turn provenance for {session_id}:{turn_id}: {err}");
+    }
+    if let Some(wake) = params.turn_wake.clone() {
+        params
+            .state
+            .park_queued_turn_wake(session_id, turn_id.clone(), wake);
+    }
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
@@ -8540,6 +8565,9 @@ pub fn spawn_session_turn_with_provenance(
             .state
             .take_queued_turn_wake(&params.session.id, &params.turn_id);
     }
+    if params.is_queued_recovery {
+        keep_turn_rights_until_start(&params, provenance);
+    }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -8639,15 +8667,22 @@ pub fn spawn_session_turn_with_provenance(
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if cancel_rx.try_recv().is_ok() {
+                slot_guard.leave_to_next_turn();
                 return;
             }
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
-            let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
-                .await
-                .unwrap_or(false);
-            if !started {
+            let started = run_db(&db, move |d| {
+                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                Ok(started)
+            })
+            .await;
+            if started.is_ok() {
+                state.take_queued_turn_wake(&session.id, &turn_id);
+            }
+            if !started.unwrap_or(false) {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
@@ -11378,7 +11413,7 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
     ) {
         return true;
     }
-    if !is_retryable_failure_code(err.code) {
+    if err.code == "cli_spawn_failed" || !is_retryable_failure_code(err.code) {
         return false;
     }
     let lower = err.message.to_ascii_lowercase();
@@ -11393,12 +11428,33 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
         "econnreset",
         "etimedout",
         "502 bad gateway",
-        "503 ",
         "504 gateway",
-        "529",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || ["503 ", "529"]
+            .iter()
+            .any(|needle| mentions_standalone_status_code(&lower, needle))
+}
+
+fn mentions_standalone_status_code(text: &str, needle: &str) -> bool {
+    let ends_token = |c: char| c.is_whitespace() || matches!(c, '"' | ',' | '{' | '}');
+    let glued = |near: Option<char>, beyond: Option<char>| match near {
+        Some('.' | ',') => beyond.is_some_and(|c| c.is_ascii_digit()),
+        other => other.is_some_and(char::is_alphanumeric),
+    };
+    text.match_indices(needle).any(|(start, _)| {
+        let (before, rest) = text.split_at(start);
+        let after = &rest[needle.trim_end().len()..];
+        let mut left = before.chars().rev();
+        let mut right = after.chars();
+        let head = before.rsplit(ends_token).next().unwrap_or_default();
+        let tail = after.split(ends_token).next().unwrap_or_default();
+        !glued(left.next(), left.next())
+            && !glued(right.next(), right.next())
+            && !head.contains(['/', '\\'])
+            && !tail.trim_end_matches('\\').contains(['/', '\\'])
+    })
 }
 
 const PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -17761,6 +17817,93 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "attempt 1 fileEvidence leaked: {leaked:?}"
         );
         harness.finish();
+    }
+
+    #[test]
+    fn transient_retry_ignores_spawn_failures_and_status_digits_inside_other_text() {
+        let retried: Vec<(&str, &str)> = [
+            (
+                "cli_spawn_failed",
+                "Failed to start /opt/tools 529 503 build/claude: No such file or directory (os error 2)",
+            ),
+            (
+                "cli_spawn_failed",
+                "Failed to start /opt/connection refused/claude: Permission denied (os error 13)",
+            ),
+            ("cli_exit_nonzero", "cannot open /tmp/run-529/state.db"),
+            ("cli_exit_nonzero", "cannot open /tmp/af-529-7/state.db"),
+            ("cli_exit_nonzero", "cannot open /srv/cache/503 directory"),
+            ("cli_exit_nonzero", "cannot open C:\\Users\\dev\\529\\state.db"),
+            ("cli_exit_nonzero", "request req_011CQ529abc was rejected"),
+            ("cli_exit_nonzero", "process 15290 exited"),
+            ("cli_exit_nonzero", "wrote 1503 rows"),
+            ("cli_exit_nonzero", "npm error code E503 in the log"),
+            ("cli_exit_nonzero", "prompt used 12,503 tokens"),
+            ("cli_exit_nonzero", "stopped at 10:00:00.529 local time"),
+            ("cli_exit_nonzero", "the call took 529.7 ms"),
+        ]
+        .into_iter()
+        .filter(|&(code, message)| {
+            super::is_transient_retryable_turn_error(&super::CliTurnError::new(code, message))
+        })
+        .collect();
+        assert_eq!(retried, Vec::<(&str, &str)>::new());
+    }
+
+    #[test]
+    fn transient_retry_keeps_real_overload_status_codes() {
+        let dropped: Vec<&str> = [
+            "API Error: 529 upstream error",
+            "API Error: 529",
+            "API Error: 503 upstream error",
+            "HTTP/1.1 503 upstream error",
+            "503 Service Unavailable",
+            "upstream replied (529).",
+            "upstream replied status=529, retry later",
+            r#"{"type":"error","status":529}"#,
+            r#"{"error":{"code":529,"url":"https://api.example.com/v1/messages"}}"#,
+            r#"{"code":"529","detail":"see https://status.example.com"}"#,
+            r#"{\"code\":\"529\"}"#,
+        ]
+        .into_iter()
+        .filter(|message| {
+            !super::is_transient_retryable_turn_error(&super::CliTurnError::new(
+                "cli_failed",
+                *message,
+            ))
+        })
+        .collect();
+        assert_eq!(dropped, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn transient_retry_decides_the_same_for_registered_and_unregistered_providers() {
+        let real = [
+            "API Error: 529 upstream error",
+            "API Error: 503 upstream error",
+        ];
+        let path = "cannot open /srv/run-529/503 directory";
+        for provider in crate::providers::SupportedProvider::ALL
+            .map(crate::providers::SupportedProvider::id)
+            .into_iter()
+            .chain(["local-llm"])
+        {
+            let retried = |stderr: &str| {
+                super::is_transient_retryable_turn_error(&super::classify_cli_turn_error(
+                    provider,
+                    "",
+                    stderr,
+                    Some(1),
+                ))
+            };
+            assert_eq!(real.map(retried), [true, true], "{provider}");
+            assert!(!retried(path), "{provider}");
+        }
+        let acp_retried = |raw: &str| {
+            super::is_transient_retryable_turn_error(&crate::agy_acp::classify_acp_error_text(raw))
+        };
+        assert_eq!(real.map(acp_retried), [true, true]);
+        assert!(!acp_retried(path));
     }
 
     #[test]

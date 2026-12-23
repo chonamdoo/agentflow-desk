@@ -165,6 +165,14 @@ impl RecallProjectScope {
         Some(ids.into_iter().collect())
     }
 
+    pub(crate) fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
+        if self.is_restricted() {
+            Registry::aliases(db)
+        } else {
+            Ok(Registry::default())
+        }
+    }
+
     pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
         if !self.is_restricted() {
             return Ok(None);

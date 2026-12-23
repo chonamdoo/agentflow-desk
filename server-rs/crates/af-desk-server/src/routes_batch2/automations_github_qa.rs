@@ -667,11 +667,14 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         if scope.is_restricted() {
-            if body.get("budgets").is_none() {
-                body["budgets"] = json!([]);
+            let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
+            if body["budgets"].is_null() {
+                body["budgets"] = stored["budgets"].take();
+            } else {
+                crate::mobile_project_scope::keep_hidden_budgets(
+                    &aliases, &scope, &stored, &mut body,
+                );
             }
-            let stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
-            crate::mobile_project_scope::keep_hidden_budgets(&aliases, &scope, &stored, &mut body);
         }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(
@@ -1238,7 +1241,8 @@ async fn handle_automations(
                     }
                     if let Some(ref pid) = project_filter {
                         list.retain(|a| {
-                            crate::automation_engine::automation_matches_project(a, pid)
+                            scope.allows(Some(pid), &aliases)
+                                && crate::automation_engine::automation_matches_project(a, pid)
                         });
                     }
                     if want_list_envelope {
@@ -1701,7 +1705,10 @@ async fn handle_automations(
                         "Invalid projectId",
                     ));
                 }
-                list.retain(|a| crate::automation_engine::automation_matches_project(a, &pid));
+                list.retain(|a| {
+                    scope.allows(Some(&pid), &aliases)
+                        && crate::automation_engine::automation_matches_project(a, &pid)
+                });
             }
             crate::automation_engine::sharing::export_all(&list, &token)
         })
@@ -1739,7 +1746,8 @@ async fn handle_automations(
                 db,
                 &data_dir,
                 project_id.as_deref(),
-                |project_id| scope.allows_or_projectless(project_id, &aliases),
+                &aliases,
+                &scope,
                 limit,
             )?;
             if let Value::Array(items) = &mut upcoming {
@@ -2338,11 +2346,7 @@ async fn handle_automations(
                     )?;
                     if action_kind == "skip-next" || action_kind == "unskip-next" {
                         let upcoming = crate::automations_catalog::list_upcoming_runs(
-                            db,
-                            &data_dir,
-                            scope_pid,
-                            |_| true,
-                            100,
+                            db, &data_dir, scope_pid, &aliases, &scope, 100,
                         )?;
                         let want_skipped = action_kind == "skip-next";
                         let mut matched = upcoming
@@ -2791,9 +2795,21 @@ async fn handle_github(
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
+            if let Some(requested) = project_id_opt.as_deref()
+                && let Some(refusal) =
+                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
+                        .await
+            {
+                return Some(refusal);
+            }
             let (pr, project_opt) =
                 match find_pr_and_project(ctx, &aliases, &scope, pr_ref, project_id_opt).await {
                     Ok(pair) => pair,
+                    Err(resp)
+                        if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
+                    {
+                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                    }
                     Err(resp) => return Some(*resp),
                 };
             let Some(project) = project_opt else {
@@ -2804,6 +2820,12 @@ async fn handle_github(
                     ctx,
                 ));
             };
+            if let Some(refusal) =
+                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
+                    .await
+            {
+                return Some(refusal);
+            }
             let repo = match repo_or_err(&project, ctx) {
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),

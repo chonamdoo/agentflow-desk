@@ -592,7 +592,7 @@ pub async fn handle(
         let write_scope = scope.clone();
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
-            let aliases = Registry::aliases(db)?;
+            let aliases = write_scope.aliases_in(db)?;
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(usage) = body.get_mut("usage") {
                 crate::mobile_project_scope::keep_hidden_budgets(
