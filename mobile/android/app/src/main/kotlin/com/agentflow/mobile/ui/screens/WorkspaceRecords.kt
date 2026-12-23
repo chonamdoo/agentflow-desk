@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import com.agentflow.mobile.viewmodel.ProjectNoteEditor
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -93,7 +94,14 @@ internal fun RegisteredProject.activeProjectSessions() =
     sessions.filter { it.projectId == projectId && !it.isArchived && it.sessionId.isNotBlank() }.distinctBy { it.sessionId }
 
 @Composable
-internal fun SessionRecords(host: HostProfile, project: RegisteredProject, workspace: WorkspaceViewModel) {
+internal fun SessionRecords(
+    host: HostProfile,
+    project: RegisteredProject,
+    workspace: WorkspaceViewModel,
+    gitWork: GitWorkViewModel,
+    writable: Boolean,
+    online: Boolean,
+) {
     val sessions = project.activeProjectSessions()
     var sessionId by remember { mutableStateOf(sessions.firstOrNull()?.sessionId) }
     var page by remember { mutableStateOf(RecordPage.GIT) }
@@ -108,8 +116,16 @@ internal fun SessionRecords(host: HostProfile, project: RegisteredProject, works
         Text("대화를 선택하세요")
         return
     }
+    if (page == RecordPage.GIT) {
+        key(host, project.projectId, session.sessionId) {
+            val work = remember { gitWork.of(host, project.projectId, session.sessionId) }
+            SessionGitPanel(work, writable, online, project.defaultBranch)
+        }
+        return
+    }
+    if (!online) return
     var retry by remember { mutableIntStateOf(0) }
-    val query = ProjectQuery.Session(session.sessionId, page == RecordPage.GIT)
+    val query = ProjectQuery.Session(session.sessionId, git = false)
     key(host, project.projectId, query, retry) {
         var result by remember { mutableStateOf<Result<ProjectRecord>?>(null) }
         LaunchedEffect(Unit) { result = workspace.record(host, project.projectId, query) }
@@ -130,13 +146,6 @@ internal fun SessionRecords(host: HostProfile, project: RegisteredProject, works
 private fun SessionRecordBody(record: ProjectRecord) {
     var visible by remember { mutableIntStateOf(20) }
     val count = when (record) {
-        is ProjectRecord.Git -> {
-            SettingsRow(record.branch ?: "브랜치 미확인", subtitle = "앞섬 ${record.ahead} · 뒤처짐 ${record.behind}")
-            if (record.files.isEmpty() && !record.truncated) Text("변경한 파일이 없습니다")
-            if (record.truncated) Text("서버에서 일부 변경만 받았습니다.")
-            record.files.take(visible).forEach { Text(it) }
-            record.files.size
-        }
         is ProjectRecord.Commands -> {
             Text("명령 원문과 출력은 표시하지 않습니다.")
             if (record.events.isEmpty()) Text("기록된 명령이 없습니다")
@@ -145,7 +154,7 @@ private fun SessionRecordBody(record: ProjectRecord) {
             }
             record.events.size
         }
-        is ProjectRecord.Note -> return
+        is ProjectRecord.Git, is ProjectRecord.Note -> return
     }
     if (visible < count) TextButton({ visible += 20 }) { Text("더 보기 ($visible/$count)") }
 }

@@ -95,6 +95,7 @@ import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.GitWorkViewModel
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.persistentListOf
@@ -294,6 +295,7 @@ class UpdatesSettingsViewModelAndUiTest {
                         host = host, snapshot = snapshot, online = true, scope = host.scope,
                         selected = selection.value, onSelectProject = { selection.value = it },
                         splitProjects = split, workspace = workspace,
+                        gitWork = GitWorkViewModel(FakeWorkspace(), FakeGitWork()),
                         onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
                         onEvidence = {}, onModels = { Result.success(emptyList()) },
                         onBack = { error("프로젝트 목록을 벗어났습니다") }, onAllWork = {},
