@@ -148,8 +148,8 @@ class HostConnectionRepositoryImpl internal constructor(
         val remaining = store.readProfiles().filterNot { it.id == profileId }
         val nextActive = remaining.firstOrNull { it.isActive } ?: remaining.firstOrNull()
         val normalized = remaining.map { it.copy(isActive = it.id == nextActive?.id) }
-        store.saveProfiles(normalized)
         store.saveToken(profileId, null)
+        store.saveProfiles(normalized)
         val token = nextActive?.let { store.readToken(it.id) }
         publishActiveHost(normalized, nextActive, token)
     }
