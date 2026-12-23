@@ -241,12 +241,12 @@ impl Desk {
         });
         desk.project_a = desk.create_project("proj-a").await;
         desk.project_b = desk.create_project("proj-b").await;
-        desk.session = desk.create_session().await;
+        desk.session = desk.create_session(&desk.project_b, &desk.work).await;
         desk
     }
 
-    async fn create_session(&self) -> String {
-        let body = json!({ "role": "worker", "projectId": self.project_b, "cwd": self.work });
+    async fn create_session(&self, project: &str, folder: &Path) -> String {
+        let body = json!({ "role": "worker", "projectId": project, "cwd": folder });
         let created = self.owner_post("/api/sessions", body).await;
         created["session"]["id"]
             .as_str()
@@ -692,4 +692,99 @@ async fn phones_commit_and_push_in_allowed_projects() {
         problems.extend(desk.problem(&label, &reply, &before, &want));
     }
     assert_no_problems(&problems);
+}
+
+#[tokio::test]
+async fn an_allowed_session_never_changes_another_projects_repository() {
+    let mut desk = Desk::start().await;
+    let base = desk.base.clone();
+    let proj_a = desk.root.join("proj-a");
+    let outside = desk.root.join("outside-worktree");
+    let inside_a = proj_a.join("borrowed");
+    for (folder, branch) in [(&outside, "side"), (&inside_a, "borrowed")] {
+        let folder = folder.to_str().expect("path");
+        git(&desk.work, &["worktree", "add", "-q", "-b", branch, folder]);
+    }
+    let nested = proj_a.join("nested");
+    fs::create_dir_all(&nested).expect("create nested project");
+    git(&nested, &["init", "-q", "-b", "main"]);
+    git(&nested, &["config", "user.name", "Test"]);
+    git(&nested, &["config", "user.email", "test@example.com"]);
+    let nested_head = commit_file(&nested, "tracked.txt");
+    let body = json!({ "name": "nested", "path": nested });
+    desk.owner_post("/api/projects", body).await;
+
+    let only_a = desk
+        .phone("mobile:standard", Some(json!([desk.project_a])))
+        .await;
+    let only_b = desk
+        .phone("mobile:standard", Some(json!([desk.project_b])))
+        .await;
+    let any = desk.phone("mobile:standard", None).await;
+    let forbidden = Want::Refused(StatusCode::FORBIDDEN, "project_forbidden");
+    let mut problems = Vec::new();
+
+    let work = desk.work.clone();
+    for (what, folder) in [
+        ("the folder of proj-b", &work),
+        ("a worktree of proj-b", &outside),
+        ("a worktree of proj-b inside proj-a", &inside_a),
+        ("a registered project inside proj-a", &nested),
+    ] {
+        desk.session = desk.create_session(&desk.project_a, folder).await;
+        for request in desk.requests() {
+            desk.reset(&request.remote_main, &request.remote_feat);
+            fs::write(folder.join("tracked.txt"), "edited\n").expect("edit tracked file");
+            let before = desk.repos();
+            let reply = desk
+                .session_git_raw(&only_a, request.action, &request.body)
+                .await;
+            let label = format!("{what} | {} {}", request.action, request.body);
+            problems.extend(desk.problem(&label, &reply, &before, &forbidden));
+        }
+    }
+    assert_no_problems(&problems);
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), nested_head);
+
+    let inside_b = desk.work.join("docs");
+    fs::create_dir_all(&inside_b).expect("create a folder in proj-b");
+    let own_nested = proj_a.join("own");
+    fs::create_dir_all(&own_nested).expect("create a repository in proj-a");
+    git(&own_nested, &["init", "-q", "-b", "main"]);
+    git(&own_nested, &["config", "user.name", "Test"]);
+    git(&own_nested, &["config", "user.email", "test@example.com"]);
+    commit_file(&own_nested, "tracked.txt");
+    let (project_a, project_b) = (desk.project_a.clone(), desk.project_b.clone());
+    for (what, caller, project, folder) in [
+        ("own worktree", &only_b, &project_b, &outside),
+        ("own subfolder", &only_b, &project_b, &inside_b),
+        (
+            "own repository in a subfolder",
+            &only_a,
+            &project_a,
+            &own_nested,
+        ),
+        ("own folder", &only_a, &project_a, &proj_a),
+        ("a phone without a limit", &any, &project_a, &outside),
+    ] {
+        desk.reset(&base, &base);
+        let top = PathBuf::from(git(folder, &["rev-parse", "--show-toplevel"]));
+        fs::write(top.join("tracked.txt"), format!("{what}\n")).expect("edit tracked file");
+        let head = git(folder, &["rev-parse", "HEAD"]);
+        desk.session = desk.create_session(project, folder).await;
+        let reply = desk
+            .session_git(caller, "commit", json!({ "message": what }))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{what}: {}", reply.body);
+        assert_eq!(git(folder, &["rev-parse", "HEAD^"]), head, "{what}");
+    }
+
+    desk.reset(&base, &base);
+    desk.session = desk.create_session(&project_b, &outside).await;
+    let reply = desk
+        .session_git(&only_b, "push", json!({ "branch": "side" }))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let side = git(&outside, &["rev-parse", "HEAD"]);
+    assert_eq!(desk.origin_branch("side"), side);
 }
