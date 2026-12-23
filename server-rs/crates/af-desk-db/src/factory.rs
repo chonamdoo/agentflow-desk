@@ -709,6 +709,68 @@ fn parse_existing_loop_object(raw: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+const DIGEST_TITLES_PER_GROUP: usize = 10;
+
+fn factory_digest_notice_body(digest: &Value) -> String {
+    let groups = [
+        ("완료", "shipped"),
+        ("거절", "rejected"),
+        ("대기", "waiting"),
+    ]
+    .map(|(label, key)| {
+        (
+            label,
+            digest[key]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+    });
+    let mut lines = vec![
+        groups
+            .map(|(label, entries)| format!("{label} {}건", entries.len()))
+            .join(" · "),
+    ];
+    for (label, entries) in groups {
+        lines.extend(
+            entries
+                .iter()
+                .take(DIGEST_TITLES_PER_GROUP)
+                .filter_map(|entry| entry["title"].as_str())
+                .map(|title| format!("- {label}: {}", title.replace(['\r', '\n'], " "))),
+        );
+    }
+    lines.join("\n")
+}
+
+fn raise_factory_digest_notice_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    day: &str,
+    digest: &Value,
+    at: &str,
+) -> Result<(), DbError> {
+    let id = format!("inbox:factory-digest:{project_id}:{day}");
+    let inserted = tx.execute(
+        "INSERT INTO inbox_items ( \
+            id, kind, status, priority, notify, title, body, project_id, attempts, created_at, updated_at \
+         ) VALUES (?1, 'message', 'open', 'low', 'factory', ?2, ?3, ?4, 1, ?5, ?5) \
+         ON CONFLICT(id) DO NOTHING",
+        params![
+            id,
+            format!("공장 하루 요약 ({day})"),
+            factory_digest_notice_body(digest),
+            project_id,
+            at
+        ],
+    )?;
+    if inserted > 0 {
+        let item = get_inbox_item_on_conn(tx, &id)?;
+        append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
+    }
+    Ok(())
+}
+
 impl DeskDb {
     /// Atomically updates `projects.autonomy_mode`, optional `projects.factory_limits`, and synchronizes `factory_loops`.
     #[cfg(any(test, feature = "test-support"))]
@@ -2649,6 +2711,7 @@ impl DeskDb {
                     "factory.digest.created",
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
+                raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
                 Ok(json!({
                     "id": id,
                     "projectId": pid,
