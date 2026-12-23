@@ -112,7 +112,15 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
  * permission level live under the message box (the composer), not here, so they aren't shown
  * twice.
  */
-export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
+export function ThreadHeader({
+  session,
+  running,
+  hideProjectMenu,
+}: {
+  session: Session;
+  running: boolean;
+  hideProjectMenu?: boolean;
+}) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
   const viewport = useViewport();
@@ -133,6 +141,8 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
   const fresh = useStartFresh(session, running);
 
   const everyday = isEverydaySession(session);
+  const projectMenu =
+    viewport.phone && !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const title =
     session.role === "orchestrator"
       ? t("role.orchestrator")
@@ -149,18 +159,27 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         <RoleBadge role={session.role} short />
       )}
       <div className="flex min-w-0 shrink items-baseline gap-2 overflow-hidden sm:min-w-[10rem]">
-        {viewport.phone && project && session.role !== "orchestrator" && (
+        {projectMenu && (
           <ProjectTitleMenu
-            project={project}
-            className="max-w-[45%] shrink-0 text-[length:var(--t-ui)]"
+            project={projectMenu}
+            className={cn(
+              "text-[length:var(--t-ui)]",
+              session.role !== "pm" && "max-w-[45%] shrink-0",
+            )}
           />
         )}
-        <h1 className="min-w-0 truncate text-[14px] font-medium">{title}</h1>
+        <h1
+          className={cn(
+            "min-w-0 truncate text-[length:var(--t-body)] font-medium",
+            projectMenu && session.role === "pm" && "sr-only",
+          )}
+        >
+          {title}
+        </h1>
         <span
           className={cn(
             "shrink-0 text-2xs",
             session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
-            viewport.phone && session.role === "agent" && !session.archivedAt && "sr-only",
           )}
         >
           {statusLabel[session.status]}

@@ -763,6 +763,7 @@ export function RoleChat({
       >
         <ThreadView
           sessionId={session.id}
+          hideProjectMenu={hideHeader}
           empty={starters}
           pinnedBanner={pinnedBanner}
           beforeSend={beforeSend}

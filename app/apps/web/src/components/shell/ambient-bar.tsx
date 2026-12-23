@@ -171,7 +171,7 @@ export function AmbientTopBar({
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
-          {project ? <ProjectTitleMenu project={project} className="shrink-0" /> : null}
+          {project ? <ProjectTitleMenu project={project} /> : null}
           {showRouteTitle ? (
             <span
               data-testid="ambient-route-title"

@@ -119,6 +119,7 @@ function TranscriptSkeleton() {
  */
 export function ThreadView({
   sessionId,
+  hideProjectMenu,
   empty,
   focusItemId,
   aboveComposer,
@@ -136,6 +137,7 @@ export function ThreadView({
   deferClearOnIntercept,
 }: {
   sessionId: string;
+  hideProjectMenu?: boolean;
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
@@ -261,7 +263,7 @@ export function ThreadView({
       data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
-      <ThreadHeader session={session} running={running} />
+      <ThreadHeader session={session} running={running} hideProjectMenu={hideProjectMenu} />
       {belowHeader}
       <McpNotice session={session} />
       {history && (
