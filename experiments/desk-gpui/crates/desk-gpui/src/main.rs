@@ -2668,6 +2668,7 @@ pub struct DeskApp {
     pending_new_project_starter: Option<PendingProjectStarterPrefill>,
     thread_pending_questions: Vec<crate::session_question_card::SessionQuestionMeta>,
     thread_transcript_user_questions: Vec<desk_protocol::UserQuestionItemFields>,
+    tool_approvals: features::tool_approvals::ToolApprovals,
     thread_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     thread_question_notice_session_id: Option<String>,
     pending_question_respond_epochs: Arc<Mutex<HashMap<(String, String), u64>>>,
@@ -5694,6 +5695,7 @@ impl DeskApp {
             pending_new_project_starter: None,
             thread_pending_questions: Vec::new(),
             thread_transcript_user_questions: Vec::new(),
+            tool_approvals: Default::default(),
             thread_question_drafts:
                 crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
                     shared_question_in_flight.clone(),
@@ -6983,6 +6985,7 @@ impl DeskApp {
     }
 
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
+        self.sync_tool_approvals();
         let (matching, matching_questions) = {
             let inbox = self.inbox_pane.read(cx);
             let approvals = filter_session_pending_approvals(
@@ -9623,6 +9626,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.read_tool_approvals();
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
@@ -10942,6 +10946,7 @@ impl DeskApp {
             BackendMsg::ToggleTheme => {
                 self.toggle_theme(cx);
             }
+            BackendMsg::ToolApproval(msg) => self.on_tool_approval_msg(msg, cx),
             BackendMsg::SessionTranscriptChanged(sid) => {
                 if self.active_session_id.as_deref() == Some(sid.as_str()) {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -10955,6 +10960,7 @@ impl DeskApp {
                 phase,
                 heartbeat,
             } => {
+                self.tool_approvals.turn_moved(&session_id, &turn_id);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.apply_turn_progress(&session_id, &turn_id, label, phase, heartbeat, cx);
                 });
@@ -19568,6 +19574,10 @@ impl DeskApp {
                 .flex_col()
                 .overflow_hidden()
                 .when_some(
+                    self.render_tool_approval_dock(palette, viewport_height, cx),
+                    |el, dock| el.child(dock),
+                )
+                .when_some(
                     self.render_thread_question_dock(palette, viewport_height, cx),
                     |el, dock| el.child(dock),
                 )
@@ -20390,6 +20400,10 @@ impl DeskApp {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
+                            .when_some(
+                                self.render_tool_approval_dock(palette, viewport_height, cx),
+                                |el, dock| el.child(dock),
+                            )
                             .when_some(
                                 self.render_thread_question_dock(palette, viewport_height, cx),
                                 |el, dock| el.child(dock),

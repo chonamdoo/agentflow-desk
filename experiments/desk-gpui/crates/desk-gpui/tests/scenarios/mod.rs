@@ -113,6 +113,12 @@ pub mod state_journey_contract;
 #[cfg(unix)]
 #[path = "../state_journey_real_server.rs"]
 pub mod state_journey_real_server;
+#[cfg(unix)]
+#[path = "../tool_approval_real_server_journey.rs"]
+pub mod tool_approval_real_server_journey;
+#[cfg(unix)]
+#[path = "../support/tool_approval_server.rs"]
+pub mod tool_approval_server;
 #[path = "../ui_layout_audit.rs"]
 pub mod ui_layout_audit;
 #[path = "../ux_reliability_layout.rs"]

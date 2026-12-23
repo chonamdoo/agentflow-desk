@@ -68,6 +68,12 @@ screens! {
         frame: Center,
         required: [Typical, Busy],
     },
+    ToolApprovals => {
+        key: "thread.tool-approvals",
+        entries: fixtures::tool_approvals::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Busy, Blocked, LongText],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,

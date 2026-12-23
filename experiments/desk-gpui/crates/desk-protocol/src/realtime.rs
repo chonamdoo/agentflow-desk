@@ -142,6 +142,9 @@ pub enum RealtimeNotice {
     SessionTranscriptChanged {
         session_id: String,
     },
+    ToolApprovalsChanged {
+        session_id: String,
+    },
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1317,6 +1320,12 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             composition_id: extract_non_empty_str(payload, &["compositionId", "id"]),
             action: extract_non_empty_str(payload, &["action"]),
         }],
+        "session.tool_approval.requested" | "session.tool_approval.resolved" => {
+            extract_non_empty_str(payload, &["sessionId"])
+                .map(|session_id| RealtimeNotice::ToolApprovalsChanged { session_id })
+                .into_iter()
+                .collect()
+        }
         "session.archived" => extract_archived_session_notice(raw).into_iter().collect(),
         "session.updated" if is_archived_session_payload(payload) => {
             extract_archived_session_notice(raw).into_iter().collect()

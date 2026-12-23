@@ -64,6 +64,7 @@ pub mod setup;
 pub mod starter_issues;
 pub mod state;
 pub mod subagents;
+pub mod tool_approvals;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;

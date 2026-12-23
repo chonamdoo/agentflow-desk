@@ -1635,7 +1635,7 @@ fn wrap_scroll_reveal(
         .into_any_element()
 }
 
-fn handle_tab_key(event: &KeyDownEvent, window: &mut Window) -> bool {
+pub(crate) fn handle_tab_key(event: &KeyDownEvent, window: &mut Window) -> bool {
     let ks = &event.keystroke;
     if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
         if ks.modifiers.shift {
@@ -1650,7 +1650,7 @@ fn handle_tab_key(event: &KeyDownEvent, window: &mut Window) -> bool {
     }
 }
 
-fn is_plain_activation_key(event: &KeyDownEvent) -> bool {
+pub(crate) fn is_plain_activation_key(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     !event.is_held
         && !ks.modifiers.control

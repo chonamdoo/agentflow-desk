@@ -470,6 +470,7 @@ pub enum BackendMsg {
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
+    ToolApproval(crate::features::tool_approvals::ToolApprovalMsg),
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1237,6 +1238,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::ToolApproval(_)
                 | Self::SubagentStopFailed(_)
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
@@ -12338,6 +12340,9 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::SessionTranscriptChanged { session_id } => {
             Some(BackendMsg::SessionTranscriptChanged(session_id))
         }
+        RealtimeNotice::ToolApprovalsChanged { session_id } => Some(BackendMsg::ToolApproval(
+            crate::features::tool_approvals::ToolApprovalMsg::Changed { session_id },
+        )),
         RealtimeNotice::SessionTurnProgress {
             session_id,
             turn_id,
