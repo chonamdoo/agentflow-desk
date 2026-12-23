@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -398,6 +399,57 @@ class UpdatesSettingsViewModelAndUiTest {
             composeRule.onNodeWithTag("project-two").assertDoesNotExist()
             composeRule.onNodeWithTag("project-three").assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun theCompactionRowsStayInGeneralSettingsWhenTheComputerCannotBeReached() {
+        val host = hostProfile("mobile:standard")
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = host,
+                    serverVersion = null,
+                    reachable = false,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onReadAloudScope = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("일반"))
+        composeRule.onNodeWithText("일반").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("연결 확인 필요"))
+        composeRule.onNodeWithTag("compaction-settings").assertExists()
+        composeRule.onNodeWithText("연결 확인 필요").assertIsDisplayed()
+        composeRule.onNodeWithTag("compaction-auto").assertHasNoClickAction()
     }
 
     @Test
