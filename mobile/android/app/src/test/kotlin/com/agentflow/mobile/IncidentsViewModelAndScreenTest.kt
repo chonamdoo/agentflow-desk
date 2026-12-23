@@ -92,7 +92,7 @@ class IncidentsViewModelAndScreenTest {
     @Test
     fun viewModelSanitizesFailuresAndCancelsStaleLoadOnRetry() = runTest(mainDispatcher) {
         val cases = listOf(
-            UnauthorizedSessionException() to "연결이 만료됐습니다. 기기를 다시 연결하세요.",
+            UnauthorizedSessionException() to "연결이 만료됐어요. 다시 연결해 주세요.",
             SecurityException("raw-secret-path") to "이 기기에는 장애 초안 조회 권한이 없습니다.",
             HostNotConnectedException() to "호스트 연결을 확인한 뒤 다시 시도하세요.",
             IOException("secret-token=abc") to "호스트 연결을 확인한 뒤 다시 시도하세요.",

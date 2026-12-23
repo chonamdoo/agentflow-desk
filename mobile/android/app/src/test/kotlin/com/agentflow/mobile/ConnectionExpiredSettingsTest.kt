@@ -12,8 +12,10 @@ import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SubagentStopErrorKind
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UpdatesUiState
+import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.screens.ApprovedMemoriesScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
@@ -190,7 +192,8 @@ class ConnectionExpiredSettingsTest {
     }
 
     @Test
-    fun recallUsesTheShortSentence() {
+    fun subagentAndRecallUseTheShortSentence() {
+        assertEquals(EXPIRED_SENTENCE, formatSubagentStopErrorKo(SubagentStopErrorKind.UNAUTHORIZED))
         assertEquals(EXPIRED_SENTENCE, ConversationRecallBlockReason.Unauthorized.userFacingMessageKo)
     }
 }
