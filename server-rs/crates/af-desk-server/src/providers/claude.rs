@@ -1158,6 +1158,7 @@ impl ProviderAdapter for ClaudeAdapter {
             project_dir: Some(".claude/skills"),
             override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
+        unrecorded_worker: true,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,

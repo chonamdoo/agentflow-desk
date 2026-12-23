@@ -233,6 +233,7 @@ struct AttachInner {
     no_scope_runs: BTreeMap<String, String>,
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
+    run_skips: BTreeMap<String, AttachSkipReason>,
     run_states: BTreeMap<String, RunAttachRecord>,
     board_cards: BTreeMap<String, BoardCardRef>,
     pending_wake_cwd: Option<PathBuf>,
@@ -1386,6 +1387,11 @@ impl AfAttachSupervisor {
         self.attach_report_at(self.now_ms())
     }
 
+    pub fn skipped_run_code(&self, run: &str) -> Option<&'static str> {
+        let guard = self.inner.lock().ok()?;
+        guard.run_skips.get(run).map(|reason| reason.as_str())
+    }
+
     pub fn attach_report_at(&self, now_ms: u64) -> AttachReport {
         let Ok(guard) = self.inner.lock() else {
             return AttachReport {
@@ -1566,6 +1572,7 @@ impl AfAttachSupervisor {
                 .retain(|run, _| present_runs.contains(run));
             guard.self_refusals.clear();
             guard.run_self_refusals.clear();
+            guard.run_skips.clear();
             guard.board_cards = board_cards;
             self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
             let stalled_runs = guard
@@ -1626,6 +1633,15 @@ impl AfAttachSupervisor {
                                 .run_self_refusals
                                 .insert(run_id, reason.as_str().to_string());
                         }
+                    } else if matches!(
+                        reason,
+                        AttachSkipReason::MissingWorktree
+                            | AttachSkipReason::OtherHost
+                            | AttachSkipReason::NoHost
+                    ) && let Some(run_id) = run
+                        && let Ok(mut guard) = self.inner.lock()
+                    {
+                        guard.run_skips.insert(run_id, reason);
                     }
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
