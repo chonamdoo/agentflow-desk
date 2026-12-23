@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("an approval that arrives while the bot is open shows without a reload", async ({ page }) => {
+test("an approval shows and leaves while the bot is open without a reload", async ({ page }) => {
   const server = await startE2eServer();
   try {
     const headers = { authorization: `Bearer ${server.token}` };
@@ -44,8 +44,12 @@ test("an approval that arrives while the bot is open shows without a reload", as
     await ask("step-1");
     await expect(requests).toHaveCount(1);
     await expect(requests).toContainText("step-1");
-    await ask("step-2");
+    const { approvalId } = (await ask("step-2")) as { approvalId: string };
     await expect(requests).toHaveCount(2);
+
+    await post(`/bots/approvals/${encodeURIComponent(approvalId)}/deny`, { reason: "not today" });
+    await expect(requests).toHaveCount(1);
+    await expect(requests).toContainText("step-1");
   } finally {
     await server.stop();
   }

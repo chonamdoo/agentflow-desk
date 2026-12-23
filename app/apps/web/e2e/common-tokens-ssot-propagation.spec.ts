@@ -63,7 +63,9 @@ for (const theme of ["dark", "light"] as const) {
           const bodyBg = getComputedStyle(document.body).backgroundColor;
           const card = document.querySelector<HTMLElement>(".card");
           const cardCs = card ? getComputedStyle(card) : null;
-          const autoBtn = document.querySelector<HTMLElement>('[data-autonomy-level="auto"]');
+          const autoBtn = document.querySelector<HTMLElement>(
+            '[data-testid="autonomy-cards"] [data-autonomy-level="auto"]',
+          );
           const autoRect = autoBtn ? autoBtn.getBoundingClientRect() : null;
           const autoCs = autoBtn ? getComputedStyle(autoBtn) : null;
           const autoSvg = autoBtn?.querySelector<SVGElement>("svg");
@@ -240,7 +242,9 @@ for (const theme of ["dark", "light"] as const) {
         await page.goto(`${server.url}/settings/autonomy`, { waitUntil: "networkidle" });
         await expect(page.getByTestId("autonomy-cards")).toBeVisible({ timeout: 10000 });
         const colorCheck = await page.evaluate(() => {
-          const autoSvg = document.querySelector<SVGElement>('[data-autonomy-level="auto"] svg');
+          const autoSvg = document.querySelector<SVGElement>(
+            '[data-testid="autonomy-cards"] [data-autonomy-level="auto"] svg',
+          );
           const before = autoSvg ? getComputedStyle(autoSvg).color : null;
           const beforeBg = getComputedStyle(document.body).backgroundColor;
           document.documentElement.style.setProperty("--ember", "oklch(0.62 0.24 310)");
