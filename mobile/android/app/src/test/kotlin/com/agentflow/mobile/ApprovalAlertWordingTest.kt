@@ -20,6 +20,7 @@ import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -92,6 +93,31 @@ class ApprovalAlertWordingTest {
         assertTrue(ApprovalNotifier(app).post(approval()))
 
         assertEquals("$pushOff.", manager.getNotificationChannel(ApprovalNotifier.CHANNEL_ID).description)
+    }
+
+    @Test
+    fun startingTheAppRewordsTheChannelEvenWithoutTheNotificationPermission() {
+        val app = RuntimeEnvironment.getApplication() as AgentFlowApplication
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(
+            NotificationChannel(ApprovalNotifier.CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "승인이 필요할 때만 보냅니다."
+            },
+        )
+
+        app.onCreate()
+
+        assertEquals("$pushOff.", manager.getNotificationChannel(ApprovalNotifier.CHANNEL_ID).description)
+    }
+
+    @Test
+    fun startingTheAppAddsNoChannelToAPhoneThatNeverHadOne() {
+        val app = RuntimeEnvironment.getApplication() as AgentFlowApplication
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        app.onCreate()
+
+        assertNull(manager.getNotificationChannel(ApprovalNotifier.CHANNEL_ID))
     }
 
     private fun approval() = BotApprovalItem(

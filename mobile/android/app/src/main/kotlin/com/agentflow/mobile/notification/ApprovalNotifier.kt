@@ -105,6 +105,11 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
+    fun refreshChannelWording() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
