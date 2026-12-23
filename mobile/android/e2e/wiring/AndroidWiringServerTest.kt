@@ -385,7 +385,7 @@ class AndroidWiringServerTest {
         }
         val before = saved()
         writeTone("핵심부터 짧게")
-        await { shown("Mac에서 바꿔 주세요.") }
+        await { shown("승인·검토 권한으로 다시 연결해 주세요.") }
         assertEquals(before, saved())
 
         compose.runOnIdle { device = owner }
@@ -415,7 +415,7 @@ class AndroidWiringServerTest {
         }
         assertEquals("true", saved())
         flip()
-        await { compose.onAllNodesWithText("Mac에서 바꿔 주세요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("승인·검토 권한으로 다시 연결해 주세요.", substring = true).fetchSemanticsNodes().isNotEmpty() }
         assertEquals("true", saved())
 
         compose.runOnIdle { device = owner }
