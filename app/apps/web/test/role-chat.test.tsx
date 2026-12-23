@@ -2,7 +2,7 @@ import { SessionSnapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
-import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
+import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { ThinkPage } from "@/routes/think";
@@ -79,6 +79,39 @@ beforeEach(() => {
   useComposerStore.setState({ drafts: {} });
   useLocaleStore.setState({ language: "en" });
   speech.last = null;
+});
+
+function PickedPm({ projectId }: { projectId: string }) {
+  return <p>picked {useRoleSession("pm", projectId)?.id}</p>;
+}
+
+describe("the PM chat picked when the server names none", () => {
+  const day = (n: number) => `2026-12-0${n}T00:00:00.000Z`;
+
+  it.each([
+    ["the newest created chat", { createdAt: day(2), updatedAt: day(3) }, day(4), "s-pm-a"],
+    ["the larger id at the same time", { createdAt: day(1), updatedAt: day(4) }, day(3), "s-pm-b"],
+  ])("is %s, not the last updated one", async (_, a, updatedAtOfB, expected) => {
+    const base = createMockClient();
+    const snapshot = await base.getSnapshot();
+    const template = snapshot.sessions.find((x) => x.role === "pm" && x.projectId);
+    const projectId = template?.projectId;
+    if (!template || !projectId) throw new Error("expected a mock PM session");
+    const open = { ...template, archivedAt: null };
+    const chatA = { ...open, id: "s-pm-a", ...a };
+    const chatB = { ...open, id: "s-pm-b", createdAt: day(1), updatedAt: updatedAtOfB };
+
+    renderWithClient(<PickedPm projectId={projectId} />, {
+      ...base,
+      getSnapshot: async () => ({
+        ...snapshot,
+        sessions: [chatB, chatA],
+        roleSessions: { orchestrator: null, pms: {} },
+      }),
+    });
+
+    expect(await screen.findByText(`picked ${expected}`)).toBeTruthy();
+  });
 });
 
 describe("RoleChat before the role session exists", () => {
