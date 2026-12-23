@@ -57,7 +57,9 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
+use crate::routes_batch2::providers_secrets::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
@@ -3467,12 +3469,16 @@ async fn resolve_session_account_isolation_with_agy_home(
     let desc = official.descriptor();
     let norm_provider = official.id().to_string();
     let turn = turn.map(|(sid, tid)| (sid.to_owned(), tid.to_owned()));
-    let (accounts, selected) = run_db(db, move |d| {
-        let selected = match turn {
-            Some((sid, tid)) => d.turn_subscription_model(&sid, &tid)?,
-            None => None,
+    let login_provider = norm_provider.clone();
+    let (accounts, selected, login_in_use) = run_db(db, move |d| {
+        let (selected, login_in_use) = match turn {
+            Some((sid, tid)) => (
+                d.turn_subscription_model(&sid, &tid)?,
+                d.session_login_in_use(&sid, &login_provider)?,
+            ),
+            None => (None, None),
         };
-        Ok((d.list_provider_accounts()?, selected))
+        Ok((d.list_provider_accounts()?, selected, login_in_use))
     })
     .await
     .map_err(|err| {
@@ -3531,7 +3537,26 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else if subscription_only {
         None
     } else {
-        select_active_account_for_provider(&accounts, &norm_provider, account_id)
+        let first_enabled =
+            select_active_account_for_provider(&accounts, &norm_provider, account_id);
+        match login_in_use {
+            None => first_enabled,
+            Some(login) => login
+                .filter(|id| {
+                    !is_default_host_account_alias(id)
+                        && !desc.setup.matches_legacy_account_alias(id)
+                })
+                .and_then(|used| {
+                    accounts
+                        .iter()
+                        .find(|a| {
+                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
+                                && account_matches_enabled_provider(a, &norm_provider)
+                        })
+                        .cloned()
+                        .or(first_enabled)
+                }),
+        }
     };
     let matched_endpoint = matched
         .as_ref()
@@ -7265,6 +7290,7 @@ async fn run_gated_session_turn_attempt(
                     initial_todos,
                 }),
                 subagent_control: subagent_control_rx,
+                chat_id: Some(ctx.session_id.to_string()),
             },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
@@ -9514,6 +9540,13 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        if session.account_id.as_deref().is_none_or(str::is_empty) {
+            let (sid, used) = (session.id.clone(), resolved_account_id.clone());
+            let _ = run_db(&db, move |d| {
+                d.set_session_login_in_use(&sid, provider.id(), used.as_deref())
+            })
+            .await;
+        }
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10985,6 +11018,10 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         (error.code, error.message.clone())
                     };
+                if final_error_code == "auth_required" {
+                    let sid = session.id.clone();
+                    let _ = run_db(&db, move |d| d.release_unproven_session_login(&sid)).await;
+                }
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
@@ -12023,6 +12060,7 @@ async fn execute_session_failover_attempt(
                         initial_todos,
                     }),
                     subagent_control: fo_subagent_control_rx,
+                    chat_id: Some(attempt_session.id.clone()),
                 },
                 |_| {}
             ));
@@ -13859,6 +13897,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -13993,6 +14032,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
