@@ -1239,7 +1239,7 @@ CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TE
 CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 ```
 
-채우는 법은 하나다: `af status --all --board`의 스냅숏을 읽어 프로젝트 단위로 통째로 바꾸고(프로젝트마다 한 트랜잭션 또는 재생성 시 프로젝트별 `SAVEPOINT`), `meta` 표에 `board_schema`(`"af-board/1"`), `state_root`, `global_json`, `self_json`, `project_order_json`, 프로젝트별 `project_board:<id>`(`{control, scope, requests, prs, roles, capacity, project, snapshot_verified?}`)를 기록하며 사라진 프로젝트의 `runs`·`cards`·`projects`·`project_board:<id>`·`github_display:<id>`를 정리한다. Rust 호스트는 `HostMode::Normal` 기동 시 초기 스냅숏·`af status --all --watch --events` 이벤트 감시(`cli.rs` 단일 호출기 경유)·10초 주기 폴링·`af` 상태 변경 뒤 갱신으로 이 파일을 유지한다(`af` 실행 파일이 없는 `tools_lock_missing` 환경에서는 기존 파일을 건드리지 않는다). 평시 갱신은 `PRAGMA journal_mode = DELETE`로 동작해 `-wal`/`-shm` 사이드카를 생성하지 않으며(읽기 연결은 `PRAGMA busy_timeout = 5000`), 기존 유효 WAL 모드 파일(TS 시절 DB 등)은 `PRAGMA wal_checkpoint(TRUNCATE)`와 `PRAGMA journal_mode = DELETE`로 전환한다(전환 불가 시 재생성). 최초 생성이나 열 수 없음·스키마/무결성(`PRAGMA quick_check(1)`) 불일치로 재생성할 때는 같은 디렉터리의 임시 파일에 `DELETE` 모드의 단일 트랜잭션(프로젝트별 `SAVEPOINT`)으로 전체 스키마와 스냅숏을 채워 닫은 뒤, 기존 파일이 열리면 최선 노력으로 `wal_checkpoint(TRUNCATE)`·`DELETE` 전환을 시도하고 남은 `-wal`/`-shm`/`-journal` 사이드카를 제거한 직후 임시 파일을 `projection.db`로 원자적 `rename` 교체한다(기존 POSIX inode를 열고 있던 독자의 FD는 그대로 유지되고, 새 `DELETE` 모드 파일은 `-shm`을 공유하거나 옛 `-wal` 프레임을 재적용하거나 옛 `-journal`로 읽기 전용 오류를 내지 않는다). 단, 기동 시 게시 자격 증명 금지 경로 검사(§7.1)는 기존 파일이 손상됐으면 자동 교체하지 않고 fail-closed로 기동을 거절하며, 파일이 없거나 정상이고 `af`가 미설치(`tools_lock_missing`)가 아니면 금지 경로 검사 전에 1회 동기 스냅숏으로 최신 `af` 프로젝트·run worktree 경로를 반영한 뒤 검사한다(잠금 파일 오류·호출 실패·프로젝트 `error`/검증 오류로 스냅숏이 불완전하면 fail-closed로 기동을 거절한다).
+채우는 법은 하나다: `af status --all --board`의 스냅숏을 읽어 프로젝트 단위로 통째로 바꾸고(프로젝트마다 한 트랜잭션 또는 재생성 시 프로젝트별 `SAVEPOINT`), `meta` 표에 `board_schema`(`"af-board/1"`), `state_root`, `global_json`, `self_json`, `project_order_json`, 프로젝트별 `project_board:<id>`(`{control, scope, requests, prs, roles, capacity, project, snapshot_verified?}`)를 기록하며 사라진 프로젝트의 `runs`·`cards`·`projects`·`project_board:<id>`·`github_display:<id>`를 정리한다. Rust 호스트는 `HostMode::Normal` 기동 시 초기 스냅숏·`af status --all --watch --events` 이벤트 감시(`cli.rs` 단일 호출기 경유)·10초 주기 폴링·`af` 상태 변경 뒤 갱신으로 이 파일을 유지한다(`af` 실행 파일이 없는 `tools_lock_missing` 환경에서는 기존 파일을 건드리지 않는다). 기동 때 끝나지 않은 쓰기(`-journal`)가 남아 있으면 잠금을 잡은 뒤 한 번 되돌린다. 이것은 스냅숏 갱신이 아니므로 `tools_lock_missing`에서도 한다. 평시 갱신은 `PRAGMA journal_mode = DELETE`로 동작해 `-wal`/`-shm` 사이드카를 생성하지 않으며(읽기 연결은 `PRAGMA busy_timeout = 5000`), 기존 유효 WAL 모드 파일(TS 시절 DB 등)은 `PRAGMA wal_checkpoint(TRUNCATE)`와 `PRAGMA journal_mode = DELETE`로 전환한다(전환 불가 시 재생성). 최초 생성이나 열 수 없음·스키마/무결성(`PRAGMA quick_check(1)`) 불일치로 재생성할 때는 같은 디렉터리의 임시 파일에 `DELETE` 모드의 단일 트랜잭션(프로젝트별 `SAVEPOINT`)으로 전체 스키마와 스냅숏을 채워 닫은 뒤, 기존 파일이 열리면 최선 노력으로 `wal_checkpoint(TRUNCATE)`·`DELETE` 전환을 시도하고 남은 `-wal`/`-shm`/`-journal` 사이드카를 제거한 직후 임시 파일을 `projection.db`로 원자적 `rename` 교체한다(기존 POSIX inode를 열고 있던 독자의 FD는 그대로 유지되고, 새 `DELETE` 모드 파일은 `-shm`을 공유하거나 옛 `-wal` 프레임을 재적용하거나 옛 `-journal`로 읽기 전용 오류를 내지 않는다). 단, 기동 시 게시 자격 증명 금지 경로 검사(§7.1)는 기존 파일이 손상됐으면 자동 교체하지 않고 fail-closed로 기동을 거절하며, 파일이 없거나 정상이고 `af`가 미설치(`tools_lock_missing`)가 아니면 금지 경로 검사 전에 1회 동기 스냅숏으로 최신 `af` 프로젝트·run worktree 경로를 반영한 뒤 검사한다(잠금 파일 오류·호출 실패·프로젝트 `error`/검증 오류로 스냅숏이 불완전하면 fail-closed로 기동을 거절한다).
 
 ### 20.2 서버 DB
 
@@ -4229,6 +4229,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
+
+`§20.1`에 기동 때의 복구를 적었다. 되돌리는 것은 끝나지 않은 쓰기뿐이라 내용은 마지막으로 끝난 쓰기와 같다. 스냅숏 갱신 규칙은 그대로다.
 
 ### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
 
