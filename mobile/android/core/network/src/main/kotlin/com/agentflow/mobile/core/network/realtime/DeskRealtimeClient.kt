@@ -15,6 +15,7 @@ import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -105,6 +106,12 @@ object DeskRealtimeEventParser {
             headSeq = headSeq,
             timestampEpochMs = parseTimestampMs(root, root) ?: fallbackNowMs,
         )
+    }
+
+    internal fun parseMinEventSeq(rawJson: String): Long? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val frames = (root["events"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: listOf(root)
+        return frames.mapNotNull { frame -> frame["seq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull }.minOrNull()
     }
 
     internal fun parseMaxEventSeq(rawJson: String): Long? {
@@ -573,6 +580,7 @@ class DeskRealtimeClient(
 
         val attempt = AtomicInteger(0)
         val lastSeenSeq = AtomicReference<Long?>(null)
+        val helloSeq = AtomicLong(0L)
         val hasCompletedHandshake = AtomicBoolean(false)
         val stopReconnect = AtomicBoolean(false)
         while (currentCoroutineContext().isActive && !stopReconnect.get()) {
@@ -619,6 +627,7 @@ class DeskRealtimeClient(
                                 }
                                 return
                             }
+                            helloSeq.set(hello.seq)
                             val previousSeq = lastSeenSeq.get()
                             val subscribeFromSeq = if (previousSeq != null && hello.seq >= previousSeq) {
                                 previousSeq
@@ -657,8 +666,12 @@ class DeskRealtimeClient(
                         DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
                             lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
                         }
-                        val events = DeskRealtimeEventParser.parseFrame(text)
-                        events.forEach { event -> trySend(event) }
+                        val replayed = DeskRealtimeEventParser.parseMinEventSeq(text)?.let { it <= helloSeq.get() } == true
+                        DeskRealtimeEventParser.parseFrame(text).forEach { event ->
+                            trySend(
+                                if (replayed && event is DeskRealtimeEvent.ProviderLimitReached) event.copy(replayed = true) else event,
+                            )
+                        }
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

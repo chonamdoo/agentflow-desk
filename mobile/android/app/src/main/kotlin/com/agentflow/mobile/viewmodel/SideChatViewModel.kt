@@ -104,7 +104,7 @@ class SideChatViewModel @Inject constructor(
             val question = asked.input.trim()
             val result = asked.sessionId?.let { id -> sessions.sendMessage(id, question).map { id } }
                 ?: sideChats.start(current.host, current.parentSessionId, question)
-            if (binding != current) return@launch
+            if (binding !== current) return@launch
             result
                 .onSuccess { id ->
                     _state.update {

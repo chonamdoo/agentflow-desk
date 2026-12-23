@@ -74,6 +74,7 @@ import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
@@ -124,6 +125,7 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import okio.BufferedSink
 import retrofit2.Response
+import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import retrofit2.http.Tag
 import retrofit2.http.Body
@@ -185,6 +187,9 @@ interface AgentFlowApiService {
 
     @GET("/api/bots/approvals")
     suspend fun getBotApprovals(): Response<BotApprovalsResponseDto>
+
+    @GET("/api/tool-approvals")
+    suspend fun getToolApprovals(@Query("status") status: String): Response<SessionToolApprovalsListDto>
 
     @POST("/api/bots/tickets/issue")
     suspend fun issueBotTicket(
@@ -343,6 +348,7 @@ interface AgentFlowApiService {
     suspend fun sendSessionMessage(
         @Path("id") sessionId: String,
         @Body request: SendMessageRequestDto,
+        @Tag computer: ActiveHostEndpoint? = null,
     ): Response<SendMessageResponseDto>
 
     @POST("/api/sessions/{id}/interrupt")
@@ -364,6 +370,7 @@ interface AgentFlowApiService {
     suspend fun openProjectPm(
         @Path("id") projectId: String,
         @Body request: OpenProjectPmRequestDto,
+        @Tag computer: ActiveHostEndpoint? = null,
     ): Response<OrchestratorSessionResponseDto>
 
     @POST("/api/orchestration/orchestrator/messages")

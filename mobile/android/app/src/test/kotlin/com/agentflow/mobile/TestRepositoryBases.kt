@@ -52,6 +52,7 @@ internal interface TestQuickInstructionRepository : QuickInstructionRepository {
         text: String,
         attachments: List<ChatAttachmentDraft>,
         account: NewChatAccount?,
+        onCreated: () -> Unit,
     ): Result<String> =
         error("Unexpected startProjectChat($projectId)")
 

@@ -161,6 +161,7 @@ internal fun ProjectSessionScreen(
     sideChat: SideChatUi? = null,
     onQuoteAnswer: ((messageId: String) -> Unit)? = null,
     onReturnToDraft: ((messageId: String) -> Unit)? = null,
+    keepsReturnButton: Boolean = MobileScope.isMobileOwner(scope),
     usageLimit: UsageLimitUi? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -411,7 +412,8 @@ internal fun ProjectSessionScreen(
                     askAside = askAside,
                     provider = session?.provider,
                     usageLimit = usageLimit.takeIf { state.messages[index].messageId == lastSentId && !isTurnActive && !state.isSending },
-                    onReturnToDraft = onReturnToDraft?.takeIf { canSendRole && !state.isSending && state.messages[index].canReturnToDraft },
+                    onReturnToDraft = onReturnToDraft?.takeIf { keepsReturnButton && state.messages[index].canReturnToDraft },
+                    canReturnNow = canSendRole && !state.isSending,
                 )
             }
             if (state.isSending) {
@@ -669,6 +671,7 @@ internal fun SessionMessageRow(
     provider: String? = null,
     usageLimit: UsageLimitUi? = null,
     onReturnToDraft: ((messageId: String) -> Unit)? = null,
+    canReturnNow: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -711,12 +714,13 @@ internal fun SessionMessageRow(
                     SecondaryActionButton(
                         label = "입력창에 넣기",
                         onClick = { onReturnToDraft(message.messageId) },
+                        enabled = canReturnNow,
                         modifier = Modifier.testTag("message-return-${message.messageId}"),
                     )
                 }
             }
         }
-        message.isUsageLimit && usageLimit != null -> UsageLimitCard(provider, usageLimit)
+        message.isUsageLimit && usageLimit != null -> UsageLimitCard(provider, usageLimit, message.content)
         message.isError -> {
             NoticeBox(
                 title = "실행 오류",

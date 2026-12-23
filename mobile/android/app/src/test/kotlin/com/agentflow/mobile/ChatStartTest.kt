@@ -3,11 +3,14 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.resolveChatStart
+import com.agentflow.mobile.navigation.waitsForSend
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -43,12 +46,28 @@ class ChatStartTest {
     @Test
     fun withoutASavedProjectTheMostRecentConversationOpens() {
         assertEquals("b" to "b-1", start(null))
-        assertEquals("b" to "b-1", start(LastChat("removed", "a-old")))
+        assertEquals("b" to "b-1", start(LastChat("removed", "gone")))
     }
 
     @Test
-    fun aProjectWithoutConversationsStartsANewOne() {
-        assertEquals("c" to null, start(LastChat("c", null)))
+    fun anEmptyLastProjectOpensTheMostRecentConversationOfAll() {
+        assertEquals("b" to "b-1", start(LastChat("c", null)))
+    }
+
+    @Test
+    fun onlyAPickThatWouldOpenANewConversationWaitsForTheSend() {
+        val projects = listOf(alpha, beta, empty)
+        assertTrue(waitsForSend("a", true, "c"))
+        assertFalse(waitsForSend("a", true, "c", projects))
+        assertTrue(waitsForSend("c", true, "a", projects))
+        assertTrue(waitsForSend(null, true, "c", projects))
+        assertFalse(waitsForSend("c", true, "c", projects))
+        assertFalse(waitsForSend("a", false, "c"))
+    }
+
+    @Test
+    fun aNewConversationStartsOnlyWhenThereIsNoneAtAll() {
+        assertEquals("c" to null, start(LastChat("c", null), listOf(empty)))
         assertEquals("c" to null, start(null, listOf(empty)))
         assertNull(start(LastChat("a", "a-old"), emptyList()))
     }

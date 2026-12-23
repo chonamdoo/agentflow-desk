@@ -54,6 +54,12 @@ internal data class SideChatUi(
     val onAnswer: (String, Map<String, List<String>>) -> Unit,
 )
 
+internal fun sideChatBlockedReason(available: Boolean?, provider: String?, withoutReadOnly: Set<String>): String? = when {
+    available == false -> "이 컴퓨터의 AgentFlow는 따로 물어보기를 지원하지 않아요."
+    provider?.trim()?.lowercase() in withoutReadOnly -> "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요."
+    else -> null
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SideChatSheet(ui: SideChatUi, lockNotice: String?) {
