@@ -1128,7 +1128,7 @@ async fn multi_account_flag_preserves_account_selection_required_over_headroom_s
     drop(listener);
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut child = std::process::Command::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .env("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")
         .env("AFDESK_TOKEN", TEST_TOKEN)
         .arg("--host")

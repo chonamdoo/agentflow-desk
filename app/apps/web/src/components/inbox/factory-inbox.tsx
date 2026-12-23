@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Factory, FileCheck, Newspaper, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import { SpecDecision } from "@/components/factory/spec-approval";
+import { InboxSpecDecision } from "@/components/factory/spec-approval";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
@@ -12,13 +12,13 @@ import { InboxActions, PrReviewStatus } from "./inbox-actions";
 
 const DIGEST = "inbox:factory-digest:";
 const ESCALATED = "inbox:factory-escalated:";
-const SPEC = "inbox:factory-spec:";
+const SERVER_ITEM = "factory:";
 
 /** Which factory inbox item this is (§10.1), from the ids the factory gives them. */
 export function factoryInboxKind(item: InboxItem): "digest" | "escalated" | "spec" | null {
   if (item.id.startsWith(DIGEST)) return "digest";
   if (item.id.startsWith(ESCALATED)) return "escalated";
-  if (item.id.startsWith(SPEC)) return "spec";
+  if (item.kind === "spec_approval" && item.id.startsWith(SERVER_ITEM)) return "spec";
   return null;
 }
 
@@ -136,7 +136,6 @@ function EscalationCard({ item }: { item: InboxItem }) {
 
 /** A feature's spec waiting for your approval before it is built (spec approval on). */
 function SpecCard({ item }: { item: InboxItem }) {
-  const itemId = item.id.slice(SPEC.length);
   const open = item.status === "open";
   return (
     <div
@@ -155,20 +154,14 @@ function SpecCard({ item }: { item: InboxItem }) {
             <Markdown>{item.body}</Markdown>
           </div>
         )}
-        {/* The factory raises it with the spec's version as its `updatedAt`. */}
-        {open && item.projectId && (
-          <SpecDecision
-            projectId={item.projectId}
-            itemId={itemId}
-            version={item.updatedAt}
-            compact
-          />
+        {open && item.projectId && item.itemId && (
+          <InboxSpecDecision projectId={item.projectId} itemId={item.itemId} />
         )}
-        {item.projectId && (
+        {item.projectId && item.itemId && (
           <Button size="sm" variant="ghost" asChild>
             <Link
               to="/projects/$projectId/factory/$itemId"
-              params={{ projectId: item.projectId, itemId }}
+              params={{ projectId: item.projectId, itemId: item.itemId }}
             >
               Open the work item
             </Link>
