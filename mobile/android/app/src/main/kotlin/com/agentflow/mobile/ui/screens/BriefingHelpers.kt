@@ -88,10 +88,11 @@ fun resolveHomeComposerPermissionMode(
             policyLabel = "기기 읽기 전용",
         )
     }
+    val projectName = selectedProject?.name ?: "선택한 프로젝트"
     return PermissionLevel.from(selectedProject?.autonomy)?.let { level ->
         HomeComposerPermissionMode(
             label = level.labelKo,
-            detail = level.descriptionKo,
+            detail = if (level == PermissionLevel.AUTO) "${projectName}는 ${level.descriptionKo}" else level.descriptionKo,
             isReadOnly = level == PermissionLevel.READ_ONLY,
             policyLabel = level.labelKo,
         )

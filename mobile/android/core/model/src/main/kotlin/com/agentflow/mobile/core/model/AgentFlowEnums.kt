@@ -94,7 +94,7 @@ enum class PermissionLevel(val wire: String, val labelKo: String, val descriptio
     AUTO(
         "auto",
         "자동",
-        "묻지 않고 파일을 고치고 명령을 실행해요. 작업 폴더 밖을 막는지는 프로바이더마다 달라요.",
+        "작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
     ),
     FULL("full", "전체 허용", "묻지 않고 모두 실행해요."),
     ;
