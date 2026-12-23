@@ -1,5 +1,10 @@
 import type { Session } from "@codeden/contracts";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useMutationState,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -34,6 +39,7 @@ export function lastFinishedAnswer(
 
 export function useTellPm(session: Session) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { lang, t } = useI18n();
   const projectArchived = useProjectArchived(session.projectId);
@@ -43,10 +49,15 @@ export function useTellPm(session: Session) {
   };
   const mutationKey = ["tell-pm", session.id];
   const pending = useIsMutating({ mutationKey }) > 0;
+  const told = useMutationState({
+    filters: { mutationKey, status: "success" },
+    select: (sent) => (sent.state.variables as TellPmInput).answerId,
+  });
   const tell = useMutation({
     networkMode: "always",
     retry: false,
     mutationKey,
+    gcTime: Number.POSITIVE_INFINITY,
     onMutate: () => ({ epoch: getComposerDraftAuthEpoch() }),
     mutationFn: async ({ kind, about, answer }: TellPmInput) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
@@ -56,20 +67,23 @@ export function useTellPm(session: Session) {
       return client.orchestration.send("pm", projectId, { text }, "queue");
     },
     onSuccess: ({ status }, { kind }, { epoch }) => {
-      if (kind === "note" || epoch !== getComposerDraftAuthEpoch()) return;
-      toast.success(t("tellPm.taskSent"), {
+      if (epoch !== getComposerDraftAuthEpoch()) return;
+      toast.success(t(kind === "task" ? "tellPm.taskSent" : "tellPm.noteSent"), {
         description: t(status === "queued" ? "tellPm.queued" : "tellPm.started"),
         action: { label: t("tellPm.open"), onClick: openPm },
       });
     },
-    onError: (error) => toast.error(t("tellPm.error"), { description: error.message }),
+    onError: (error, _input, started) => {
+      if (started?.epoch !== getComposerDraftAuthEpoch()) return;
+      toast.error(t("tellPm.error"), { description: error.message });
+    },
   });
   return {
     available: Boolean(projectId) && !projectArchived && !session.archivedAt,
     pending,
-    toldAnswerId: tell.isSuccess ? tell.variables.answerId : undefined,
+    hasTold: (answerId: string) => told.includes(answerId),
     tell: (input: TellPmInput) => {
-      if (!pending) tell.mutate(input);
+      if (queryClient.isMutating({ mutationKey }) === 0) tell.mutate(input);
     },
     openPm,
   };

@@ -749,6 +749,7 @@ export const enPages = {
   "tellPm.noteLead": "Here is an answer from a quick side question, for your reference.",
   "tellPm.source": "From the chat: {title} (chat ID {id})",
   "tellPm.taskSent": "Asked the PM to take this on",
+  "tellPm.noteSent": "Told the PM",
   "tellPm.started": "The PM starts reading and answering now.",
   "tellPm.queued": "The PM reads it after finishing the current answer.",
   "tellPm.open": "Open PM chat",

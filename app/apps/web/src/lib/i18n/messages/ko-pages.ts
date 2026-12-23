@@ -744,6 +744,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "tellPm.noteLead": "잠깐 물어보고 받은 답변이에요. 참고해 주세요.",
   "tellPm.source": "나온 대화: {title} (대화 번호 {id})",
   "tellPm.taskSent": "PM에게 새 작업으로 부탁했어요",
+  "tellPm.noteSent": "PM에게 알려 줬어요",
   "tellPm.started": "PM이 읽고 답하기 시작해요.",
   "tellPm.queued": "PM이 하던 답변을 마치면 읽어요.",
   "tellPm.open": "PM 대화 열기",
