@@ -35,7 +35,7 @@ class StoppedRunPanelTest {
         botDisplayName = "처음 보는 봇",
         runId = "r1",
         actionId = "needs_you:r1",
-        descriptor = ActionDescriptor("local-llm", ActionClass.WRITE_LOCAL, "r1", "", 1, true, false),
+        descriptor = ActionDescriptor("local-llm", ActionClass.WRITE_EXTERNAL, "r1", "", 1, true, false),
         botProseNote = "",
         createdAtEpochMs = 1L,
         expiresAtEpochMs = 0L,

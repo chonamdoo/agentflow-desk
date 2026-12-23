@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalFeedState
@@ -148,6 +149,7 @@ class StoppedRunRepositoryTest {
         assertEquals(listOf("ask-5", "ask-3", "needs_you:r1"), items.map { it.approvalId })
         assertEquals(listOf(false, true, true), items.map { it.stoppedRun })
         assertEquals(listOf(false, false, true), items.map { it.isStoppedRunWithoutRecord })
+        assertEquals(ActionClass.WRITE_EXTERNAL, items.last().descriptor.actionClass)
         val row = snapshot.boardCards.single { it.approvalId == "needs_you:r1" }
         assertEquals("처음 보는 봇", row.title)
         assertNull(row.kindTag)
