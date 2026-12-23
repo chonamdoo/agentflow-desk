@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-#[path = "common/push_capture.rs"]
-mod push_capture;
-use push_capture::{CapturedPushes, capture_pushes};
+#[path = "support/fake_push.rs"]
+mod fake_push;
+use fake_push::{Pushes, start_fake_push};
 
 const TOKEN: &str = "pa13-personal-action-approval-token-0123456789";
 const UNSEEN_PROVIDER: &str = "unseen-provider";
@@ -2829,7 +2829,9 @@ async fn duplicate_preproposed_actions_and_confirm_repeat_edit_enforce_dedup() {
     h.shutdown().await;
 }
 
-async fn register_phones(h: &TestHarness) {
+async fn register_phones(h: &TestHarness) -> Pushes {
+    let (config, captured) = start_fake_push(&h.root, Arc::default()).await;
+    h.server.set_mobile_push_config_override(Some(config));
     for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
         let bearer = pair_mobile_device(h.port(), "mobile:standard", device).await;
         let (st, registered) = send_http(
@@ -2842,6 +2844,7 @@ async fn register_phones(h: &TestHarness) {
         .await;
         assert_eq!(st, StatusCode::OK, "{registered}");
     }
+    captured
 }
 
 fn announced(h: &TestHarness) -> Vec<Value> {
@@ -2871,7 +2874,7 @@ fn announcement(action: &Value, bot_id: &str, conversation_id: &str) -> Value {
 }
 
 async fn assert_pushed_once_per_phone(
-    captured: &CapturedPushes,
+    captured: &Pushes,
     announcements: &[Value],
     names: &HashMap<String, String>,
 ) {
@@ -3010,8 +3013,7 @@ async fn personal_approvals_reach_screens_and_phones_once_for_every_provider() {
     let h = TestHarness::start("announce-providers").await;
     let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
     let mut scope = seed_personal_scope(&h, provider.addr).await;
-    let (captured, push_server) = capture_pushes(&h.server, &h.root).await;
-    register_phones(&h).await;
+    let captured = register_phones(&h).await;
 
     let mut expected = Vec::new();
     let mut names = HashMap::new();
@@ -3080,7 +3082,6 @@ async fn personal_approvals_reach_screens_and_phones_once_for_every_provider() {
     assert_pushed_once_per_phone(&captured, &expected, &names).await;
     assert_eq!(provider.write_count(), 0);
 
-    push_server.abort();
     h.shutdown().await;
 }
 
@@ -3089,8 +3090,7 @@ async fn refused_unsaved_and_repeated_personal_requests_are_not_announced() {
     let h = TestHarness::start("announce-negative").await;
     let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
     let scope = seed_personal_scope(&h, provider.addr).await;
-    let (captured, push_server) = capture_pushes(&h.server, &h.root).await;
-    register_phones(&h).await;
+    let captured = register_phones(&h).await;
     let names = HashMap::from([(scope.bot_id.clone(), "PA13 Action Bot".to_string())]);
 
     grant_mail(&h, &scope, true).await;
@@ -3178,6 +3178,5 @@ async fn refused_unsaved_and_repeated_personal_requests_are_not_announced() {
     assert_pushed_once_per_phone(&captured, &expected, &names).await;
     assert_eq!(provider.write_count(), 0);
 
-    push_server.abort();
     h.shutdown().await;
 }

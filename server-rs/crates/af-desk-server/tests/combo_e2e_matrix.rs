@@ -27,6 +27,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 mod common;
+#[path = "support/fake_push.rs"]
+mod fake_push;
+#[path = "combo_e2e_matrix/phone_push_events.rs"]
+mod phone_push_events;
 
 use common::fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 use common::matrix::{

@@ -25,9 +25,10 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 
-#[path = "common/push_capture.rs"]
-mod push_capture;
-use push_capture::capture_pushes;
+#[path = "support/fake_push.rs"]
+mod fake_push;
+
+use fake_push::{Pushes, start_fake_push};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const UNSEEN_PROVIDER: &str = "unseen-provider";
@@ -49,6 +50,16 @@ impl TestHarness {
             "af-mobile-parity-e2e-{label}-{}-{seq}-{nanos}",
             std::process::id()
         ));
+        Self::open(root).await
+    }
+
+    async fn restart(self) -> Self {
+        self.srv.shutdown().await;
+        Self::open(self.root).await
+    }
+
+    async fn open(root: PathBuf) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let data_dir = root.join("data");
         let lock_dir = root.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -81,6 +92,42 @@ impl TestHarness {
 
     fn root(&self) -> &Path {
         &self.root
+    }
+
+    async fn new_inbox_item(&self, pushes: &Pushes, id: &str) -> Vec<String> {
+        DeskDb::open(
+            &self.root.join("data/agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+        .append_event(
+            None,
+            "inbox.created",
+            &json!({ "item": { "id": id, "kind": "message", "notify": "needs_you" } }),
+        )
+        .expect("append event");
+        let (st, saved) = send_http(
+            self.port(),
+            "PATCH",
+            "/api/settings",
+            Some(TEST_TOKEN),
+            Some(&json!({ "notifications": { "sound": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pushes.lock().expect("pushes").is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no push for {id}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::mem::take(&mut *pushes.lock().expect("pushes"))
+            .into_iter()
+            .map(|(_, push)| {
+                let delivery = push["deliveryId"].as_str().expect("deliveryId");
+                delivery.split_once(':').expect("seq:id").1.to_string()
+            })
+            .collect()
     }
 
     async fn stop(self) {
@@ -766,11 +813,17 @@ fn openssl_cross_checks_p256_verify_es256_sign_and_rs256_sign() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+async fn capture_pushes(h: &TestHarness) -> Pushes {
+    let (push_config, captured) = start_fake_push(h.root(), Arc::default()).await;
+    h.srv.set_mobile_push_config_override(Some(push_config));
+    captured
+}
+
 #[tokio::test]
 async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
     let h = TestHarness::start("push-live").await;
 
-    let (captured, mock_task) = capture_pushes(&h.srv, h.root()).await;
+    let captured = capture_pushes(&h).await;
 
     let (sid_ios, tok_ios) = pair_mobile(h.port(), "dev-ios", None).await;
     let (_sid_and, tok_and) = pair_mobile(h.port(), "dev-android", None).await;
@@ -1070,7 +1123,6 @@ async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
         );
     }
 
-    mock_task.abort();
     h.stop().await;
 }
 
@@ -1088,7 +1140,7 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
         "connector.test.example:80",
         upstream.local_addr().expect("upstream addr"),
     );
-    let (captured, mock_task) = capture_pushes(&h.srv, h.root()).await;
+    let captured = capture_pushes(&h).await;
     for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
         let (_, bearer) = pair_mobile(h.port(), device, None).await;
         let (st, registered) = send_http(
@@ -1241,8 +1293,32 @@ async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
         assert!(!raw.contains(private), "{private} leaked: {raw}");
     }
 
-    mock_task.abort();
     h.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_does_not_push_old_things_again() {
+    let first = TestHarness::start("push-restart").await;
+    let (config, pushes) = start_fake_push(first.root(), Arc::default()).await;
+    first
+        .srv
+        .set_mobile_push_config_override(Some(config.clone()));
+    let (_, phone) = pair_mobile(first.port(), "dev-restart", None).await;
+    let (st, registered) = send_http(
+        first.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&phone),
+        Some(&json!({ "platform": "apns", "token": "apns-restart" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{registered}");
+
+    assert_eq!(first.new_inbox_item(&pushes, "before").await, ["before"]);
+    let second = first.restart().await;
+    second.srv.set_mobile_push_config_override(Some(config));
+    assert_eq!(second.new_inbox_item(&pushes, "after").await, ["after"]);
+    second.stop().await;
 }
 
 const FAKE_COMPUTER_HELPER: &str = r#"#!/usr/bin/env python3
