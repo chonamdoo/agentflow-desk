@@ -230,6 +230,15 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     let (window, app) = open_app(cx, runtime, base_url, None).await;
     assert_viewing(cx, &app, &beta, Some(&latest));
     eprintln!("LAST_CONVERSATION_LATEST_VERIFIED");
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            assert!(
+                window.focused(cx).is_some(),
+                "a conversation that opens on time takes the cursor"
+            );
+        })
+        .expect("draw the opened conversation");
     let mode = open_late(cx, &app, |app, _| {
         app.center_mode = CenterMode::WorkspaceEmpty;
         app.show_global_search_modal = true;
