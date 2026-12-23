@@ -585,8 +585,10 @@ final class PhoneActionsRealServerTests: XCTestCase {
             router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://room?roomId=r-link&deviceId=\(device)")))
             try await wait("방 화면") { stores.roomDetail.state.room?.id == "r-link" }
             XCTAssertEqual(router.homePath.last, .roomDetail(roomId: "r-link", roomName: "그룹 대화"))
+            try await wait("그룹 입력창 안내 글") { self.labels(in: window).contains("그룹에 할 말을 입력하세요…") }
             router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://session?sessionId=\(sessionId)")))
             try await wait("대화 화면") { stores.projectSession.state.session?.id == sessionId }
+            try await wait("프로젝트 대화 입력창 안내 글") { self.labels(in: window).contains("메시지 또는 작업을 입력하세요…") }
             router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://bot?botId=linked")))
             try await wait("봇 화면") {
                 guard case .botThread("linked", _, _)? = router.homePath.last else { return false }
@@ -600,9 +602,9 @@ final class PhoneActionsRealServerTests: XCTestCase {
             coldRouter.homePath = [.botThread(botId: "linked", botName: "봇 대화", runId: nil)]
             try await wait("봇 목록보다 먼저 연 봇 화면의 이름") {
                 coldStores.bots.state.bots.contains { $0.id == "linked" }
-                    && self.labels(in: coldWindow).contains("\(botName)에게 말하기")
+                    && self.labels(in: coldWindow).contains("\(botName)에게 메시지 입력…")
             }
-            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 말하기"))
+            XCTAssertFalse(labels(in: coldWindow).contains("봇 대화에게 메시지 입력…"))
         }
     }
 
