@@ -2518,6 +2518,7 @@ pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, 
      FROM sessions AS s \
      WHERE s.worktree_origin = 'desk_created' \
        AND s.archived_at IS NOT NULL \
+       AND s.deleted_at IS NULL \
        AND s.worktree_removed_at IS NULL \
        AND s.worktree_retire_state = 'idle' \
        AND s.project_id IS NOT NULL \
