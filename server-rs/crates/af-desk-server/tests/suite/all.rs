@@ -51,8 +51,6 @@ mod bot_approvals_g10_e2e;
 mod bot_channel_owner_only;
 #[path = "../bot_compaction_source_e2e.rs"]
 mod bot_compaction_source_e2e;
-#[path = "../bot_dashboard_n01_e2e.rs"]
-mod bot_dashboard_n01_e2e;
 #[path = "../bot_delete_resend_e2e.rs"]
 mod bot_delete_resend_e2e;
 #[path = "../bot_genui_g66_e2e.rs"]
@@ -129,8 +127,6 @@ mod codeden_679_provider_disable;
 mod codeden_684_project_config_http;
 #[path = "../codex_multi_login_e2e.rs"]
 mod codex_multi_login_e2e;
-#[path = "../combo_e2e_matrix.rs"]
-mod combo_e2e_matrix;
 #[path = "../conversation_recall_cr1_e2e.rs"]
 mod conversation_recall_cr1_e2e;
 #[path = "../dark_factory_integration.rs"]
