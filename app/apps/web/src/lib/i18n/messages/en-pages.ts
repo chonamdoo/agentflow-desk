@@ -378,11 +378,16 @@ export const enPages = {
   "composer.level.supervised": "Supervised",
   "composer.level.auto": "Auto",
   "composer.level.full": "Full",
-  "composer.levelHint.read_only":
-    "Can read and run checks, but never edits files, commits or pushes.",
-  "composer.levelHint.supervised": "Asks before edits and commands.",
+  "composer.levelHint.read_only": "Only reads files. Never edits or commits.",
+  "composer.levelHint.supervised":
+    "Asks before editing files or running commands. A provider that cannot ask does not edit files instead.",
   "composer.levelHint.auto": "Works freely in its worktree and asks only for risky actions.",
-  "composer.levelHint.full": "Never asks.",
+  "composer.levelHint.full": "Runs everything without asking.",
+  "composer.levelHint.unattended":
+    "Runs while nobody is watching, so it does not ask. It skips anything it would have to ask about.",
+  "composer.levelFullUnattended":
+    "Runs everything without asking, even while nobody is watching. Use it only for work you trust.",
+  "composer.levelFullImport": "Check the prompt before you switch it on.",
   "composer.noReadOnly": "This provider can't enforce read-only.",
   "composer.plan": "Plan",
   "composer.planMode": "Plan mode",

@@ -376,10 +376,16 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.level.supervised": "승인 후 실행",
   "composer.level.auto": "자동",
   "composer.level.full": "전체 허용",
-  "composer.levelHint.read_only": "조회와 검사만 하고 파일 수정, 커밋, 푸시는 하지 않아요.",
-  "composer.levelHint.supervised": "파일을 수정하거나 명령을 실행하기 전에 승인을 요청해요.",
+  "composer.levelHint.read_only": "파일을 읽기만 해요. 고치거나 커밋하지 않아요.",
+  "composer.levelHint.supervised":
+    "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
   "composer.levelHint.auto": "작업 공간 안에서 진행하고 위험한 작업만 승인을 요청해요.",
-  "composer.levelHint.full": "승인을 요청하지 않아요.",
+  "composer.levelHint.full": "묻지 않고 모두 실행해요.",
+  "composer.levelHint.unattended":
+    "사람이 보지 않을 때 실행해서 묻지 않아요. 물어봐야 하는 일은 하지 않아요.",
+  "composer.levelFullUnattended":
+    "사람이 보지 않을 때도 묻지 않고 모두 실행해요. 믿을 수 있는 일에만 쓰세요.",
+  "composer.levelFullImport": "켜기 전에 프롬프트를 확인하세요.",
   "composer.noReadOnly": "이 제공자는 읽기 전용을 보장할 수 없어요.",
   "composer.plan": "계획",
   "composer.planMode": "계획 모드",
