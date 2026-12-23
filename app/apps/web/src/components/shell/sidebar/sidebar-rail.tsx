@@ -11,10 +11,9 @@ import { useUiStore } from "@/stores/ui";
 import { Logo } from "../logo";
 import { useIsActive } from "./nav-row";
 import { ProjectTile } from "./project-group";
+import { useConfirmCount } from "./sidebar-bots";
 import { SidebarFooter } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
-
-const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 
 function RailItem({
   label,
@@ -52,9 +51,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const inboxActive = useIsActive("/inbox");
   const botsActive = useIsActive("/bots", false);
   const healthStudioActive = useIsActive("/health-studio", false);
-  const inboxCount =
-    data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind))
-      .length ?? 0;
+  const inboxCount = useConfirmCount();
 
   return (
     <aside

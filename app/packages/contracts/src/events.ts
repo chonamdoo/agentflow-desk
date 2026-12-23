@@ -79,11 +79,11 @@ export const BotApprovalCreatedPayload = z
     botId: z.string().min(1).max(128),
     runId: z.string().min(1).max(128),
     actionId: z.string().min(1).max(128).optional(),
-    actionClass: ActionClassSchema,
+    actionClass: ActionClassSchema.optional(),
     reversible: z.boolean().optional(),
     tainted: z.boolean().optional(),
-    policyEpoch: z.int().min(1),
-    expiresAt: Timestamp,
+    policyEpoch: z.int().min(1).optional(),
+    expiresAt: Timestamp.optional(),
   })
   .strict();
 export type BotApprovalCreatedPayload = z.infer<typeof BotApprovalCreatedPayload>;
@@ -690,6 +690,11 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     };
   }
 
+  if (env.type === "bot.approval.created") {
+    const { actor: _actor, actionId: _actionId, ...rest } = body;
+    return { ...env, type: "bot.approval_created", payload: rest };
+  }
+
   if (
     env.type === "bot.approval.approved" ||
     env.type === "bot.approval.denied" ||
@@ -704,19 +709,21 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
     const {
       actionId: _actionId,
       callId: _callId,
+      reason: _reason,
+      actor,
       approvedBy,
       deniedBy,
-      resolvedBy,
+      resolvedBy: answeredBy,
       ...rest
     } = body;
-    const actor = resolvedBy ?? approvedBy ?? deniedBy;
+    const resolvedBy = answeredBy ?? approvedBy ?? deniedBy ?? actor;
     return {
       ...env,
       type: "bot.approval_resolved",
       payload: {
         ...rest,
         status: rest.status ?? status,
-        ...(actor !== undefined ? { resolvedBy: actor } : {}),
+        ...(resolvedBy !== undefined ? { resolvedBy } : {}),
       },
     };
   }

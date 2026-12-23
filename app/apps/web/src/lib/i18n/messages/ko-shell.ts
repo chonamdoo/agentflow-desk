@@ -38,6 +38,29 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.filterProjects": "목록 필터",
   "nav.showProjects": "전체 {count}개 보기",
   "nav.foldProjects": "목록 접기",
+  "hostHold.title": "컴퓨터를 다시 켠 뒤 멈춰 있어요",
+  "hostHold.body":
+    "확인하고 다시 시작하세요. 그동안 새 작업, 봇, 예약은 시작하지 않아요. 내용 보기, 취소, 승인은 할 수 있어요.",
+  "hostHold.fold": "멈춘 채로 두기",
+  "hostHold.unfold": "펼치기",
+  "hostHold.resume": "다시 시작",
+  "hostHold.resuming": "다시 시작하는 중…",
+  "hostHold.resumed":
+    "다시 시작을 요청했어요. 서버가 새로 켜지는 동안 연결이 잠깐 끊겨요. 멈춘 대화는 이어서 시키면 돼요.",
+  "hostHold.failed":
+    "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요.",
+  "hostHold.lost": "서버의 답을 받지 못했어요. 연결을 확인하고, 아직 멈춰 있으면 다시 눌러 주세요.",
+  "hostHold.outside":
+    "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터의 터미널에서 실행한 다음, AgentFlow 서버를 다시 켜 주세요.",
+  "hostHold.busy": "이미 다시 시작하는 중이거나 멈춰 있지 않아요. 잠시 뒤 상태를 확인해 주세요.",
+  "hostHold.refused": "다시 시작하지 못했어요. 서버가 {status}번 오류로 답했어요.",
+  "hostHold.lockedTitle": "읽기만 할 수 있어요",
+  "hostHold.lockedBody":
+    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 AgentFlow 서버를 멈추고 터미널에서 실행하세요.",
+  "hostHold.originalId": "원래 컴퓨터 번호",
+  "hostHold.checkingTitle": "옮겨 온 데이터를 확인하고 있어요",
+  "hostHold.checkingBody":
+    "지금은 읽기만 할 수 있어요. 원격 컴퓨터에서 AgentFlow 서버를 멈춘 채로 터미널에서 차례로 실행하면 끝나요.",
   "ambient.actions": "작업 공간 메뉴",
   "nav.botsAndRooms": "내 봇과 그룹",
   "nav.pinned": "고정됨",
@@ -100,6 +123,14 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "footer.failedRecent": "대화를 불러오지 못했습니다",
   "footer.untitledRecent": "제목 없는 대화",
   "footer.emptyRecent": "최근 대화 없음",
+  "sidebar.archiveChat": "대화 보관",
+  "sidebar.archiveChatNamed": "{title} 보관",
+  "sidebar.archiveChatBody":
+    "이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
+  "sidebar.archiveChatConfirm": "보관하기",
+  "sidebar.archiveChatDone": "대화를 보관했어요",
+  "sidebar.archiveChatFailed": "대화를 보관하지 못했어요",
+  "sidebar.openArchive": "보관함 열기",
   "footer.more": "추가 작업",
   "footer.search": "전체 검색",
   "footer.usage": "내 사용량",

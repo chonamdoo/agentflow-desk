@@ -873,6 +873,11 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
                     .unwrap()
                     .contains("agy acp --login --gemini-dir")
             );
+        } else if provider == "codex" {
+            assert_eq!(
+                login_cmd["command"],
+                format!("CODEX_HOME='{expected_abs_str}' {expected_cmd}")
+            );
         } else {
             assert_eq!(login_cmd["command"], expected_cmd);
         }

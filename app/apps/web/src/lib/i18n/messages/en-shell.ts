@@ -33,6 +33,30 @@ export const enShell = {
   "nav.filterProjects": "Filter projects",
   "nav.showProjects": "View all {count} projects",
   "nav.foldProjects": "Collapse projects",
+  "hostHold.title": "Stopped after the computer restarted",
+  "hostHold.body":
+    "Check it and start again. Until then, no new tasks, bots or schedules start. You can still read, cancel and approve.",
+  "hostHold.fold": "Leave it stopped",
+  "hostHold.unfold": "Show more",
+  "hostHold.resume": "Start again",
+  "hostHold.resuming": "Starting again…",
+  "hostHold.resumed":
+    "Asked the server to start again. The connection drops for a moment while it restarts. Continue stopped chats where you left off.",
+  "hostHold.failed":
+    "The command to start again failed. Check the computer the server is on, then try again.",
+  "hostHold.lost":
+    "No answer from the server. Check the connection, and if it is still stopped, try again.",
+  "hostHold.outside":
+    "This server can't be started again from the app. Run this in a terminal on the computer it is on, then restart the AgentFlow server.",
+  "hostHold.busy": "It is already starting again, or it isn't stopped. Check again in a moment.",
+  "hostHold.refused": "Couldn't start again. The server answered with error {status}.",
+  "hostHold.lockedTitle": "Read-only for now",
+  "hostHold.lockedBody":
+    "This storage belongs to another computer, and you can't unlock it from here. Retire the original computer, then revoke its GitHub sign-in and Tailscale connection. After that, stop the AgentFlow server on the remote computer and run this in its terminal.",
+  "hostHold.originalId": "original instance ID",
+  "hostHold.checkingTitle": "Checking the data that was moved here",
+  "hostHold.checkingBody":
+    "You can only read for now. On the remote computer, keep the AgentFlow server stopped and run these in its terminal, in order, to finish.",
   "ambient.actions": "Workspace menu",
   "nav.botsAndRooms": "My bots and groups",
   "nav.pinned": "Pinned",
@@ -95,6 +119,14 @@ export const enShell = {
   "footer.failedRecent": "Unable to load conversations",
   "footer.untitledRecent": "Untitled conversation",
   "footer.emptyRecent": "No recent conversations",
+  "sidebar.archiveChat": "Archive chat",
+  "sidebar.archiveChatNamed": "Archive {title}",
+  "sidebar.archiveChatBody":
+    "This chat moves to the archive. A reply in progress stops, and a work folder only this chat used may be cleaned up.",
+  "sidebar.archiveChatConfirm": "Archive",
+  "sidebar.archiveChatDone": "Chat archived",
+  "sidebar.archiveChatFailed": "Couldn't archive the chat",
+  "sidebar.openArchive": "Open the archive",
   "footer.more": "More actions",
   "footer.search": "Search all",
   "footer.usage": "My usage",

@@ -773,6 +773,9 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("issue-detail-open-2001").click();
     await expect(page.getByTestId("issue-detail-dialog")).toBeVisible();
     await expect(page.getByTestId("issue-details")).toHaveAttribute("data-issue-number", "2001");
+    await expect(
+      page.getByTestId("issue-details").getByText("열림", { exact: true }),
+    ).toBeVisible();
     await closeDialogCleanly(page, "issue-detail-dialog");
     await page.getByTestId("github-search-clear").click();
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);

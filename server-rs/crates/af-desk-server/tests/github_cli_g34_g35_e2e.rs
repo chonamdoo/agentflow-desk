@@ -907,6 +907,164 @@ async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn standard_phone_without_a_terminal_still_commits_pushes_and_merges() {
+    let root = unique_temp_dir("phone-git");
+    let remote = root.join("remote.git");
+    fs::create_dir_all(&remote).expect("remote dir");
+    git_in(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    git_in(&repo, &["init", "-q", "-b", "feat/fix-7"]);
+    for (key, value) in [
+        ("user.email", "e2e@example.com"),
+        ("user.name", "E2E"),
+        ("remote.origin.url", "https://github.com/acme/demo.git"),
+        (
+            "remote.origin.pushurl",
+            remote.to_str().expect("utf8 remote"),
+        ),
+    ] {
+        git_in(&repo, &["config", key, value]);
+    }
+    fs::write(repo.join("README.md"), "demo\n").expect("readme");
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+    let pr = json!([{
+        "number": 7,
+        "title": "Fix pipeline",
+        "state": "OPEN",
+        "isDraft": false,
+        "url": "https://github.com/acme/demo/pull/7",
+        "headRefName": "feat/fix-7",
+        "baseRefName": "main",
+        "headRefOid": LIVE_HEAD_SHA,
+        "statusCheckRollup": []
+    }]);
+    fs::write(root.join("prs.json"), pr.to_string()).expect("prs json");
+    let dir = root.display();
+    let gh = write_fake_gh(
+        &root,
+        "fake-gh",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{dir}/gh.log"
+case "$1 $2" in
+  "api user") echo '{{"login":"octocat"}}' ;;
+  "issue list") echo '[]' ;;
+  "pr list") cat "{dir}/prs.json" ;;
+  "pr merge") echo '{{"sha":"merged-by-phone"}}' ;;
+  *) echo "unexpected args: $@" >&2; exit 1 ;;
+esac
+"#
+        ),
+    );
+    let owner = "test-gh-token-0123456789abcdef0123456789";
+    let (port, _data_dir, _guard) = spawn_test_server(&root, &gh, owner);
+
+    let (st, project) = http_req(
+        port,
+        owner,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Demo", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"].as_str().expect("project id");
+    let (st, session) = http_req(
+        port,
+        owner,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "worker", "cwd": repo, "projectId": project_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{session}");
+    let session_id = session["session"]["id"].as_str().expect("session id");
+    let (st, synced) = http_req(
+        port,
+        owner,
+        Method::POST,
+        &format!("/api/projects/{project_id}/github/sync"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+
+    let (st, issued) = http_req(
+        port,
+        owner,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, paired) = http_req(
+        port,
+        "",
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({
+            "code": issued["code"],
+            "env": issued["environmentId"],
+            "deviceId": "dev-git-phone",
+            "deviceName": "dev-git-phone",
+            "platform": "ios"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{paired}");
+    let phone = paired["sessionToken"].as_str().expect("session token");
+
+    let (st, denied) = http_req(port, phone, Method::GET, "/ws/pty", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
+
+    fs::write(repo.join("phone.txt"), "from phone\n").expect("phone change");
+    let (st, committed) = http_req(
+        port,
+        phone,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/git/commit"),
+        Some(json!({ "message": "phone commit", "stageAll": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{committed}");
+    assert_eq!(git_in(&repo, &["log", "-1", "--format=%s"]), "phone commit");
+
+    let (st, pushed) = http_req(
+        port,
+        phone,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/git/push"),
+        Some(json!({ "remote": "origin", "branch": "feat/fix-7" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pushed}");
+    assert_eq!(
+        git_in(&remote, &["rev-parse", "feat/fix-7"]),
+        git_in(&repo, &["rev-parse", "HEAD"])
+    );
+
+    let (st, merged) = http_req(
+        port,
+        phone,
+        Method::POST,
+        &format!("/api/prs/{project_id}:7/merge"),
+        Some(json!({ "method": "squash", "headSha": LIVE_HEAD_SHA })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{merged}");
+    assert_eq!(merged["merged"], true, "{merged}");
+    assert_eq!(count_lines_with(&root.join("gh.log"), "pr merge 7"), 1);
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
     let root = unique_temp_dir("pr-feedback");
     let repo = root.join("repo");

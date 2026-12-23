@@ -12,6 +12,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
+import { useConfirmCount } from "./sidebar/sidebar-bots";
 
 /** Opens the sidebar drawer; shown in page headers on phones and portrait tablets only. */
 export function MobileNavButton({ className }: { className?: string }) {
@@ -81,6 +82,7 @@ export function MobileBottomNav({
   const params = useParams({ strict: false }) as { projectId?: string };
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
+  const confirmCount = useConfirmCount();
 
   const projects = snapshot?.projects ?? [];
   const lastProjectId = useLayoutStore((s) => s.lastConversation?.projectId);
@@ -111,7 +113,17 @@ export function MobileBottomNav({
           aria-current={isInbox ? "page" : undefined}
           className={tabClass}
         >
-          <ShieldCheck className="size-5 shrink-0" />
+          <span className="relative">
+            <ShieldCheck className="size-5 shrink-0" />
+            {confirmCount > 0 && (
+              <span
+                data-testid="mobile-tab-inbox-count"
+                className="absolute -top-1 left-3 flex h-[var(--lh-3xs)] min-w-[var(--lh-3xs)] items-center justify-center rounded-full bg-[var(--needs)] px-[var(--s1u)] font-mono text-[length:var(--t-3xs)] font-semibold text-[var(--action-ink)] tabular-nums"
+              >
+                {confirmCount}
+              </span>
+            )}
+          </span>
           <span>{t("nav.inbox")}</span>
         </Link>
         {activeProject ? (
