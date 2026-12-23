@@ -278,6 +278,7 @@ pub struct ArchiveSessionRequest {
 pub enum WorktreeCleanupStatus {
     Removed,
     KeptChanges,
+    SkippedExternal,
     None,
     Failed,
     #[serde(other)]
@@ -289,6 +290,8 @@ pub enum WorktreeCleanupStatus {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeCleanupOutcome {
     pub status: WorktreeCleanupStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]

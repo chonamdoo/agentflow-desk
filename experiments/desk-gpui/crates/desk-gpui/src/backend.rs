@@ -51,9 +51,9 @@ use desk_protocol::{
     UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
     UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
     VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    WorkflowRunStepsResponse, WorktreeCleanupOutcome, classify_project_remove_blocker,
+    classify_project_remove_op, format_attach_retry_cleared, format_attach_retry_error,
+    parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -559,7 +559,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<WorktreeCleanupOutcome, String>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -4327,9 +4327,9 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
+                Ok(response) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(())
+                    Ok(response.worktree)
                 }
                 Err(err) => Err(format_archive_session_error(&err)),
             };
