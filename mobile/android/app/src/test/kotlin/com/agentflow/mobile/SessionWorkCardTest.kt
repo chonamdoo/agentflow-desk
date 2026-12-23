@@ -5,6 +5,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -36,6 +37,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -73,6 +75,29 @@ class SessionWorkCardTest {
         compose.onNodeWithText("긴 출력").assertDoesNotExist()
         compose.onNodeWithTag("session_work_row_c1").assertHeightIsAtLeast(48.dp).performClick()
         compose.onNodeWithText("긴 출력").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h1400dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun largeTextOnANarrowPhoneGivesTheHeadlineItsOwnLine() {
+        show(
+            ProjectSessionMessage(
+                messageId = "a1",
+                role = BotChatRole.ASSISTANT,
+                content = "끝",
+                work = persistentListOf(
+                    SessionWorkRow(rowId = "c1", title = "파일 수정", status = "적용됨"),
+                    SessionWorkRow(rowId = "c2", title = "파일 추가", status = "적용됨"),
+                    SessionWorkRow(rowId = "c3", title = "파일 수정", status = "실패", isFailed = true),
+                ),
+            ),
+        )
+        val headline = compose.onNodeWithText("작업 3건 · 실패 1건").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val toggle = compose.onNodeWithTag("session_work_toggle").assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
+        assertTrue("toggle shares the headline line", toggle.top >= headline.bottom)
+        assertTrue("headline leaves the screen", headline.right <= 320.dp)
+        assertTrue("toggle leaves the screen", toggle.right <= 320.dp)
     }
 
     @Test

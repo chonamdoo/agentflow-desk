@@ -3,7 +3,8 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -17,10 +18,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -51,6 +56,7 @@ private fun SessionWorkBlock(work: List<SessionWorkRow>, hasProse: Boolean, cont
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionWorkCard(rows: List<SessionWorkRow>) {
     val tokens = AgentFlowTokens.colors
@@ -63,22 +69,20 @@ private fun SessionWorkCard(rows: List<SessionWorkRow>) {
         "작업 ${count}건" + if (failed > 0) " · 실패 ${failed}건" else ""
     }
     DsCard(modifier = Modifier.testTag("session_work_card"), contentPadding = 12) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = headline,
-                style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+            WorkTitle(
+                title = headline,
                 color = if (failed > 0) tokens.failed else tokens.fg2,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.align(Alignment.CenterVertically),
             )
             TodoLinkButton(
                 label = if (open) "접기" else "펼치기",
                 onClick = { open = !open },
                 trailingIcon = if (open) DsIcons.ChevronUp else DsIcons.ChevronDown,
-                modifier = Modifier.testTag("session_work_toggle"),
+                modifier = Modifier.align(Alignment.CenterVertically).testTag("session_work_toggle"),
             )
         }
         if (open) {
@@ -107,9 +111,8 @@ private fun SessionWorkLine(row: SessionWorkRow) {
                 .testTag("session_work_row_${row.rowId}"),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text(
-                text = listOf(row.title, row.status).filter { it.isNotBlank() }.joinToString(" · "),
-                style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+            WorkTitle(
+                title = listOf(row.title, row.status).filter { it.isNotBlank() }.joinToString(" · "),
                 color = if (row.isFailed) tokens.failed else tokens.fg2,
             )
             if (row.summary.isNotBlank()) {
@@ -132,5 +135,17 @@ private fun SessionWorkLine(row: SessionWorkRow) {
                 )
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkTitle(title: String, color: Color, modifier: Modifier = Modifier) {
+    val style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace)
+    FlowRow(
+        modifier = modifier.clearAndSetSemantics { text = AnnotatedString(title) },
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        title.split(" ").forEach { word -> Text(text = word, style = style, color = color) }
     }
 }
