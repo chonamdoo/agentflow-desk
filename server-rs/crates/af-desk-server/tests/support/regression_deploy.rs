@@ -277,6 +277,35 @@ async fn regression_deploy_health_asks_one_address_once_for_all_watching_items()
 }
 
 #[tokio::test]
+async fn regression_deploy_health_never_counts_two_answers_less_than_a_minute_apart() {
+    let num = 2_121;
+    let (env, health) = health_env("deploy-restart", limits(&[], Some(SHOP))).await;
+    health.set_answer(Some(503));
+    merge_with_green_ci(&env, num).await;
+    env.pass().await;
+    env.srv
+        .factory_supervisor()
+        .expect("supervisor")
+        .forget_health_answers();
+    env.clock.advance(5);
+    merge_with_green_ci(&env, num + 1).await;
+    env.pass().await;
+    assert_eq!(health.calls().len(), 2);
+    let counted = |env: &BuildEnv| {
+        let saved = record(env, num).health.expect("health");
+        (saved.consecutive_failures, saved.last_checked_at)
+    };
+    env.clock.advance(55);
+    env.pass().await;
+    assert_eq!(counted(&env), (1, Some(START)));
+    env.clock.advance(5);
+    env.pass().await;
+    assert_eq!(counted(&env), (2, Some(START + 65)));
+    assert_eq!(health.calls().len(), 3);
+    env.finish().await;
+}
+
+#[tokio::test]
 async fn regression_deploy_health_stops_when_the_project_moves_to_another_repository() {
     let num = 2_119;
     let (env, health) = health_env("deploy-moved", limits(&[], Some(SHOP))).await;

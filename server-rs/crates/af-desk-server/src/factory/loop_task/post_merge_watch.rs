@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use af_desk_db::DbError;
 use af_desk_db::factory::FactoryItemStateRow;
@@ -22,7 +23,7 @@ use crate::factory::ports::{InboxNotice, PortError, RepoRef};
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::run_db;
 
-pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals, check_health and ask_health, with their calls to GithubPort::commit_runs and HealthPort), factory/health_port.rs, the health_port and health_answers fields of FactorySupervisor and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice, the manual resume, the conditions and the single draft in factory/loop_task/post_merge_revert.rs, its read_deployments with factory/deployment_port.rs and factory/github_gh/deployments.rs, the healthUrl check factory::health_address, and the observation of a revert pull request that already exists. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, an existing one is still observed, and a confirmed failure stays paused until a person resumes the factory.";
+pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals, check_health, ask_health and claim_health, with their calls to GithubPort::commit_runs and HealthPort), factory/health_port.rs, the health_port and health_answers fields of FactorySupervisor and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice, the manual resume, the conditions and the single draft in factory/loop_task/post_merge_revert.rs, its read_deployments with factory/deployment_port.rs and factory/github_gh/deployments.rs, the healthUrl check factory::health_address, and the observation of a revert pull request that already exists. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, no revert pull request is created, an existing one is still observed, and a confirmed failure stays paused until a person resumes the factory.";
 
 const BUILT_STATE: State = State::Unavailable(Reason::Disabled);
 pub(super) const CI_RUN_LIMIT: usize = 100;
@@ -31,6 +32,27 @@ const NEVER_READ: SignalReading = SignalReading {
     verdict: SignalVerdict::Unknown,
     read_at: None,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HealthAnswer {
+    Pending,
+    Got(Option<u16>),
+}
+
+fn claim_health(
+    answers: &mut HashMap<String, (Timestamp, HealthAnswer)>,
+    url: &str,
+    now: Timestamp,
+) -> Option<(Timestamp, HealthAnswer)> {
+    let recent = answers
+        .get(url)
+        .copied()
+        .filter(|(at, _)| (0..HEALTH_MIN_INTERVAL_SECONDS).contains(&now.saturating_sub(*at)));
+    if recent.is_none() {
+        answers.insert(url.to_string(), (now, HealthAnswer::Pending));
+    }
+    recent
+}
 
 fn state_for(built: State, class_b_off: bool) -> State {
     if class_b_off {
@@ -342,12 +364,20 @@ impl FactorySupervisor {
         }) else {
             return Ok(None);
         };
-        let (status, at) = self.ask_health(ctx, url, now).await?;
-        Ok((at >= record.since).then(|| ItemEvent::HealthChecked {
-            url: url.clone(),
-            status,
-            at,
-        }))
+        let answered = self.ask_health(ctx, url, now).await?;
+        Ok(answered
+            .filter(|(_, at)| {
+                *at >= record.since
+                    && record
+                        .health
+                        .as_ref()
+                        .is_none_or(|health| health.is_due(*at))
+            })
+            .map(|(status, at)| ItemEvent::HealthChecked {
+                url: url.clone(),
+                status,
+                at,
+            }))
     }
 
     async fn ask_health(
@@ -355,28 +385,33 @@ impl FactorySupervisor {
         ctx: &mut PassWorkCtx<'_>,
         url: &str,
         now: Timestamp,
-    ) -> Result<(Option<u16>, Timestamp), String> {
-        let last = self
-            .health_answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(url)
-            .copied();
-        if let Some((at, status)) = last
-            && (0..HEALTH_MIN_INTERVAL_SECONDS).contains(&now.saturating_sub(at))
-        {
-            return Ok((status, at));
+    ) -> Result<Option<(Option<u16>, Timestamp)>, String> {
+        let recent = claim_health(&mut self.health_answers(), url, now);
+        if let Some((at, answer)) = recent {
+            return Ok(match answer {
+                HealthAnswer::Got(status) => Some((status, at)),
+                HealthAnswer::Pending => None,
+            });
         }
         let port = self.health_port();
         let answer = self.await_cancellable(ctx.entry, port.status(url)).await?;
         let status = answer
             .map_err(|message| record_error(ctx.last_error, message))
             .ok();
+        self.health_answers()
+            .insert(url.to_string(), (now, HealthAnswer::Got(status)));
+        Ok(Some((status, now)))
+    }
+
+    fn health_answers(&self) -> MutexGuard<'_, HashMap<String, (Timestamp, HealthAnswer)>> {
         self.health_answers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(url.to_string(), (now, status));
-        Ok((status, now))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_health_answers(&self) {
+        self.health_answers().clear();
     }
 
     async fn read_signals(
@@ -529,6 +564,27 @@ mod tests {
         assert_eq!(state_for(State::Available, true), disabled);
         assert_eq!(state_for(disabled, false), disabled);
         assert!(UNSHIP_TRIGGER.contains("AFDESK_B_OFF=1"));
+    }
+
+    #[test]
+    fn one_address_is_claimed_by_one_asker_for_a_minute() {
+        let url = "https://shop.example.com/health";
+        let mut answers = HashMap::new();
+        assert_eq!(claim_health(&mut answers, url, 100), None);
+        assert_eq!(
+            claim_health(&mut answers, url, 105),
+            Some((100, HealthAnswer::Pending))
+        );
+        assert_eq!(
+            claim_health(&mut answers, "https://status.example.com/ready", 105),
+            None
+        );
+        answers.insert(url.to_string(), (100, HealthAnswer::Got(Some(200))));
+        assert_eq!(
+            claim_health(&mut answers, url, 159),
+            Some((100, HealthAnswer::Got(Some(200))))
+        );
+        assert_eq!(claim_health(&mut answers, url, 160), None);
     }
 
     #[test]

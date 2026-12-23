@@ -500,7 +500,7 @@ pub struct FactorySupervisor {
     global_kill_switch: AtomicBool,
     post_merge_watch_open: AtomicBool,
     health_port: Mutex<Arc<dyn HealthPort>>,
-    health_answers: Mutex<HashMap<String, (Timestamp, Option<u16>)>>,
+    health_answers: Mutex<HashMap<String, (Timestamp, post_merge_watch::HealthAnswer)>>,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
     server_shutdown_rx: watch::Receiver<bool>,
