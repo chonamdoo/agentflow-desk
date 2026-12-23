@@ -200,6 +200,11 @@ path = "tests/entrypoints/run_c22_subagent_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "add_project_keyboard_real_server_journey"
+path = "tests/entrypoints/run_add_project_keyboard_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "last_conversation_real_server_journey"
 path = "tests/entrypoints/run_last_conversation_real_server_journey.rs"
 harness = false

@@ -25,8 +25,8 @@ use crate::{
     CenterMode, DeskApp, PendingDeleteConfirm, build_app_keybindings, platform_titlebar_options,
 };
 
-const TOKEN: &str = "last-conversation-journey-token-0123456789";
-const WAIT: Duration = Duration::from_secs(15);
+pub(crate) const TOKEN: &str = "last-conversation-journey-token-0123456789";
+pub(crate) const WAIT: Duration = Duration::from_secs(15);
 
 fn created_id(status: u16, body: &Value, kind: &str) -> String {
     assert!(
@@ -49,7 +49,12 @@ fn create_project(base_url: &str, root: &Path, name: &str) -> String {
     created_id(status, &body, "project")
 }
 
-fn create_session(base_url: &str, root: &Path, project: (&str, &str), title: &str) -> String {
+pub(crate) fn create_session(
+    base_url: &str,
+    root: &Path,
+    project: (&str, &str),
+    title: &str,
+) -> String {
     std::thread::sleep(Duration::from_millis(20));
     let body = json!({
         "projectId": project.0,
@@ -63,7 +68,7 @@ fn create_session(base_url: &str, root: &Path, project: (&str, &str), title: &st
     created_id(status, &body, "session")
 }
 
-async fn open_app(
+pub(crate) async fn open_app(
     cx: &mut AsyncApp,
     runtime: &Arc<Runtime>,
     base_url: &str,
@@ -136,7 +141,7 @@ async fn open_app(
     (window.into(), app)
 }
 
-fn close(cx: &mut AsyncApp, window: AnyWindowHandle) {
+pub(crate) fn close(cx: &mut AsyncApp, window: AnyWindowHandle) {
     window
         .update(cx, |_, window, _| window.remove_window())
         .expect("close window");
@@ -184,7 +189,7 @@ fn archive_then_open_last(cx: &mut AsyncApp, app: &Entity<DeskApp>, project: &st
     .expect("archive a conversation and open the last one at once");
 }
 
-fn press(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
+pub(crate) fn press(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
     let key = Keystroke::parse(key).expect("keystroke");
     window
         .update(cx, |_, window, cx| {
