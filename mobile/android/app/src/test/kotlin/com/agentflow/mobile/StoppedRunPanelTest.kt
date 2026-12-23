@@ -10,6 +10,8 @@ import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.MobileScope
@@ -43,11 +45,11 @@ class StoppedRunPanelTest {
     )
     private val sent = mutableListOf<InboxUiIntent>()
 
-    private fun show(scope: MobileScope, estop: Boolean = false) = compose.setContent {
+    private fun show(scope: MobileScope, estop: Boolean = false, inbox: InboxUiState = InboxUiState()) = compose.setContent {
         AgentFlowTheme {
             ApprovalPanel(
                 item = item,
-                inbox = InboxUiState(),
+                inbox = inbox,
                 nowMs = 2L,
                 dispatch = { sent += it },
                 scope = scope.wire,
@@ -65,6 +67,26 @@ class StoppedRunPanelTest {
         compose.onNodeWithText("거절").assertDoesNotExist()
         compose.onNodeWithTag("stopped-run-cancel").assertIsEnabled().performClick()
         assertEquals(listOf(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)), sent)
+    }
+
+    @Test
+    fun theCardSaysWhyTheServerRefused() {
+        val reason = "The host is waiting to be resumed"
+        show(
+            MobileScope.MOBILE_STANDARD,
+            inbox = InboxUiState(
+                lastOutcome = ApprovalOutcome(
+                    approvalId = item.approvalId,
+                    accepted = false,
+                    exitCode = AfExitCode.BUSY,
+                    awaitingSnapshot = false,
+                    detail = reason,
+                ),
+            ),
+        )
+
+        compose.onNodeWithText(reason).assertIsDisplayed()
+        compose.onNodeWithTag("stopped-run-cancel").assertIsEnabled()
     }
 
     @Test

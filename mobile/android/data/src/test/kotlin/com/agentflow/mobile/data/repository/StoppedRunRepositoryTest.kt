@@ -162,6 +162,17 @@ class StoppedRunRepositoryTest {
     }
 
     @Test
+    fun stoppedRunsOfEveryProviderAreListed() = runTest {
+        val tools = listOf("claude", "codex", "agy", "local-llm")
+        val cards = tools.map { card("needs_you:run-$it", "run-$it").replace("\"tool\":\"local-llm\"", "\"tool\":\"$it\"") }
+
+        val items = load(Desk(cards)).second
+
+        assertEquals(tools, items.map { it.descriptor.toolName })
+        assertTrue(items.all { it.stoppedRun })
+    }
+
+    @Test
     fun tappingCancelTwiceSendsOneAnswerWithoutATicket() = runTest {
         val desk = Desk(one)
         val item = load(desk).second.single()
