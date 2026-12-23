@@ -5707,6 +5707,14 @@ mod tests {
         );
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
+        let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
+        *b3.test_provider_exec_env.lock().expect("exec env") =
+            Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: no_cli.clone(),
+                home_dir: no_cli,
+                child_env: std::collections::BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            });
         let empty_body = b"{}";
         let compact_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -5737,10 +5745,11 @@ mod tests {
         assert_eq!(compact_resp.status(), StatusCode::OK);
         let turns_after_compact = db.list_turns(&session.id).expect("turns after compact");
         assert!(
-            turns_after_compact
-                .iter()
-                .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
-            "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+            turns_after_compact.iter().all(|t| {
+                (t.id == running_id && t.status == "interrupted" && t.completed_at.is_some())
+                    || (t.id == queued_id && t.status != "interrupted")
+            }),
+            "compact must interrupt only the running turn, got: {turns_after_compact:?}"
         );
 
         let (mut idle_session, _) = db
