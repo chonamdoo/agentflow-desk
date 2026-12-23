@@ -421,7 +421,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (reconnected && !stopped) {
       useTranscriptsStore.getState().clearSubagentControls();
       resetBotChatProgressStore();
-      resetTurnProgress();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
@@ -782,7 +781,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "resync":
           useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
-          resetTurnProgress();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
             if (!restartInProgress) {

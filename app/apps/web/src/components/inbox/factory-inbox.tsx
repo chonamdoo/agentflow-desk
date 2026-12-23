@@ -10,6 +10,10 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { PrReviewStatus } from "./inbox-actions";
+import { SettledLine } from "./settled-line";
+
+const WAITING = "border-status-waiting/20 bg-status-waiting/[0.06] text-status-waiting";
+const SETTLED = "border-border text-muted-foreground";
 
 const DIGEST = "inbox:factory-digest:";
 const SERVER_ITEM = "factory:";
@@ -106,8 +110,8 @@ function EscalationCard({ item }: { item: InboxItem }) {
     >
       <Header
         icon={<ShieldAlert className="size-3.5" />}
-        label={t("inbox.factory.held")}
-        tone="border-status-waiting/20 bg-status-waiting/[0.06] text-status-waiting"
+        label={t(open ? "inbox.factory.held" : "inbox.factory.heldSettled")}
+        tone={open ? WAITING : SETTLED}
       />
       <div className="space-y-3 px-4 py-3">
         <h3 className="t-body font-medium">{item.title}</h3>
@@ -116,7 +120,7 @@ function EscalationCard({ item }: { item: InboxItem }) {
             {item.body}
           </p>
         )}
-        {open && <PrReviewStatus item={item} />}
+        {open ? <PrReviewStatus item={item} /> : <SettledLine item={item} />}
         <div className="flex flex-wrap items-center gap-1.5">
           {item.pr && (
             <Button size="sm" variant="outline" asChild>
@@ -143,6 +147,7 @@ function EscalationCard({ item }: { item: InboxItem }) {
 
 /** A feature's spec waiting for your approval before it is built (spec approval on). */
 function SpecCard({ item }: { item: InboxItem }) {
+  const { t } = useI18n();
   const open = item.status === "open";
   return (
     <div
@@ -151,8 +156,8 @@ function SpecCard({ item }: { item: InboxItem }) {
     >
       <Header
         icon={<FileCheck className="size-3.5" />}
-        label="Spec to approve · needs you"
-        tone="border-status-waiting/20 bg-status-waiting/[0.06] text-status-waiting"
+        label={t(open ? "inbox.factory.spec" : "inbox.factory.specSettled")}
+        tone={open ? WAITING : SETTLED}
       />
       <div className="space-y-3 px-4 py-3">
         <h3 className="text-[14px] font-medium">{item.title.replace(/^Approve the spec: /, "")}</h3>
@@ -164,6 +169,7 @@ function SpecCard({ item }: { item: InboxItem }) {
         {open && item.projectId && item.itemId && (
           <InboxSpecDecision projectId={item.projectId} itemId={item.itemId} />
         )}
+        {!open && <SettledLine item={item} />}
         {item.projectId && item.itemId && (
           <Button size="sm" variant="ghost" asChild>
             <Link

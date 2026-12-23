@@ -2,7 +2,7 @@ import type { InboxItem, UiServerMessage } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { act, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { factoryInboxKind } from "@/components/inbox/factory-inbox";
+import { FactoryInboxCard, factoryInboxKind } from "@/components/inbox/factory-inbox";
 import { TimelineRowView } from "@/components/thread/timeline-row";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
@@ -70,7 +70,7 @@ async function workingTurn() {
     );
   const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
   const late = () => screen.getByTestId("working-turn-t-1").hasAttribute("data-late");
-  return { heard, wait, late };
+  return { push, heard, wait, late };
 }
 
 it("does not call a turn late while the server says it is working, and does once that stops", async () => {
@@ -86,6 +86,16 @@ it("does not call a turn late while the server says it is working, and does once
   expect(late()).toBe(true);
   heard("s-1", "t-1");
   expect(late()).toBe(false);
+});
+
+it("keeps what it heard when the server asks for a resync", async () => {
+  const { push, heard, wait, late } = await workingTurn();
+  wait(30_000);
+  heard("s-1", "t-1");
+  act(() => push({ type: "resync", reason: "projection_updated" } as UiServerMessage));
+  expect(late()).toBe(false);
+  wait(21_000);
+  expect(late()).toBe(true);
 });
 
 it("counts only the signals of that turn", async () => {
@@ -107,4 +117,26 @@ it("knows the server's factory notices by their id and kind", () => {
   expect(kind("factory:p-1:i-1", "pr_review")).toBeNull();
   expect(kind("conflict:p-1", "conflict")).toBeNull();
   expect(kind("inbox:factory-digest:p-1:2026-12-23", "message")).toBe("digest");
+});
+
+it.each([
+  ["conflict", "Factory · settled"],
+  ["spec_approval", "Spec · settled"],
+] as const)("shows a settled %s notice as settled, with when and why", async (kind, label) => {
+  const item = {
+    id: "factory:p-1:i-1",
+    kind,
+    status: "resolved",
+    title: "Held work",
+    body: null,
+    projectId: null,
+    itemId: null,
+    pr: null,
+    resolvedAt: "2026-12-23T00:58:00.000Z",
+    resolution: { by: "factory", note: "Released" },
+  } as unknown as InboxItem;
+  renderWithClient(<FactoryInboxCard item={item} />, createMockClient());
+  expect(await screen.findByText(label)).toBeDefined();
+  expect(screen.queryByText(/needs you/)).toBeNull();
+  expect(screen.getByText(/^Resolved 2 min ago · Released$/)).toBeDefined();
 });
