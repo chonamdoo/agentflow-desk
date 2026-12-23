@@ -1076,6 +1076,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "authRetry.account": "이 대화에 연결된 계정의 로그인 상태를 확인해 주세요.",
   "authRetry.expired": "{provider} 로그인이 만료됐어요",
   "authRetry.hint": "작업을 계속하려면 다시 로그인해 주세요. 작성 중인 답장은 그대로 남아요.",
+  "authRetry.noLogin":
+    "{provider}에는 여기서 실행할 로그인 명령이 없어요. 이 도구의 설정을 직접 확인한 뒤 메시지를 다시 보내 주세요.",
   "authRetry.details": "오류 정보",
   "authRetry.login": "다시 로그인",
   "authRetry.ready": "다시 로그인했어요",

@@ -78,6 +78,7 @@ vi.mock("@/lib/queries", () => ({
     return { data: { checks: [live.check] } };
   },
   useRecheckSetup: () => ({ mutate: live.recheck }),
+  useSnapshotData: (_select: unknown, fallback: unknown) => fallback,
 }));
 
 const errorItem = (code: string, retryable: boolean): ItemOf<"error"> =>

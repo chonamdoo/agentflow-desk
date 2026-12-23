@@ -51,6 +51,9 @@ test("an MCP server of any provider keeps its own provider id on a real server",
     const unseen = rowOf(page, UNSEEN, "alpha");
     await expect(unseen).toBeVisible();
 
+    await unseen.getByRole("button", { name: "Test alpha" }).click();
+    await expect(unseen).toContainText("No MCP server named `alpha`");
+
     const refused = page.waitForRequest((r) => r.url().endsWith("/api/agent-config/mcp/diff"));
     await unseen.getByRole("button", { name: "Remove alpha" }).click();
     expect((await refused).postDataJSON()).toEqual({
