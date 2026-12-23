@@ -567,12 +567,16 @@ fn without_private_prefix(path: &Path) -> Option<PathBuf> {
     Some(Path::new("/").join(rest))
 }
 
+fn follows_profile_dir_links(key: &str) -> bool {
+    registered_descriptors().any(|descriptor| {
+        descriptor.account_env.profile_dir.env_var_name() == key && descriptor.login_store.is_none()
+    })
+}
+
 fn check_profile_env_dir(root: &Path, key: &str) {
     let value = PathBuf::from(std::env::var_os(key).expect("profile dir"));
     let home = std::env::var("HOME").expect("HOME");
-    let follows_links = registered_descriptors().any(|descriptor| {
-        descriptor.account_env.profile_dir.env_var_name() == key && descriptor.login_store.is_none()
-    });
+    let follows_links = follows_profile_dir_links(key);
     let real = fs::canonicalize(&value).expect("canonicalize profile dir");
     let named = if value.starts_with(root) {
         value.clone()
