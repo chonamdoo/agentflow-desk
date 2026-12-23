@@ -1,5 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { X } from "lucide-react";
+import { type Dispatch, type SetStateAction, useRef } from "react";
+import { sendFailureText } from "@/components/bots/approval-send-preview-card";
 import {
   type BotCardItem,
   BotCardView,
@@ -9,22 +11,42 @@ import { dispatchCardTicket } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { LIVE_BOTS_STATUS, useBotsStatus } from "@/components/shell/bots-status";
 import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
+import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 
-export function InboxBotApprovals({ cards }: { readonly cards: readonly BotCardItem[] }) {
+export type DecisionFailures = Readonly<
+  Record<string, { readonly title: string; readonly text: string }>
+>;
+
+export function InboxBotApprovals({
+  cards,
+  failures,
+  onFailures,
+}: {
+  readonly cards: readonly BotCardItem[];
+  readonly failures: DecisionFailures;
+  readonly onFailures: Dispatch<SetStateAction<DecisionFailures>>;
+}) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const estopActive = useBotsStatus(LIVE_BOTS_STATUS, 15_000).data?.estop ?? false;
-  const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
   const sending = useRef(new Set<string>());
+  const gone = Object.entries(failures).filter(
+    ([cardId]) => !cards.some((card) => card.cardId === cardId),
+  );
+  const forget = (cardId: string) => onFailures(({ [cardId]: _, ...rest }) => rest);
 
   const decide = async (card: BotCardItem, ticket: CardTicketDispatch) => {
     if (sending.current.has(card.cardId)) return;
     sending.current.add(card.cardId);
-    setErrors((prev) => ({ ...prev, [card.cardId]: "" }));
+    forget(card.cardId);
     try {
       const result = await dispatchCardTicket(ticket, card);
-      if (!result.ok) setErrors((prev) => ({ ...prev, [card.cardId]: result.error }));
+      if (!result.ok) {
+        const title = `${card.botName} · ${card.descriptor.tool}`;
+        const text = sendFailureText(t, card.sendPreview, result);
+        onFailures((prev) => ({ ...prev, [card.cardId]: { title, text } }));
+      }
       await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
     } finally {
       sending.current.delete(card.cardId);
@@ -33,16 +55,37 @@ export function InboxBotApprovals({ cards }: { readonly cards: readonly BotCardI
 
   return (
     <section data-testid="inbox-bot-approvals">
-      <SectionLabel className="mb-3">
-        {t("inbox.botApprovalsSection", { count: cards.length })}
-      </SectionLabel>
+      {cards.length > 0 && (
+        <SectionLabel className="mb-3">
+          {t("inbox.botApprovalsSection", { count: cards.length })}
+        </SectionLabel>
+      )}
+      {gone.map(([cardId, failure]) => (
+        <div key={cardId} className="mb-3 flex items-start gap-2">
+          <p
+            role="alert"
+            className="min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
+          >
+            {failure.title}: {failure.text}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label={t("inbox.botDecisionDismiss")}
+            onClick={() => forget(cardId)}
+          >
+            <X aria-hidden />
+          </Button>
+        </div>
+      ))}
       <div className="space-y-4">
         {cards.map((card) => (
           <BotCardView
             key={card.cardId}
             card={card}
             gateBlocked={estopActive}
-            error={errors[card.cardId]}
+            error={failures[card.cardId]?.text}
             onDispatchTicket={(ticket) => void decide(card, ticket)}
           />
         ))}

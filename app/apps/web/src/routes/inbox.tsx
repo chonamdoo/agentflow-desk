@@ -16,7 +16,7 @@ import {
   dedupeApprovalInboxItems,
   resolveSafeApprovalTarget,
 } from "@/components/inbox/approval-review-detail";
-import { InboxBotApprovals } from "@/components/inbox/bot-approvals";
+import { type DecisionFailures, InboxBotApprovals } from "@/components/inbox/bot-approvals";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
@@ -457,6 +457,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const pendingToolApprovals = approvalsQuery.data ?? [];
   const botApprovalsQuery = useBotApprovals();
   const botCards = botApprovalsQuery.data ?? [];
+  const [decisionFailures, setDecisionFailures] = useState<DecisionFailures>({});
   const toolApprovalsFailed = listQueryFailed(approvalsQuery);
   const botApprovalsFailed = listQueryFailed(botApprovalsQuery);
   const approvalsFailed = toolApprovalsFailed || botApprovalsFailed;
@@ -485,7 +486,8 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
-  const showBotApprovals = conflictsShown && botCards.length > 0;
+  const showBotApprovals =
+    conflictsShown && (botCards.length > 0 || Object.keys(decisionFailures).length > 0);
   const nothingListed = groups.length === 0 && !showConflicts && !showBotApprovals;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
@@ -695,7 +697,13 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
                 <div className="space-y-9">
-                  {showBotApprovals && <InboxBotApprovals cards={botCards} />}
+                  {showBotApprovals && (
+                    <InboxBotApprovals
+                      cards={botCards}
+                      failures={decisionFailures}
+                      onFailures={setDecisionFailures}
+                    />
+                  )}
                   {showConflicts && (
                     <section>
                       <SectionLabel className="mb-3">
