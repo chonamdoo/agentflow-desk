@@ -235,8 +235,25 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
     lsp_bridge_state_for_turn(probe.data_dir, probe.settings, runtime_disabled)
 }
 
+const REGRESSION_WATCH_BUILT: State = State::Unavailable(Reason::Disabled);
+
+pub(crate) fn regression_watch_state_for(built: State, class_b_off: bool) -> State {
+    if class_b_off {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        built
+    }
+}
+
+pub(crate) fn regression_watch_state() -> State {
+    regression_watch_state_for(
+        REGRESSION_WATCH_BUILT,
+        crate::mcp_schema_compat::is_class_b_off(),
+    )
+}
+
 fn factory_regression_watch(_probe: &ProbeCtx<'_>) -> State {
-    crate::factory::loop_task::post_merge_watch::capability_state()
+    regression_watch_state()
 }
 
 pub(crate) const AF_INCIDENT_PUBLISH_STATE: State = State::Unavailable(Reason::Disabled);
