@@ -16,6 +16,7 @@ use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::server::ServerState;
 
 static LOCAL_INGRESS: IngressMode = IngressMode::Local;
+#[cfg(not(any(test, feature = "test-support")))]
 const OFF_SWITCH: &str = "AFDESK_DISABLE_TELEGRAM_RECEIVE";
 #[cfg(not(any(test, feature = "test-support")))]
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -25,7 +26,7 @@ const RETRY_AFTER_FAILURE_MS: i64 = 60_000;
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn poll_interval(_state: &Batch3State) -> Option<Duration> {
-    Some(POLL_INTERVAL)
+    (std::env::var(OFF_SWITCH).as_deref() != Ok("1")).then_some(POLL_INTERVAL)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -40,6 +41,10 @@ fn poll_interval(state: &Batch3State) -> Option<Duration> {
 const IDLE_INTERVAL: Duration = POLL_INTERVAL;
 #[cfg(any(test, feature = "test-support"))]
 const IDLE_INTERVAL: Duration = TEST_IDLE_INTERVAL;
+
+pub(crate) fn is_on(state: &Batch3State) -> bool {
+    poll_interval(state).is_some()
+}
 
 async fn connections_to_receive(ctx: &Batch3Context<'_>) -> Vec<ConnectorRuntimeRecord> {
     let mut list = run_db(ctx.db, |db| db.list_connectors_rich())
@@ -105,10 +110,7 @@ fn receive_context<'a>(
 }
 
 pub(crate) fn spawn_telegram_receive(state: &Arc<ServerState>) {
-    if state.config.host_mode != HostMode::Normal
-        || state.config.legacy_upstream.is_some()
-        || std::env::var(OFF_SWITCH).as_deref() == Ok("1")
-    {
+    if state.config.host_mode != HostMode::Normal || state.config.legacy_upstream.is_some() {
         return;
     }
     let (Some(db), Some(data_dir)) = (state.db.clone(), state.data_dir.clone()) else {
@@ -118,19 +120,17 @@ pub(crate) fn spawn_telegram_receive(state: &Arc<ServerState>) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     tokio::spawn(async move {
         let mut retry_at = HashMap::new();
-        loop {
+        while !*shutdown_rx.borrow() {
             let interval = poll_interval(&state.batch3_state);
             tokio::select! {
-                _ = tokio::time::sleep(interval.unwrap_or(IDLE_INTERVAL)) => {}
+                () = tokio::time::sleep(interval.unwrap_or(IDLE_INTERVAL)) => {}
+                () = state.batch3_state.telegram_receive_notify.notified() => {}
                 changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
+                    if changed.is_err() {
                         break;
                     }
                     continue;
                 }
-            }
-            if *shutdown_rx.borrow() {
-                break;
             }
             if interval.is_none() {
                 continue;

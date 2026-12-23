@@ -7303,3 +7303,82 @@ async fn auto_receive_takes_a_smaller_update_number_after_a_quiet_day() {
     assert_eq!(fx.connector().cursor["offset"], 13);
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn auto_receive_starts_as_soon_as_a_bot_is_bound_or_the_switch_is_turned_on() {
+    let fx = ReceiveFixture::start("rx-at-once").await;
+    let a_minute = std::time::Duration::from_secs(60);
+    fx.h.server
+        .set_test_telegram_receive_interval(Some(a_minute));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    fx.messenger.push_text(300, CHANNEL_OWNER, 200, "old");
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.wait_offset(301).await;
+
+    fx.switch(false).await;
+    fx.messenger
+        .push_text(301, CHANNEL_OWNER, 201, "while switched off");
+    fx.switch(true).await;
+    fx.wait_offset(302).await;
+    assert!(channel_jobs(&fx.h.db()).is_empty());
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_turned_off_for_the_whole_server_leaves_the_manual_sync_as_it_was() {
+    let fx = ReceiveFixture::start("rx-server-off").await;
+    let p = fx.h.port();
+    bind_channel_bot(p, "bot-channel", true).await;
+    for n in 0..3 {
+        fx.messenger
+            .push_text(400 + n, CHANNEL_OWNER, 210 + n, "waiting");
+    }
+    let (_, _, list) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(list["connectors"][0]["autoReceive"], true, "{list}");
+    assert_eq!(list["connectors"][0]["pollingActive"], false, "{list}");
+    assert_eq!(fx.polls(), 0);
+    let (st, _, synced) = req_json(p, "POST", "/api/connectors/telegram/sync", None).await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    assert_eq!(synced["delivery"]["queued"], 3, "{synced}");
+    assert_eq!(synced["cursor"]["offset"], 403, "{synced}");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_shows_why_a_text_is_waiting_until_it_is_taken() {
+    let fx = ReceiveFixture::start("rx-waiting").await;
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    fx.receive();
+    wait_until("first start", || {
+        fx.connector().config_nonsecret["receiveStart"]["done"] == true
+    })
+    .await;
+    let set_bot_state = |state: &str| {
+        fx.h.db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bots SET state = ?1 WHERE bot_id = 'bot-channel'",
+                    [state],
+                )?;
+                Ok(())
+            })
+            .expect("bot state");
+    };
+    set_bot_state("paused");
+    fx.messenger.push_text(500, CHANNEL_OWNER, 220, "hello");
+    wait_until("the reason", || {
+        fx.connector()
+            .last_error
+            .is_some_and(|told| told.contains("scope_paused"))
+    })
+    .await;
+    assert_eq!(fx.connector().state, "connected");
+    let told_at = fx.connector().updated_at;
+    fx.wait_more_polls(3).await;
+    assert_eq!(fx.connector().updated_at, told_at, "told only once");
+
+    set_bot_state("active");
+    fx.wait_runs(1).await;
+    assert_eq!(fx.connector().last_error, None);
+    fx.finish().await;
+}

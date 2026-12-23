@@ -161,6 +161,7 @@ pub struct Batch3State {
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:

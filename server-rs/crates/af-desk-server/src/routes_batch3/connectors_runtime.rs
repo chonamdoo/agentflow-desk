@@ -37,10 +37,12 @@ use crate::vault::{
     PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
 };
 use crate::workflow_runtime::channel_text::ChannelHandoff;
+use crate::workflow_runtime::telegram_receive;
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const TELEGRAM_UPDATES_PER_SYNC: usize = 40;
+const WAITING_NOTICE: &str = "봇이 받지 못해 기다리는 글이 있어요";
 const TELEGRAM_KEEPS_UPDATES_MS: i64 = 24 * 60 * 60_000;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
@@ -2483,7 +2485,7 @@ pub(crate) async fn sync_connector(
         .then(|| telegram_account(&secrets))
         .flatten();
     let receive_step = match account.clone() {
-        Some(account) => {
+        Some(account) if telegram_receive::is_on(ctx.state) => {
             let connector_id = rec.id.clone();
             match run_db(ctx.db, move |db| {
                 db.begin_telegram_receive(&connector_id, &account, now_millis())
@@ -2494,7 +2496,7 @@ pub(crate) async fn sync_connector(
                 Err(err) => return db_error_response(err, &b1),
             }
         }
-        None => None,
+        _ => None,
     };
     if automatic && receive_step.is_none() {
         return json_response_opts(
@@ -2541,7 +2543,7 @@ pub(crate) async fn sync_connector(
     let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
     let mut delivery = None;
-    let mut not_saved = None;
+    let mut notice = None;
     let interrupted_at = match receive_step {
         Some(TelegramReceiveStep::Interrupted { at_ms }) => Some(at_ms),
         _ => None,
@@ -2570,10 +2572,16 @@ pub(crate) async fn sync_connector(
                 cursor.insert("offset".to_string(), json!(offset));
             }
         }
-        not_saved = handed
-            .not_saved
-            .map(|reason| format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})"));
-        worth_saving |= not_saved.is_some() && not_saved != rec.last_error;
+        notice = handed
+            .waiting
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(|reason| format!("{WAITING_NOTICE} ({reason})"))
+            .or_else(|| {
+                handed.not_saved.map(|reason| {
+                    format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})")
+                })
+            });
         delivery = Some(json!({
             "queued": handed.queued,
             "duplicates": handed.duplicates,
@@ -2582,13 +2590,19 @@ pub(crate) async fn sync_connector(
             "waiting": handed.waiting,
         }));
     }
-    let worth_reporting = !automatic || page_len > 0;
+    let saw_texts = !automatic || page_len > 0;
+    let told_to_wait = rec
+        .last_error
+        .as_deref()
+        .is_some_and(|told| told.starts_with(WAITING_NOTICE));
+    let worth_reporting = saw_texts || told_to_wait || rec.state != "connected";
+    let worth_saving = worth_saving || (worth_reporting && notice != rec.last_error);
     let now_iso = millis_to_iso_utc(now_millis());
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
         state: Some("connected".to_string()),
-        last_error: (worth_reporting || rec.state != "connected").then_some(not_saved),
-        last_inbound_at: worth_reporting.then_some(now_iso),
+        last_error: worth_reporting.then_some(notice),
+        last_inbound_at: saw_texts.then_some(now_iso),
         cursor_json: Some(next_cursor.clone()),
         event_kind: Some("connector.synced"),
         keep_paused: true,
