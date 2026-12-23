@@ -1001,7 +1001,7 @@ impl AfAttachSupervisor {
         self.config.clock.now_ms()
     }
 
-    fn is_class_b_off(&self) -> bool {
+    pub fn is_class_b_off(&self) -> bool {
         self.config
             .class_b_off_override
             .unwrap_or_else(class_b_is_off)

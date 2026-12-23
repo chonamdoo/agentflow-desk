@@ -1222,7 +1222,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
   `retries` = 가장 최근 `worker.turn_ended` 뒤의 `provider.error` 수. 재시도를 세는 원본은 이것이다(새 레코드를 두지 않는다). 몇 번에서 그만둘지는 호스트의 설정이다(B).
 
-- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행·공장 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백으로만 허용한다(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다). 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
+- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행·공장 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다)과 §20.3 `wait_overdue` 알림의 시간 계산에만 허용한다. 단위는 UTC epoch 초다. 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
 
 | 안정 | 진단 |
 |---|---|
@@ -1256,7 +1256,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
-- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 최신 보드 안정 필드 `actions[]`(및 `actions[]`가 비고 `waiting.kind == "human"`일 때의 대체 안내, 비안정 `waiting_on` 미사용)에서 유도하는 Class A 세 종류(`approval`, `question`, `spec_approval` — `AFDESK_B_OFF=1`에서도 유지, DB 미저장), 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건), 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
+- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 계산하는 항목은 최신 보드 안정 필드 `actions[]`(및 `actions[]`가 비고 `waiting.kind == "human"`일 때의 대체 안내, 비안정 `waiting_on` 미사용)에서 유도하는 Class A 세 종류(`approval`, `question`, `spec_approval` — `AFDESK_B_OFF=1`에서도 유지, DB 미저장), 붙이기 루프의 Class B 두 종류(`attach_failed`, `attach_stalled` — `AFDESK_B_OFF=1`이면 0건), 대기 기한의 Class B 한 종류(`wait_overdue` — `AFDESK_B_OFF=1`이면 0건), 실행 중 sterile-git 경로 겹침의 Class A 한 종류(`conflict` — `AFDESK_B_OFF=1`에서도 유지)다.
 
   | `kind` | `id` | 보이는 동안 | `notify` | `resolution.af` |
   |---|---|---|---|---|
@@ -1265,9 +1265,10 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
   | `spec_approval` | `af:<project>:<card key>:spec_approval:<i>` | 최신 보드에서 `card_state == "NEEDS_YOU"`이고 해당 run의 `actions[i].op`이 `spec_approve` 또는 `spec_confirm`인 동안 (Class A) | `needs_you` | `{op: "act", endpoint: "/api/af/act", body: {project, run, op, index, action_key}, project, cardKey, run, action, argv}` |
   | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 (Class B) | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
   | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 (Class B) | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
+  | `wait_overdue` | `af:<project>:<card key>:wait_overdue` | 최신 보드에서 그 run의 `waiting.kind`가 `provider_backoff` 또는 `ci`이고 `waiting.since`에서 기한이 지난 동안 (Class B) | `needs_you` | `{project, cardKey, run, waitingKind, waitingSince, deadlineMs}` |
   | `conflict` | `af:<project>:<card key>:conflict` | 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 미해소인 동안 (Class A) | `needs_you` | `{project, cardKey, run, overlappingRuns[], overlappingPaths[]}` |
 
-  `attach_failed`·`attach_stalled`는 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다. `conflict`는 `status: "open"`, `priority: "high"`이며 실행 중 sterile-git 경로 겹침이 감지될 때 발행한다: 임의 동결(freeze)이나 자동 `af abort`를 수행하지 않고 겹치는 신규 대기 슬라이스 입장만 보류하며, 충돌이 해소될 때까지 보드의 완료 표시(`done` 판정)를 비워 둔다(`design/model/src/bin/swarm_board_model.rs` `B2`/`B3`; `af` 원장의 `run.done` 진실 자체는 직접 수정하지 않는다).
+  `attach_failed`·`attach_stalled`는 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `wait_overdue`는 `status: "open"`, `priority: "high"`이고 알리기만 한다. 작업을 멈추거나 다시 시작하지 않는다. 기한은 설정 `af.progress.providerBackoffDeadlineMs`(기본 1800000)와 `af.progress.ciDeadlineMs`(기본 3600000)이며, 0이면 그 종류의 알림을 끈다. `af.progress.workerTurnDeadlineMs`는 워커가 일하는 동안 보드에 턴 시작 시각이 없어 아직 쓰지 않는다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다. `conflict`는 `status: "open"`, `priority: "high"`이며 실행 중 sterile-git 경로 겹침이 감지될 때 발행한다: 임의 동결(freeze)이나 자동 `af abort`를 수행하지 않고 겹치는 신규 대기 슬라이스 입장만 보류하며, 충돌이 해소될 때까지 보드의 완료 표시(`done` 판정)를 비워 둔다(`design/model/src/bin/swarm_board_model.rs` `B2`/`B3`; `af` 원장의 `run.done` 진실 자체는 직접 수정하지 않는다).
 - **읽기.** `GET /api/inbox`(`status`가 없거나 `open`일 때. `projectId`가 있으면 그 프로젝트의 것만), `GET /api/inbox/counts`, `GET /api/inbox/:id`, `GET /api/snapshot`의 `inbox`에 합친다. DB 항목 뒤에 계산 항목을 id 오름차순으로 붙인다.
 - **알림.** 계산 항목이 생기거나 바뀌거나 없어지면 WS로 `{"type":"inbox","items":[…],"afInboxVersion":{"serverId","revision"}}`를 보낸다. `items`는 스냅숏의 `inbox`와 같은 전체 목록이다. `serverId`는 서버 프로세스가 뜰 때 만든 값이고 `revision`은 계산 조각을 내보낼 때마다(스냅숏 응답 포함) 1씩 는다. 사건 로그에 적지 않는다.
 - **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기", `conflict` 항목은 겹치는 워킹트리·슬라이스 경로 해소 및 사람 조정 안내). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
@@ -4229,6 +4230,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #2671 기한이 지난 대기 알림
+
+`§20.3`에 계산 INBOX 종류 `wait_overdue`(Class B)를 더하고, `§19`에서 `waiting.since`를 이 알림의 시간 계산에도 쓰도록 허용했다(소유자 결정, 2026-12-23). `M2.md` C19가 정한 대기 기한은 설정에 저장만 되고 읽는 곳이 없었다. `provider_backoff`와 `ci`만 알리고, 워커 턴을 세는 규칙은 만들지 않는다. 영향 범위는 `af-desk-db`와 `af-desk-server`이고, 네 앱의 이름과 문구는 따로 정한다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
