@@ -645,6 +645,7 @@ function ScopedBotsPage({
                     originTemplateId:
                       nextItem.originTemplateId ?? existing.originTemplateId ?? null,
                     isPrimary: nextItem.isPrimary,
+                    roomEligible: nextItem.roomEligible,
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
                     writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",

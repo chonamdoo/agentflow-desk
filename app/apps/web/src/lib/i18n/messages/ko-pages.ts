@@ -13,12 +13,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.group.add": "멤버 추가",
   "bots.group.put": "넣기",
   "bots.group.putNamed": "{name} 넣기",
+  "bots.group.stopped":
+    "멈춘 봇이 {count}개 있어서 지금은 그룹을 바꿀 수 없어요. 봇을 다시 켜면 바꿀 수 있어요.",
   "bots.group.unusable": "쓸 수 없음",
   "bots.group.unknownBot": "목록에 없는 봇",
   "bots.group.left":
-    "보관했거나 멈춰서 쓸 수 없는 봇이 {count}개 있어요. 내보내야 그룹을 바꾸고 말을 걸 수 있어요.",
+    "보관했거나 그룹에 맞지 않아 쓸 수 없는 봇이 {count}개 있어요. 내보내야 그룹을 바꾸고 말을 걸 수 있어요.",
   "bots.group.allLeft":
-    "이 그룹의 봇을 모두 보관했거나 멈춰서 쓸 수 없어요. 새 봇을 넣으면 쓸 수 없는 봇은 함께 내보내요.",
+    "이 그룹의 봇을 모두 보관했거나 쓸 수 없어요. 새 봇을 넣으면 쓸 수 없는 봇은 함께 내보내요.",
   "bots.group.clearLeft": "쓸 수 없는 봇 내보내기",
   "bots.group.allIn": "넣을 수 있는 봇이 모두 들어 있어요.",
   "bots.group.answeringNow": "답하는 중",

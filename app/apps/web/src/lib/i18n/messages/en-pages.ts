@@ -12,12 +12,14 @@ export const enPages = {
   "bots.group.add": "Add a member",
   "bots.group.put": "Add",
   "bots.group.putNamed": "Add {name}",
+  "bots.group.stopped":
+    "Stopped bots in this group: {count}. Turn them back on to change the group.",
   "bots.group.unusable": "Unavailable",
   "bots.group.unknownBot": "Bot not in your list",
   "bots.group.left":
-    "Unavailable bots in this group, archived or stopped: {count}. Remove them to change the group and send messages.",
+    "Unavailable bots in this group: {count}. They were archived or can't be in a group. Remove them to change the group and send messages.",
   "bots.group.allLeft":
-    "Every bot in this group is archived or stopped. Add a bot and the unavailable ones leave with that change.",
+    "Every bot in this group is archived or unavailable. Add a bot and the unavailable ones leave with that change.",
   "bots.group.clearLeft": "Remove unavailable bots",
   "bots.group.allIn": "Every bot you can add is already here.",
   "bots.group.answeringNow": "Answering",

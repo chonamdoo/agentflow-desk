@@ -1,11 +1,17 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { BotRoomSummary } from "@/components/bots/bot-workspace";
-import { normalizeRoomSummary, type PostStopBotRoomResult } from "@/components/bots/bots-api";
-import { EndRoomButton, RoomSettings } from "@/components/bots/room-settings";
+import {
+  type BotApiSummaryRow,
+  mapApiBotToRosterItem,
+  mergeBotDetailIntoRosterItem,
+  normalizeRoomSummary,
+  type PostStopBotRoomResult,
+} from "@/components/bots/bots-api";
+import { EndRoomButton, type RoomBot, RoomSettings } from "@/components/bots/room-settings";
 import { useLocaleStore } from "@/stores/locale";
 
-const bots = [
+const bots: readonly RoomBot[] = [
   { botId: "a", name: "정리 봇", role: "회의 정리" },
   { botId: "b", name: "검토 봇", role: "글 검토" },
   { botId: "c", name: "일정 봇" },
@@ -28,7 +34,7 @@ function room(over: Partial<BotRoomSummary> = {}): BotRoomSummary {
 function open(
   value: BotRoomSummary,
   result: PostStopBotRoomResult = { ok: true, room: null },
-  list: typeof bots = bots,
+  list: readonly RoomBot[] = bots,
 ) {
   const onChange = vi.fn(async () => result);
   render(<RoomSettings room={value} bots={list} onChange={onChange} />);
@@ -52,7 +58,7 @@ it("sends the whole member list with the turn it was read at", async () => {
 });
 
 it("offers no way to remove the bot that answers first", () => {
-  open(room({ coordinatorBotId: "b" }));
+  open(room({ coordinatorBotId: "b", pipelineMaxHops: undefined }));
   const rows = within(screen.getByRole("region", { name: "멤버 2" })).getAllByRole("listitem");
   expect(rows[1]?.textContent).toContain("먼저 답함");
   expect(screen.queryByRole("button", { name: "검토 봇 내보내기" })).toBeNull();
@@ -178,8 +184,64 @@ it("reads who is answering", () => {
   expect(normalizeRoomSummary({ ...raw, turnOwner: null }).turnOwner).toBeUndefined();
 });
 
-it("reads the lead bot only from a group that has one", () => {
-  const raw = { roomId: "r1", members: ["a", "b"], coordinatorBotId: "b" };
-  expect(normalizeRoomSummary({ ...raw, mode: "coordinator" }).coordinatorBotId).toBe("b");
-  expect(normalizeRoomSummary({ ...raw, mode: "pipeline" }).coordinatorBotId).toBeUndefined();
+it("shows who answers first by how the group talks, not by who is saved as its lead", () => {
+  const raw = { roomId: "r1", members: ["a", "b"], coordinatorBotId: "b", maxHops: 4 };
+  const lead = (mode: string) => {
+    open(normalizeRoomSummary({ ...raw, mode }));
+    const rows = within(screen.getByRole("region", { name: "멤버 2" })).getAllByRole("listitem");
+    const at = rows.findIndex((row) => row.textContent?.includes("먼저 답함"));
+    cleanup();
+    return at;
+  };
+  expect(lead("coordinator")).toBe(1);
+  expect(lead("pipeline")).toBe(0);
+});
+
+it("names a new lead when the saved one leaves a group that answers in order", async () => {
+  const onChange = open(
+    room({ members: ["gone", "p", "b"], coordinatorBotId: "gone" }),
+    undefined,
+    [...bots, { botId: "p", name: "쉬는 봇", status: "paused" }],
+  );
+  fireEvent.click(screen.getByRole("button", { name: "쓸 수 없는 봇 내보내기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("r1", {
+      memberBotIds: ["p", "b"],
+      coordinatorBotId: "b",
+      turnSeq: 7,
+    }),
+  );
+});
+
+it("asks to turn stopped bots back on instead of removing them", () => {
+  open(
+    room(),
+    undefined,
+    bots.map((bot) => ({ ...bot, roomEligible: false, status: "paused" })),
+  );
+  expect(screen.getByText(/멈춘 봇이 2개/)).toBeTruthy();
+  expect(screen.queryByText("쓸 수 없음")).toBeNull();
+  expect(screen.queryByText("넣을 수 있는 봇이 모두 들어 있어요.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "쓸 수 없는 봇 내보내기" })).toBeNull();
+  expect((screen.getByRole("combobox") as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("lets the only stopped bot leave", async () => {
+  const onChange = open(room({ members: ["a", "s"] }), undefined, [
+    ...bots,
+    { botId: "s", name: "멈춘 봇", roomEligible: false, status: "paused" },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "멈춘 봇 내보내기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("r1", { memberBotIds: ["a"], turnSeq: 7 }),
+  );
+});
+
+it("follows the server when a bot can join groups again", () => {
+  const row = { botId: "a", slug: "a", displayName: "A", role: "r", kind: "assistant" };
+  const read = (roomEligible: boolean) =>
+    ({ ...row, state: "active", roomEligible }) as unknown as BotApiSummaryRow;
+  const stopped = mapApiBotToRosterItem(read(false));
+  expect(stopped.roomEligible).toBe(false);
+  expect(mergeBotDetailIntoRosterItem(stopped, { bot: read(true) }).roomEligible).toBe(true);
 });

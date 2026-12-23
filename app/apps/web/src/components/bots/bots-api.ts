@@ -515,7 +515,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     role: row.role,
     originTemplateId: row.originTemplateId ?? null,
     isPrimary: row.kind === "primary",
-    ...(row.roomEligible === false ? { roomEligible: false } : {}),
+    roomEligible: row.roomEligible,
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
     writeMode: normalizeBotWriteMode(row.writeMode),
@@ -562,6 +562,7 @@ export function mergeBotDetailIntoRosterItem(
     role: bot.role,
     originTemplateId: bot.originTemplateId ?? base.originTemplateId ?? null,
     isPrimary: bot.kind === "primary",
+    roomEligible: bot.roomEligible ?? base.roomEligible,
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
     writeMode,
@@ -1972,9 +1973,7 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
       ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
       : {}),
     turnOwner: readOptionalTrimmedString(obj.turnOwner) ?? undefined,
-    ...(obj.mode === "coordinator" && readOptionalTrimmedString(obj.coordinatorBotId)
-      ? { coordinatorBotId: readOptionalTrimmedString(obj.coordinatorBotId) ?? undefined }
-      : {}),
+    coordinatorBotId: readOptionalTrimmedString(obj.coordinatorBotId) ?? undefined,
     ...(obj.mode === "pipeline" &&
     typeof obj.maxHops === "number" &&
     Number.isSafeInteger(obj.maxHops) &&
