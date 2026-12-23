@@ -727,14 +727,14 @@ class HomeProjectStarterDPhaseATest {
             )?.label,
         )
         assertEquals(
-            "승인 후 수정",
+            "승인 후 실행",
             resolveHomeComposerPermissionMode(
                 writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "supervised"),
             )?.label,
         )
         assertEquals(
-            "자동 수정",
+            "자동",
             resolveHomeComposerPermissionMode(
                 writable = true,
                 selectedProject = RegisteredProject("p1", "A", autonomy = "auto"),
