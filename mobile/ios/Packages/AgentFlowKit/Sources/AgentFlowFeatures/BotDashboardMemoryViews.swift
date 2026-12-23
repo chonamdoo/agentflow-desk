@@ -688,9 +688,9 @@ public final class BotDashboardMemoryViewModel {
         } catch {
             guard isCurrent() else { return }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
-            mutationError = BotDashboardMemoryPolicy.isRevokedError(error)
-                ? BotDashboardMemoryPolicy.userFacingError(error)
-                : BotDecisionConflict.notReadAgain
+            mutationError = BotDecisionConflict.isLostOnTheWay(error)
+                ? BotDecisionConflict.notReadAgain
+                : BotDashboardMemoryPolicy.userFacingError(error)
         }
     }
 
