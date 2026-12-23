@@ -167,6 +167,7 @@ import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.hasLeftSendList
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.HostSessionKey
@@ -548,14 +549,13 @@ class InboxViewModel internal constructor(
         }
     }
 
-    private fun decisionBlock(item: BotApprovalItem, sessionKey: HostSessionKey?): String? {
+    private fun decisionBlock(item: BotApprovalItem, sessionKey: HostSessionKey?, sendsOnly: Boolean = false): String? {
         val entry = approvalFeedStore.state.value
         val feed = entry?.feedState as? ApprovalFeedState.Loaded
-        if (sendingHost(sessionKey) == null || entry?.sessionKey != sessionKey || feed == null ||
-            !InboxReducer.matchesCurrentApproval(state.value, item, feed.items)
-        ) {
-            return "현재 승인 요청과 권한을 목록에서 다시 확인하세요."
-        }
+        val unconfirmed = "현재 승인 요청과 권한을 목록에서 다시 확인하세요."
+        if (sendingHost(sessionKey) == null || entry?.sessionKey != sessionKey || feed == null) return unconfirmed
+        if (sendsOnly && state.value.hasLeftSendList(item, feed.items)) return null
+        if (!InboxReducer.matchesCurrentApproval(state.value, item, feed.items)) return unconfirmed
         val isExpired = item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs
         return if (isExpired) "승인 요청이 만료되었습니다. 목록을 새로고침하세요." else null
     }
@@ -580,7 +580,7 @@ class InboxViewModel internal constructor(
         val sessionKey = lastSessionKey
         viewModelScope.launch {
             if (lastSessionKey != sessionKey) return@launch
-            val blocked = decisionBlock(item, sessionKey)
+            val blocked = decisionBlock(item, sessionKey, sendsOnly = !needsApproval)
             val host = sendingHost(sessionKey)
             val result = if (blocked != null || host == null) {
                 OutboundSendResult.Refused(blocked.orEmpty())

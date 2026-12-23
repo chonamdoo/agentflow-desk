@@ -34,8 +34,10 @@ internal fun offersDecision(item: BotApprovalItem, card: OutboundSendCard?): Boo
     else -> !card.approved && card.result is OutboundSendResult.Refused
 }
 
-internal fun offersSend(item: BotApprovalItem, card: OutboundSendCard?): Boolean =
-    item.awaitingSend && (card == null || card.result is OutboundSendResult.Refused)
+internal fun offersSend(item: BotApprovalItem, card: OutboundSendCard?): Boolean = when (card) {
+    null -> item.awaitingSend
+    else -> (card.approved || item.awaitingSend) && card.result is OutboundSendResult.Refused
+}
 
 internal fun offersCheck(card: OutboundSendCard?): Boolean = card?.result == OutboundSendResult.Unanswered
 
