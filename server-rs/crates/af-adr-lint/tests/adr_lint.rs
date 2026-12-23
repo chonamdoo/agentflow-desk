@@ -1563,6 +1563,14 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
 
     let sandbox = TempDir::new("ci-stage7");
     sandbox.write("tools/check-adr-ci.sh", &script_body);
+    for rel in script_body
+        .lines()
+        .skip_while(|line| *line != "STAGE10_DEV_PYTHON_FILES=(")
+        .skip(1)
+        .take_while(|line| *line != ")")
+    {
+        sandbox.write(rel.trim().trim_matches('"'), "");
+    }
     sandbox.write(
         "tools/lint-diff.sh",
         "#!/bin/sh\nif [ \"${MOCK_FAIL_REPO_GUARDS:-0}\" = \"1\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--check-repo-guards\" ]; then\n      echo \"mock repo guards failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexit 0\n",
