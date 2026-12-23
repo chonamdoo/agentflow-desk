@@ -96,6 +96,11 @@ impl McpInstallModalState {
         self.registry = registry;
     }
 
+    pub fn native_sync_label(&self) -> String {
+        let names = McpMarketplaceProviderTarget::ALL.map(|target| target.label(&self.registry));
+        format!("네이티브 설정 파일 동기화 ({})", names.join(" / "))
+    }
+
     pub fn open(
         &mut self,
         entry: McpCatalogEntry,
@@ -1194,7 +1199,7 @@ impl Render for McpInstallModal {
                                 .min_w_0()
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.fg2))
-                                .child("네이티브 설정 파일 동기화 (Claude / Codex / AGY)"),
+                                .child(self.state.native_sync_label()),
                         ),
                 );
             }
@@ -1656,7 +1661,7 @@ mod tests {
     use desk_protocol::{
         McpMarketplaceCategory, McpMarketplaceHostCompat, McpMarketplaceHostKind,
         McpMarketplaceRequiredSecret, McpMarketplaceRiskTier, McpMarketplaceTransport,
-        McpMarketplaceTrustTier, McpServerSpec,
+        McpMarketplaceTrustTier, McpServerSpec, ProviderDescriptorDto,
     };
 
     use super::*;
@@ -1721,6 +1726,34 @@ mod tests {
             target_bot_ids: Vec::new(),
             policy_epoch: 1,
         }
+    }
+
+    #[test]
+    fn native_sync_label_shows_the_names_the_server_sent() {
+        let provider = |id: &str, name: &str| ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            ..Default::default()
+        };
+        let mut state = McpInstallModalState::default();
+        for (name, wanted) in [
+            (
+                "Antigravity",
+                "네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)",
+            ),
+            (
+                "서버가 바꾼 이름",
+                "네이티브 설정 파일 동기화 (Claude / Codex / 서버가 바꾼 이름)",
+            ),
+        ] {
+            state.set_registry(ProviderRegistry::new(vec![
+                provider("claude", "Claude"),
+                provider("codex", "Codex"),
+                provider("agy", name),
+            ]));
+            assert_eq!(state.native_sync_label(), wanted);
+        }
+        assert_eq!(McpMarketplaceProviderTarget::Agy.id(), "agy");
     }
 
     #[test]

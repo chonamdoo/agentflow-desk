@@ -15,7 +15,7 @@ use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallS
 const SOURCES: &[&str] = &["mcp_install_modal.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(McpInstallModal, SOURCES;
-    "configure", Typical, configure, || sv(&["GitHub 설치", "자격 증명 (쓰기 전용 · Vault 0600 암호화 저장)", "취소"]), None;
+    "configure", Typical, configure, || sv(&["GitHub 설치", "자격 증명 (쓰기 전용 · Vault 0600 암호화 저장)", "네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)", "취소"]), None;
     "confirm", Dense, confirm, || sv(&["GitHub 설치", "실행 내용 및 권한 확인", "외부 서버가 보고한 도구 목록"]), None;
     "incompat-error", Blocked, incompat_error, || sv(&["GitHub 설치", "실행 내용 및 권한 확인", "권한 검증 오류가 발생했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["매우긴사내MCP서버제목-보안게이트웨이연동-01 설치", "사내 워크스페이스 엔드포인트 URL (필수)"]), None;
@@ -111,6 +111,11 @@ fn modal_view(fx: &mut FixtureCx, configure_fn: fn(&mut McpInstallModal)) -> Gal
             ProviderDescriptorDto {
                 id: "codex".into(),
                 display_name: "Codex".into(),
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "agy".into(),
+                display_name: "Antigravity".into(),
                 ..Default::default()
             },
         ]));
