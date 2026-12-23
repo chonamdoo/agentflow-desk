@@ -11,24 +11,31 @@ import XCTest
 private final class RealReadAloudDriver: SpeechSynthesizerDriver {
     private(set) var spoken: [String] = []
     private(set) var isSpeaking = false
+    private var token: UInt64 = 0
     var onFinished: (@MainActor (UInt64) -> Void)?
 
     func speak(_ text: String, language: String, token: UInt64) {
         spoken.append(text)
         isSpeaking = true
+        self.token = token
     }
 
     func stopImmediate() {
         isSpeaking = false
+    }
+
+    func finish() {
+        isSpeaking = false
+        onFinished?(token)
     }
 }
 
 @MainActor
 @Observable
 private final class RealBotFeed {
-    var sending = false
     var conversationId: String?
     var messages: [BotChatMessage] = []
+    var loads = 0
 }
 
 private struct RealBotFeedScreen: View {
@@ -40,9 +47,9 @@ private struct RealBotFeedScreen: View {
             botId: botId,
             botName: "읽기 도우미",
             runId: nil,
-            sending: feed.sending,
             activeConversationId: feed.conversationId,
             chatMessages: feed.messages,
+            chatLoads: feed.loads,
             hasPendingApproval: false,
             onSendPrompt: { _, _, _, _ in },
             onSubmitForm: { _, _ in },
@@ -252,6 +259,7 @@ final class ReadAloudRealServerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
             let spokenBeforeSending = driver.spoken.count
+            driver.finish()
             let answersBefore = store.state.messages.filter { $0.role == .assistant }.count
 
             store.send(.updateComposer("둘째 지시"))
@@ -316,35 +324,37 @@ final class ReadAloudRealServerTests: XCTestCase {
 
             let feed = RealBotFeed()
             feed.conversationId = conversationId
-            feed.messages = thread.messages
             let driver = RealReadAloudDriver()
             let screen = try hosted(RealBotFeedScreen(feed: feed, botId: botId), driver)
             defer { screen.close() }
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
+            feed.messages = thread.messages
+            feed.loads += 1
+            try await Task.sleep(for: .milliseconds(300))
+            screen.settle()
             XCTAssertEqual(driver.spoken, [])
 
-            feed.sending = true
-            try await Task.sleep(for: .milliseconds(100))
-            screen.settle()
             _ = try await send(repository, botId: botId, prompt: "둘째 지시", conversationId: conversationId)
             feed.messages = try await repository.fetchBotMessages(botId: botId, conversationId: conversationId).messages
-            feed.sending = false
+            feed.loads += 1
             try await Task.sleep(for: .milliseconds(100))
             screen.settle()
             thread = try await finished(repository, botId: botId, conversationId: conversationId, count: 2)
             feed.messages = thread.messages
+            feed.loads += 1
             try await wait("봇 답을 읽음") {
                 screen.settle()
                 return !driver.spoken.isEmpty
             }
             XCTAssertEqual(driver.spoken, [Self.spoken])
             feed.messages = try await repository.fetchBotMessages(botId: botId, conversationId: conversationId).messages
+            feed.loads += 1
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
             XCTAssertEqual(driver.spoken.count, 1)
 
-            let answerId = try XCTUnwrap(SpokenAnswer.latest(in: thread.messages)?.id)
+            let answerId = try XCTUnwrap(SpokenAnswer.all(in: thread.messages).last?.id)
             let limit = Date().addingTimeInterval(10)
             while Date() < limit, await !notices.ids.contains(answerId) {
                 try await Task.sleep(for: .milliseconds(50))
