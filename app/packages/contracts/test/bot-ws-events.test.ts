@@ -573,6 +573,28 @@ describe("Bot Platform realtime WS event contracts", () => {
     ).toBe(false);
   });
 
+  it.each([
+    ["an approval request", {}],
+    ["a tool request", { actionClass: "write_external" }],
+    ["an answered card", { actor: "owner" }],
+  ])("reads bot.approval.created from server-rs for %s", (_name, extra) => {
+    const base = { approvalId: "appr-1", botId: "bot-1", runId: "run-1", actionId: "act-1" };
+    const read = (payload: object) =>
+      EventEnvelope.safeParse({
+        seq: 108,
+        sessionId: null,
+        type: "bot.approval.created",
+        payload,
+        ts: NOW_ISO,
+      });
+    const { actor: _actor, ...kept } = { actor: undefined, ...extra };
+    expect(read({ ...base, ...extra }).data).toMatchObject({
+      type: "bot.approval_created",
+      payload: { ...base, ...kept },
+    });
+    expect(read({ ...base, ...extra, secretToken: "sk-must-reject" }).success).toBe(false);
+  });
+
   it("normalizes server-rs agent.* event envelopes when payload.type or turnId is omitted", () => {
     const started = EventEnvelope.parse({
       seq: 201,
