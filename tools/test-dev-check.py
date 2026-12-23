@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,11 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("dev-check.py")
 RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
+START_SWEEP = API["start_sweep"]
+API["start_sweep"] = lambda: None
 READS = dict(API["READS"])
 
 
@@ -269,7 +273,7 @@ for fd in os.listdir("/dev/fd"):
             with subprocess.Popen(
                 [sys.executable, "-c",
                  "import runpy,sys,pathlib; run=runpy.run_path(sys.argv[1])['run']; "
-                 "run.__globals__.update(TASKS={'trial':('rust',None,[sys.executable,'-c'])},pressure=lambda:1); "
+                 "run.__globals__.update(TASKS={'trial':('rust',None,[sys.executable,'-c'])},pressure=lambda:1,start_sweep=lambda:None); "
                  "sys.exit(run('trial',[sys.argv[3]],0,True,pathlib.Path(sys.argv[2])))",
                  str(SCRIPT), str(self.folder), child],
                 stdout=subprocess.PIPE, stderr=err, text=True,
@@ -940,6 +944,307 @@ class SameContentRuns(unittest.TestCase):
         self.assertFalse(self.check()[1]["cached"])
         self.assertTrue(self.check()[1]["cached"])
         self.assertEqual(self.runs(), 7)
+
+
+class BuildFolders(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.main = self.base / "main"
+        self.main.mkdir()
+        git(self.main, "init", "-q", "-b", "main")
+        git(self.main, "commit", "-q", "--allow-empty", "-m", "base")
+        self.log = self.main / ".git/af-dev-check-sweep.log"
+        for patcher in (patch.dict(API, ROOT=self.main), patch.dict(os.environ)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def worktree(self, name, idle_hours, profile="server-rs/target/debug"):
+        root = self.base / name
+        git(self.main, "worktree", "add", "-q", "-b", name.replace(" ", "-"), str(root))
+        self.fill(root, idle_hours, profile)
+        return root
+
+    def fill(self, root, idle_hours, profile="server-rs/target/debug"):
+        folder = root / profile
+        for name in ("deps", "incremental", "build", ".fingerprint"):
+            (folder / name).mkdir(parents=True)
+        (folder / "deps/lib.rlib").write_bytes(b"x" * 2**20)
+        (folder / ".cargo-lock").touch()
+        self.age(root, idle_hours)
+
+    def age(self, root, hours):
+        when = time.time() - hours * 3600
+        for path in root.glob("*/**/*"):
+            os.utime(path, (when, when))
+
+    def sweep(self, **options):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            API["sweep"](**options)
+        return output.getvalue()
+
+    def last(self):
+        return json.loads(self.log.read_text().splitlines()[-1])
+
+    def kept(self, *roots):
+        return [any(root.glob("**/deps/lib.rlib")) for root in roots]
+
+    def test_only_idle_linked_worktrees_lose_their_caches(self):
+        self.fill(self.main, 100)
+        idle, recent, pinned = self.worktree("idle", 13), self.worktree("recent", 11), self.worktree("pinned", 100)
+        git(self.main, "worktree", "lock", str(pinned))
+        self.assertEqual(json.loads(self.sweep())["cleaned"], [str(idle / "server-rs/target/debug")])
+        self.assertEqual(self.kept(self.main, idle, recent, pinned), [True, False, True, True])
+        self.assertGreaterEqual(self.last()["kept_bytes"], 2**20)
+
+    def test_main_checkout_with_a_separate_git_folder_is_kept(self):
+        apart = self.base / "apart"
+        git(self.base, "clone", "-q", f"--separate-git-dir={self.base / 'store'}", str(self.main), str(apart))
+        self.fill(apart, 100)
+        with patch.dict(API, ROOT=apart):
+            self.sweep()
+        self.assertEqual(self.kept(apart), [True])
+
+    def test_only_compiler_output_is_removed(self):
+        root = self.worktree("idle", 100)
+        target = root / "server-rs/target"
+        others = [root / "note.md", target / "fixture.sql", target / "scratch/main.rs", target / "debug/af-desk-server",
+                  target / "debug/build/native-1/out/checkout/fix.c"]
+        for path in others:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("mine")
+        self.age(root, 100)
+        self.sweep()
+        self.assertEqual([path.read_text() for path in others], ["mine"] * 5)
+        self.assertEqual(sorted(path.name for path in (target / "debug").iterdir()),
+                         [".cargo-lock", ".fingerprint", "af-desk-server", "build"])
+
+    def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
+        root = self.worktree("mixed", 100, "server-rs/target/release")
+        gallery = root / "experiments/desk-gpui/target/gallery/observe-target/debug"
+        self.fill(root, 100, str(gallery.relative_to(root)))
+        (gallery / "deps/new").touch()
+        self.sweep()
+        self.assertEqual(((root / "server-rs/target/release/deps").exists(), (gallery / "deps").exists()), (False, True))
+
+    def test_folder_without_a_cargo_lock_is_kept(self):
+        root = self.worktree("plain", 100)
+        (root / "server-rs/target/debug/.cargo-lock").unlink()
+        self.age(root, 100)
+        self.sweep()
+        self.assertEqual(self.kept(root), [True])
+
+    def test_links_do_not_lead_to_another_checkout(self):
+        self.fill(self.main, 100)
+        parent, inner = self.base / "parent", self.base / "inner"
+        for root in (parent, inner):
+            git(self.main, "worktree", "add", "-q", "-b", root.name, str(root))
+        (parent / "server-rs").symlink_to(self.main / "server-rs")
+        self.fill(inner, 100)
+        shutil.rmtree(inner / "server-rs/target/debug/deps")
+        (inner / "server-rs/target/debug/deps").symlink_to(self.main / "server-rs/target/debug/deps")
+        self.age(inner, 100)
+        self.sweep()
+        self.assertEqual(self.kept(self.main), [True])
+
+    def test_target_swapped_during_the_checks_is_kept(self):
+        self.fill(self.main, 100)
+        swapped = self.worktree("swapped", 100)
+
+        def swap(root):
+            (root / "server-rs/target").rename(self.base / "old")
+            (root / "server-rs/target").symlink_to(self.main / "server-rs/target")
+            return False
+
+        with patch.dict(API, in_use=swap):
+            self.sweep()
+        self.assertEqual(self.kept(self.main, self.base / "old"), [True, True])
+
+    def test_target_set_aside_during_the_checks_is_kept(self):
+        self.worktree("replaced", 100)
+
+        def replace(root):
+            (root / "server-rs/target").rename(self.base / "old")
+            self.fill(root, 100)
+            return False
+
+        with patch.dict(API, in_use=replace):
+            self.sweep()
+        self.assertEqual(self.kept(self.base / "old"), [True])
+
+    def test_target_swapped_during_removal_does_not_redirect_it(self):
+        self.fill(self.main, 100)
+        swapped = self.worktree("swapped", 100)
+        remove = shutil.rmtree
+
+        def swap_then_remove(name, **options):
+            if not (self.base / "old").exists():
+                (swapped / "server-rs/target").rename(self.base / "old")
+                (swapped / "server-rs/target").symlink_to(self.main / "server-rs/target")
+            remove(name, **options)
+
+        with patch.object(shutil, "rmtree", swap_then_remove):
+            self.sweep()
+        self.assertEqual(self.kept(self.main, self.base / "old"), [True, False])
+
+    def test_cargo_lock_is_respected_and_held_while_cleaning(self):
+        built, idle = self.worktree("built", 200), self.worktree("idle", 100)
+        states = []
+        remove = shutil.rmtree
+
+        def watched(name, **options):
+            with lock_handle(idle / "server-rs/target/debug/.cargo-lock") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    states.append("free")
+                except BlockingIOError:
+                    states.append("held")
+            remove(name, **options)
+
+        with lock_handle(built / "server-rs/target/debug/.cargo-lock") as cargo, patch.object(shutil, "rmtree", watched):
+            fcntl.flock(cargo, fcntl.LOCK_EX)
+            self.sweep()
+        self.assertEqual(self.kept(built, idle), [True, False])
+        self.assertEqual(states, ["held", "held"])
+
+    def test_state_is_read_again_after_the_listing(self):
+        first, pinned, rebuilt = self.worktree("first", 300), self.worktree("pinned", 200), self.worktree("rebuilt", 100)
+        clean = API["clean_profile"]
+
+        def change_then_clean(*args):
+            if self.kept(first) == [True]:
+                git(self.main, "worktree", "lock", str(pinned))
+                (rebuilt / "server-rs/target/debug/deps/new.rlib").touch()
+            return clean(*args)
+
+        with patch.dict(API, clean_profile=change_then_clean):
+            self.sweep()
+        self.assertEqual(self.kept(first, pinned, rebuilt), [False, True, True])
+
+    def test_running_processes_protect_their_worktree(self):
+        served, inside, named, name = (self.worktree(name, 100) for name in ("served", "inside", "named it", "named"))
+        program, sleeper = served / "server-rs/target/debug/deps/server", self.base / "sleeper"
+        subprocess.run(["cc", "-x", "c", "-", "-o", str(program)], check=True,
+                       input=b"#include <unistd.h>\nint main(void) { return sleep(60); }\n")
+        shutil.copy(program, sleeper)
+        self.age(served, 100)
+        with contextlib.ExitStack() as stack:
+            for command, cwd in (([program], "/"), ([sleeper], inside),
+                                 ([sleeper, f"--manifest-path={named}/server-rs/Cargo.toml"], "/")):
+                process = stack.enter_context(subprocess.Popen(command, cwd=cwd))
+                stack.callback(process.terminate)
+            self.sweep()
+            self.assertEqual(self.kept(served, inside, named), [True, True, True])
+        self.sweep()
+        self.assertEqual(self.kept(served, inside, named, name), [False] * 4)
+
+    def test_nothing_is_deleted_when_processes_cannot_be_listed(self):
+        idle = self.worktree("idle", 100)
+        for tool in ("lsof", "ps"):
+            broken = self.base / f"broken-{tool}"
+            broken.mkdir()
+            (broken / tool).write_text("#!/bin/sh\nexit 1\n")
+            (broken / tool).chmod(0o755)
+            with self.subTest(tool=tool), patch.dict(os.environ, PATH=f"{broken}{os.pathsep}{os.environ['PATH']}"):
+                self.assertIn("did not list the running processes", self.sweep())
+                self.assertEqual(self.kept(idle), [True])
+
+    def test_budget_evicts_the_oldest_first_and_spares_the_last_hour(self):
+        old, middle, fresh = self.worktree("old", 5), self.worktree("middle", 3), self.worktree("fresh", 0)
+        with patch.dict(API, CACHE_BUDGET=int(2.5 * 2**20)):
+            self.sweep()
+        self.assertEqual(self.kept(old, middle, fresh), [False, True, True])
+        with patch.dict(API, CACHE_BUDGET=0):
+            self.sweep()
+        self.assertEqual(self.kept(middle, fresh), [False, True])
+
+    def test_one_broken_worktree_does_not_stop_the_others(self):
+        closed, stuck, idle = self.worktree("closed", 300), self.worktree("stuck", 200), self.worktree("idle", 100)
+        deps = stuck / "server-rs/target/debug/deps"
+        deps.chmod(0o500)
+        self.addCleanup(deps.chmod, 0o700)
+        profiles = API["cache_profiles"]
+
+        def refuse(root):
+            if root == closed:
+                raise PermissionError(13, "Permission denied", str(root))
+            return profiles(root)
+
+        with patch.dict(API, cache_profiles=refuse):
+            lines = [json.loads(line) for line in self.sweep().splitlines()]
+        self.assertEqual(self.kept(stuck, idle), [True, False])
+        self.assertEqual([line["skipped"] for line in lines[:-1]],
+                         [str(closed), str(stuck / "server-rs/target/debug")])
+        self.assertEqual(lines[-1]["cleaned"], [str(idle / "server-rs/target/debug")])
+
+    def test_inherited_git_variables_do_not_change_the_repository(self):
+        idle, other = self.worktree("idle", 100), self.base / "other"
+        git(self.base, "init", "-q", str(other))
+        os.environ.update(GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
+        self.sweep()
+        self.assertEqual((self.kept(idle), list(other.glob(".git/af-*"))), ([False], []))
+
+    def test_automatic_sweeps_are_spaced_out_and_manual_ones_are_not(self):
+        self.sweep(automatic=True)
+        idle = self.worktree("idle", 100)
+        self.sweep(automatic=True)
+        self.assertEqual(self.kept(idle), [True])
+        with patch.object(sys, "argv", ["dev-check", "sweep"]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(API["main"](), 0)
+        self.assertEqual(self.kept(idle), [False])
+
+    def test_automatic_sweep_runs_again_after_the_interval(self):
+        self.sweep(automatic=True)
+        idle = self.worktree("idle", 100)
+        old = time.time() - API["SWEEP_EVERY"] - 1
+        os.utime(self.log, (old, old))
+        self.sweep(automatic=True)
+        self.assertEqual(self.kept(idle), [False])
+
+    def test_second_sweep_leaves_the_running_one_alone(self):
+        idle = self.worktree("idle", 100)
+        with lock_handle(self.log) as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            self.assertIn("another sweep is running", self.sweep())
+        self.assertEqual(self.kept(idle), [True])
+
+    def test_rust_run_keeps_its_own_profiles_and_starts_a_detached_sweep(self):
+        idle, used = self.worktree("idle", 100), self.worktree("used", 100, "server-rs/target/release")
+        (used / "tools").mkdir()
+        shutil.copy(SCRIPT, used / "tools/dev-check.py")
+        tasks = {"trial": ("rust", "server-rs", [sys.executable, "-c", "raise SystemExit(7)"])}
+        with warnings.catch_warnings(), contextlib.redirect_stderr(io.StringIO()):
+            warnings.simplefilter("ignore", ResourceWarning)
+            with patch.dict(API, TASKS=tasks, ROOT=used, start_sweep=START_SWEEP):
+                self.assertEqual(RUN("trial", [], 0, False, self.base), 7)
+        deadline = time.monotonic() + 60
+        while not (self.log.exists() and self.log.read_bytes().endswith(b"\n")) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.last()["cleaned"], [str(idle / "server-rs/target/debug")])
+        self.assertEqual(self.kept(idle, used), [False, True])
+        self.assertLess(time.time() - (used / "server-rs/target/release").stat().st_mtime, 600)
+
+    def test_sweep_trouble_does_not_change_the_result_of_a_run(self):
+        self.fill(self.main, 100)
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", "raise SystemExit(7)"])}
+        errors = io.StringIO()
+        with patch.dict(API, TASKS=tasks, start_sweep=START_SWEEP), contextlib.redirect_stderr(errors):
+            with patch.object(os, "utime", side_effect=PermissionError(1, "Operation not permitted")):
+                self.assertEqual(RUN("trial", [], 0, False, self.base), 7)
+        self.assertIn("sweep not started", errors.getvalue())
+
+    def test_only_an_executed_rust_run_starts_a_sweep(self):
+        started = []
+        tasks = {"rusty": ("rust", None, [sys.executable, "-c", "raise SystemExit(7)"]),
+                 "other": ("client", None, [sys.executable, "-c", "pass"])}
+        with patch.dict(API, TASKS=tasks, start_sweep=lambda: started.append(1)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(RUN("other", [], 0, False, self.base), 0)
+                self.assertEqual(started, [])
+                self.assertEqual(RUN("rusty", [], 0, False, self.base), 7)
+        self.assertEqual(started, [1])
 
 
 class IncrementalBuilds(unittest.TestCase):
