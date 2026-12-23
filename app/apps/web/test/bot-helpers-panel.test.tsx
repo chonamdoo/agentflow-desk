@@ -84,10 +84,12 @@ async function openPanel(
     extra = [],
     disabled = [],
     providers,
+    candidates,
   }: {
     extra?: readonly { id: string; authState?: string }[];
     disabled?: string[];
     providers?: Snapshot["providers"];
+    candidates?: () => Promise<{ provider: string; model: string; account: string }[]>;
   } = {},
 ) {
   const base = createMockClient();
@@ -128,6 +130,18 @@ async function openPanel(
     ...base,
     getSnapshot: async () => next,
     providerAccounts: { ...base.providerAccounts, list: async () => list },
+    sessionPolicy: {
+      candidates:
+        candidates ??
+        (async () =>
+          list.accounts.flatMap(({ account }) =>
+            ["acme-1", account.defaultModel ?? "other"].map((model) => ({
+              provider: account.providerKind,
+              model,
+              account: account.id,
+            })),
+          )),
+    },
   } as unknown as typeof base;
   const onSaved = vi.fn();
   renderWithClient(<BotHelpersPanel botId="bot-1" readOnly={readOnly} onSaved={onSaved} />, client);
@@ -334,6 +348,66 @@ describe("bot helpers", () => {
       ...SAVED,
       subAgents: [{ harness: "acme", accountId: "two", model: "acme-1", effort: null }],
     });
+  });
+
+  const grant = (account: string, model: string, provider = "acme") => ({
+    provider,
+    model,
+    account,
+  });
+
+  it("offers an account only for the models allowed to it", async () => {
+    const saved = serveBot({
+      ...SAVED,
+      subAgents: [{ harness: "acme", accountId: "three", model: "acme-1" }],
+    });
+    await openPanel([true, true], false, {
+      extra: [keyed("one"), keyed("two"), keyed("three")],
+      candidates: async () => [grant("one", "acme-1"), grant("two", "acme-9")],
+    });
+    const names = await optionNames();
+    expect(names.filter((name) => name?.startsWith("Studio"))).toEqual(["Studio one · acme-1"]);
+    expect(names).toContain("Work · model-b");
+    expect(screen.getByText("Studio three")).toBeTruthy();
+    expect(screen.queryByText(/off or removed|cannot check this provider/)).toBeNull();
+    expect(saved).toEqual([]);
+  });
+
+  it("offers the account default only when some model is allowed to the account", async () => {
+    serveBot({ ...SAVED, subAgents: [] }, "valid", undefined, NO_MODELS);
+    await openPanel([true, true], false, {
+      extra: [keyed("one"), keyed("two")],
+      candidates: async () => [grant("one", "anything")],
+    });
+    expect(await optionNames()).toEqual(["Studio one · Account default model"]);
+  });
+
+  it("reads an allowed entry written with another name of the provider", async () => {
+    serveBot({ ...SAVED, subAgents: [] }, "valid", undefined, NO_MODELS);
+    await openPanel([true, true], false, {
+      extra: [keyed("one", { defaultModel: "acme-2" })],
+      providers: [{ ...descriptor("acme", false), aliases: ["acme-cli"] }],
+      candidates: async () => [grant("one", "acme-2", "acme-cli")],
+    });
+    expect(await optionNames()).toEqual(["Studio one · acme-2"]);
+  });
+
+  it("asks again instead of guessing when the allowed models cannot be read", async () => {
+    serveBot(SAVED);
+    let calls = 0;
+    await openPanel([true, true], false, {
+      candidates: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("raw server text");
+        return [];
+      },
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not load");
+    expect(alert.textContent).not.toContain("raw server text");
+    expect(screen.queryByTestId("bot-helpers-list")).toBeNull();
+    fireEvent.click(within(alert).getByRole("button"));
+    expect(await screen.findByTestId("bot-helpers-list")).toBeTruthy();
   });
 
   it.each([

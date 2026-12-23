@@ -143,13 +143,19 @@ async function call(page: Page, method: string, path: string, data?: object) {
   return res.json();
 }
 
+type Grant = { provider: string; model: string; account: string };
+
+const allowed = async (page: Page): Promise<Grant[]> =>
+  (await call(page, "GET", "/settings")).providers?.allowlist ?? [];
+
+const setAllowed = (page: Page, allowlist: Grant[]) =>
+  call(page, "PATCH", "/settings", { providers: { allowlist } });
+
 async function allow(page: Page, entries: { provider: string; model: string }[]) {
-  const current = (await call(page, "GET", "/settings")).providers?.allowlist ?? [];
-  await call(page, "PATCH", "/settings", {
-    providers: {
-      allowlist: [...current, ...entries.map((entry) => ({ account: "default", ...entry }))],
-    },
-  });
+  await setAllowed(page, [
+    ...(await allowed(page)),
+    ...entries.map((entry) => ({ account: "default", ...entry })),
+  ]);
 }
 
 const savedHelpers = async (page: Page, botId: string) =>
@@ -335,6 +341,15 @@ test("every helper the menu offers is saved and gets work", async ({ page }) => 
     await expect(menu.getByRole("menuitem").first()).toBeVisible();
     return { panel, menu };
   };
+  const granted = await allowed(page);
+  expect(granted.some((grant) => grant.account === "offered-codex")).toBe(true);
+  await setAllowed(
+    page,
+    granted.filter((grant) => grant.account !== "offered-codex"),
+  );
+  const withheld = await (await openMenu()).menu.getByRole("menuitem").allInnerTexts();
+  expect(withheld.join("\n")).not.toContain("코덱스 키");
+  await setAllowed(page, granted);
   const offered = await (await openMenu()).menu.getByRole("menuitem").allInnerTexts();
   console.log(`offered: ${JSON.stringify(offered)}`);
   expect(offered.join("\n")).toContain("코덱스 키");

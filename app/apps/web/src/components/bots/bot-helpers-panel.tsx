@@ -8,6 +8,7 @@ import { X } from "lucide-react";
 import { useState } from "react";
 import { Segmented } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
+import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
@@ -27,6 +28,7 @@ import type { BotModelSelection } from "./bots-api";
 
 const EMPTY_DESCRIPTORS: SnapshotProviderDescriptor[] = [];
 const EMPTY_DISABLED: string[] = [];
+type Grant = { provider: string; model: string; account: string };
 
 function selectionOf(spec: HelperSpec): BotModelSelection | null {
   return spec.model
@@ -73,6 +75,7 @@ function modelsByAccount(
   accounts: readonly ProviderAccountWithStatus[],
   descriptors: readonly SnapshotProviderDescriptor[],
   disabled: readonly string[],
+  grants: readonly Grant[],
   defaultLabel: string,
 ): BrowserDecisionModel[] {
   const providerOf = (id: string) => canonicalId(descriptors, id);
@@ -95,13 +98,18 @@ function modelsByAccount(
       .filter((option) => providerOf(option.provider) === provider)
       .map((option) => option.model);
     const names = [...new Set([account.defaultModel ?? "", ...known])].filter(Boolean);
-    return (names.length > 0 ? names : [""]).map((model) => ({
-      provider,
-      accountId: account.id,
-      model,
-      label: `${account.label} · ${model || defaultLabel}`,
-      efforts: [],
-    }));
+    const granted = grants.filter(
+      (grant) => providerOf(grant.provider) === provider && grant.account === account.id,
+    );
+    return (names.length > 0 ? names : [""])
+      .filter((model) => granted.some((grant) => model === "" || grant.model === model))
+      .map((model) => ({
+        provider,
+        accountId: account.id,
+        model,
+        label: `${account.label} · ${model || defaultLabel}`,
+        efforts: [],
+      }));
   });
   return [...listed, ...added];
 }
@@ -140,6 +148,17 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     retry: false,
   });
   const accounts = useProviderAccountsList();
+  const client = useClient();
+  const grants = useQuery({
+    queryKey: ["bot-helpers-allowlist"],
+    queryFn: () => {
+      if (!client.sessionPolicy) throw new Error(t("bots.helpers.accountsFailed"));
+      return client.sessionPolicy.candidates();
+    },
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
   const descriptors = useSnapshotData((s) => s.providers ?? EMPTY_DESCRIPTORS, EMPTY_DESCRIPTORS);
   const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
   const save = useMutation({
@@ -157,14 +176,14 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     },
   });
 
-  if (helpers.isPending || accounts.isPending) {
+  if (helpers.isPending || accounts.isPending || grants.isPending) {
     return (
       <p role="status" className="mt-2 text-xs text-muted-foreground">
         {t("bots.helpers.loading")}
       </p>
     );
   }
-  if (helpers.isError || accounts.isError) {
+  if (helpers.isError || accounts.isError || grants.isError) {
     return (
       <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
         <p className="min-w-0 flex-1 text-destructive">
@@ -176,6 +195,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
           onClick={() => {
             void helpers.refetch();
             void accounts.refetch();
+            void grants.refetch();
           }}
         >
           {t("inbox.tryAgain")}
@@ -207,6 +227,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
       registered,
       descriptors,
       disabled,
+      grants.data,
       t("bots.helpers.accountDefaultModel"),
     );
   const specOf = ({ provider, accountId, model }: BotModelSelection): HelperSpec => ({
