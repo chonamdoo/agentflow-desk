@@ -23,11 +23,12 @@ import { createMockClient } from "@/lib/api/mock";
 import {
   canApplyUndoDraft,
   getStarterCopy,
+  isSessionDirectlyFailed,
   isStarterIssuesAllowedForMaterial,
   latestFailedStarterTurn,
   resolveStarterBlockKind,
   resolveStarterIssueNoticeKind,
-  selectProjectFailedSession,
+  selectLatestProjectAgentSession,
 } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
@@ -824,6 +825,13 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     ).toHaveLength(1);
     expect(startSession).not.toHaveBeenCalled();
   });
+
+  const selectProjectFailedSession = (
+    ...args: Parameters<typeof selectLatestProjectAgentSession>
+  ) => {
+    const latest = selectLatestProjectAgentSession(...args);
+    return latest && isSessionDirectlyFailed(latest, []) ? latest : null;
+  };
 
   it("selects only the latest unarchived failed agent session for the active project and clears on locks or archive", async () => {
     const baseClient = createMockClient();

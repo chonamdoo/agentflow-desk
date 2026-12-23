@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   applyCollectorToStage,
   defaultStageForKind,
-  formatBuiltinCompositionLabel,
   formatCompositionFinding,
   formatRouteKeyLabel,
   formatStageKindLabel,
@@ -134,7 +133,6 @@ describe("af-workflow-codec", () => {
     expect(formatStageKindLabel("agent_step")).toBe("에이전트 작업");
     expect(formatStageKindLabel("review")).toBe("코드 리뷰");
     expect(formatRouteKeyLabel("request-changes")).toBe("수정 요청 시");
-    expect(formatBuiltinCompositionLabel("core-stage1")).toBe("기본 개발 흐름");
     expect(suggestClonedCompositionId("core-stage1", ["core-stage1", "custom-core-stage1"])).toBe(
       "custom-core-stage1-2",
     );

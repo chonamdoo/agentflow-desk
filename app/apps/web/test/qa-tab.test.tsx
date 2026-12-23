@@ -141,11 +141,6 @@ function makeClientWithQa(
       ...base.qa,
       listNodes: vi.fn(async () => structuredClone(makeNodeListResponse(nodes))),
       listRequests: vi.fn(async () => ({ requests: structuredClone(current) })),
-      getRequest: vi.fn(async (id: string) => {
-        const found = current.find((r) => r.requestId === id);
-        if (!found) throw new Error(`Missing request ${id}`);
-        return structuredClone(found);
-      }),
       createRequest: vi.fn(async (body) => {
         const created = makeRequest({
           requestId: body.requestId,

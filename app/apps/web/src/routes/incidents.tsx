@@ -5,19 +5,23 @@ import {
   type AfIncidentsOverviewResponse,
   computeIncidentLifecycleStage,
 } from "@codeden/contracts";
-import { RefreshCw } from "lucide-react";
+import { Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AfIncidentDraftPanel } from "@/components/af/af-incident-draft-panel";
+import { AfIncidentReportDialog } from "@/components/af/af-incident-report-dialog";
 import { AfIncidentTrackingPanel } from "@/components/af/af-incident-tracking-panel";
 import { Button } from "@/components/ui/button";
 import { Chip, DsIcon } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import { describeRequestError } from "@/lib/request-error";
 import { PageHeader } from "./page-header";
 
 export function IncidentsPage() {
   const client = useClient();
+  const { t } = useI18n();
   const publishCapabilityAvailable = useSnapshotData(
     (s) => isCapabilityAvailable(s.capabilities, "af.incident_publish"),
     false,
@@ -32,6 +36,7 @@ export function IncidentsPage() {
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reporting, setReporting] = useState(false);
   const [forwardingId, setForwardingId] = useState<string | null>(null);
 
   const selectDraft = (draftId: string) => {
@@ -52,11 +57,11 @@ export function IncidentsPage() {
           : (allDrafts[0]?.draft_id ?? null),
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeRequestError(err, t));
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, t]);
 
   useEffect(() => {
     void load();
@@ -75,7 +80,7 @@ export function IncidentsPage() {
       await client.incidents.forwardDiagnostic({ diagnosticDraftId });
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeRequestError(err, t));
     } finally {
       setForwardingId(null);
     }
@@ -92,12 +97,30 @@ export function IncidentsPage() {
             : undefined
         }
         actions={
-          <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="mr-1.5 size-3.5" />
-            새로고침
-          </Button>
+          <>
+            <Button size="sm" onClick={() => setReporting(true)}>
+              <Plus className="mr-1.5 size-3.5" />
+              {t("incidents.report.open")}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className="mr-1.5 size-3.5" />
+              새로고침
+            </Button>
+          </>
         }
       />
+
+      {reporting && (
+        <AfIncidentReportDialog
+          onClose={() => setReporting(false)}
+          onCreated={async (draftId) => {
+            setReporting(false);
+            await load();
+            setActiveSection("draft");
+            selectDraft(draftId);
+          }}
+        />
+      )}
 
       <div className="shrink-0 bg-[color-mix(in_oklch,var(--needs)_9%,var(--s1))] px-6 py-2.5 text-2xs text-fg2 shadow-[inset_0_-1px_0_var(--line)]">
         <div className="flex items-start gap-2.5" data-testid="incidents-policy-notice">
@@ -156,7 +179,7 @@ export function IncidentsPage() {
                         </Chip>
                       </div>
                       <div className="truncate text-3xs text-fg3">
-                        {d.contract_id} · {d.reason_code}
+                        {d.title ?? `${d.contract_id} · ${d.reason_code}`}
                       </div>
                       <div className="flex items-center justify-between text-3xs text-fg4">
                         <span className="font-mono">{d.owner_repo}</span>
@@ -196,7 +219,7 @@ export function IncidentsPage() {
                     <span className="flex min-w-0 flex-col gap-1">
                       <span className="font-mono text-2xs font-semibold text-fg">{d.draft_id}</span>
                       <span className="truncate text-3xs text-fg4">
-                        {d.contract_id} · {d.reason_code}
+                        {d.title ?? `${d.contract_id} · ${d.reason_code}`}
                       </span>
                     </span>
                     <Chip tone="failed" className="px-2 py-0.5 text-3xs">
