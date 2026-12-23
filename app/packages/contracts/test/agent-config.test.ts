@@ -109,6 +109,12 @@ describe("agent configuration contracts", () => {
     roundTrip(LoadedAgentConfig, loaded);
     // Providers without native hooks report null, which is kept (not dropped).
     roundTrip(LoadedAgentConfig, { ...loaded, provider: "codex", hooks: null });
+    roundTrip(LoadedAgentConfig, {
+      ...loaded,
+      provider: "a-new-provider",
+      mcpServers: loaded.mcpServers.map((server) => ({ ...server, provider: "a-new-provider" })),
+      hooks: null,
+    });
     const { hooks: _, ...withoutHooks } = loaded;
     expect(LoadedAgentConfig.safeParse(withoutHooks).success).toBe(false);
   });
