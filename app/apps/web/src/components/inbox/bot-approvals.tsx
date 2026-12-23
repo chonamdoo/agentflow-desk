@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 
 export type DecisionFailures = Readonly<
-  Record<string, { readonly title: string; readonly text: string }>
+  Record<string, { readonly title: string; readonly text: string; readonly cardOnly: boolean }>
 >;
 
 export function InboxBotApprovals({
@@ -32,7 +32,7 @@ export function InboxBotApprovals({
   const estopActive = useBotsStatus(LIVE_BOTS_STATUS, 15_000).data?.estop ?? false;
   const sending = useRef(new Set<string>());
   const gone = Object.entries(failures).filter(
-    ([cardId]) => !cards.some((card) => card.cardId === cardId),
+    ([cardId, failure]) => !failure.cardOnly && !cards.some((card) => card.cardId === cardId),
   );
   const forget = (cardId: string) => onFailures(({ [cardId]: _, ...rest }) => rest);
 
@@ -45,7 +45,8 @@ export function InboxBotApprovals({
       if (!result.ok) {
         const title = `${card.botName} · ${card.descriptor.tool}`;
         const text = sendFailureText(t, card.sendPreview, result);
-        onFailures((prev) => ({ ...prev, [card.cardId]: { title, text } }));
+        const cardOnly = result.problem === "retry";
+        onFailures((prev) => ({ ...prev, [card.cardId]: { title, text, cardOnly } }));
       }
       await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
     } finally {
