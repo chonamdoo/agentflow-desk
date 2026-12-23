@@ -282,6 +282,16 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     Ok(())
 }
 
+pub const COMPUTER_USE_ACTION_ID_PREFIX: &str = "cu-act-";
+pub const QA_MOBILE_ACTION_ID_PREFIX: &str = "qa-act-";
+
+fn bot_consumes_approval_itself(action_id: &str, action_class: &str) -> bool {
+    action_class == ActionClass::AfDelegate.as_str()
+        || [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
+            .iter()
+            .any(|prefix| action_id.starts_with(prefix))
+}
+
 pub struct ConsumeBotApprovalInput<'a> {
     pub bot_id: &'a str,
     pub approval_id: &'a str,
@@ -2642,6 +2652,32 @@ pub(crate) fn create_bot_approval_bound_on_tx(
     }))
 }
 
+fn reject_unsigned_high_risk_approval_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    approval_id: &str,
+) -> Result<(), DbError> {
+    let resolved_bid = get_bot_on_conn(tx, bot_id)
+        .ok()
+        .and_then(|b| b["botId"].as_str().map(ToString::to_string))
+        .unwrap_or_else(|| bot_id.to_string());
+    let high_risk: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_approvals \
+         WHERE approval_id = ?1 AND (?2 = '' OR bot_id = ?2) \
+         AND action_class IN ('financial', 'destructive'))",
+        params![approval_id, resolved_bid],
+        |r| r.get(0),
+    )?;
+    if high_risk {
+        return Err(DbError::Forbidden {
+            code: "biometric_required",
+            message: "Financial and destructive approvals require a verified biometric signature."
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn approve_bot_approval_only_on_tx(
     tx: &Connection,
     bot_id: &str,
@@ -2813,6 +2849,45 @@ pub(crate) fn approve_bot_approval_only_on_tx(
         "approvedAt": now,
         "approvedBy": act_by
     }))
+}
+
+fn approve_bot_retry_on_tx(
+    tx: &Connection,
+    input: &ConsumeBotApprovalInput<'_>,
+) -> Result<Value, DbError> {
+    if input
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return Err(DbError::Forbidden {
+            code: "email_approval_channel_forbidden",
+            message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let approved = approve_bot_approval_only_on_tx(
+        tx,
+        input.bot_id,
+        input.approval_id,
+        input.actor,
+        now_millis(),
+    )?;
+    let bound = [
+        ("runId", input.run_id),
+        ("actionId", input.step_id),
+        ("payloadSha256", input.expected_payload_sha256),
+    ]
+    .iter()
+    .all(|(key, expected)| expected.is_none_or(|value| approved[*key] == value))
+        && input
+            .expected_policy_epoch
+            .is_none_or(|epoch| approved["policyEpoch"] == epoch);
+    if !bound {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed_or_mismatched",
+            message: format!("Approval {} does not match the request", input.approval_id),
+        });
+    }
+    Ok(approved)
 }
 
 impl DeskDb {
@@ -3768,6 +3843,20 @@ impl DeskDb {
         self.consume_bot_approval_with_intent(input, None)
     }
 
+    pub fn consume_bot_approval_cas_unsigned(
+        &self,
+        input: ConsumeBotApprovalInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if input.decision != "deny" {
+                    reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
+                }
+                Self::decide_bot_approval_on_tx(tx, &input, None)
+            })?
+        })
+    }
+
     pub fn consume_bot_approval_with_intent(
         &self,
         input: ConsumeBotApprovalInput<'_>,
@@ -3775,9 +3864,32 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
+                Self::decide_bot_approval_on_tx(tx, &input, intent_spec.as_ref())
             })?
         })
+    }
+
+    fn decide_bot_approval_on_tx(
+        tx: &Connection,
+        input: &ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<&RecordToolIntentInput<'_>>,
+    ) -> Result<Result<Value, DbError>, DbError> {
+        let approval: Option<(String, String)> = tx
+            .query_row(
+                "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                [input.approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if intent_spec.is_none()
+            && input.decision == "approve"
+            && approval.is_some_and(|(action_id, action_class)| {
+                bot_consumes_approval_itself(&action_id, &action_class)
+            })
+        {
+            return approve_bot_retry_on_tx(tx, input).map(Ok);
+        }
+        Self::consume_bot_approval_on_tx(tx, input, intent_spec, false)
     }
 
     pub(crate) fn consume_bot_approval_on_tx(
@@ -4164,10 +4276,26 @@ impl DeskDb {
         })
     }
 
+    pub fn approve_bot_approval_only_unsigned(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        actor: &str,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                reject_unsigned_high_risk_approval_on_tx(tx, bot_id, approval_id)?;
+                approve_bot_approval_only_on_tx(tx, bot_id, approval_id, actor, now)
+            })
+        })
+    }
+
     pub fn consume_approved_bot_approval_once(
         &self,
         bot_id: &str,
         approval_id: &str,
+        expected_action_class: &str,
         expected_payload_sha256: &str,
         expected_policy_epoch: i64,
         actor: &str,
@@ -4326,6 +4454,15 @@ impl DeskDb {
                     return Err(DbError::Conflict {
                         code: "approval_payload_mismatch",
                         message: format!("Approval {aid} payloadSha256 mismatch"),
+                    });
+                }
+                if row.action_class != expected_action_class {
+                    return Err(DbError::Conflict {
+                        code: "approval_action_class_mismatch",
+                        message: format!(
+                            "Approval {aid} actionClass '{}' does not cover '{expected_action_class}'",
+                            row.action_class
+                        ),
                     });
                 }
                 if let Some((ref pending_tool_name, ref args_json)) = pending_action {

@@ -39,14 +39,15 @@ for (const registered of [false, true]) {
         const { status, reason } = await task(ref);
         return [status, reason];
       };
-      const removals: unknown[] = [];
+      const changes: unknown[] = [];
       page.on("request", (request) => {
         const { pathname } = new URL(request.url());
         if (
           pathname === "/api/af/project-remove" ||
+          pathname.endsWith("/archive") ||
           (request.method() === "DELETE" && pathname === `/api/projects/${projectId}`)
         ) {
-          removals.push([pathname, request.postDataJSON()]);
+          changes.push([pathname, request.postDataJSON()]);
         }
       });
 
@@ -69,31 +70,50 @@ for (const registered of [false, true]) {
       await page.getByRole("menuitem", { name: "세션 보관" }).click();
       const own = page.getByRole("alertdialog", { name: "이 작업은 아직 끝나지 않았어요" });
       await expect(own.getByRole("listitem")).toHaveCount(1);
-      await page.screenshot({ path: info.outputPath("session.png") });
+      await page.screenshot({ path: info.outputPath("session.png"), animations: "disabled" });
       await own.getByRole("button", { name: "작업을 멈추고 보관하기" }).click();
       await expect(page.getByText("작업을 멈추고 세션을 보관했어요.")).toBeVisible();
-      await expect.poll(() => state("poster")).toEqual(["paused", "user"]);
+      const { session } = await api("GET", `/sessions/${poster.sessionId}`);
+      expect(session.archivedAt).not.toBeNull();
+      expect(changes.splice(0)).toEqual([
+        [`/api/sessions/${poster.sessionId}/archive`, { force: false }],
+        [`/api/sessions/${poster.sessionId}/archive`, { force: false, workTasks: "stop" }],
+      ]);
+      expect(await state("poster")).toEqual(["needs_review", "result"]);
       expect(await state("survey")).toEqual(["needs_review", "question"]);
 
       await api("POST", `/sessions/${pm.id}/archive`, { workTasks: "keep" });
       await page.goto(server.url);
-      await page.locator(`[data-project-id="${projectId}"]`).hover();
-      await page.getByTestId(`sidebar-project-delete-${projectId}`).click();
-      await page.getByTestId(`archive-project-confirm-${projectId}`).click();
       const all = page.getByRole("alertdialog", { name: /이 프로젝트에 끝나지 않은 작업이 \d개/ });
-      await expect(all.getByRole("listitem").first()).toContainText("보관한 대화의 작업");
-      await page.screenshot({ path: info.outputPath("project.png") });
+      const remove = async () => {
+        await page.locator(`div[data-project-id="${projectId}"]`).hover();
+        await page.getByTestId(`sidebar-project-delete-${projectId}`).click();
+        await page.getByTestId(`archive-project-confirm-${projectId}`).click();
+      };
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.screenshot({ path: info.outputPath("project-narrow.png") });
+      await page.getByTestId("mobile-nav-button").click();
+      await remove();
+      await expect(
+        all.getByRole("button", { name: "모두 멈추고 프로젝트 제거하기" }),
+      ).toBeInViewport({ ratio: 1 });
+      await page.screenshot({
+        path: info.outputPath("project-narrow.png"),
+        animations: "disabled",
+      });
+      await all.getByRole("button", { name: "취소" }).click();
+      expect(changes.splice(0)).toHaveLength(1);
       await page.setViewportSize({ width: 1280, height: 720 });
+      await remove();
+      await expect(all.getByRole("listitem").first()).toContainText("보관한 대화의 작업");
+      await page.screenshot({ path: info.outputPath("project.png"), animations: "disabled" });
       expect(await state("survey")).toEqual(["needs_review", "question"]);
       await all.getByRole("button", { name: "모두 멈추고 프로젝트 제거하기" }).click();
       await expect(page.getByText("프로젝트를 목록에서 뺐어요.")).toBeVisible();
-      await expect(page.locator(`[data-project-id="${projectId}"]`)).toHaveCount(0);
-      await expect.poll(() => state("survey")).toEqual(["paused", "user"]);
+      await expect(page.locator(`div[data-project-id="${projectId}"]`)).toHaveCount(0);
+      expect(await state("survey")).toEqual(["needs_review", "question"]);
       const left: { id: string }[] = await api("GET", "/projects");
       expect(left.map((project) => project.id)).not.toContain(projectId);
-      expect(removals).toEqual(
+      expect(changes).toEqual(
         registered
           ? [
               ["/api/af/project-remove", { id: projectId }],

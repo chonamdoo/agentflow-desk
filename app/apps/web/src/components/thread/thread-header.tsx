@@ -41,7 +41,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { copyWithFeedback } from "@/lib/copy";
 import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
-import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { useRightPanelView } from "@/lib/right-panel";
@@ -162,7 +161,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
             session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
           )}
         >
-          {statusLabel[session.status]}
+          {t(`details.status.${session.status}`)}
           {session.archivedAt && t("thread.archivedSuffix")}
         </span>
       </div>

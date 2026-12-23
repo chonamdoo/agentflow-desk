@@ -160,7 +160,6 @@ describe("archiving a task's own session", () => {
             id: session.id,
             sessionId: session.id,
             projectId: session.projectId as string,
-            role: session.role,
             title: "포스터",
             tooltip: "포스터",
             tone: "running",

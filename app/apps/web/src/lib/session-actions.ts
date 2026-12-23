@@ -310,7 +310,7 @@ export function useSessionActions(session: Session) {
       retry: () => archive.mutate({ force: false }),
       requestRemoval: () => setWorktreeRemovalSessionId(session.id),
       forceContainer: () => archive.mutate({ force: true }),
-      push: () => pushThenArchive.mutate(),
+      push: () => pushThenArchive.mutate(result.worktree?.unpushed?.current),
     });
   };
   const archive = useMutation({
@@ -329,8 +329,8 @@ export function useSessionActions(session: Session) {
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
   // credential), then archive again, which removes the container when nothing else is left.
   const pushThenArchive = useMutation({
-    mutationFn: async () => {
-      await client.gitPush(session.id, {});
+    mutationFn: async (branch: string | null | undefined) => {
+      await client.gitPush(session.id, branch ? { branch } : {});
       return client.archiveSession(session.id, { force: false });
     },
     onSuccess: (result) => announce(result),
