@@ -8,6 +8,7 @@ use gpui::Context;
 
 const SENT: &str = "말로 보낸 요청";
 const DRAFT: &str = "말로 적은 초안";
+const BUSY: &str = "승인하는 동안 말한 초안";
 const LATE: &str = "다른 봇에게 가면 안 되는 말";
 const HELPER: &str = r#"
 read -r word && [ "$word" = "start" ] || exit 1
@@ -35,6 +36,16 @@ async fn speak(
     delay: &str,
     finish: Action,
 ) -> Result<(), String> {
+    record(cx, win, text, delay).await?;
+    with_pane(cx, win, |pane, cx| dictation::dictate(pane, finish, cx))
+}
+
+async fn record(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    text: &str,
+    delay: &str,
+) -> Result<(), String> {
     let mut helper = std::process::Command::new("/bin/sh");
     helper.args(["-c", HELPER, "helper", text, delay]);
     win.handle
@@ -56,8 +67,7 @@ async fn speak(
     .await?;
     win.handle
         .update(cx, |_, window, cx| window.draw(cx).clear())
-        .map_err(|e| e.to_string())?;
-    with_pane(cx, win, |pane, cx| dictation::dictate(pane, finish, cx))
+        .map_err(|e| e.to_string())
 }
 
 async fn drafted(cx: &mut AsyncApp, win: &LiveGpuiWindow, want: &str) -> Result<(), String> {
@@ -149,6 +159,26 @@ pub(super) async fn run(
     drafted(cx, &win, DRAFT).await?;
     with_pane(cx, &win, |pane, _| pane.composer.clear())?;
     open(cx, &win, BackendMsg::SelectBot(second)).await?;
+    drafted(cx, &win, "").await?;
+    record(cx, &win, BUSY, "1").await?;
+    with_pane(cx, &win, |pane, cx| {
+        pane.set_busy(true, cx);
+        dictation::dictate(pane, Action::Draft, cx);
+    })?;
+    drafted(cx, &win, BUSY).await?;
+    with_pane(cx, &win, |pane, cx| {
+        pane.set_busy(false, cx);
+        pane.composer.clear();
+    })?;
+    record(cx, &win, LATE, "1").await?;
+    with_pane(cx, &win, |pane, cx| {
+        dictation::dictate(pane, Action::Send, cx);
+        pane.set_estop(true, cx);
+    })?;
+    if with_pane(cx, &win, |pane, _| pane.voice().is_some())? {
+        return Err("stopping every bot kept the microphone open".to_owned());
+    }
+    with_pane(cx, &win, |pane, cx| pane.set_estop(false, cx))?;
     drafted(cx, &win, "").await?;
 
     win.handle

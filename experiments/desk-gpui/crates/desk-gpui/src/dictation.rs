@@ -333,6 +333,9 @@ pub(crate) trait DictationHost: Sized + 'static {
     fn voice_language(&self) -> Option<&str>;
     fn voice_bounds(&self) -> Option<Bounds<Pixels>>;
     fn voice_ready(&self) -> bool;
+    fn voice_kept(&self) -> bool {
+        self.voice_ready()
+    }
     fn can_send_voice(&self) -> bool;
     fn can_stop_work(&self) -> bool;
     fn prepare_voice(&mut self, cx: &mut Context<Self>);
@@ -450,7 +453,7 @@ fn handle<H: DictationHost>(
     event: Event,
     cx: &mut Context<H>,
 ) -> bool {
-    let place = host.voice_place(cx).filter(|_| host.voice_ready());
+    let place = host.voice_place(cx).filter(|_| host.voice_kept());
     let send = host.can_send_voice();
     let (active, composer, files) = host.voice_draft();
     let outcome = Session::receive(active, token, event, place.as_ref(), composer, files, send);
@@ -473,7 +476,7 @@ pub(crate) fn dictate<H: DictationHost>(host: &mut H, action: Action, cx: &mut C
                 host.voice_failed("앱에서 받아쓰기를 시작할 수 없습니다.");
             }
         }
-        Action::Draft | Action::Send if host.voice_ready() => {
+        Action::Draft | Action::Send if host.voice_kept() => {
             let send = matches!(action, Action::Send);
             if send && !host.can_send_voice() {
                 return;

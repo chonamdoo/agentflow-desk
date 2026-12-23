@@ -2996,6 +2996,8 @@ impl BotsPane {
                 }
             }
         });
+        cx.observe_self(|pane, _| pane.drop_closed_dictation())
+            .detach();
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
@@ -7168,6 +7170,7 @@ impl BotsPane {
                     return;
                 }
                 if active && scope.generation == prior.generation {
+                    self.dictation = None;
                     self.composer.clear();
                     let files = std::mem::take(&mut self.pending_attachments);
                     cleanup_unreferenced_clipboard_attachments(
@@ -8459,6 +8462,22 @@ impl BotsPane {
     }
 
     pub(crate) fn is_input_disabled(&self) -> bool {
+        self.is_composer_closed() || self.is_composer_in_flight()
+    }
+
+    fn is_composer_in_flight(&self) -> bool {
+        self.busy
+            || matches!(
+                self.resolved_composer_target(),
+                ResolvedBotsComposerTarget::Room(room)
+                    if self
+                        .room_deliveries
+                        .get(&room.room_id)
+                        .is_some_and(|delivery| delivery.sending || delivery.pending.is_some())
+            )
+    }
+
+    fn is_composer_closed(&self) -> bool {
         if self.page_viewer.is_some() || self.read_only_send {
             return true;
         }
@@ -8467,16 +8486,10 @@ impl BotsPane {
                 self.scope_is_unverified()
                     || self.host_mode != HostMode::Normal
                     || self.estop_active
-                    || self.busy
                     || self
                         .room_deliveries
                         .get(&room.room_id)
-                        .is_none_or(|delivery| {
-                            delivery.sending
-                                || delivery.suspended
-                                || delivery.pending.is_some()
-                                || delivery.session.is_none()
-                        })
+                        .is_none_or(|delivery| delivery.suspended || delivery.session.is_none())
                     || room_is_terminal(room)
             }
             ResolvedBotsComposerTarget::RoomUnresolved { .. }
@@ -8486,7 +8499,6 @@ impl BotsPane {
                     || self.scope_is_unverified()
                     || self.host_mode != HostMode::Normal
                     || self.estop_active
-                    || self.busy
                     || is_bot_paused(bot)
             }
         }

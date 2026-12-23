@@ -35,6 +35,7 @@ use crate::scenarios::state_journey_contract::{
 };
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
+#[cfg(target_os = "macos")]
 #[path = "scenarios/bot_voice.rs"]
 mod bot_voice;
 #[path = "scenarios/live_approval.rs"]

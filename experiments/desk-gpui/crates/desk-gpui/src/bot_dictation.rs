@@ -33,6 +33,12 @@ impl BotsPane {
         }
     }
 
+    pub(super) fn drop_closed_dictation(&mut self) {
+        if !self.voice_kept() {
+            self.dictation = None;
+        }
+    }
+
     pub(super) fn composer_microphone(
         &self,
         layout: ComposerLayout,
@@ -112,6 +118,10 @@ impl DictationHost for BotsPane {
         cfg!(target_os = "macos")
             && !self.is_input_disabled()
             && !(self.search_open && self.search_focused)
+    }
+
+    fn voice_kept(&self) -> bool {
+        !self.is_composer_closed() && !(self.search_open && self.search_focused)
     }
 
     fn can_send_voice(&self) -> bool {
