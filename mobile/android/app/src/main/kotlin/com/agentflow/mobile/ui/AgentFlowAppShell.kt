@@ -970,10 +970,7 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    Column(modifier = Modifier.fillMaxSize()) {
-                    if (chatRoot) updateNotice()
                     ProjectSessionScreen(
-                        modifier = Modifier.weight(1f),
                         onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
@@ -1041,7 +1038,6 @@ fun AgentFlowAppShell(
                             null
                         },
                     )
-                    }
                 }
                 entry<AppDestination.Bots> {
                     LaunchedEffect(connected) {
