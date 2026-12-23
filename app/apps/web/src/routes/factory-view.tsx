@@ -239,11 +239,13 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-view-start-throttle" />
         )}
         {f.workerRefusal && (
-          <WorkerRefusalNotice
-            refusal={f.workerRefusal}
-            projectId={projectId}
-            testId="factory-view-worker-refusal"
-          />
+          <div className="px-3 pt-3">
+            <WorkerRefusalNotice
+              refusal={f.workerRefusal}
+              projectId={projectId}
+              testId="factory-view-worker-refusal"
+            />
+          </div>
         )}
         <div className="flex min-h-0 flex-1">
           {scene ? (
