@@ -168,36 +168,35 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn edit_kept_values(fx: &mut FixtureCx) -> GalleryView {
-    let auto: AutomationRecord = serde_json::from_value(json!({
-        "action": {
+    let auto = AutomationRecord {
+        id: "e7814308-f4bd-4ff1-b7c8-33f973f1da15".to_string(),
+        name: "병합된 PR 정리".to_string(),
+        description: Some("main에 병합된 PR을 분류합니다.".to_string()),
+        enabled: true,
+        source: "user".to_string(),
+        trigger: json!({
+            "event": "pr.merged",
+            "filter": { "branches": ["main"] },
+            "type": "event"
+        }),
+        action: json!({
             "autonomy": "read_only",
             "effort": "high",
             "instructions": "병합된 PR의 후속 이슈를 찾아 분류해 주세요.",
             "model": "opus",
             "type": "triage"
-        },
-        "createdAt": "2026-12-22T15:30:01.028016+00:00",
-        "description": "main에 병합된 PR을 분류합니다.",
-        "enabled": true,
-        "guards": {
+        }),
+        target: json!({ "projectId": "proj-1", "type": "project" }),
+        guards: json!({
             "catchUpMissed": false,
             "maxConcurrent": 1,
             "maxPerDay": 5,
             "overlapPolicy": "skip-if-running"
-        },
-        "id": "e7814308-f4bd-4ff1-b7c8-33f973f1da15",
-        "name": "병합된 PR 정리",
-        "source": "user",
-        "target": { "projectId": "proj-1", "type": "project" },
-        "templateId": null,
-        "trigger": {
-            "event": "pr.merged",
-            "filter": { "branches": ["main"] },
-            "type": "event"
-        },
-        "updatedAt": "2026-12-22T15:30:01.028016+00:00"
-    }))
-    .expect("server automation");
+        }),
+        created_at: "2026-12-22T15:30:01.028016+00:00".to_string(),
+        updated_at: "2026-12-22T15:30:01.028016+00:00".to_string(),
+        ..Default::default()
+    };
     let theme = fx.theme;
     let runtime = rt();
     let entity = fx.app.new(|cx| {
