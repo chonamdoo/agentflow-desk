@@ -1022,6 +1022,7 @@ fun AgentFlowAppShell(
                         headerStatus = chatStatus,
                         onQuoteAnswer = projectSessionViewModel::quoteAnswer,
                         onReturnToDraft = projectSessionViewModel::returnToDraft,
+                        keepsReturnButton = MobileScope.isMobileOwner(activeHost?.scope),
                         usageLimit = UsageLimitUi(
                             nowMs = nowMs,
                             resetsAtEpochMs = limitResets[key.sessionId],
