@@ -2,11 +2,11 @@ use af_factory_core::{
     AutonomyMode, ChangedFile, Deployment, DeploymentStatus, Effect, FactoryLimits, GatePolicy,
     HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState,
     LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations, PauseReason,
-    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, RevertCheck,
-    RevertComparison, RevertFacts, RevertPrRecord, SignalReading, SignalReadings, SignalSource,
-    SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult, WorkflowRun,
-    build_protected_path_policy_with_vision, check_revert_conditions, compare_revert, decide_watch,
-    judge_ci, judge_deployments, next, plan,
+    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT,
+    RevertCheck, RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading,
+    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
+    WorkflowRun, build_protected_path_policy_with_vision, check_revert_conditions, compare_revert,
+    decide_watch, desired_inbox, judge_ci, judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;
@@ -1354,6 +1354,10 @@ fn failed_record() -> PostMergeRecord {
         until: UNTIL,
         health: Some(health(&[(1_060, BROKEN), (1_120, BROKEN)])),
         human_reason: Some(HumanReason::PreviousNotGreen),
+        creation: Some(RevertCreation {
+            called: true,
+            lookups: 2,
+        }),
         revert: Some(RevertPrRecord {
             number: 12,
             url: "https://github.com/acme/shop/pull/12".to_string(),
@@ -1415,6 +1419,10 @@ fn regression_post_merge_record_uses_the_contract_names() {
     let record = &saved["postMerge"];
     assert_eq!(record["result"], "failed");
     assert_eq!(record["humanReason"], "previous_not_green");
+    assert_eq!(
+        record["creation"],
+        serde_json::json!({ "called": true, "lookups": 2 })
+    );
     assert_eq!(record["revert"]["number"], 12);
     assert_eq!(record["revert"]["check"], "exact");
     for (reason, name) in [
@@ -1559,6 +1567,228 @@ fn regression_watch_needs_a_person_only_after_a_failure_and_keeps_the_first_reas
     let closed = next(&flagged, ItemEvent::WatchingCompleted).expect("closed");
     assert_eq!(closed.stage(), ItemStage::Merged);
     assert!(closed.has_failed_after_merge());
+}
+
+const REVERT_URL: &str = "https://github.com/acme/shop/pull/12";
+
+fn accepted(state: &ItemState, events: &[ItemEvent]) -> ItemState {
+    events.iter().fold(state.clone(), |state, event| {
+        next(&state, event.clone()).unwrap_or_else(|err| panic!("{event:?}: {err:?}"))
+    })
+}
+
+fn refused(state: &ItemState, events: &[ItemEvent]) {
+    for event in events {
+        assert!(next(state, event.clone()).is_err(), "{event:?}");
+    }
+}
+
+fn watch_record(state: &ItemState) -> &PostMergeRecord {
+    state.post_merge.as_ref().expect("watch record")
+}
+
+fn revert_linked() -> ItemEvent {
+    ItemEvent::RevertLinked {
+        number: 12,
+        url: REVERT_URL.to_string(),
+    }
+}
+
+fn not_created(reason: HumanReason) -> ItemEvent {
+    ItemEvent::RevertNotCreated { reason }
+}
+
+fn compared(check: RevertCheck, shas: Option<(&str, &str)>) -> ItemEvent {
+    ItemEvent::RevertCompared {
+        check,
+        base_sha: shas.map(|(base, _)| base.to_string()),
+        head_sha: shas.map(|(_, head)| head.to_string()),
+    }
+}
+
+fn needs_human(reason: HumanReason) -> ItemEvent {
+    ItemEvent::WatchNeedsHuman { reason }
+}
+
+#[test]
+fn regression_revert_is_called_once_after_its_intent_and_linked_once() {
+    let every_step = [
+        ItemEvent::RevertIntended,
+        ItemEvent::RevertCalled,
+        not_created(HumanReason::Conflict),
+        ItemEvent::RevertLookupMissed,
+        revert_linked(),
+        compared(RevertCheck::Pending, None),
+    ];
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let closed = accepted(&failed, &[ItemEvent::WatchingCompleted]);
+    for state in [old_record(), started(), closed] {
+        refused(&state, &every_step);
+    }
+    refused(&failed, &every_step[1..]);
+
+    let intended = accepted(&failed, &[ItemEvent::RevertIntended]);
+    assert!(!watch_record(&intended).has_unlinked_call());
+    refused(
+        &intended,
+        &[
+            ItemEvent::RevertIntended,
+            not_created(HumanReason::Conflict),
+            ItemEvent::RevertLookupMissed,
+            compared(RevertCheck::Pending, None),
+        ],
+    );
+
+    let called = accepted(&intended, &[ItemEvent::RevertCalled]);
+    assert!(watch_record(&called).has_unlinked_call());
+    refused(
+        &called,
+        &[ItemEvent::RevertIntended, ItemEvent::RevertCalled],
+    );
+
+    for before in [intended, called] {
+        let linked = accepted(&before, &[revert_linked()]);
+        let revert = watch_record(&linked).revert.as_ref().expect("revert");
+        assert_eq!((revert.number, revert.url.as_str()), (12, REVERT_URL));
+        assert_eq!(revert.check, RevertCheck::Pending);
+        assert!(!watch_record(&linked).has_unlinked_call());
+        refused(&linked, &every_step[..5]);
+    }
+}
+
+#[test]
+fn regression_revert_that_was_refused_is_not_called_or_searched_again() {
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let refusal = accepted(
+        &failed,
+        &[
+            ItemEvent::RevertIntended,
+            ItemEvent::RevertCalled,
+            not_created(HumanReason::GhPermission),
+        ],
+    );
+    let record = watch_record(&refusal);
+    assert_eq!(record.human_reason, Some(HumanReason::GhPermission));
+    assert!(!record.has_unlinked_call());
+    let stopped = accepted(&failed, &[needs_human(HumanReason::LaterMerge)]);
+    let stopped_late = accepted(
+        &failed,
+        &[
+            ItemEvent::RevertIntended,
+            needs_human(HumanReason::LaterMerge),
+        ],
+    );
+    for state in [refusal, stopped, stopped_late] {
+        refused(
+            &state,
+            &[
+                ItemEvent::RevertIntended,
+                ItemEvent::RevertCalled,
+                not_created(HumanReason::Conflict),
+                ItemEvent::RevertLookupMissed,
+                revert_linked(),
+            ],
+        );
+    }
+}
+
+#[test]
+fn regression_revert_missing_three_times_needs_a_person_but_can_still_be_found() {
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let mut state = accepted(
+        &failed,
+        &[ItemEvent::RevertIntended, ItemEvent::RevertCalled],
+    );
+    for lookups in 1..=REVERT_LOOKUP_LIMIT {
+        state = accepted(&state, &[ItemEvent::RevertLookupMissed]);
+        let creation = watch_record(&state).creation.expect("creation");
+        assert_eq!((creation.called, creation.lookups), (true, lookups));
+        assert_eq!(
+            watch_record(&state).human_reason,
+            (lookups == 3).then_some(HumanReason::CreateFailed)
+        );
+    }
+    refused(&state, &[ItemEvent::RevertLookupMissed]);
+    let found = accepted(&state, &[revert_linked()]);
+    assert_eq!(watch_record(&found).human_reason, None);
+    assert_eq!(
+        watch_record(&found).revert.as_ref().map(|pr| pr.number),
+        Some(12)
+    );
+}
+
+#[test]
+fn regression_revert_is_ready_only_while_the_newest_contents_are_the_exact_inverse() {
+    let paused = (
+        InboxKind::LoopPaused {
+            reason: PauseReason::Regression,
+        },
+        InboxPriority::High,
+    );
+    let ready = (InboxKind::ReadyToMerge, InboxPriority::Normal);
+    let shas = Some((MERGE_SHA, OTHER_SHA));
+    let failed = decided(WatchResult::Failed, &[SignalSource::Ci]);
+    let linked = accepted(&failed, &[ItemEvent::RevertIntended, revert_linked()]);
+    assert_eq!(desired_inbox(&linked), Some(paused.clone()));
+    for check in [
+        RevertCheck::Exact,
+        RevertCheck::Different,
+        RevertCheck::Conflict,
+    ] {
+        refused(&linked, &[compared(check, None)]);
+    }
+
+    let exact = accepted(&linked, &[compared(RevertCheck::Exact, shas)]);
+    assert!(watch_record(&exact).is_revert_ready());
+    assert_eq!(desired_inbox(&exact), Some(ready.clone()));
+    for changed in [
+        compared(RevertCheck::Pending, None),
+        compared(RevertCheck::Pending, shas),
+        compared(RevertCheck::Different, shas),
+        compared(RevertCheck::Conflict, shas),
+        needs_human(HumanReason::RevertClosed),
+    ] {
+        let taken_back = accepted(&exact, &[changed]);
+        assert_eq!(desired_inbox(&taken_back), Some(paused.clone()));
+        let again = accepted(&taken_back, &[compared(RevertCheck::Exact, shas)]);
+        assert_eq!(watch_record(&again), watch_record(&exact));
+    }
+
+    let closed = accepted(&exact, &[needs_human(HumanReason::RevertClosed)]);
+    let revert = watch_record(&closed).revert.as_ref().expect("revert");
+    assert_eq!(revert.check, RevertCheck::Pending);
+    assert_eq!((&revert.base_sha, &revert.head_sha), (&None, &None));
+
+    let merged = accepted(&exact, &[ItemEvent::RevertedObserved { revert_pr: 12 }]);
+    assert_eq!(merged.stage(), ItemStage::Reverted);
+    assert_eq!(desired_inbox(&merged), None);
+}
+
+#[test]
+fn regression_revert_events_survive_save_and_read_older_forms() {
+    for event in [
+        ItemEvent::RevertIntended,
+        ItemEvent::RevertCalled,
+        not_created(HumanReason::Conflict),
+        ItemEvent::RevertLookupMissed,
+        revert_linked(),
+        compared(RevertCheck::Exact, Some((MERGE_SHA, OTHER_SHA))),
+    ] {
+        let saved = serde_json::to_string(&event).expect("saved");
+        let restored: ItemEvent = serde_json::from_str(&saved).expect("restored");
+        assert_eq!(restored, event);
+    }
+    let mut before_reverts = serde_json::to_value(failed_record()).expect("saved");
+    let fields = before_reverts.as_object_mut().expect("record");
+    fields.remove("creation");
+    fields.remove("revert");
+    let restored: PostMergeRecord =
+        serde_json::from_value(before_reverts.clone()).expect("older record");
+    assert_eq!((restored.creation, &restored.revert), (None, &None));
+    assert_eq!(
+        serde_json::to_value(&restored).expect("written"),
+        before_reverts
+    );
 }
 
 fn regression_loop() -> LoopState {
