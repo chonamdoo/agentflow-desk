@@ -177,18 +177,18 @@ export const GitCommitRequest = z.object({
 });
 export type GitCommitRequest = z.infer<typeof GitCommitRequest>;
 
-/** `commit` is null when there was nothing to commit. */
-export const GitCommitResponse = z.object({ commit: z.string().nullable() });
+export const GitCommitResponse = z.object({ sha: z.string() });
 export type GitCommitResponse = z.infer<typeof GitCommitResponse>;
 
 /** `POST /api/sessions/:id/git/push`. */
 export const GitPushRequest = z.object({
   remote: z.string().min(1).optional(),
+  branch: z.string().min(1).optional(),
   forceWithLease: z.boolean().optional(),
 });
 export type GitPushRequest = z.infer<typeof GitPushRequest>;
 
-export const GitPushResponse = z.object({ remote: z.string(), branch: z.string() });
+export const GitPushResponse = z.object({ remote: z.string(), branch: z.string().nullable() });
 export type GitPushResponse = z.infer<typeof GitPushResponse>;
 
 /**
