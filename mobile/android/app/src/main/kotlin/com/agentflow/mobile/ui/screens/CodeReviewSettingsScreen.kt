@@ -51,7 +51,6 @@ import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
 import com.agentflow.mobile.core.model.ReviewSubscriptionTier
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.ReviewConfigUiState
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
@@ -359,7 +358,7 @@ internal fun CodeReviewSettingsScreen(
             item(key = "unit-${unit.provider}") {
                 val badges = ReviewPolicyDrafts.lifecycleBadges(unit, state.context?.accounts.orEmpty(), state.context?.windows.orEmpty(), state.attempts, status.providers)
                 DsCard(Modifier.testTag("code-review-unit-${status.providers.keyOf(unit.provider)}")) {
-                    Text(LocalProviderDirectory.current.nameOf(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    Text(status.providers.nameOf(unit.provider), style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     badges.forEach { badge ->
                         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                             StatusPill(badge.label, badge.tone)
@@ -442,7 +441,7 @@ private fun CandidateRows(
     edit: CandidateEdit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val providers = LocalProviderDirectory.current
+    val providers = status.providers
     val accounts = ReviewPolicyDrafts.accountOptions(ReviewPolicyDrafts.unitFor(status, candidate.provider))
     val models = ReviewPolicyDrafts.modelsFor(status, candidate.provider)
     val efforts = ReviewPolicyDrafts.effortsFor(status, candidate.provider, candidate.model)
