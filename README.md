@@ -187,8 +187,9 @@ bash tools/server-tests.sh verify
 
 - 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `nested` 세 묶음을 겹쳐 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다. 묶음마다 같은 이름의 nextest profile을 씁니다.
   - 처음에 `server` 시험 실행 파일과 기능 없는 `af-desk-server`를 함께 빌드합니다. 뒤의 것은 `target/plain`에 만듭니다.
-  - `server` 빌드가 끝나면 `server` 시험과 `other` 빌드를 함께 시작합니다.
-  - `other` 빌드와 기능 없는 `af-desk-server`가 준비되면 `other`와 `nested`를 함께 시작합니다.
+  - `server` 빌드가 끝나면 `other` 빌드를 시작합니다. 새 실행 파일은 시험 전에 한 번씩 미리 실행합니다(`server_warm`, `other_warm` 단계). 시험 실행 파일은 `cargo nextest list`로, `target/plain`의 서버는 `--help`로 실행합니다. 기능 줄은 `cargo test -- --list`로 빌드하고 실행합니다.
+  - 빌드와 미리 실행이 모두 끝나면 `server`, `other`, `nested` 시험을 함께 시작합니다. 빌드가 실패한 묶음만 건너뜁니다.
+  - 미리 실행하는 까닭: macOS는 처음 실행하는 파일을 검사합니다. 새 시험 실행 파일 여러 개를 검사하는 동안에는 시험이 새로 만든 가짜 스크립트도 10초 넘게 기다릴 수 있고, 그러면 시험이 시간 초과로 실패합니다.
   - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.
 - 시험 스레드 수는 `server`가 CPU 수의 2/3, `other`가 CPU 수의 1/3(둘 다 내림, 최소 1), `nested`가 1입니다. CPU 18개면 12, 6, 1입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
 - `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.

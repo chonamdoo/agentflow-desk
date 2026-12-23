@@ -164,6 +164,23 @@ case "$command" in
             fi
             finished "build-$group"
             ;;
+          *"--binaries-metadata"*)
+            metadata="" binaries="" previous=""
+            for arg in "$@"; do
+              case "$previous" in
+                --cargo-metadata) metadata="$arg" ;;
+                --binaries-metadata) binaries="$arg" ;;
+              esac
+              previous="$arg"
+            done
+            [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
+            group="${binaries##*/}"
+            group="${group%.binaries.json}"
+            echo "nextest warm $group $args" >> "$FAKE_DIR/calls"
+            step "warm-$group"
+            [ "${FAKE_FAIL_WARM:-}" != "$group" ] || exit 101
+            finished "warm-$group"
+            ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
             select_tests "$@"
@@ -233,6 +250,12 @@ case "$command" in
     output="${output:-$CARGO_TARGET_DIR}"
     mkdir -p "$output"
     echo "$name" > "$output/$name"
+    [ "$label" != plain ] || cat > "$output/$name" <<'BIN'
+#!/bin/sh
+echo "begin exec-plain" >> "$FAKE_DIR/timeline"
+echo "ran $0 $*" >> "$FAKE_DIR/calls"
+echo "end exec-plain" >> "$FAKE_DIR/timeline"
+BIN
     chmod +x "$output/$name"
     printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' "$name" "$output/$name"
     finished "$label"
@@ -245,7 +268,9 @@ case "$command" in
         case "$args" in
           *"--features synthetic-provider"* | *"--features extra"*)
             echo "listdir $pkg $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+            step "list-feature-$pkg"
             cat "$FAKE_DIR/feature-$pkg"
+            finished "list-feature-$pkg"
             ;;
           *) cat "$FAKE_DIR/cargo-$pkg" ;;
         esac
@@ -622,6 +647,11 @@ for SHELL_BIN in "${shells[@]}"; do
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args"
+  warm_tail="--message-format oneline --color never"
+  has "$CALLS" "/server.binaries.json -E $server_expr $warm_tail"
+  has "$CALLS" "/other.binaries.json -E $other_expr $warm_tail"
+  [ "$(grep -cE '^nextest warm (server|other) list --cargo-metadata [^ ]*/cargo\.json --binaries-metadata ' "$CALLS")" = 2 ] \
+    || fail "each build must be run once before the tests, from the lists the tests use"
   threads_are 12 6 1
   has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
   test_binaries_are nested "$BOTH_LISTS"
@@ -657,8 +687,12 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   before build-server build-other
   before build-other run-other
   before build-other run-nested
-  before plain run-other
-  before plain run-nested
+  for group in server other nested; do
+    before plain "run-$group"
+    before exec-plain "run-$group"
+    before warm-server "run-$group"
+    before warm-other "run-$group"
+  done
   has "$CALLS" "--message-format=json-render-diagnostics --target-dir $TMP_DIR/target/plain"
   [ "$(grep -c -- '--target-dir' "$CALLS")" = 1 ] || fail "only the plain server build has its own --target-dir"
   grep -qxF -- "targetdir server $TMP_DIR/target" "$CALLS" || fail "server group target dir"
@@ -686,6 +720,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   has "$CALLS" "bin-exists other"
   copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
   has "$CALLS" "env other AFDESK=$copied AF_DESK=$copied"
+  called "ran $copied --help"
   case "$copied" in
     "$TMP_DIR/scratch/"*) ;;
     *) fail "server binary not copied outside target: $copied" ;;
@@ -708,6 +743,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   reset_fixtures
   run_ok AFDESK_SERVER_BIN=/given/a "${run[@]}" run
   lacks "$CALLS" "--bin af-desk-server"
+  lacks "$FAKE_DIR/timeline" "exec-plain"
   has "$CALLS" "env other AFDESK=/given/a AF_DESK=/given/a"
 
   CASE="given AF_DESK_SERVER_BIN is used"
@@ -736,20 +772,23 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
 
   CASE="steps overlap"
   reset_fixtures
-  run_ok FAKE_MEET="plain:build-server build-server:plain run-server:build-other run-server:run-other run-server:run-nested run-other:run-nested run-nested:run-other" "${run[@]}" run
+  run_ok FAKE_MEET="plain:build-server build-server:plain warm-server:build-other build-other:warm-server run-server:run-other run-server:run-nested run-other:run-server run-other:run-nested run-nested:run-other" "${run[@]}" run
   lacks "$CALLS" "no overlap"
   [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
 
-  for slow in plain build-server build-other; do
+  for slow in plain build-server build-other warm-server warm-other; do
     CASE="slow $slow is waited for"
     reset_fixtures
     run_ok FAKE_SLOW="$slow" "${run[@]}" run
-    before plain run-other
-    before plain run-nested
-    before build-server run-server
+    for group in server other nested; do
+      before plain "run-$group"
+      before exec-plain "run-$group"
+      before warm-server "run-$group"
+      before warm-other "run-$group"
+    done
+    before build-server warm-server
     before build-server build-other
-    before build-other run-other
-    before build-other run-nested
+    before build-other warm-other
     test_binaries_are nested "$BOTH_LISTS"
   done
 
@@ -780,6 +819,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_blocked "$broken=server" "${run[@]}" run
     has "$OUT" "FAIL: 단계 server_build: fail"
     has "$OUT" "FAIL: 단계 server: skipped"
+    lacks "$CALLS" "nextest warm server"
     [ "$(ran_groups)" = "nested other " ] || fail "groups: $(ran_groups)"
     test_binaries_are nested "other.binaries.json=ready"
 
@@ -789,7 +829,17 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     has "$OUT" "FAIL: 단계 other_build: fail"
     has "$OUT" "FAIL: 단계 other: skipped"
     has "$OUT" "FAIL: 단계 nested: skipped"
+    lacks "$CALLS" "nextest warm other"
     [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+  done
+
+  for group in server other; do
+    CASE="$group test executables cannot be run before the tests"
+    reset_fixtures
+    run_blocked FAKE_FAIL_WARM="$group" "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다."
+    has "$OUT" "FAIL: 단계 ${group}_warm: fail"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
   done
 
   CASE="cargo metadata fails"
@@ -804,6 +854,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_blocked "$broken=af-desk-server" "${run[@]}" run
     has "$OUT" "기능 없는 af-desk-server 실행 파일"
     has "$OUT" "FAIL: 단계 plain: fail"
+    lacks "$FAKE_DIR/timeline" "exec-plain"
     [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
     for group in server other nested; do
       has "$CALLS" "env $group AFDESK= AF_DESK="
@@ -970,9 +1021,11 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   interrupted INT 130 "plain build-server"
   [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
 
-  CASE="interrupt while tests and a build run"
-  interrupted INT 130 "run-server build-other"
-  [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+  for hang in "warm-server build-other" warm-other; do
+    CASE="interrupt while running: $hang"
+    interrupted INT 130 "$hang"
+    [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
+  done
 
   for stop in TERM=143 HUP=129; do
     CASE="${stop%%=*} while all groups run"
@@ -1209,7 +1262,16 @@ af-skills-sync sync_matrix matrix_test'
   run_ok "${run[@]}" run
   called "$SERVER_FEATURE_CALL"
   called "$PROTOCOL_FEATURE_CALL"
-  [ "$(grep -c '^test ' "$CALLS")" = 2 ] || fail "each feature line must run once"
+  [ "$(grep -c '^test --no-fail-fast ' "$CALLS")" = 2 ] || fail "each feature line must run once"
+  warm_head="test --locked --manifest-path server-rs/Cargo.toml -p"
+  called "$warm_head af-desk-server --features test-support --features synthetic-provider --test gated -- --list"
+  called "$warm_head af-protocol --features extra --lib -- --list"
+  [ "$(grep -c '^test ' "$CALLS")" = 4 ] || fail "each feature line is run once before the tests and once as a test"
+  for pkg in af-desk-server af-protocol; do
+    called "listdir $pkg $TMP_DIR/target/nested"
+    before "list-feature-$pkg" run-server
+    before "list-feature-$pkg" run-nested
+  done
   has "$CALLS" "nextest build server $base $server_select $list_args"
   has "$CALLS" "nextest build other $base $other_select $list_args"
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
