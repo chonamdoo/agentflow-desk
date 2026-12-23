@@ -325,7 +325,11 @@ impl QueueRound {
                     Some((slot, slice.slice_id))
                 }
             };
-            match self.call(project, start).await {
+            let outcome = self.call(project, start).await;
+            if let Some((slot, _)) = &slice {
+                slot.close_call();
+            }
+            match outcome {
                 StartOutcome::Started(run_id) => {
                     if let Some((slot, slice_id)) = slice {
                         slot.settle(run_id.as_deref());
