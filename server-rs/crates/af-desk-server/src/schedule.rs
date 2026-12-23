@@ -1182,13 +1182,21 @@ pub struct ScheduleCalendarQuery {
 }
 
 /// Builds the complete JSON response payload for `GET /api/schedules/calendar`.
-pub fn build_schedule_calendar(
+pub(crate) fn build_schedule_calendar(
     db: &DeskDb,
     query: ScheduleCalendarQuery,
+    scope: &crate::approved_recall::RecallProjectScope,
 ) -> Result<Value, DbError> {
-    let routines_raw = db.list_all_bot_routines()?;
-    let historical_runs = db.list_all_bot_routine_runs(query.start_ms, query.end_ms, 500)?;
-    let active_runs = db.list_active_bot_routine_runs()?;
+    let allowed = scope.allowed_in(db)?;
+    let mut routines_raw = db.list_all_bot_routines()?;
+    crate::mobile_project_scope::retain_rows_in_scope(db, scope, &mut routines_raw)?;
+    let historical_runs = db.list_all_bot_routine_runs_in_projects(
+        query.start_ms,
+        query.end_ms,
+        allowed.as_deref(),
+        500,
+    )?;
+    let active_runs = db.list_active_bot_routine_runs(allowed.as_deref())?;
 
     let mut routine_index: HashMap<(String, String), (String, String)> = HashMap::new();
     let mut routine_items = Vec::with_capacity(routines_raw.len());
@@ -1539,8 +1547,9 @@ pub async fn handle_calendar_route(
         upcoming_limit,
         now_ms,
     };
+    let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let b1 = ctx.as_batch1();
-    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query)).await;
+    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query, &scope)).await;
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
@@ -5103,6 +5112,7 @@ mod tests {
                 upcoming_limit: 10,
                 now_ms: ts_ms("2026-12-04T00:10:00+09:00"),
             },
+            &crate::approved_recall::RecallProjectScope::Unrestricted,
         )
         .expect("build calendar");
         let rt_item = cal["routines"]

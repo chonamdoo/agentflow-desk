@@ -217,6 +217,8 @@ mod mobile_bot_chat_tailscale_e2e;
 mod mobile_pair_e2e;
 #[path = "../mobile_parity_e2e.rs"]
 mod mobile_parity_e2e;
+#[path = "../mobile_project_scope_e2e.rs"]
+mod mobile_project_scope_e2e;
 #[path = "../mobile_qa_contract.rs"]
 mod mobile_qa_contract;
 #[path = "../model_switch_and_realtime_fixes.rs"]
