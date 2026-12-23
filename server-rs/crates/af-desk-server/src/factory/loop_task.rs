@@ -7000,11 +7000,8 @@ mod tests {
             FakeGithub::new("maintainer"),
             base_ts,
         );
-        h.db.update_project(
-            &h.project_id,
-            &json!({ "defaultProvider": "provider-from-the-future" }),
-        )
-        .expect("set an unregistered default provider");
+        h.db.patch_settings_json(&h.data_dir, &json!({ "providers": { "default": "auto" } }))
+            .expect("leave the coding worker unselected");
         h.gh.upsert_issue(
             &h.repo_ref,
             sample_issue(761, "maintainer", "Held pass", base_ts + 1),
