@@ -1185,6 +1185,12 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
 public struct BotPageBundleResponse: Codable, Sendable, Equatable, Hashable {
     public let page: BotPageSummary
     public let bundle: BotPageBundleContent
+    public var deadline: BotPageDeadline?
+
+    private enum CodingKeys: String, CodingKey {
+        case page
+        case bundle
+    }
 
     public init(page: BotPageSummary, bundle: BotPageBundleContent) {
         self.page = page
