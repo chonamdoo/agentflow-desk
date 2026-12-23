@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::{
-    DbError, is_provider_disabled, normalize_provider_id, read_disabled_providers,
-    read_settings_json,
+    ArtifactRecord, DbError, DeskDb, is_provider_disabled, normalize_provider_id,
+    read_disabled_providers, read_settings_json,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Local};
@@ -16,9 +16,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::registry::Registry;
+use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
+use crate::features::af_cli::incidents::{
+    IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
+};
+use crate::mobile_project_scope::record_in_scope;
 use crate::provider_secrets_store::{
     account_probe_status, account_secret_configured, has_configured_secret,
 };
@@ -96,6 +101,22 @@ pub(crate) fn is_forbidden_read_config_target(
     is_forbidden_config_relative_path(&resolved_target)
 }
 
+fn artifact_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    artifact: &ArtifactRecord,
+) -> Result<bool, DbError> {
+    if !scope.is_restricted() {
+        return Ok(true);
+    }
+    let (project_id, session_id) = (
+        artifact.project_id.as_deref(),
+        artifact.session_id.as_deref(),
+    );
+    record_in_scope(db, aliases, scope, project_id, session_id)
+}
+
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/execution/backends" {
         let payload = json!({
@@ -129,7 +150,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/af/retro/incidents" {
-        let tracking = read_incident_tracking(ctx.data_dir);
+        let mut tracking = read_incident_tracking(ctx.data_dir);
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+        if scope.is_restricted()
+            && let Err(err) = remove_foreign_tracking(ctx, scope, &mut tracking).await
+        {
+            return Some(json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let count = tracking.as_object().map(|m| m.len()).unwrap_or(0);
         return Some(json_response_opts(
             StatusCode::OK,
@@ -144,11 +177,27 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/artifacts" {
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
-            db.list_artifacts(session_id.as_deref(), project_id.as_deref())
+            if !scope.is_restricted() {
+                return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
+            }
+            let aliases = Registry::aliases(db)?;
+            let mut list = db.list_artifacts(session_id.as_deref(), None)?;
+            list.retain(|art| {
+                let art_pid = art.project_id.as_deref();
+                let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
+                let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
+                    art_pid.is_some_and(|pid| {
+                        RecallProjectScope::same_project_id(req_pid, pid, &aliases)
+                    })
+                });
+                allowed && matches_requested
+            });
+            Ok(list)
         })
         .await;
         return Some(match res {
@@ -158,12 +207,23 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if let Some(rest) = path.strip_prefix("/artifacts/") {
+        let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
         if let Some(id) = rest.strip_suffix("/meta") {
             if id.is_empty() || id.contains('/') {
                 return None;
             }
             let aid = id.to_string();
-            let res = run_db(ctx.db, move |db| db.get_artifact(&aid)).await;
+            let res = run_db(ctx.db, move |db| {
+                let art = db.get_artifact(&aid)?;
+                if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
+                    return Err(DbError::NotFound {
+                        code: "artifact_not_found",
+                        message: format!("No artifact {aid}"),
+                    });
+                }
+                Ok(art)
+            })
+            .await;
             return Some(match res {
                 Ok(art) => json_response_opts(StatusCode::OK, &art, ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, ctx),
@@ -171,7 +231,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         if !rest.is_empty() && !rest.contains('/') {
             let aid = rest.to_string();
-            let res = run_db(ctx.db, move |db| db.get_artifact(&aid)).await;
+            let res = run_db(ctx.db, move |db| {
+                let art = db.get_artifact(&aid)?;
+                if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
+                    return Err(DbError::NotFound {
+                        code: "artifact_not_found",
+                        message: format!("No artifact {aid}"),
+                    });
+                }
+                Ok(art)
+            })
+            .await;
             let artifact = match res {
                 Ok(a) => a,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -884,6 +954,21 @@ async fn read_config_file(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+async fn remove_foreign_tracking(
+    ctx: &Batch1Context<'_>,
+    scope: RecallProjectScope,
+    tracking: &mut Value,
+) -> Result<(), IncidentHttpError> {
+    let store = load_incidents_store_strict(ctx.data_dir)?;
+    let mut hidden = foreign_incident_ids(ctx.db, scope.clone(), store).await?;
+    let tracked = json!({ "tracking": &*tracking });
+    hidden.append(&mut foreign_incident_ids(ctx.db, scope, tracked).await?);
+    if let Some(records) = tracking.as_object_mut() {
+        records.retain(|id, _| !hidden.contains(id));
+    }
+    Ok(())
 }
 
 fn read_incident_tracking(data_dir: &Path) -> Value {
