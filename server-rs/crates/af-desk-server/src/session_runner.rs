@@ -338,7 +338,14 @@ pub struct CliCacheMetrics {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCostTotal {
     pub session_id: String,
-    pub is_resumed: bool,
+    pub span: SessionCostSpan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCostSpan {
+    SingleTurn,
+    NewSession,
+    ResumedSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -6552,8 +6559,10 @@ fn session_cost_scope(
 ) -> Option<SessionCostScope> {
     if let Some(total) = snapshot.session_cost_total.as_ref() {
         return Some(SessionCostScope {
-            flag_key: Some(format!("cli_session_cost:{provider}:{}", total.session_id)),
-            is_resumed: total.is_resumed,
+            flag_key: Some(total.session_id.trim())
+                .filter(|sid| !sid.is_empty() && total.span != SessionCostSpan::SingleTurn)
+                .map(|sid| format!("cli_session_cost:{provider}:{sid}")),
+            is_resumed: total.span == SessionCostSpan::ResumedSession,
         });
     }
     matches!(usage_mode, UsageMode::DeduplicatedAcpSession).then(|| SessionCostScope {
@@ -6594,6 +6603,16 @@ fn resolve_session_cost_and_next_state_on_conn(
         Some(row) => serde_json::from_str::<SessionCostState>(&row.get::<_, String>(0)?).ok(),
         None => None,
     };
+    let saved_after_a_later_turn = stored.as_ref().is_some_and(|state| {
+        state.last_turn_id != turn_id
+            && state
+                .last_started_at
+                .zip(started_at)
+                .is_some_and(|(seen, now)| now < seen)
+    });
+    if saved_after_a_later_turn {
+        return Ok(unchanged((!is_resumed).then_some(raw_cost), None));
+    }
     if !is_resumed {
         let baseline = stored
             .as_ref()
@@ -6609,6 +6628,10 @@ fn resolve_session_cost_and_next_state_on_conn(
             last_started_at: started_at,
         };
         return Ok(unchanged(delta, Some((flag_key, next))));
+    }
+    let lost_total = raw_cost <= 0.0 && stored.as_ref().is_none_or(|state| state.last > 0.0);
+    if lost_total {
+        return Ok(unchanged(None, None));
     }
     match stored {
         Some(state) => {
@@ -6962,8 +6985,13 @@ async fn persist_session_turn_usage(
     };
     let mut snapshot = snapshot.clone();
     if let Some(total) = snapshot.session_cost_total.as_mut() {
-        total.is_resumed =
+        let is_resumed =
             session.resume_token.as_deref().map(str::trim) == Some(total.session_id.as_str());
+        total.span = if is_resumed {
+            SessionCostSpan::ResumedSession
+        } else {
+            SessionCostSpan::NewSession
+        };
     }
     persist_usage_snapshot(db, target, Some(&snapshot)).await;
 }
@@ -14490,7 +14518,11 @@ done
                     reported_cost_usd: Some(*total),
                     session_cost_total: Some(super::SessionCostTotal {
                         session_id: "cli-session-1".to_string(),
-                        is_resumed: *is_resumed,
+                        span: if *is_resumed {
+                            super::SessionCostSpan::ResumedSession
+                        } else {
+                            super::SessionCostSpan::NewSession
+                        },
                     }),
                     ..Default::default()
                 }),
@@ -14613,6 +14645,118 @@ done
                 ("t2-late", None),
                 ("t4", Some(0.10)),
             ],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_saved_late_never_moves_the_baseline() {
+        let late_after_reset = stored_session_total_costs(
+            "claude",
+            &[
+                ("t1", 1, false, 0.10),
+                ("t3", 3, true, 0.05),
+                ("t2-late", 2, true, 0.20),
+                ("t4", 4, true, 0.15),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &late_after_reset,
+            &[
+                ("t1", Some(0.10)),
+                ("t3", None),
+                ("t2-late", None),
+                ("t4", Some(0.10)),
+            ],
+        );
+
+        let late_first_turn = stored_session_total_costs(
+            "claude",
+            &[
+                ("t2", 2, true, 0.25),
+                ("t3", 3, true, 0.05),
+                ("t1-late", 1, false, 0.10),
+                ("t4", 4, true, 0.15),
+            ],
+        )
+        .await;
+        assert_stored_costs(
+            &late_first_turn,
+            &[
+                ("t2", None),
+                ("t3", None),
+                ("t1-late", Some(0.10)),
+                ("t4", Some(0.10)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cost_of_zero_after_a_crash_keeps_the_last_known_total() {
+        for provider in ["claude", "agy", "first-seen-provider"] {
+            let crashed = stored_session_total_costs(
+                provider,
+                &[
+                    ("t1", 1, false, 0.30),
+                    ("t2", 2, true, 0.0),
+                    ("t3", 3, true, 0.40),
+                ],
+            )
+            .await;
+            assert_stored_costs(
+                &crashed,
+                &[("t1", Some(0.30)), ("t2", None), ("t3", Some(0.10))],
+            );
+
+            let crashed_before_tracking = stored_session_total_costs(
+                provider,
+                &[
+                    ("t1", 1, true, 0.0),
+                    ("t2", 2, true, 1.00),
+                    ("t3", 3, true, 1.10),
+                ],
+            )
+            .await;
+            assert_stored_costs(
+                &crashed_before_tracking,
+                &[("t1", None), ("t2", None), ("t3", Some(0.10))],
+            );
+        }
+    }
+
+    #[test]
+    fn session_total_cost_keeps_a_baseline_only_for_sessions_that_can_continue() {
+        let scope_for = |session_id: &str, span| {
+            let snapshot = super::CliUsageSnapshot {
+                session_cost_total: Some(super::SessionCostTotal {
+                    session_id: session_id.to_string(),
+                    span,
+                }),
+                ..Default::default()
+            };
+            super::session_cost_scope(
+                "first-seen-provider",
+                super::UsageMode::PerTurnDelta,
+                &snapshot,
+            )
+            .map(|scope| (scope.flag_key, scope.is_resumed))
+        };
+        let key = Some("cli_session_cost:first-seen-provider:cli-session-1".to_string());
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::SingleTurn),
+            Some((None, false))
+        );
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::NewSession),
+            Some((key.clone(), false))
+        );
+        assert_eq!(
+            scope_for("cli-session-1", super::SessionCostSpan::ResumedSession),
+            Some((key, true))
+        );
+        assert_eq!(
+            scope_for(" ", super::SessionCostSpan::ResumedSession),
+            Some((None, true))
         );
     }
 

@@ -27,8 +27,8 @@ use crate::providers::{
     TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, SessionCostTotal, ToolProfile, TurnPermissionPolicy,
-    extract_claude_or_agy_tool_events,
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
+    TurnPermissionPolicy, extract_claude_or_agy_tool_events,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
@@ -2385,7 +2385,7 @@ fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
         .is_ge()
         .then_some(SessionCostTotal {
             session_id,
-            is_resumed: false,
+            span: SessionCostSpan::SingleTurn,
         })
 }
 
@@ -4155,7 +4155,7 @@ mod tests {
         };
         let restored = Some(crate::session_runner::SessionCostTotal {
             session_id: "s1".to_string(),
-            is_resumed: false,
+            span: crate::session_runner::SessionCostSpan::SingleTurn,
         });
         for version in ["2.1.277", "2.1.356", "2.2.0", "3.0.0"] {
             assert_eq!(total_for(init(version)), restored, "{version}");
