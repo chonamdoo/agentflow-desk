@@ -6,6 +6,30 @@ public struct MovedSession: Sendable, Equatable {
     public let sendToken: Int
 }
 
+public struct SessionDelivery: Sendable, Equatable {
+    public let sendToken: Int
+    public let destination: String?
+}
+
+extension ProjectSessionState {
+    public var movedToBySessionId: [String: String] {
+        deliveryBySessionId.compactMapValues(\.destination)
+    }
+
+    mutating func noteDelivery(sessionId: String, sendToken: Int, destination: String?) {
+        guard sendToken > retiredSendToken,
+              sendToken >= deliveryBySessionId[sessionId]?.sendToken ?? 0 else { return }
+        deliveryBySessionId[sessionId] = SessionDelivery(sendToken: sendToken, destination: destination)
+    }
+
+    func afterConnectionChange() -> ProjectSessionState {
+        var fresh = ProjectSessionState()
+        fresh.nextSendToken = nextSendToken
+        fresh.retiredSendToken = nextSendToken
+        return fresh
+    }
+}
+
 extension ProjectSessionIntent {
     public static func delivered(
         sessionId: String,
@@ -34,9 +58,7 @@ extension ProjectSessionReducer {
             intent: .messageSent(sessionId: sessionId, sentText: sentText, sendToken: sendToken)
         )
         var next = sent.state
-        if sendToken <= state.nextSendToken {
-            next.movedToBySessionId[sessionId] = destination
-        }
+        next.noteDelivery(sessionId: sessionId, sendToken: sendToken, destination: destination)
         guard !sent.effects.isEmpty else { return ReduceResult(state: next) }
         next.isAwaitingReply = false
         next.awaitingReplyBaselineCount = nil
