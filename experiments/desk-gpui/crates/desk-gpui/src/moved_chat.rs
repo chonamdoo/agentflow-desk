@@ -115,19 +115,29 @@ impl ThreadPane {
         }
     }
 
-    pub(crate) fn note_listed<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
-        self.moved_chats.list(self.send_server.as_ref(), ids);
+    fn bound_server(&self) -> Option<&Arc<str>> {
+        self.send_server.as_ref().filter(|_| self.send_ready)
+    }
+
+    pub(crate) fn note_listed<'a>(
+        &mut self,
+        from: Option<&Arc<str>>,
+        ids: Option<impl Iterator<Item = &'a str>>,
+    ) {
+        if let Some(ids) = ids
+            && self.bound_server() == from
+        {
+            self.moved_chats.list(from, ids);
+        }
     }
 
     pub(crate) fn awaits_listing(&self, id: &str) -> bool {
-        self.send_server
-            .as_ref()
+        self.bound_server()
             .is_some_and(|server| self.moved_chats.awaits(server, id))
     }
 
     pub(crate) fn chat_leads_to(&self, from: &str, to: &str) -> bool {
-        self.send_server
-            .as_ref()
+        self.bound_server()
             .is_some_and(|server| self.moved_chats.leads(server, from, to))
     }
 

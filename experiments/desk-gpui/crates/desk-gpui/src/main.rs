@@ -9591,7 +9591,8 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let mode_verified = self.backend.draft_connection_scope(connection).is_some();
+                let listed_by = self.backend.draft_connection_scope(connection);
+                let mode_verified = listed_by.is_some();
                 let has_snapshot = state.snapshot.is_some();
                 let bind = mode_verified
                     && has_snapshot
@@ -9600,7 +9601,7 @@ impl DeskApp {
                 if bind {
                     self.bind_snapshot_connection(connection, cx);
                 }
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, listed_by, session_slot, cx);
                 if has_snapshot && mode_verified {
                     self.apply_verified_draft_scope(connection, true, cx);
                 }
@@ -9616,7 +9617,7 @@ impl DeskApp {
                     return;
                 }
                 let has_snapshot = state.snapshot.is_some();
-                self.apply_desk_state(*state, session_slot, cx);
+                self.apply_desk_state(*state, None, session_slot, cx);
                 if has_snapshot {
                     self.apply_verified_draft_scope(generation, true, cx);
                 }
@@ -15756,6 +15757,7 @@ impl DeskApp {
     fn apply_desk_state(
         &mut self,
         state: DeskState,
+        listed_by: Option<Arc<str>>,
         session_slot: &Arc<Mutex<Option<String>>>,
         cx: &mut Context<Self>,
     ) {
@@ -16626,7 +16628,13 @@ impl DeskApp {
         }
 
         self.thread_pane.update(cx, |pane, _| {
-            pane.note_listed(sessions.iter().map(|s| s.id.as_str()))
+            pane.note_listed(
+                listed_by.as_ref(),
+                state
+                    .snapshot
+                    .as_ref()
+                    .map(|_| sessions.iter().map(|s| s.id.as_str())),
+            )
         });
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)

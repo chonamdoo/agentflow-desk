@@ -1,8 +1,19 @@
 use super::*;
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 use crate::thread_pane::moved_chat::OPEN_ID;
+use crate::{CenterMode, DeskApp};
+use clap::Parser;
+use desk_protocol::{ConnectionState, DeskClient, DeskConfig, DeskState, Snapshot};
+use serde_json::json;
 
 type Sent = Arc<Mutex<Option<Arc<SendIntent>>>>;
+
+fn list(pane: &mut ThreadPane, server: &str, ids: &[&str]) {
+    pane.note_listed(Some(&Arc::from(server)), Some(ids.iter().copied()));
+}
 
 fn open(pane: &mut ThreadPane, id: &str) {
     pane.begin_session_load(id);
@@ -29,6 +40,7 @@ pub(super) fn measure(window: &mut Window, cx: &mut App) {
         }
     }
     follow_the_card(window, cx);
+    switch_computers(window, cx);
 }
 
 fn new_pane(theme: ThemeMode, sent: &Sent, cx: &mut App) -> (Entity<ThreadPane>, ProbeMap) {
@@ -135,17 +147,24 @@ fn follow_the_card(window: &mut Window, cx: &mut App) {
         assert_eq!(pane.moved_chat(), Some("B"));
         assert!(pane.chat_leads_to("A", "B") && !pane.chat_leads_to("B", "A"));
         assert!(pane.awaits_listing("B"));
-        pane.note_listed(["A"].into_iter());
+        list(pane, "mac", &["A"]);
         assert!(pane.awaits_listing("B"));
-        pane.note_listed(["B", "other"].into_iter());
+        list(pane, "mac", &["B", "other"]);
         assert!(!pane.awaits_listing("B"));
         assert_eq!(pane.moved_chat(), Some("B"));
-        pane.note_listed(["A"].into_iter());
+        list(pane, "mac", &["A"]);
         assert_eq!(pane.moved_chat(), None, "the chat left the list");
         assert!(!pane.awaits_listing("B"));
-        pane.note_listed(["B", "other"].into_iter());
+        list(pane, "mac", &["B", "other"]);
+        pane.note_listed(Some(&Arc::from("mac")), None::<std::iter::Empty<&str>>);
+        assert_eq!(pane.moved_chat(), Some("B"), "no list is not an empty list");
+        list(pane, "studio", &["other"]);
+        assert_eq!(pane.moved_chat(), Some("B"), "another computer's list");
         pane.suspend_send();
-        assert_eq!(pane.moved_chat(), None, "no card over a dropped connection");
+        assert_eq!(pane.moved_chat(), None, "no card while switching computers");
+        assert!(!pane.chat_leads_to("A", "B"));
+        list(pane, "studio", &["other"]);
+        list(pane, "mac", &["other"]);
         pane.set_send_connection(1, Arc::from("mac"));
         open(pane, "A");
         assert_eq!(pane.moved_chat(), Some("B"));
@@ -205,4 +224,140 @@ fn follow_the_card(window: &mut Window, cx: &mut App) {
     });
     assert!(!drawn(cx));
     println!("moved_chat card follows the chat and the computer");
+}
+
+fn desk_state(seq: u64, sessions: Option<&[&str]>) -> DeskState {
+    let snapshot = sessions.map(|ids| {
+        let sessions: Vec<_> = ids
+            .iter()
+            .map(|id| json!({ "id": id, "status": "idle" }))
+            .collect();
+        serde_json::from_value::<Snapshot>(json!({
+            "seq": seq,
+            "sessions": sessions,
+            "runner": { "state": "connected", "providers": [] }
+        }))
+        .expect("snapshot")
+    });
+    DeskState {
+        snapshot,
+        inbox: Vec::new(),
+        last_seq: seq,
+        connection: ConnectionState::Open,
+        resync_count: 0,
+        last_error: None,
+    }
+}
+
+fn switch_computers(window: &mut Window, cx: &mut App) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::new(runtime), ui_tx));
+    let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
+    let args = Args::parse_from(["desk-gpui"]);
+    let local = ConnectionMode::Local {
+        is_standalone: false,
+        identity: None,
+    };
+    let app = cx.new(|cx| {
+        DeskApp::new(
+            window,
+            cx,
+            &args,
+            backend.clone(),
+            bench,
+            ui_rx,
+            None,
+            local,
+            None,
+            None,
+        )
+    });
+    let connect = |computer: &str| {
+        let config = DeskConfig::new("http://127.0.0.1:9", "token").expect("config");
+        backend.connect_client_with_mode(
+            DeskClient::new(config).expect("client"),
+            ConnectionMode::Remote {
+                destination: computer.to_owned(),
+                instance_id: "one".to_owned(),
+                local_port: 9,
+            },
+        );
+        backend.connection_generation()
+    };
+    let tell = |message: BackendMsg, cx: &mut App| {
+        app.update(cx, |app, cx| {
+            let slot = app.session_slot.clone();
+            app.handle_backend_msg(message, &slot, cx);
+        });
+    };
+    let card = |cx: &mut App| {
+        app.update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, _| {
+                open(pane, "A");
+                pane.moved_chat().map(str::to_owned)
+            })
+        })
+    };
+    let waits = |id: &str, cx: &mut App| app.read(cx).thread_pane.read(cx).awaits_listing(id);
+    let listed = |connection: u64, seq: u64, sessions: Option<&[&str]>| {
+        BackendMsg::ConnectionSnapshotUpdated(connection, Box::new(desk_state(seq, sessions)))
+    };
+
+    let mac = connect("mac");
+    tell(listed(mac, 1, Some(&["A"])), cx);
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            assert!(pane.retry_session_prompt(mac, "A", "넘어갈 말".to_owned(), cx));
+        });
+    });
+    tell(
+        BackendMsg::ChatSendFinished {
+            request: 1,
+            result: Ok(Some("B".to_owned())),
+        },
+        cx,
+    );
+    assert_eq!(card(cx).as_deref(), Some("B"));
+    assert!(waits("B", cx));
+
+    tell(listed(mac, 2, Some(&["A", "B"])), cx);
+    assert!(!waits("B", cx), "the computer's own list was not noted");
+    tell(listed(mac, 3, None), cx);
+    assert_eq!(card(cx).as_deref(), Some("B"), "a state without a list");
+    tell(listed(mac, 4, Some(&[])), cx);
+    assert_eq!(card(cx), None, "an empty list");
+    tell(listed(mac, 5, Some(&["A", "B"])), cx);
+    assert_eq!(card(cx).as_deref(), Some("B"));
+
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, _| {
+            pane.expect_listing("C");
+            pane.expect_listing("D");
+        });
+        app.center_mode = CenterMode::Project;
+        app.active_session_id = Some("D".to_owned());
+    });
+    connect("studio");
+    tell(
+        BackendMsg::StateUpdated(Box::new(desk_state(1, Some(&["C"])))),
+        cx,
+    );
+    assert_ne!(
+        app.read(cx).active_session_id.as_deref(),
+        Some("D"),
+        "another computer's list kept this computer's chat"
+    );
+
+    let mac = connect("mac");
+    tell(listed(mac, 1, Some(&["A", "B"])), cx);
+    assert!(
+        waits("C", cx),
+        "another computer's list answered for this one"
+    );
+    assert_eq!(card(cx).as_deref(), Some("B"));
+    println!("moved_chat lists stay with their computer");
 }
