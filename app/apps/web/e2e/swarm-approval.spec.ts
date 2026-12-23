@@ -169,13 +169,17 @@ async function startSwarmBatchDelayProxy(
   };
 }
 
-function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
+function planningProvider(
+  sliceRefs: readonly string[] = ["alpha", "beta"],
+  workflows: Readonly<Record<string, string>> = {},
+) {
   return (base: string, env: NodeJS.ProcessEnv) => {
     const directory = join(base, "providers");
     mkdirSync(directory);
     const path = join(directory, "claude");
     const repo = JSON.stringify(join(base, "demo-repo"));
     const refsJson = JSON.stringify(sliceRefs);
+    const workflowsJson = JSON.stringify(workflows);
     writeFileSync(
       path,
       [
@@ -189,7 +193,7 @@ function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
         "  const server = JSON.parse(readFileSync(args[index+1])).mcpServers.afdesk_pm;",
         "  if (!server) continue;",
         `  const baseOid = execFileSync("git", ["-C",${repo},"rev-parse","HEAD"],{encoding:"utf8"}).trim();`,
-        `  const slices = ${refsJson}.map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));`,
+        `  const slices = ${refsJson}.map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5",composition:(${workflowsJson})[ref]}));`,
         '  const response = await fetch(server.url,{method:"POST",headers:{...server.headers,"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"plan_slices",arguments:{baseOid,slices}}})});',
         '  if (!(await response.json()).result.structuredContent.ok) throw Error("plan_slices failed");',
         "}",
@@ -272,6 +276,69 @@ test("owner approves the displayed swarm plan and starts both workers", async ({
     expect(response.ok(), `HTTP ${response.status()}`).toBeTruthy();
     await expect(approve).toHaveCount(0);
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("owner sees the workflow of each change and the approved workflow reaches the start", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha", "beta"], { alpha: "bugfix" }),
+  });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const created = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm workflow", path: server.repo },
+    });
+    expect(created.ok()).toBeTruthy();
+    const { id } = (await created.json()).project;
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Fix alpha as a bug and change beta");
+    await composer.press("Enter");
+
+    const workflow = page.getByTestId("swarm-slice-workflow-alpha");
+    await expect(workflow).toContainText("버그 수정");
+    await expect(workflow).toContainText(/bugfix · [0-9a-f]{12}/);
+    await expect(page.getByTestId("swarm-slice-beta")).toBeVisible();
+    await expect(page.getByTestId("swarm-slice-workflow-beta")).toHaveCount(0);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    const approve = page.getByRole("button", { name: /^(Approve and start|승인하고 시작)$/ });
+    await approve.click();
+    await expect(approve).toHaveCount(0);
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    const starts = readAfStartCalls(server.afStateDir);
+    const startOf = (ref: string) =>
+      starts.find((line) => line.includes(`Update ${ref} reporting`));
+    expect(startOf("alpha")).toMatch(/"--composition","bugfix"/);
+    expect(startOf("beta")).toBeDefined();
+    expect(startOf("beta")).not.toContain("--composition");
   } finally {
     await server.stop();
   }

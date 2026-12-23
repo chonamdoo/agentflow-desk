@@ -517,6 +517,25 @@ fn render_slice_row<V: 'static>(
         );
     }
 
+    if let Some(workflow) = &slice.workflow {
+        row = row
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(workflow.name.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(workflow.source.clone()),
+            );
+    }
+
     if batch.is_proposed {
         if !slice.model_summary.is_empty() {
             row = row.child(

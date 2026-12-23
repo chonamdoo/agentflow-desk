@@ -128,6 +128,11 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
         MAX_KIND_CHARS,
     );
     item["properties"]["title"] = text("Task title shown to the owner.", MAX_TITLE_CHARS);
+    if let Some(Value::String(description)) =
+        item.pointer_mut("/properties/composition/description")
+    {
+        description.push_str(" For now only a slice whose `completion` is checks can take one.");
+    }
     item["properties"]["completion"] = json!({
         "type": "string",
         "description": "How the task ends. checks (default): a code worker that needs ownedPaths and acceptanceCommand. human_choice: a read-only session whose results the owner picks from. human_approval: a read-only session whose result the owner approves.",
@@ -254,6 +259,7 @@ mod tests {
                 depends_on: depends_on.iter().map(ToString::to_string).collect(),
                 ..PmWorkFields::default()
             },
+            composition: None,
         }
     }
 
