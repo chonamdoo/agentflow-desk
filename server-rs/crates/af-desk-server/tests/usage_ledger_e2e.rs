@@ -10,14 +10,19 @@ use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::extract_cli_usage_snapshot;
 use bytes::Bytes;
 use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "usage-ledger-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(10);
+const SHOP_PHONE: &str = "usage-ledger-shop-phone-0123456789abcdef";
 
 struct Fixture {
     server: RunningServer,
@@ -73,6 +78,16 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        self.request_as(TOKEN, method, path, body).await
+    }
+
+    async fn request_as(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -88,7 +103,7 @@ impl Fixture {
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {TOKEN}"));
+            .header("authorization", format!("Bearer {token}"));
         if !bytes.is_empty() {
             builder = builder.header("content-type", "application/json");
         }
@@ -1794,5 +1809,164 @@ async fn a_budget_of_a_project_registered_later_counts_its_usage_and_alerts() {
         let title = alert["title"].as_str().expect("title");
         assert!(title.contains(" · Shop · $0.12 / $0.10"), "{title}");
     }
+    fx.finish().await;
+}
+
+fn pair_phone(fx: &Fixture, token: &str, project_id: &str) {
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(token.as_bytes()) {
+        hash.push_str(&format!("{byte:02x}"));
+    }
+    let expires_at = (Utc::now() + chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let devices = json!({ "devices": [{
+        "id": "shop-phone",
+        "tokenHash": hash,
+        "label": "shop-phone",
+        "scope": "mobile:standard",
+        "boundHost": format!("127.0.0.1:{}", fx.server.port()),
+        "expiresAt": expires_at,
+        "projectIds": [project_id]
+    }]});
+    fs::write(fx.root.join("data/remote-access.json"), devices.to_string()).expect("pair phone");
+}
+
+async fn replayed_events(fx: &Fixture, token: &str, until: &str) -> String {
+    let mut req = format!("ws://127.0.0.1:{}/ws", fx.server.port())
+        .into_client_request()
+        .expect("ws request");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {token}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+    let subscribe = json!({ "type": "subscribe", "fromSeq": 0 }).to_string();
+    ws.send(Message::Text(subscribe.into()))
+        .await
+        .expect("subscribe");
+    let mut seen = String::new();
+    tokio::time::timeout(TIMEOUT, async {
+        while !seen.contains(until) {
+            let message = ws.next().await.expect("ws open").expect("ws message");
+            if let Message::Text(raw) = message {
+                seen.push_str(&raw);
+                seen.push('\n');
+            }
+        }
+    })
+    .await
+    .expect("replayed event");
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+    {
+        if let Message::Text(raw) = message {
+            seen.push_str(&raw);
+            seen.push('\n');
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn a_phone_limited_to_one_project_sees_only_that_projects_budget_alert() {
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let mut projects = Vec::new();
+    for name in ["Shop", "Quiet"] {
+        let dir = fx.root.join(name);
+        fs::create_dir_all(&dir).expect("project dir");
+        let (status, body) = fx
+            .request(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": dir })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        projects.push(
+            body["project"]["id"]
+                .as_str()
+                .expect("project id")
+                .to_string(),
+        );
+    }
+    let settings = json!({
+        "timezone": "UTC",
+        "prices": [],
+        "budgets": [
+            budget("shop", Some(&projects[0]), "monthly"),
+            budget("quiet", Some(&projects[1]), "monthly")
+        ]
+    });
+    let (status, saved) = fx
+        .request(Method::PUT, "/api/usage/settings", Some(settings))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    for (count, project, name) in [(1, &projects[1], "Quiet"), (2, &projects[0], "Shop")] {
+        let (status, created) = fx
+            .request(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project,
+                    "provider": "claude",
+                    "model": "claude-sonnet-5-5",
+                    "input": { "text": "claude-ok" },
+                    "cwd": fx.root.join(name)
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let session = created["sessionId"].as_str().expect("session id");
+        fx.wait_session_idle(session, 1).await;
+        assert_eq!(wait_budget_alerts(&fx, count).await.len(), count);
+    }
+    let alerts = open_budget_alerts(&fx).await;
+    let quiet = alerts[0]["id"].as_str().expect("alert id");
+    let shop = alerts[1]["id"].as_str().expect("alert id");
+    assert!(quiet.starts_with("budget:quiet:"), "{alerts:?}");
+    assert!(shop.starts_with("budget:shop:"), "{alerts:?}");
+
+    pair_phone(&fx, SHOP_PHONE, &projects[0]);
+    for path in ["/api/inbox?status=open", "/api/snapshot"] {
+        let (status, body) = fx.request_as(SHOP_PHONE, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body.to_string();
+        assert!(text.contains(shop), "{path}: {text}");
+        assert!(!text.contains(quiet), "{path}: {text}");
+    }
+
+    let (status, listed) = fx
+        .request_as(SHOP_PHONE, Method::GET, "/api/inbox?status=open", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let (status, counts) = fx
+        .request_as(SHOP_PHONE, Method::GET, "/api/inbox/counts", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(
+        counts["open"],
+        listed.as_array().expect("inbox").len(),
+        "{counts} {listed}"
+    );
+
+    for (token, alert, expected) in [
+        (SHOP_PHONE, shop, StatusCode::OK),
+        (SHOP_PHONE, quiet, StatusCode::NOT_FOUND),
+        (TOKEN, quiet, StatusCode::OK),
+    ] {
+        let path = format!("/api/inbox/{alert}");
+        let (status, body) = fx.request_as(token, Method::GET, &path, None).await;
+        assert_eq!(status, expected, "{path}: {body}");
+    }
+
+    let owner = replayed_events(&fx, TOKEN, shop).await;
+    assert!(owner.contains(quiet), "{owner}");
+    let phone = replayed_events(&fx, SHOP_PHONE, shop).await;
+    assert!(!phone.contains(quiet), "{phone}");
     fx.finish().await;
 }
