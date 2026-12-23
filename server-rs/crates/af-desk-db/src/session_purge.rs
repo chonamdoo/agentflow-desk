@@ -6,7 +6,7 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 12] = [
+const SESSION_OWNED_TABLES: [&str; 13] = [
     "events",
     "item_search",
     "queued_messages",
@@ -19,6 +19,7 @@ const SESSION_OWNED_TABLES: [&str; 12] = [
     "session_work_item_history",
     "session_work_item_mutations",
     "personal_reply_drafts",
+    "session_limit_resumes",
 ];
 
 const SESSION_BACKGROUND_TABLES: [&str; 5] = [
@@ -93,7 +94,7 @@ fn unfinished_session_reason(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Option<(&'static str, String)>, DbError> {
-    const CHECKS: [(&str, &str, &str); 4] = [
+    const CHECKS: [(&str, &str, &str); 6] = [
         (
             "session_busy",
             "Stop the running turn first",
@@ -126,6 +127,23 @@ fn unfinished_session_reason(
                  SELECT 1 FROM sessions WHERE parent_session_id = ?1 AND deleted_at IS NULL
              )",
         ),
+        (
+            "session_has_running_check",
+            "Stop the completion check first",
+            "SELECT EXISTS(
+                 SELECT 1 FROM completion_check_chains
+                 WHERE session_id = ?1
+                   AND (state = 'check_running' OR (state <> 'reported' AND stopped_by IS NULL))
+             )",
+        ),
+        (
+            "session_has_scheduled_resume",
+            "Cancel the scheduled resume first",
+            "SELECT EXISTS(
+                 SELECT 1 FROM session_limit_resumes
+                 WHERE session_id = ?1 AND resume_at IS NOT NULL
+             )",
+        ),
     ];
     for (code, message, sql) in CHECKS {
         if conn.query_row(sql, [session_id], |r| r.get::<_, bool>(0))? {
@@ -154,6 +172,19 @@ pub(crate) fn hide_deleted_session_on_conn(
         params![session_id, requested_ms, at],
     )?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
+    conn.execute(
+        "UPDATE completion_check_chains
+         SET state = 'reported', status = COALESCE(status, 'not_run'),
+             stopped_by = COALESCE(stopped_by, 'cancel'),
+             reported_at = COALESCE(reported_at, ?2), updated_at = ?2
+         WHERE session_id = ?1 AND state <> 'reported'",
+        params![session_id, at],
+    )?;
+    conn.execute(
+        "UPDATE pm_swarm_slices SET stopped_at = ?2, stop_reason = ?3
+         WHERE session_id = ?1 AND stopped_at IS NULL",
+        params![session_id, at, crate::PAUSED_BY_USER],
+    )?;
     conn.execute(
         "DELETE FROM blob_pin WHERE kind = 'chat_message' AND owner_id = ?1",
         [session_id],
