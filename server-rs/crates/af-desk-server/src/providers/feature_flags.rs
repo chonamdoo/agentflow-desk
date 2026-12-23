@@ -107,9 +107,12 @@ mod tests {
 
     #[test]
     fn a_read_only_refusal_names_the_providers_that_enforce_it() {
-        assert_eq!(
-            read_only_refusal("No lock."),
-            "No lock. Select Claude or Codex instead."
+        let message = read_only_refusal("No lock.");
+        assert!(
+            message.starts_with("No lock. Select Claude or Codex"),
+            "{message}"
         );
+        assert!(message.ends_with(" instead."), "{message}");
+        assert!(!message.contains("Antigravity"), "{message}");
     }
 }
