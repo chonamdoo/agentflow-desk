@@ -13,7 +13,7 @@ private struct QuietRealtimeClient: RoomRealtimeClient {
 
 @MainActor
 final class ChatStartTests: XCTestCase {
-    private let request = "POST /api/orchestration/home/project-request"
+    let request = "POST /api/orchestration/home/project-request"
 
     override func setUp() async throws {
         UserDefaults.standard.removeObject(forKey: LastChatStore.key)
@@ -94,8 +94,16 @@ final class ChatStartTests: XCTestCase {
         XCTAssertEqual(router.chat, .unopened)
     }
 
-    private func openApp(_ snapshot: String, provider: String? = nil) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
+    func openApp(
+        _ snapshot: String,
+        provider: String? = nil,
+        alsoPaired other: RemoteHostProfile? = nil
+    ) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
         let desk = try await ScreenActionDesk()
+        if let other {
+            try await desk.profiles.saveProfile(other, bearerToken: "other-token")
+            _ = try await desk.profiles.selectProfile(id: desk.profile.id)
+        }
         desk.server.reply("GET /api/snapshot", snapshot)
         desk.server.reply("GET /api/health", #"{"ok":true}"#)
         desk.server.reply("GET /api/mobile/devices", #"{"devices":[]}"#)
@@ -122,7 +130,7 @@ final class ChatStartTests: XCTestCase {
     {"id":"b1","projectId":"b","title":"대화 b1","status":"idle","updatedAt":"2026-12-03T00:00:00.000Z"}]}
     """#
 
-    private func root(_ router: AppRouter) -> String? {
+    func root(_ router: AppRouter) -> String? {
         guard case .session(_, let id, _, _) = router.chat else { return nil }
         return id
     }
