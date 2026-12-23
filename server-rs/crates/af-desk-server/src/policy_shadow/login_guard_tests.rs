@@ -1165,6 +1165,20 @@ async fn probe_pm_history(port: u16, root: &Path) {
         )
         .await;
         assert!(status.is_success(), "{project}");
+        let needs_sandbox = matches!(
+            supported.descriptor().capabilities.read_only,
+            ReadOnlySupport::Locked(_)
+        );
+        if needs_sandbox {
+            let (status, saved) = call(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {saved}");
+        }
         let (status, created) = call(
             port,
             Method::POST,
@@ -1172,6 +1186,14 @@ async fn probe_pm_history(port: u16, root: &Path) {
             Some(json!({ "projectId": id, "provider": provider, "role": "pm", "text": "plan" })),
         )
         .await;
+        if needs_sandbox && !cfg!(target_os = "macos") {
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{provider}: {created}"
+            );
+            continue;
+        }
         assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
         let created: Value = serde_json::from_str(&created).expect("session json");
         let session_id = created["session"]["id"].as_str().expect("session id");
