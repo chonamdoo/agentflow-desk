@@ -980,6 +980,28 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
         options["importCandidates"],
         json!([{ "sourceId": "local_markdown", "label": "로컬 마크다운 봇", "detected": false }])
     );
+    assert_eq!(
+        options["hosts"],
+        json!([{ "hostId": "local", "kind": "local", "label": "Local", "state": "ready", "selectable": true }])
+    );
+    let (st, host) = req_json(
+        p,
+        "POST",
+        "/api/bots/hosts",
+        Some(json!({ "kind": "ssh", "label": "빌드 머신", "address": "build.local" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{host}");
+    let (st, options) = req_json(p, "GET", "/api/bots/create-options", None).await;
+    assert_eq!(st, StatusCode::OK, "{options}");
+    assert_eq!(
+        options["hosts"].as_array().map(Vec::len),
+        Some(2),
+        "{options}"
+    );
+    assert_eq!(options["hosts"][1]["label"], "빌드 머신");
+    assert_eq!(options["hosts"][1]["state"], "server_required");
+    assert_eq!(options["hosts"][1]["selectable"], false);
     let source = json!({ "sourceId": "local_markdown" });
     let (st, absent) = req_json(
         p,
@@ -998,12 +1020,15 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     let secret = format!("ghp_{}", "a1B2".repeat(9));
     fs::write(
         dir.join("soul.md"),
-        format!("# 정리 도우미\n짧게 요약해요.\n토큰: {secret}\n"),
+        format!(
+            "# 정리 도우미\n짧게 요약해요.\n출력 예시: {{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {secret}\n"
+        ),
     )
     .expect("soul");
     let hidden = format!("ghp_{}", "z9Y8".repeat(9));
     let metadata = json!({
-        "description": "회의 메모를 정리해요",
+        "description": "",
+        "role": "회의 메모를 정리해요",
         "instructions": format!("키는 {hidden}")
     });
     fs::write(
@@ -1025,7 +1050,13 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     assert_eq!(st, StatusCode::OK, "{options}");
     assert_eq!(options["importCandidates"][0]["detected"], true);
 
-    let (st, preview) = req_json(p, "POST", "/api/bots/import/local/preview", Some(source)).await;
+    let (st, preview) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{preview}");
     assert_eq!(preview["ok"], true);
     assert_eq!(
@@ -1042,6 +1073,14 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
         ])
     );
     assert_eq!(preview["suggestedName"], "정리 도우미");
+    assert!(
+        preview["suggestedInstructionsMd"]
+            .as_str()
+            .is_some_and(
+                |md| md.contains("출력 예시: {\"ok\": true}") && md.contains("두 번 읽어요.")
+            ),
+        "{preview}"
+    );
     assert_eq!(preview["suggestedSummary"], "회의 메모를 정리해요");
     assert_eq!(preview["installPreview"]["hasBlockers"], false);
     let text = preview.to_string();
@@ -1083,6 +1122,18 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     )
     .await;
     assert!(st.is_success(), "{committed}");
+
+    let body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
+    fs::write(
+        dir.join("readme.md"),
+        format!("-----BEGIN PRIVATE KEY-----\n{body_line}\n-----END PRIVATE KEY-----\n"),
+    )
+    .expect("key");
+    let (st, blocked) = req_json(p, "POST", "/api/bots/import/local/preview", Some(source)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{blocked}");
+    assert_eq!(blocked["ok"], false);
+    assert_eq!(blocked["code"], "security_blockers_detected");
+    assert!(!blocked.to_string().contains(body_line), "{blocked}");
 
     let (st, unknown) = req_json(
         p,

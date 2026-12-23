@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::bot_templates::redact_secrets;
+use super::bot_templates::{redact_secrets, scan_blockers};
 
 pub(crate) const SOURCE_ID: &str = "local_markdown";
 const SOURCE_DIR: &str = "bot-imports";
@@ -70,10 +70,13 @@ pub(crate) fn read_docs(data_dir: &Path) -> Option<LocalDocs> {
         return None;
     }
     let mut out = LocalDocs::default();
+    let mut skills = None;
     for name in sorted_names(&root) {
         let path = root.join(&name);
         if is_real_dir(&path) {
-            if name != "skills" {
+            if name == "skills" {
+                skills = Some(path);
+            } else {
                 out.skipped.push(format!("{name}/"));
             }
             continue;
@@ -82,14 +85,33 @@ pub(crate) fn read_docs(data_dir: &Path) -> Option<LocalDocs> {
         let text = allowed.then(|| read_text(&path)).flatten();
         out.take(name, text);
     }
-    let skills = root.join("skills");
-    if is_real_dir(&skills) {
+    if let Some(skills) = skills {
         read_skills(&skills, &mut out);
     }
     Some(out)
 }
 
-pub(crate) fn recipe(docs: &[(String, String)]) -> String {
+pub(crate) fn blockers(docs: &[(String, String)]) -> Vec<Value> {
+    let mut findings = Vec::new();
+    for (rel_path, text) in docs {
+        scan_blockers(rel_path, text, &mut findings);
+        let has_private_key = text.lines().any(|line| {
+            let low = line.to_ascii_lowercase();
+            low.contains("-----begin ") && low.contains("private key")
+        });
+        if has_private_key {
+            findings.push(json!({
+                "code": "private_key_material",
+                "severity": "blocker",
+                "locator": rel_path
+            }));
+        }
+        findings.dedup();
+    }
+    findings
+}
+
+pub(crate) fn bundle(docs: &[(String, String)]) -> String {
     let (mut name, mut summary, mut chunks) = (None::<String>, None::<String>, Vec::new());
     for (rel_path, text) in docs {
         if rel_path.to_ascii_lowercase().ends_with(".json") {
@@ -98,8 +120,8 @@ pub(crate) fn recipe(docs: &[(String, String)]) -> String {
             };
             let pick = |keys: &[&str]| {
                 keys.iter()
-                    .find_map(|key| meta[*key].as_str().map(str::trim))
-                    .filter(|value| !value.is_empty())
+                    .filter_map(|key| meta[*key].as_str().map(str::trim))
+                    .find(|value| !value.is_empty())
                     .map(|value| redact_secrets(value).0)
             };
             name = pick(&["name"]).or(name);
@@ -116,19 +138,20 @@ pub(crate) fn recipe(docs: &[(String, String)]) -> String {
             chunks.push(text.trim().to_string());
         }
     }
-    let name: String = name.as_deref().unwrap_or(LABEL).chars().take(80).collect();
-    let summary: String = summary
-        .unwrap_or_else(|| format!("{LABEL} 폴더의 안전한 파일만 가져온 봇입니다."))
-        .chars()
-        .take(280)
-        .collect();
+    let name: String = one_line(name.as_deref().unwrap_or(LABEL), 80);
+    let summary =
+        summary.unwrap_or_else(|| format!("{LABEL} 폴더의 안전한 파일만 가져온 봇입니다."));
+    let summary = one_line(&summary, 280);
     let instructions: String = chunks.join("\n\n").chars().take(16_000).collect();
-    let soul = if instructions.is_empty() {
-        &summary
-    } else {
-        &instructions
-    };
-    json!({ "name": name, "role": summary, "soulTemplate": soul }).to_string()
+    format!("---\nname: {name}\ndescription: {summary}\n---\n{instructions}\n")
+}
+
+fn one_line(value: &str, limit: usize) -> String {
+    value
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(limit)
+        .collect()
 }
 
 fn read_skills(skills: &Path, out: &mut LocalDocs) {

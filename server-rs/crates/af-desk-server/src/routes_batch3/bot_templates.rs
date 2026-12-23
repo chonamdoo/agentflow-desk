@@ -342,7 +342,7 @@ pub(super) fn redact_secrets(raw: &str) -> (String, bool) {
     (lines.join("\n"), found)
 }
 
-fn scan_blockers(rel_path: &str, text: &str, findings: &mut Vec<Value>) {
+pub(super) fn scan_blockers(rel_path: &str, text: &str, findings: &mut Vec<Value>) {
     let low = text.to_ascii_lowercase();
     for (code, needle) in [
         ("prompt_injection_override", "ignore previous instructions"),
@@ -1178,12 +1178,33 @@ async fn handle_source_preview(
             &local.skipped,
         ));
     }
+    let blockers: Vec<String> = bot_local_import::blockers(&local.docs)
+        .iter()
+        .map(|finding| {
+            format!(
+                "{}: {}",
+                finding["code"].as_str().unwrap_or("blocker"),
+                finding["locator"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if !blockers.is_empty() {
+        let message = format!(
+            "보안 차단 항목이 감지되어 설치할 수 없습니다. ({})",
+            blockers.join(", ")
+        );
+        return Ok(refused(
+            "security_blockers_detected",
+            &message,
+            &local.skipped,
+        ));
+    }
     let imported: Vec<&str> = local.docs.iter().map(|(path, _)| path.as_str()).collect();
     let files = vec![BundleFile {
-        rel_path: format!("{source_id}-imported.recipe.json"),
-        bytes: bot_local_import::recipe(&local.docs).into_bytes(),
+        rel_path: format!("{source_id}-imported.md"),
+        bytes: bot_local_import::bundle(&local.docs).into_bytes(),
     }];
-    let spec = ("json_recipe", None, "로컬 봇", None, false);
+    let spec = ("bot_md", None, "로컬 봇", None, false);
     let (_, preview, wire_files, _) = persist_preview_resp(ctx, b1, files, spec).await?;
     let body = json!({
         "ok": true,

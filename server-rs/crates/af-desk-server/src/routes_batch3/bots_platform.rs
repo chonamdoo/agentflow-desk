@@ -4595,6 +4595,39 @@ fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     Ok(parsed)
 }
 
+fn create_option_hosts(rows: &[Value]) -> Vec<Value> {
+    let mut hosts: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let local = row["kind"] == "local";
+            let state = match row["state"].as_str() {
+                Some("ready") if !local => "server_required",
+                Some(state) => state,
+                None => "unreachable",
+            };
+            json!({
+                "hostId": row["hostId"],
+                "kind": row["kind"],
+                "label": row["label"],
+                "address": row["address"],
+                "state": state,
+                "selectable": local && state == "ready"
+            })
+        })
+        .collect();
+    if !hosts.iter().any(|host| host["hostId"] == "local") {
+        let local = json!({
+            "hostId": "local",
+            "kind": "local",
+            "label": "Local",
+            "state": "ready",
+            "selectable": true
+        });
+        hosts.insert(0, local);
+    }
+    hosts
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -4754,17 +4787,22 @@ pub async fn handle(
             ));
         }
         (&Method::GET, "/create-options") => {
+            let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
             let data_dir = ctx.db.data_dir().unwrap_or(ctx.data_dir);
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "kinds": ["primary", "specialist", "ephemeral"],
-                    "autonomyLevels": [0, 1, 2, 3],
-                    "importCandidates": bot_local_import::candidates(data_dir)
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            return Some(match res {
+                Ok(rows) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "kinds": ["primary", "specialist", "ephemeral"],
+                        "autonomyLevels": [0, 1, 2, 3],
+                        "hosts": create_option_hosts(&rows),
+                        "importCandidates": bot_local_import::candidates(data_dir)
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         (&Method::GET, "/hosts") => {
             let res = run_db(ctx.db, |db| db.list_exec_hosts()).await;
