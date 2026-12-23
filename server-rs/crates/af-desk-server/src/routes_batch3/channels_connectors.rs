@@ -18,9 +18,10 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
     self, build_connector_gate_state, check_opt_connector_urls, connector_is_remembered,
-    delete_connector_secrets, forget_remembered_secrets, hydrate_connector_status,
-    merge_connector_secrets, oauth_configured_providers, requested_persistence_mode,
-    require_connector_gate_open, resave_connector_secrets, resolve_vault, store_connector_secrets,
+    delete_connector_secrets, delete_connector_secrets_checked, drop_values_sent_outside_secrets,
+    forget_remembered_secrets, hydrate_connector_status, merge_connector_secrets,
+    oauth_configured_providers, requested_persistence_mode, require_connector_gate_open,
+    resave_connector_secrets, resolve_vault, store_connector_secrets, vault_write_failed,
 };
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{PersistenceMode, ServerVault};
@@ -1207,24 +1208,32 @@ async fn upsert_connector_with_vault(
         Ok(existing) => existing,
         Err(err) => return db_error_response(err, &b1),
     };
-    let kind = body
-        .get("kind")
-        .and_then(Value::as_str)
-        .map_or("slack", str::trim);
-    let same_connector = existing.is_some_and(|rec| rec.kind == kind);
+    let existing_kind = existing.map(|rec| rec.kind);
+    if body.get("kind").is_none_or(Value::is_null)
+        && let (Some(obj), Some(kind)) = (body.as_object_mut(), &existing_kind)
+    {
+        obj.insert("kind".to_string(), Value::String(kind.clone()));
+    }
+    let sent_kind = body.get("kind").and_then(Value::as_str).map(str::trim);
+    let same_connector = existing_kind.is_some() && existing_kind.as_deref() == sent_kind;
+    let changes_kind = existing_kind.is_some() && !same_connector;
     let persistence_mode = requested_mode.unwrap_or(if same_connector && was_remembered {
         PersistenceMode::Remember
     } else {
         PersistenceMode::MemoryOnly
     });
     let mut vault_warning = None;
-    let (vault_ref, fingerprint, configured_keys) = match body.get("secrets") {
-        Some(secrets_val) if !secrets_val.is_null() => {
-            let saved = had_prior_secret
-                .clone()
-                .filter(|_| same_connector)
-                .unwrap_or_default();
-            let kept = merge_connector_secrets(&saved, secrets_val);
+    let mut saved = had_prior_secret
+        .clone()
+        .filter(|_| same_connector)
+        .unwrap_or_default();
+    let replaced_outside = drop_values_sent_outside_secrets(&mut saved, &body);
+    let kept = match body.get("secrets") {
+        Some(sent) if !sent.is_null() => Some(merge_connector_secrets(&saved, sent)),
+        _ => (replaced_outside && !saved.is_empty()).then_some(Value::Object(saved)),
+    };
+    let (vault_ref, fingerprint, configured_keys) = match kept {
+        Some(kept) => {
             match resave_connector_secrets(&vault, &resolved_id, &kept, persistence_mode) {
                 Ok(meta) => {
                     vault_warning = meta.warning;
@@ -1237,7 +1246,7 @@ async fn upsert_connector_with_vault(
                 Err((st, code, msg)) => return ctx.err(st, code, &msg),
             }
         }
-        _ => (None, None, None),
+        None => (None, None, None),
     };
     let leaves_disk = was_remembered
         && persistence_mode == PersistenceMode::MemoryOnly
@@ -1254,9 +1263,16 @@ async fn upsert_connector_with_vault(
     match res {
         Ok(rec) => {
             ctx.state.personal_reads.clear_connector(&rec.id);
-            if leaves_disk
-                && let Err((st, code, msg)) = forget_remembered_secrets(&vault, &resolved_id)
-            {
+            let forgotten = if changes_kind && vault_ref.is_none() {
+                delete_connector_secrets_checked(&vault, &resolved_id)
+                    .map(|_| ())
+                    .map_err(|err| vault_write_failed(&err))
+            } else if leaves_disk {
+                forget_remembered_secrets(&vault, &resolved_id)
+            } else {
+                Ok(())
+            };
+            if let Err((st, code, msg)) = forgotten {
                 return ctx.err(st, code, &msg);
             }
             let status_json = match channel_provider {

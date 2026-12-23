@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
+    CONNECTOR_PLAIN_FIELDS, ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
     CreateOutboundSendApprovalInput, OutboundSendPreviewData, compute_outbound_send_payload_sha256,
-    default_transport_mode_for_kind, is_valid_connector_id, millis_to_iso_utc,
+    default_transport_mode_for_kind, is_secret_key_name, is_valid_connector_id, millis_to_iso_utc,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -161,6 +161,25 @@ fn is_blank_secret(value: &Value) -> bool {
     value.as_str().is_some_and(|text| text.trim().is_empty())
 }
 
+pub(crate) fn drop_values_sent_outside_secrets(
+    saved: &mut Map<String, Value>,
+    body: &Value,
+) -> bool {
+    let sent_in = |fields: Option<&Value>, name: &str| {
+        fields
+            .and_then(|fields| fields.get(name))
+            .is_some_and(|value| !value.is_null() && !is_blank_secret(value))
+    };
+    let before = saved.len();
+    saved.retain(|name, _| {
+        let replaced = (CONNECTOR_PLAIN_FIELDS.contains(&name.as_str())
+            && sent_in(Some(body), name))
+            || (!is_secret_key_name(name) && sent_in(body.get("config"), name));
+        !replaced
+    });
+    saved.len() != before
+}
+
 pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) -> Value {
     let Some(sent) = sent.as_object() else {
         return sent.clone();
@@ -184,7 +203,9 @@ pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) 
         .iter()
         .any(|name| sent.get(*name).is_some_and(|value| !value.is_null()))
     {
-        merged.retain(|name, _| !WEBHOOK_SIGNING_NAMES.contains(&name.as_str()));
+        merged.retain(|name, _| {
+            name != "webhookSecretToken" && !WEBHOOK_SIGNING_NAMES.contains(&name.as_str())
+        });
     }
     for (name, value) in sent {
         if value.is_null() {
@@ -196,7 +217,9 @@ pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) 
     Value::Object(merged)
 }
 
-fn vault_write_failed(err: &crate::vault::VaultError) -> (StatusCode, &'static str, String) {
+pub(crate) fn vault_write_failed(
+    err: &crate::vault::VaultError,
+) -> (StatusCode, &'static str, String) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "vault_write_failed",

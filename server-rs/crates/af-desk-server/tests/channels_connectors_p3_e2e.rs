@@ -2539,7 +2539,7 @@ async fn resaving_a_messenger_keeps_the_signing_secret_that_was_not_sent() {
 #[tokio::test]
 async fn a_new_signing_secret_wins_over_one_saved_under_another_name() {
     let root = temp_root("resave-names");
-    let (srv, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let (srv, vault, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
     let port = srv.port();
     let old = "plain-older-name-secret";
     let new = "plain-newer-name-secret";
@@ -2564,6 +2564,17 @@ async fn a_new_signing_secret_wins_over_one_saved_under_another_name() {
         assert_eq!(st, StatusCode::FORBIDDEN, "{answer}");
         assert_eq!(answer["error"]["code"], "webhook_not_configured");
     }
+
+    for body in [
+        json!({ "mode": "webhook", "botToken": "111:names", "webhookSecretToken": old }),
+        json!({ "webhookSecret": new }),
+    ] {
+        save_channel(port, "telegram", body).await;
+    }
+    assert_eq!(
+        saved_secrets(&vault, "telegram"),
+        json!({ "botToken": "111:names", "webhookSecret": new })
+    );
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
@@ -2593,6 +2604,68 @@ async fn saved_secrets_stay_with_their_own_connector_for_every_kind() {
         let next_kind = if kind == "slack" { "discord" } else { "slack" };
         save(json!({ "id": id, "kind": next_kind, "secrets": { "first": "own-4" } })).await;
         assert_eq!(saved_secrets(&vault, &id), json!({ "first": "own-4" }));
+
+        save(json!({ "id": id, "label": "renamed" })).await;
+        assert_eq!(saved_secrets(&vault, &id), json!({ "first": "own-4" }));
+        save(json!({ "id": id, "kind": kind })).await;
+        assert_eq!(saved_secrets(&vault, &id), Value::Null);
+        save(json!({ "id": id, "kind": kind, "secrets": { "notSeenBefore": "own-5" } })).await;
+        assert_eq!(
+            saved_secrets(&vault, &id),
+            json!({ "notSeenBefore": "own-5" })
+        );
+    }
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_plain_setting_sent_outside_the_secrets_replaces_the_one_saved_inside() {
+    let root = temp_root("resave-plain");
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    for (kind, name) in [
+        ("whatsapp", "phoneNumberId"),
+        ("imap_smtp", "username"),
+        ("imap_smtp", "imapHost"),
+    ] {
+        let id = format!("{kind}-{name}");
+        for (second, value) in [
+            (
+                json!({ (name): "new-1", "secrets": { "password": "p2" } }),
+                "new-1",
+            ),
+            (json!({ (name): "new-2" }), "new-2"),
+            (json!({ "config": { (name): "new-3" } }), "new-3"),
+        ] {
+            for mut body in [
+                json!({ "secrets": { (name): "old", "password": "p1", "keep": "k" } }),
+                second,
+            ] {
+                body["id"] = json!(id);
+                body["kind"] = json!(kind);
+                let (st, _, saved) =
+                    http_req(port, Method::POST, "/api/connectors", Some(body)).await;
+                assert_eq!(st, StatusCode::CREATED, "{saved}");
+            }
+            let secrets = saved_secrets(&vault, &id);
+            assert_eq!(secrets.get(name), None, "{kind} {name}");
+            assert_eq!(secrets["keep"], "k", "{kind} {name}");
+            let config: String = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT config_json_nonsecret FROM external_connectors WHERE id = ?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .expect("config");
+            let config: Value = serde_json::from_str(&config).expect("config JSON");
+            assert_eq!(config[name], value, "{kind} {name}");
+            assert_eq!(config["configuredSecretKeys"], json!(["keep", "password"]));
+        }
     }
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
