@@ -5310,3 +5310,688 @@ async fn scoped_phone_browser_socket_treats_foreign_sessions_as_missing() {
     }
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn scoped_phone_gets_the_same_answers_for_every_provider_and_an_unknown_one() {
+    let fx = start_scope_fixture("providers").await;
+    let free = seed_unbound_rows(&fx).await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let sessions = [
+        (fx.alpha_session.as_str(), StatusCode::OK),
+        (free.as_str(), StatusCode::OK),
+        (fx.bravo_session.as_str(), StatusCode::NOT_FOUND),
+    ];
+    let mut problems = Vec::new();
+    for provider in af_desk_server::providers::SupportedProvider::ALL
+        .iter()
+        .map(|provider| provider.id())
+        .chain(["provider-2616"])
+    {
+        db.with_conn(|conn| {
+            conn.execute("UPDATE sessions SET provider = ?1", [provider])?;
+            Ok(())
+        })
+        .expect("set provider");
+        for token in ["cds_2616_alpha_std", "cds_2616_pub_alpha_std"] {
+            for path in ["/api/sessions", "/api/snapshot"] {
+                let (status, _, raw) = fx.get(token, path).await;
+                for (id, expected) in sessions {
+                    if status != StatusCode::OK || raw.contains(id) != (expected == StatusCode::OK)
+                    {
+                        problems.push(format!("{provider} {token} {path} {id}: {status}"));
+                    }
+                }
+            }
+            for (id, expected) in sessions {
+                let path = format!("/api/sessions/{id}");
+                let (read, _, raw) = fx.get(token, &path).await;
+                if read != expected || raw.contains(provider) != (expected == StatusCode::OK) {
+                    problems.push(format!("{provider} {token} GET {path}: {read} {raw:.200}"));
+                }
+                let title = json!({"title": format!("{provider} {token}")});
+                let (written, _, raw) =
+                    send_json(fx.port, token, "PATCH", &path, Some(&title)).await;
+                let saved = db.get_session(id).expect("session").title
+                    == title["title"].as_str().map(str::to_string);
+                if written != expected || saved != (expected == StatusCode::OK) {
+                    problems.push(format!(
+                        "{provider} {token} PATCH {path}: {written} {raw:.200}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    fx.stop().await;
+}
+
+const STANDARD_PHONES: [&str; 2] = ["cds_2616_alpha_std", "cds_2616_pub_alpha_std"];
+
+fn stored_work(fx: &ScopeFixture) -> Vec<String> {
+    let db = fx.state.db.as_ref().expect("db");
+    let queries = [
+        "SELECT json_array('project', id, name, path, sort_order, archived_at) FROM projects",
+        "SELECT json_array('session', id, title, project_id, cwd, archived_at) FROM sessions",
+        "SELECT json_array('bot', bot_id, display_name, state) FROM bots",
+        "SELECT json_array('bot project', key, value) FROM desk_flags WHERE key LIKE 'bot_project_id:%'",
+        "SELECT json_array('automation', id, name, enabled, target) FROM automations",
+        "SELECT json_array('run', id, status, project_id) FROM automation_runs",
+        "SELECT json_array('tool approval', approval_id, status) FROM session_tool_approvals",
+        "SELECT json_array('bot approval', approval_id, status) FROM bot_approvals",
+        "SELECT json_array('watch', watch_id, watch_disabled) FROM bot_watch_cursors",
+        "SELECT json_array('inbox', id, status, resolution) FROM inbox_items",
+        "SELECT json_array('workflow', workflow_run_id, status) FROM workflow_runs",
+        "SELECT json_array('room', room_id, name) FROM p4_rooms",
+        "SELECT json_array('member', room_id, bot_id) FROM p4_room_members",
+        "SELECT json_array('home', binding_id, target_project_id) FROM home_target_bindings",
+        "SELECT json_array('qa', request_id, status) FROM qa_requests",
+    ];
+    let mut rows = db
+        .with_conn(|conn| {
+            let mut rows = Vec::new();
+            for query in queries {
+                let mut stmt = conn.prepare(query)?;
+                let found = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.extend(found);
+            }
+            Ok(rows)
+        })
+        .expect("stored work");
+    rows.sort();
+    rows
+}
+
+fn automation_id(db: &af_desk_db::DeskDb, name: &str) -> String {
+    db.list_automations()
+        .expect("automations")
+        .into_iter()
+        .find(|automation| automation.name == name)
+        .unwrap_or_else(|| panic!("no automation {name}"))
+        .id
+}
+
+#[tokio::test]
+async fn scoped_phone_cannot_open_change_fill_or_remove_another_project() {
+    let fx = start_scope_fixture("repro").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let new_session = |project: &str| json!({"provider": "claude", "projectId": project, "title": "from the phone"});
+    let sessions_in = |project: &str| {
+        db.list_sessions(Some(project), None, None, true)
+            .expect("sessions")
+            .len()
+    };
+    let before = stored_work(&fx);
+    for token in STANDARD_PHONES {
+        for foreign in ["proj-bravosecret", "pub-bravosecret"] {
+            for (method, path, body) in [
+                ("GET", format!("/api/projects/{foreign}"), None),
+                ("GET", format!("/api/projects/{foreign}/files"), None),
+                (
+                    "PATCH",
+                    format!("/api/projects/{foreign}"),
+                    Some(json!({"name": "from the phone"})),
+                ),
+                (
+                    "POST",
+                    "/api/sessions".to_string(),
+                    Some(new_session(foreign)),
+                ),
+                ("DELETE", format!("/api/projects/{foreign}"), None),
+            ] {
+                let context = format!("{token} {method} {path} {foreign}");
+                let (status, reply, raw) =
+                    send_json(fx.port, token, method, &path, body.as_ref()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{context}: {raw}");
+                assert_eq!(
+                    reply["error"]["code"], "project_not_found",
+                    "{context}: {raw}"
+                );
+                assert!(!raw.contains("Bravo Secret"), "{context}: {raw}");
+                assert_eq!(stored_work(&fx), before, "{context}");
+            }
+        }
+    }
+
+    for (token, project, stored) in [
+        (STANDARD_PHONES[0], "pub-alpha", "proj-alpha"),
+        (STANDARD_PHONES[1], "proj-alpha", "proj-alpha"),
+        (UNRESTRICTED_PHONE, "pub-alpha", "proj-alpha"),
+        (UNRESTRICTED_PHONE, "pub-bravosecret", "proj-bravosecret"),
+    ] {
+        for path in [
+            format!("/api/projects/{project}"),
+            format!("/api/projects/{project}/files"),
+        ] {
+            let phone = fx.get(token, &path).await;
+            let owner = fx.get(TEST_TOKEN, &path).await;
+            assert_eq!(phone, owner, "{token} GET {path}");
+        }
+        let name = format!("{project} by {token}");
+        let path = format!("/api/projects/{project}");
+        let (status, _, raw) =
+            send_json(fx.port, token, "PATCH", &path, Some(&json!({"name": name}))).await;
+        assert_eq!(status, StatusCode::OK, "{token} PATCH {path}: {raw}");
+        assert_eq!(db.get_project(stored).expect("project").name, name);
+        let count = sessions_in(stored);
+        let body = new_session(project);
+        let (status, _, raw) =
+            send_json(fx.port, token, "POST", "/api/sessions", Some(&body)).await;
+        assert!(
+            status.is_success(),
+            "{token} POST /api/sessions {project}: {status} {raw}"
+        );
+        assert_eq!(sessions_in(stored), count + 1, "{token} {project}: {raw}");
+    }
+    for (token, project, stored) in [
+        (STANDARD_PHONES[0], "pub-alpha", "proj-alpha"),
+        (UNRESTRICTED_PHONE, "pub-bravosecret", "proj-bravosecret"),
+    ] {
+        let path = format!("/api/projects/{project}");
+        let (status, _, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{token} DELETE {path}: {raw}");
+        let archived = db.get_project(stored).expect("project").archived_at;
+        assert!(archived.is_some(), "{token} DELETE {path}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_writes_that_name_foreign_work_change_nothing() {
+    let mut fx = start_scope_fixture("named-writes").await;
+    seed_scoped_rows(&fx);
+    seed_child_rows(&mut fx);
+    seed_unbound_rows(&fx).await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let shared = db
+        .create_automation(&json!({
+            "name": "Everywhere",
+            "enabled": false,
+            "trigger": {},
+            "action": {},
+            "target": {}
+        }))
+        .expect("shared automation")
+        .id;
+    let own_automation = automation_id(&db, "Automation alpha");
+    let foreign_automation = automation_id(&db, "Automation bravosecret");
+    let foreign_folder = fx.root.join("work-bravo").to_string_lossy().into_owned();
+    let nested_folder = format!("{foreign_folder}/src");
+    let bot_approval = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT approval_id FROM bot_approvals WHERE bot_id = 'bot-bravosecret'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("bot approval");
+    let hash = sha256_lower_hex(b"bravosecret");
+    let session = |extra: Value| {
+        let mut body = json!({"provider": "claude", "title": "from the phone"});
+        for (key, value) in extra.as_object().expect("session fields") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let room = |members: Value| json!({"roomId": "room-phone", "name": "from the phone", "mode": "coordinator", "members": members, "autoRun": false});
+    let automation = |target: Value| json!({"name": "from the phone", "trigger": {}, "action": {}, "target": target});
+    let mut writes: Vec<(&str, String, Value, String, &str)> = Vec::new();
+    for project in ["proj-bravosecret", "pub-bravosecret"] {
+        let id = project.to_string();
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/automations",
+                automation(json!({"projectId": project})),
+            ),
+            (
+                "POST",
+                "/api/automations/import",
+                json!({"automations": [automation(json!({"projectId": project}))]}),
+            ),
+            (
+                "POST",
+                "/api/automations/events",
+                json!({"event": "phone.event", "projectId": project}),
+            ),
+            (
+                "POST",
+                "/api/bots",
+                json!({"botId": "bot-phone", "slug": "bot-phone", "displayName": "phone", "projectId": project}),
+            ),
+            (
+                "PATCH",
+                "/api/bots/bot-alpha",
+                json!({"projectId": project}),
+            ),
+            (
+                "POST",
+                "/api/orchestration/home/project-request",
+                json!({"content": "from the phone", "targetProjectId": project}),
+            ),
+            (
+                "PATCH",
+                "/api/settings",
+                json!({"tokenSaver": {"projects": {project: {"level": "lite"}}}}),
+            ),
+        ] {
+            writes.push((
+                method,
+                path.to_string(),
+                body,
+                id.clone(),
+                "project_not_found",
+            ));
+        }
+        for action in ["run", "enable", "pause"] {
+            let path = format!("/api/automations/{own_automation}/{action}");
+            let body = json!({"projectId": project});
+            writes.push(("POST", path, body, id.clone(), "project_not_found"));
+        }
+    }
+    for extra in [
+        json!({"cwd": foreign_folder}),
+        json!({"cwd": nested_folder, "projectId": "proj-alpha"}),
+        json!({"worktreePath": nested_folder, "projectId": "proj-alpha"}),
+    ] {
+        let path = "/api/sessions".to_string();
+        writes.push((
+            "POST",
+            path,
+            session(extra),
+            String::new(),
+            "project_not_found",
+        ));
+    }
+    writes.push((
+        "POST",
+        "/api/projects".to_string(),
+        json!({"path": foreign_folder}),
+        String::new(),
+        "project_not_found",
+    ));
+    let automation_path = format!("/api/automations/{foreign_automation}");
+    let not_found = "automation_not_found";
+    for (method, suffix, body) in [
+        ("PATCH", "", json!({"name": "from the phone"})),
+        ("DELETE", "", json!({})),
+        ("POST", "/run", json!({})),
+        ("POST", "/enable", json!({})),
+        ("POST", "/disable", json!({})),
+        ("POST", "/pause", json!({})),
+        ("POST", "/duplicate", json!({})),
+    ] {
+        let id = foreign_automation.clone();
+        writes.push((
+            method,
+            format!("{automation_path}{suffix}"),
+            body,
+            id,
+            not_found,
+        ));
+    }
+    for (method, suffix, body) in [
+        ("PATCH", "", json!({"name": "from the phone"})),
+        ("DELETE", "", json!({})),
+        ("POST", "/enable", json!({})),
+        ("POST", "/pause", json!({})),
+        ("POST", "/skip-next", json!({})),
+    ] {
+        let path = format!("/api/automations/{shared}{suffix}");
+        writes.push((method, path, body, shared.clone(), not_found));
+    }
+    for (method, path, body, id, code) in [
+        (
+            "POST",
+            "/api/automations/runs/autorun-bravosecret/cancel",
+            json!({}),
+            "autorun-bravosecret",
+            "automation_run_not_found",
+        ),
+        (
+            "POST",
+            "/api/automations/triage/inbox-bravosecret/accept",
+            json!({}),
+            "inbox-bravosecret",
+            "inbox_not_found",
+        ),
+        (
+            "POST",
+            "/api/automations/triage/inbox-bravosecret/decline",
+            json!({}),
+            "inbox-bravosecret",
+            "inbox_not_found",
+        ),
+        (
+            "POST",
+            "/api/tool-approvals/approval-bravosecret/decision",
+            json!({"decision": "deny", "actionHash": hash}),
+            "approval-bravosecret",
+            "tool_approval_not_found",
+        ),
+        (
+            "POST",
+            "/api/bots/workflows/workflow-bravosecret/cancel",
+            json!({}),
+            "workflow-bravosecret",
+            "workflow_run_not_found",
+        ),
+        (
+            "POST",
+            "/api/bots/watches",
+            json!({"action": "set_disabled", "watchId": "watch-bravosecret", "disabled": true}),
+            "watch-bravosecret",
+            "watch_not_found",
+        ),
+        (
+            "POST",
+            "/api/bots/rooms",
+            room(json!(["bot-alpha", "bot-bravosecret"])),
+            "bot-bravosecret",
+            "room_member_not_found",
+        ),
+    ] {
+        writes.push((method, path.to_string(), body, id.to_string(), code));
+    }
+    writes.push((
+        "POST",
+        format!("/api/bots/approvals/{bot_approval}/deny"),
+        json!({}),
+        bot_approval,
+        "approval_not_found",
+    ));
+
+    let before = stored_work(&fx);
+    let mut problems = Vec::new();
+    for token in STANDARD_PHONES {
+        for (method, path, body, id, code) in &writes {
+            let context = format!("{token} {method} {path} {body}");
+            let (status, reply, raw) = send_json(fx.port, token, method, path, Some(body)).await;
+            let expected = if *code == "room_member_not_found" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            if status != expected || reply["error"]["code"] != *code {
+                problems.push(format!("{context}: {status} {raw:.300}"));
+            }
+            if !id.is_empty() && *id != shared {
+                let missing_path = path.replace(id, "missing-2616");
+                let missing_body: Value =
+                    serde_json::from_str(&body.to_string().replace(id, "missing-2616"))
+                        .expect("missing body");
+                let (missing, reply, raw) =
+                    send_json(fx.port, token, method, &missing_path, Some(&missing_body)).await;
+                if missing != status || reply["error"]["code"] != *code {
+                    problems.push(format!("missing id for {context}: {missing} {raw:.300}"));
+                }
+            }
+            if stored_work(&fx) != before {
+                problems.push(format!("{context} changed stored work"));
+            }
+        }
+        for action in ["commit", "push"] {
+            let path = format!("/api/sessions/{}/git/{action}", fx.bravo_session);
+            let body = json!({"message": "from the phone"});
+            let (status, reply, raw) = send_json(fx.port, token, "POST", &path, Some(&body)).await;
+            if status != StatusCode::FORBIDDEN || reply["error"]["code"] != "project_forbidden" {
+                problems.push(format!("{token} {path}: {status} {raw:.300}"));
+            }
+        }
+        let request = |project: &str| json!({"projectId": project, "commitSha": "deadbeef"});
+        let foreign = request("proj-bravosecret");
+        let missing = request("missing-2616");
+        let path = "/api/qa/requests";
+        let foreign = send_json(fx.port, token, "POST", path, Some(&foreign)).await;
+        let missing = send_json(fx.port, token, "POST", path, Some(&missing)).await;
+        assert_eq!(foreign, missing, "{token}: a QA request hides existence");
+        assert_eq!(foreign.0, StatusCode::FORBIDDEN, "{}", foreign.2);
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(stored_work(&fx), before);
+
+    let free_folder = fx.root.join("free-folder");
+    fs::create_dir_all(&free_folder).expect("mkdir free folder");
+    for token in STANDARD_PHONES.into_iter().chain([UNRESTRICTED_PHONE]) {
+        let allowed = [
+            (
+                "POST",
+                "/api/sessions".to_string(),
+                session(json!({"cwd": free_folder})),
+            ),
+            (
+                "POST",
+                "/api/automations".to_string(),
+                automation(json!({"projectId": "pub-alpha"})),
+            ),
+            (
+                "PATCH",
+                format!("/api/automations/{own_automation}"),
+                json!({"name": "Automation alpha"}),
+            ),
+            (
+                "POST",
+                format!("/api/automations/{own_automation}/disable"),
+                json!({"projectId": "pub-alpha"}),
+            ),
+            (
+                "POST",
+                format!("/api/automations/{shared}/disable"),
+                json!({"projectId": "pub-alpha"}),
+            ),
+            (
+                "POST",
+                "/api/bots/watches".to_string(),
+                json!({"action": "set_disabled", "watchId": "watch-alpha", "disabled": true}),
+            ),
+            (
+                "PATCH",
+                "/api/bots/bot-alpha".to_string(),
+                json!({"projectId": "pub-alpha"}),
+            ),
+        ];
+        for (method, path, body) in allowed {
+            let (status, _, raw) = send_json(fx.port, token, method, &path, Some(&body)).await;
+            assert!(
+                status.is_success(),
+                "{token} {method} {path}: {status} {raw}"
+            );
+        }
+    }
+    let (status, _, raw) = send_json(
+        fx.port,
+        UNRESTRICTED_PHONE,
+        "PATCH",
+        &format!("/api/automations/{shared}"),
+        Some(&json!({"name": "Everywhere renamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let (status, _, raw) = send_json(
+        fx.port,
+        UNRESTRICTED_PHONE,
+        "DELETE",
+        &automation_path,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_shared_writes_reach_only_allowed_projects() {
+    let fx = start_scope_fixture("shared-writes").await;
+    seed_scoped_rows(&fx);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let target = |name: &str| {
+        db.list_automations()
+            .expect("automations")
+            .into_iter()
+            .find(|automation| automation.name == name)
+            .unwrap_or_else(|| panic!("no automation {name}"))
+            .target
+    };
+    let order = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT sort_order FROM projects WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?)
+        })
+        .expect("sort order")
+    };
+    fx.owner(
+        "PUT",
+        "/api/projects/order",
+        json!({"projectIds": ["proj-bravosecret", "proj-alpha", "proj-charlie"]}),
+    )
+    .await;
+    let shared = db
+        .create_automation(&json!({
+            "name": "Everywhere",
+            "enabled": true,
+            "trigger": {"type": "event", "event": "phone.event"},
+            "action": {"type": "start_session", "prompt": "shared work"},
+            "target": {}
+        }))
+        .expect("shared automation")
+        .id;
+    db.create_automation(&json!({
+        "name": "Only bravosecret",
+        "enabled": true,
+        "trigger": {"type": "event", "event": "phone.event"},
+        "action": {"type": "start_session", "prompt": "bravosecret work"},
+        "target": {"projectId": "proj-bravosecret"}
+    }))
+    .expect("foreign automation");
+    let bravo_work = || {
+        stored_work(&fx)
+            .into_iter()
+            .filter(|row| row.contains("bravosecret"))
+            .collect::<Vec<_>>()
+    };
+    let before = bravo_work();
+
+    for (index, token) in STANDARD_PHONES.into_iter().enumerate() {
+        let ids = json!({"projectIds": ["proj-alpha", "proj-bravosecret"]});
+        let (status, _, raw) =
+            send_json(fx.port, token, "PUT", "/api/projects/order", Some(&ids)).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        fx.assert_no_foreign_data(&format!("{token} order"), &raw);
+        assert_eq!(order("proj-bravosecret"), Some(0), "{token}");
+        assert_eq!(order("proj-alpha"), Some(0), "{token}");
+
+        let path = "/api/automations/reload";
+        let (status, _, raw) = send_json(fx.port, token, "POST", path, Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert!(raw.contains(&shared), "{token}: {raw}");
+        fx.assert_no_foreign_data(&format!("{token} reload"), &raw);
+        for path in [
+            "/api/automations?format=list".to_string(),
+            format!("/api/automations/{shared}?format=list"),
+        ] {
+            let (status, _, raw) = fx.get(token, &path).await;
+            assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+            assert!(raw.contains("pub-alpha"), "{token} {path}: {raw}");
+            fx.assert_no_foreign_data(&format!("{token} {path}"), &raw);
+        }
+
+        let name = format!("No project {index}");
+        let body = json!({
+            "name": name,
+            "trigger": {"type": "cron", "expression": "17 11 * * *"},
+            "action": {"type": "start_session", "prompt": "phone work"}
+        });
+        let path = "/api/automations";
+        let (status, _, raw) = send_json(fx.port, token, "POST", path, Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{token}: {raw}");
+        assert_eq!(target(&name)["projectId"], "proj-alpha", "{token}: {raw}");
+        let copy = format!("/api/automations/{shared}/duplicate");
+        let (status, _, raw) = send_json(fx.port, token, "POST", &copy, Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{token}: {raw}");
+        assert_eq!(target("Everywhere (copy)")["projectId"], "proj-alpha");
+        db.delete_automation(&automation_id(&db, "Everywhere (copy)"))
+            .expect("delete copy");
+        let own = format!("/api/automations/{}", automation_id(&db, &name));
+        let widen = json!({"target": {"type": "all_projects"}});
+        let (status, _, raw) = send_json(fx.port, token, "PATCH", &own, Some(&widen)).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert_eq!(target(&name)["projectId"], "proj-alpha", "{token}: {raw}");
+
+        for (path, body) in [
+            (
+                "/api/automations/events".to_string(),
+                json!({"event": "phone.event"}),
+            ),
+            (
+                format!("/api/automations/{shared}/run"),
+                json!({"conflict": {"resolution": "force", "reason": "phone"}}),
+            ),
+        ] {
+            let context = format!("{token} {path}");
+            let (status, reply, raw) = send_json(fx.port, token, "POST", &path, Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+            fx.assert_no_foreign_data(&context, &raw);
+            let run = reply["runs"].get(0).unwrap_or(&reply["run"]);
+            assert_eq!(run["automationId"], shared.as_str(), "{context}: {raw}");
+            assert_eq!(run["projectId"], "pub-alpha", "{context}: {raw}");
+        }
+
+        let budgets = json!({"budgets": [
+            {"id": "budget-alpha", "projectId": "proj-alpha", "period": "daily", "limitUsd": 7.0}
+        ]});
+        let path = "/api/usage/settings";
+        let (status, _, raw) = send_json(fx.port, token, "PUT", path, Some(&budgets)).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        fx.assert_no_foreign_data(&format!("{token} usage settings"), &raw);
+        let (_, saved, raw) = fx.get(TEST_TOKEN, path).await;
+        let limits: BTreeMap<&str, f64> = saved["settings"]["budgets"]
+            .as_array()
+            .expect("budgets")
+            .iter()
+            .filter_map(|budget| Some((budget["id"].as_str()?, budget["limitUsd"].as_f64()?)))
+            .collect();
+        let expected = BTreeMap::from([("budget-alpha", 7.0), ("budget-bravosecret", 6.0)]);
+        assert_eq!(limits, expected, "{token}: {raw}");
+
+        let ask = |name: &str| json!({"content": "from the phone", "projectName": name});
+        let path = "/api/orchestration/home/project-request";
+        let (foreign, card, raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            path,
+            Some(&ask("Bravo Secret Project")),
+        )
+        .await;
+        let (missing, missing_card, _) =
+            send_json(fx.port, token, "POST", path, Some(&ask("Missing 2616"))).await;
+        assert_eq!(foreign, missing, "{token}: {raw}");
+        assert_eq!(card["reason"], missing_card["reason"], "{token}: {raw}");
+        assert_eq!(card["candidates"], missing_card["candidates"], "{raw}");
+        fx.assert_no_foreign_data(&format!("{token} project by name"), &raw);
+        assert_eq!(bravo_work(), before, "{token}");
+    }
+
+    let ids = json!({"projectIds": ["proj-charlie", "proj-alpha", "proj-bravosecret"]});
+    let path = "/api/projects/order";
+    let (status, _, raw) = send_json(fx.port, UNRESTRICTED_PHONE, "PUT", path, Some(&ids)).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(order("proj-bravosecret"), Some(2));
+    let body = json!({"name": "Free phone", "trigger": {}, "action": {}});
+    let path = "/api/automations";
+    let (status, _, raw) = send_json(fx.port, UNRESTRICTED_PHONE, "POST", path, Some(&body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{raw}");
+    assert!(target("Free phone")["projectId"].is_null(), "{raw}");
+    let path = "/api/automations/events";
+    let body = json!({"event": "phone.event", "projectId": "pub-bravosecret"});
+    let (status, reply, raw) =
+        send_json(fx.port, UNRESTRICTED_PHONE, "POST", path, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(reply["count"], 2, "{raw}");
+    fx.stop().await;
+}
