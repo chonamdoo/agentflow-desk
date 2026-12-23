@@ -252,7 +252,7 @@ export function InboxEntry({
   onOpenDetail?: () => void;
 }) {
   const project = useProject(item.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
@@ -313,7 +313,7 @@ export function InboxEntry({
         {project && <ProjectTile project={project} />}
         <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
         <span className="text-muted-foreground/40">·</span>
-        <span className="tabular-nums">{ago(item.createdAt)}</span>
+        <span className="tabular-nums">{ago(item.createdAt, lang)}</span>
         <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
           {kindMeta.label}
         </Badge>
@@ -415,7 +415,9 @@ export function InboxEntry({
           )}
           {resolved && (
             <p className="text-2xs font-medium text-[var(--done,var(--status-done))]">
-              {t("inbox.resolved", { ago: item.resolvedAt ? ago(item.resolvedAt) : "" }).trim()}
+              {t("inbox.resolved", {
+                ago: item.resolvedAt ? ago(item.resolvedAt, lang) : "",
+              }).trim()}
               {settledNote(item) && ` · ${settledNote(item)}`}
             </p>
           )}

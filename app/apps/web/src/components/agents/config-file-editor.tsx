@@ -23,7 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiRequestError, useClient } from "@/lib/api";
-import { ageShort } from "@/lib/format";
+import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { PatchDialog } from "./patch-dialog";
 
@@ -67,7 +67,7 @@ export function ConfigFileEditor({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const locator = locatorOf(file);
   const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path];
   const isDynamicPath = DYNAMIC_CONFIG_KINDS.has(file.kind);
@@ -242,7 +242,7 @@ export function ConfigFileEditor({
         )}
         <span aria-hidden className="hidden max-md:block max-md:basis-full" />
         <span className="ml-auto shrink-0 font-mono text-3xs text-fg4">
-          {file.modifiedAt ? `edited ${ageShort(file.modifiedAt)} ago` : ""}
+          {file.modifiedAt ? t("time.edited", { ago: ago(file.modifiedAt, lang) }) : ""}
         </span>
         <Button
           size="xs"
