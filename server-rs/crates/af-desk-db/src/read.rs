@@ -4729,7 +4729,7 @@ fn usage_provider_label(provider: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "agy" => "AGY",
+        "agy" => "Antigravity",
         _ => provider,
     }
 }
