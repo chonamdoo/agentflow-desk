@@ -1900,12 +1900,8 @@ pub fn legacy_upgradeable_bots(bots: &[BotListItemView]) -> Vec<(String, &'stati
 }
 
 fn is_default_deep_drill_bot(bot: &BotListItemView) -> bool {
-    if bot
-        .execution_mode
-        .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("rewrite_and_execute"))
-    {
-        return true;
+    if let Some(mode) = bot.execution_mode.as_deref() {
+        return mode.eq_ignore_ascii_case("rewrite_and_execute");
     }
     let slug = bot.slug.trim();
     slug == "deep-drill" || slug.starts_with("deep-drill-")
@@ -27308,6 +27304,29 @@ mod tests {
             ),
             Some(WRITE_SCOPE_NOTICE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn a_saved_execution_mode_wins_over_the_deep_drill_name() {
+        let bot = |slug: &str, mode: Option<&str>| BotListItemView {
+            slug: slug.to_string(),
+            execution_mode: mode.map(str::to_string),
+            ..BotListItemView::from_summary(BotSummary::default())
+        };
+        assert!(!is_default_deep_drill_bot(&bot(
+            "deep-drill",
+            Some("single_pass")
+        )));
+        assert!(!is_default_deep_drill_bot(&bot(
+            "deep-drill-2",
+            Some("single_pass")
+        )));
+        assert!(is_default_deep_drill_bot(&bot(
+            "research",
+            Some("rewrite_and_execute")
+        )));
+        assert!(is_default_deep_drill_bot(&bot("deep-drill", None)));
+        assert!(!is_default_deep_drill_bot(&bot("research", None)));
     }
 
     #[test]
