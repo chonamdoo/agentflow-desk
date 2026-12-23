@@ -274,6 +274,8 @@ data class HomeInstructionReceipt(
 
 enum class RecentSessionLogin { REQUIRED, EXPIRED }
 
+data class NewChatAccount(val provider: String, val accountId: String)
+
 class RecentProjectMaterial(val kind: String, val title: String, val excerpt: String = "")
 
 interface QuickInstructionRepository {
@@ -295,6 +297,12 @@ interface QuickInstructionRepository {
         selection: ChatModelOption? = null,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<HomeInstructionReceipt> = send(sessionId, text, selection)
+    suspend fun startProjectChat(
+        projectId: String,
+        text: String,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        account: NewChatAccount?,
+    ): Result<String>
     suspend fun sendHomeProjectRequest(
         input: com.agentflow.mobile.core.model.HomeProjectRequestInput,
     ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult>
@@ -446,6 +454,11 @@ interface RoomRepository {
     suspend fun stopRoom(
         roomId: String,
         reason: String? = null,
+    ): Result<RoomSummary>
+    suspend fun stopRoom(
+        roomId: String,
+        reason: String? = null,
+        botId: String?,
     ): Result<RoomSummary>
     suspend fun commitRoomCard(
         roomId: String,
