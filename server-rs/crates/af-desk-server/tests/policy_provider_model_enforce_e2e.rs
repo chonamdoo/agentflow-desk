@@ -1245,6 +1245,40 @@ async fn r3_unknown_provider_bot_keeps_listing_200_and_refuses_execution_with_ze
     assert_eq!(good_msg["phase"], "done", "{good_msg}");
     assert_eq!(fx.invocation_lines().len(), 1);
 
+    fx.db()
+        .with_conn(|conn| {
+            for bot_id in ["r3-good-bot", "r3-unknown-bot"] {
+                conn.execute(
+                    "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at)
+                     VALUES ('board-' || ?1, ?1, 'custom', ?1, 'owner', 0, 1, 1, 'RUNNING', 1, 1, 1)",
+                    [bot_id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed board runs");
+    let (st, snapshot) = fx
+        .req(Method::GET, "/api/bots/board?view=snapshot", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{snapshot}");
+    let board_row = |bot_id: &str| {
+        let run_id = format!("board-{bot_id}");
+        snapshot["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["runId"] == run_id.as_str()))
+            .map(|row| {
+                (
+                    row["bucket"].clone(),
+                    row["botRunState"].clone(),
+                    row["stopReason"].clone(),
+                )
+            })
+            .expect("run on the work board")
+    };
+    assert_eq!(board_row("r3-unknown-bot"), board_row("r3-good-bot"));
+    assert_eq!(board_row("r3-unknown-bot").0, "in_progress", "{snapshot}");
+    assert!(!snapshot.to_string().contains("legacy-unsupported-harness"));
+
     fx.shutdown().await;
 }
 
