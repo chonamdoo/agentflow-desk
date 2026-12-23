@@ -1801,6 +1801,27 @@ mod tests {
     }
 
     #[test]
+    fn idle_compaction_is_shown_when_every_model_belongs_to_an_unseen_provider() {
+        let provider = "unseen-local-llm";
+        let role = json!({ "provider": provider, "model": "llama-local", "effort": null });
+        let server = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": { "idleCompactEnabled": true, "idleCompactMinUsedPercent": 75 },
+            "providers": {
+                "default": provider,
+                "orchestrator": role,
+                "agent": role,
+                "roles": { "worker": role },
+                "disabled": ["claude", "codex", "agy"],
+                (provider): { "path": "/opt/local-llm" }
+            },
+            "models": { "custom": { (provider): [] } }
+        }));
+        assert_eq!(server.providers.default, provider);
+        assert_eq!(server.compaction.idle_compact_enabled, Some(true));
+        assert_eq!(server.compaction.idle_compact_min_used_percent, Some(75));
+    }
+
+    #[test]
     fn compaction_settings_parses_nested_and_top_level_threshold() {
         let nested = SettingsDocument::from_snapshot_value(&json!({
             "compaction": { "autoCompactThresholdPercent": 60 }
