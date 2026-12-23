@@ -12,6 +12,12 @@ private struct StoppedRunCancelResponseDTO: Decodable, Sendable {
     let ok: Bool?
 }
 
+extension ApprovalRequest {
+    var isStoppedRunWithoutRecord: Bool {
+        source == .stoppedRun && id.hasPrefix("needs_you:")
+    }
+}
+
 extension ApprovalsListResponseDTO.NeedsYouCardDTO {
     var isStoppedRun: Bool {
         source == "needs_you_run" && descriptor?.actionClass == "resume_run"
@@ -48,7 +54,7 @@ extension DtoMapper {
                 botName: botName,
                 runId: runId,
                 actionId: card.approvalId,
-                actionClass: .writeLocal,
+                actionClass: .writeExternal,
                 title: botName,
                 authorityTool: card.descriptor?.tool ?? "",
                 authorityTarget: runId,

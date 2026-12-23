@@ -119,9 +119,11 @@ final class StoppedRunTests: XCTestCase {
 
         XCTAssertEqual(approvals.map(\.id), ["ask-5", "ask-3", id])
         XCTAssertEqual(approvals.map(\.source), [.botApproval, .stoppedRun, .stoppedRun])
+        XCTAssertEqual(approvals.map(\.isStoppedRunWithoutRecord), [false, false, true])
         let stopped = try XCTUnwrap(approvals.last)
         XCTAssertEqual(stopped.orderedActionButtons, [.deny])
         XCTAssertFalse(stopped.requiresBiometric)
+        XCTAssertEqual(stopped.actionClass, .writeExternal)
         XCTAssertFalse(stopped.isExpired(at: Date()))
         let shown = try XCTUnwrap(board.cards.first { $0.origin == .approval(approvalId: self.id) })
         XCTAssertEqual(shown.title, "처음 보는 봇")
