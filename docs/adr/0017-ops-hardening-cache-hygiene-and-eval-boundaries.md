@@ -50,7 +50,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 - **검증 명령**:
   ```bash
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test doctor_probe
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test desk_doctor_cli
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test desk_doctor_cli
   ```
 
 ### 3.2 D2 — `#194` ADR-0014 외부 모듈 그래프 어댑터 및 CI Stage 9 강제
@@ -108,7 +108,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 - **검증 명령**:
   ```bash
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test usage_cache_metrics
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test cache_prefix_hygiene --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test cache_prefix_hygiene --test bot_resume_reseed_e2e
   ```
 
 ### 3.4 D4 — `#169`/`#170` `qa:node` 스코프 격리, 세션 바인딩, 원자적 아티팩트, `deploy/vm` 순수 Rust 전환 및 `af-qa-node` 분리
@@ -130,7 +130,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - **`deploy/vm/` 순수 Rust 전환 (`ADR-0006`)**:
     - `deploy/vm/systemd/user/afdesk-server.service`의 `ExecStart`를 `/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327`로 교체한다.
     - `deploy/vm/ssh/authorized_keys.template`의 강제 명령을 `/usr/local/bin/af-desk-host session issue --scope desktop:attach --json`으로 교체한다.
-    - **판 배치 (`#2575`, 제안):** 소유자가 `CONTRACTS.md` §23.1을 승인하고 `#2576`이 구현하면 위 두 경로는 `/opt/afdesk/current`를 가리키는 링크가 되고 `ExecStart`는 `/opt/afdesk/current/af-desk-server`를 쓴다.
+    - **판 배치 (`#2575`, 승인·구현 전):** 소유자가 2026-12-22에 `CONTRACTS.md` §23.1을 승인했다. `#2576`이 구현하면 위 두 경로는 `/opt/afdesk/current`를 가리키는 링크가 되고 `ExecStart`는 `/opt/afdesk/current/af-desk-server`를 쓴다.
     - `deploy/vm/{README.md,RESTORE-DRILL.md,restore-volume.sh,test-static.sh,test-bk1.sh,versions.env,systemd/user/afdesk-runner.service}`를 순수 Rust 바이너리와 `CD-1` SHA 기준으로 일치시키고 정적 시험으로 레거시 `codeden` 회귀를 차단한다.
   - **`boot_hold.rs` 신규 변경 경로 확장**:
     - 복구 직후 `boot-hold` 상태에서 실행·변경 시작을 막는 `is_boot_hold_blocked_start_path`를 확장해 `POST /api/rooms/:id/(messages|advance|chains|trigger)`, `POST /api/rooms/:id/cards/:cid/commit`, `POST /api/qa/(sessions|browser/sessions|requests/:id/run|requests/:id/jobs/:plat/rerun|mobile/devices/:p/:id/(boot|launch))`, `POST /api/projects/:id/self-improvement/**`를 `409 host_boot_hold`로 차단한다.
@@ -145,7 +145,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   ```bash
   bash deploy/vm/test-static.sh
   bash deploy/vm/test-bk1.sh
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test qa_node_security_and_artifacts --test host_boot_hold_and_adopt --test host_cli
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test qa_node_security_and_artifacts --test host_boot_hold_and_adopt --test host_cli
   ```
 
 ### 3.5 D5 — `#193` 오프라인 유계 스킬 힐클라이밍 경계
@@ -207,4 +207,4 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 | `.agent-flow/checks/rust-module-graph.sh` + `.agent-flow/arch-rules.toml` 규칙 | `ADR-0014` 외부 모듈 경계 어댑터 | 없음(정적 검사) | 어댑터 파일과 규칙 항목 제거로 분리 가능; `af-arch-lint` 언어 중립 코어는 무변경 유지 |
 | `bot_skill_health` (`af-desk-db/src/bot_skill_health.rs`, `GET /api/bots/health-summary`) | 읽기 전용 원장 집계 API | 없음(읽기 전용) | 모듈·단일 GET 핸들러·테스트 제거만으로 분리 가능; 기존 테이블 스키마·쓰기 경로 무영향 |
 | `#210` 캐시 계측·프리픽스 위생 (`usage_ledger` 6컬럼, `providers/claude.rs` 스텝 파싱) | 선택적 관측 컬럼·프롬프트 배치 | 없음(`usage_ledger` 보조 열) | 추가 컬럼은 `NULL`/기본값 허용이므로 집계 참조 제거만으로 하위 호환 유지 |
-| 서버 배포의 확인 시간과 횟수 (`#2575`, 제안. `CONTRACTS.md` §23.1.9) | 조정 가능한 값 | 없음 | 값만 바꾸거나 배포 도구가 같은 전이와 DB 비교를 제공하면 `afdesk-hostctl`의 배포 명령을 제거. 판 배치와 `#2574`의 DB 거절은 유지 |
+| 서버 배포의 확인 시간과 횟수 (`#2575`, 승인. `CONTRACTS.md` §23.1.9) | 조정 가능한 값 | 없음 | 값만 바꾸거나 배포 도구가 같은 전이와 DB 비교를 제공하면 `afdesk-hostctl`의 배포 명령을 제거. 판 배치와 `#2574`의 DB 거절은 유지 |

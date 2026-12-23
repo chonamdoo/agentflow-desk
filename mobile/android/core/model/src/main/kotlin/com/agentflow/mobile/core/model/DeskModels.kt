@@ -912,6 +912,7 @@ data class ProjectSessionMessage(
     val isError: Boolean = false,
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
+    val userQuestion: SessionUserQuestion? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

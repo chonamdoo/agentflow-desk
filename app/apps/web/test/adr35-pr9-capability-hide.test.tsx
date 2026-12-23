@@ -10,6 +10,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfReviewPanel, AfRunReviewersView } from "@/components/af/af-review-panel";
 import { AfStartDialog } from "@/components/af/af-start-dialog";
@@ -21,6 +22,7 @@ import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { GeneralSettings, UtilitySettings } from "@/components/settings/sections-core";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { ClientProvider } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useOptionalSnapshotData, useSnapshot } from "@/lib/queries";
 import { SettingsPage } from "@/routes/settings";
@@ -56,6 +58,7 @@ function makeClientWithPr9Capabilities(
     withMaxEffortProvider?: boolean;
     providers?: (baseCapabilities: ProviderInfo["capabilities"]) => ProviderInfo[];
     workflowDefaults?: Record<string, AfWorkflowModelDefault>;
+    utilityProvider?: string;
   },
 ) {
   const client = createMockClient();
@@ -118,15 +121,17 @@ function makeClientWithPr9Capabilities(
       ...snap,
       capabilities: { schema: 1, items },
       runner: { ...snap.runner, providers },
-      settings: extra?.workflowDefaults
-        ? {
-            ...snap.settings,
-            af: {
-              ...snap.settings.af,
-              workflowDefaults: extra.workflowDefaults,
-            },
-          }
-        : snap.settings,
+      settings: {
+        ...snap.settings,
+        af: {
+          ...snap.settings.af,
+          ...(extra?.workflowDefaults ? { workflowDefaults: extra.workflowDefaults } : {}),
+        },
+        utilityModel: {
+          ...snap.settings.utilityModel,
+          ...(extra?.utilityProvider ? { provider: extra.utilityProvider } : {}),
+        },
+      },
     };
   });
   return {
@@ -928,5 +933,140 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     enabledPalette.unmount();
     expect(disabled.getSnapshotSpy).toHaveBeenCalledTimes(3);
     expect(enabled.getSnapshotSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers side-job models only from providers that report one-shot calls, whatever their id", async () => {
+    useLocaleStore.getState().setLanguage("en");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-a",
+          displayName: "Future A",
+          capabilities: { ...base, oneShot: true },
+          models: [{ id: "a-1", label: "Model A1", efforts: [] }],
+        },
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+    });
+    const patch = vi.spyOn(client, "updateSettings");
+    renderWithClient(<UtilitySettings />, client, { withRouter: true });
+    await waitLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: /Auto \(no model\)/ }));
+    const option = await screen.findByText("Model A1");
+    const tabs = Array.from(
+      screen.getByTestId("model-picker").querySelectorAll("[data-picker-tab]"),
+    ).map((tab) => tab.getAttribute("aria-label") ?? "");
+    expect(tabs.some((label) => label.includes("Future A"))).toBe(true);
+    expect(tabs.some((label) => label.includes("Future B"))).toBe(false);
+    fireEvent.click(option);
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith({
+        utilityModel: { provider: "future-a", model: "a-1" },
+      }),
+    );
+  });
+
+  it("shows localized no-one-shot empty state instead of disconnected runner error when non-oneShot providers are connected", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+    });
+    renderWithClient(<UtilitySettings />, client, { withRouter: true });
+    await waitLoaded();
+    const section = await screen.findByTestId("settings-utility-model-section");
+    expect(section.textContent).toContain("유틸리티 모델");
+    expect(section.textContent).toContain("후속 제안");
+    expect(section.textContent).toContain("세션 제목");
+    expect(section.textContent).toContain("알림 요약");
+    expect(section.textContent).toContain("인수인계 요약");
+    expect(section.textContent).not.toContain("Utility model");
+    expect(section.textContent).not.toContain("Follow-up suggestions");
+
+    fireEvent.click(await screen.findByRole("button", { name: /자동 \(모델 없음\)/ }));
+    const emptyMessage = await screen.findByTestId("model-picker-empty-message");
+    expect(emptyMessage.textContent).toContain("단발 글 호출을 지원하는 항목이 없습니다");
+    expect(emptyMessage.textContent).not.toContain("No providers are connected");
+    expect(screen.queryByTestId("model-picker-connect-shortcut")).toBeNull();
+    expect(screen.getByText("자동: 모델 없이 로컬 규칙만 사용")).toBeTruthy();
+  });
+
+  it("says why a saved provider without one-shot calls runs no side jobs with warning styling and localized copy", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+      utilityProvider: "future-b",
+    });
+    renderWithClient(
+      <>
+        <GeneralSettings />
+        <UtilitySettings />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    await waitLoaded();
+    const warning = await screen.findByTestId("settings-utility-incapable-warning");
+    expect(warning.getAttribute("role")).toBe("alert");
+    expect(warning.className).toContain("text-status-waiting");
+    expect(warning.textContent).toContain("Future B 프로바이더는 단발 글 호출을 지원하지 않아");
+    const prRow = await screen.findByTestId("settings-pr-feedback-row");
+    expect(prRow.textContent).toContain("확인 탭");
+    expect(prRow.textContent).toContain("세션의 PR에 수정이 필요할 때");
+    expect(prRow.textContent).not.toContain("받은편지함");
+    expect(prRow.textContent).not.toContain("A session's pull request needs a fix");
+  });
+
+  it("formats text_only_one_shot capability_unavailable errors cleanly in the settings save toast", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-a",
+          displayName: "Future A",
+          capabilities: { ...base, oneShot: true },
+          models: [{ id: "a-1", label: "Model A1", efforts: [] }],
+        },
+      ],
+    });
+    vi.spyOn(client, "updateSettings").mockRejectedValueOnce(
+      new ApiRequestError(
+        400,
+        "capability_unavailable",
+        "Provider 'future-b' lacks the required capability 'text_only_one_shot'.",
+        { capability: "text_only_one_shot" },
+      ),
+    );
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    renderWithClient(<UtilitySettings />, client, { withRouter: true });
+    await waitLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: /자동 \(모델 없음\)/ }));
+    fireEvent.click(await screen.findByText("Model A1"));
+    await waitFor(() => {
+      expect(toastErrorSpy).toHaveBeenCalled();
+    });
+    const description = (toastErrorSpy.mock.calls[0]?.[1] as { description?: string } | undefined)
+      ?.description;
+    expect(description).toContain("단발 글 호출을 지원하지 않아");
+    expect(description).not.toContain("text_only_one_shot");
+    toastErrorSpy.mockRestore();
   });
 });

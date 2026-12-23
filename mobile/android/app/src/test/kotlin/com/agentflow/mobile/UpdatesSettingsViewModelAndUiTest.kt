@@ -3,11 +3,16 @@ package com.agentflow.mobile
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.hasAnyAncestor
@@ -34,6 +39,9 @@ import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
+import com.agentflow.mobile.core.model.DeviceOverview
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
 import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
 import com.agentflow.mobile.core.model.HostPreview
@@ -75,6 +83,7 @@ import com.agentflow.mobile.domain.repository.UpdatesRepository
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.shellUiState
@@ -85,6 +94,7 @@ import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.screens.ConnectionBrowser
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import org.robolectric.RuntimeEnvironment
@@ -1607,5 +1617,184 @@ class UpdatesSettingsViewModelAndUiTest {
             0,
             composeRule.onAllNodes(hasTestTag("update-cli-trigger-codex")).fetchSemanticsNodes().size,
         )
+    }
+
+    private fun registeredHost(id: String, name: String, active: Boolean, scope: String) = HostProfile(
+        id = id,
+        displayName = name,
+        baseUrl = "https://$id.tail9f.ts.net",
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        scope = scope,
+        isActive = active,
+    )
+
+    @Test
+    fun registeredComputersCanBeSwitchedAndRemovedFromSettings() {
+        val longName = "회의실 옆에 있는 이름이 아주 긴 두 번째 작업 컴퓨터 ".repeat(3).trim()
+        val repo = InMemoryHostRepository(
+            listOf(
+                registeredHost("desk-a", "첫 컴퓨터", active = true, scope = MobileScope.MOBILE_READONLY.wire),
+                registeredHost("desk-b", longName, active = false, scope = MobileScope.MOBILE_STANDARD.wire),
+            ),
+        )
+        val vm = ConnectionViewModel(repo, ConnectRemoteHostUseCase(repo))
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var dark by mutableStateOf(true)
+        composeRule.setContent {
+            val connection by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = dark) {
+                SettingsScreen(
+                    host = connection.activeProfile,
+                    serverVersion = null,
+                    reachable = false,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = false,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    hosts = connection.profiles,
+                    hostsBusy = connection.isBusy,
+                    onSwitchHost = vm::switchHost,
+                    onRemoveHost = vm::removeHost,
+                )
+            }
+        }
+        fun settle() {
+            testDispatcher.scheduler.runCurrent()
+            composeRule.waitForIdle()
+        }
+        settle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
+        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        fun scrollTo(tag: String) = composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag(tag))
+        listOf(true, false).forEach { isDark ->
+            dark = isDark
+            settle()
+            scrollTo("settings-registered-hosts")
+            composeRule.onNodeWithText(longName).performScrollTo().assertIsDisplayed()
+        }
+        assertEquals(0, composeRule.onAllNodesWithTag("settings-host-switch-desk-a").fetchSemanticsNodes().size)
+
+        val gate = CompletableDeferred<Unit>()
+        repo.gate = gate
+        composeRule.onNodeWithTag("settings-host-switch-desk-b").performScrollTo().performClick()
+        settle()
+        composeRule.onNodeWithTag("settings-host-switch-desk-b").assertIsNotEnabled()
+        composeRule.onNodeWithTag("settings-host-remove-desk-a").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            vm.switchHost("desk-b")
+            vm.removeHost("desk-a")
+        }
+        gate.complete(Unit)
+        settle()
+        assertEquals(listOf("desk-b"), repo.switched)
+        assertEquals(emptyList<String>(), repo.removed)
+        assertEquals("desk-b", vm.state.value.activeProfile?.id)
+
+        scrollTo("settings-registered-hosts")
+        composeRule.onNodeWithTag("settings-host-remove-desk-a").performScrollTo().performClick()
+        composeRule.onNodeWithText("취소").performClick()
+        assertEquals(emptyList<String>(), repo.removed)
+        composeRule.onNodeWithTag("settings-host-remove-desk-a").performScrollTo().performClick()
+        composeRule.onNodeWithText("지우기").performClick()
+        settle()
+        assertEquals(listOf("desk-a"), repo.removed)
+        assertEquals(listOf("desk-b"), vm.state.value.profiles.map { it.id })
+
+        composeRule.runOnIdle { vm.switchHost("desk-a") }
+        settle()
+        assertEquals("선택한 호스트를 찾을 수 없습니다", vm.state.value.errorMessage)
+        assertEquals("desk-b", vm.state.value.activeProfile?.id)
+    }
+
+    @Test
+    fun theOpenRemovalConfirmationSurvivesAThemeChangeWhileDevicesReload() {
+        val hosts = listOf(
+            registeredHost("desk-a", "첫 컴퓨터", active = true, scope = MobileScope.MOBILE_STANDARD.wire),
+            registeredHost("desk-b", "둘째 컴퓨터", active = false, scope = MobileScope.MOBILE_STANDARD.wire),
+        )
+        val removed = mutableListOf<String>()
+        val loaded = Loadable.Loaded(
+            DeviceOverview(
+                devices = listOf(PairedDevice("d1", "이 휴대폰", MobileScope.MOBILE_STANDARD.wire, 1L, isCurrent = true)),
+                apnsEnabled = false,
+                fcmEnabled = false,
+            ),
+        )
+        var devices by mutableStateOf<Loadable<DeviceOverview>>(loaded)
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SettingsScreen(
+                    host = hosts.first(),
+                    serverVersion = null,
+                    reachable = false,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = devices,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = { devices = Loadable.Loading },
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = UpdatesUiState(),
+                    hosts = hosts,
+                    hostsBusy = false,
+                    onSwitchHost = {},
+                    onRemoveHost = { removed += it },
+                )
+            }
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("기기 · 업데이트"))
+        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        composeRule.runOnIdle { devices = loaded }
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("settings-registered-hosts"))
+        composeRule.onNodeWithTag("settings-host-remove-desk-b").performScrollTo().performClick()
+        composeRule.onNodeWithText("지우기").assertIsDisplayed()
+
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.runOnIdle { devices = Loadable.Loading }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("지우기").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("desk-b"), removed)
     }
 }

@@ -54,8 +54,6 @@ test("real server bot dashboard lifecycle (incl. 410 revoke) and bot memory CRUD
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
 
     await expect(page.getByTestId("bot-dashboard-state")).toHaveText("empty");
-    await expect(page.getByTestId("bot-dashboard-goal-input")).toBeHidden();
-    await page.getByTestId("bot-dashboard-state").click();
     await page.getByTestId("bot-dashboard-goal-input").fill("Ship Wave 3 web parity");
     await page.getByTestId("bot-dashboard-milestone-input").fill("Wire dashboard and memory");
     await page.getByTestId("bot-dashboard-preview-btn").click();

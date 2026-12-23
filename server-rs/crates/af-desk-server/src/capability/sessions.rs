@@ -1,4 +1,4 @@
-use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, disabled, route};
+use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, route};
 
 pub(crate) fn conversation_quote_enabled_for_settings(
     settings: Option<&serde_json::Value>,
@@ -87,7 +87,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsPrFeedback,
         routes: &[],
-        state: disabled,
+        state: available,
     },
     Row {
         capability: Capability::SessionsConversationQuote,

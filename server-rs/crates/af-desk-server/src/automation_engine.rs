@@ -2029,7 +2029,8 @@ async fn execute_automation_run_inner(
         let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
         let resolved_provider = policy_resolved.provider;
         let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
-        if update_in_progress && trig == "manual" {
+        let retried_later = trig == "event" && wk_clone.is_some();
+        if update_in_progress && (trig == "manual" || retried_later) {
             return Err(AutomationExecuteError::ProviderUpdateInProgress);
         }
         let rendered_wk = wk_clone.clone().or_else(|| {
@@ -2061,7 +2062,9 @@ async fn execute_automation_run_inner(
         };
         let effective_max_concurrent =
             guards_cfg.effective_max_concurrent(trig == "manual" && is_force);
-        let slot_key_for_admission = (trig == "cron").then_some(wk_clone.as_deref()).flatten();
+        let slot_key_for_admission = matches!(trig.as_str(), "cron" | "event")
+            .then_some(wk_clone.as_deref())
+            .flatten();
         let record_skip_run = !is_wait_promote
             && trig != "manual"
             && !(trig == "cron"
@@ -2172,8 +2175,8 @@ async fn execute_automation_run_inner(
                         next_eligible_at: next_eligible.as_deref(),
                     },
                 );
-                if effective_reason == AutomationGuardDenyReason::DuplicateSlot && trig == "cron" {
-                    return Err(bad_db("automation_slot_taken", "Cron slot already recorded").into());
+                if effective_reason == AutomationGuardDenyReason::DuplicateSlot && trig != "manual" {
+                    return Err(bad_db("automation_slot_taken", "Automation slot already recorded").into());
                 }
                 if effective_reason == AutomationGuardDenyReason::Overlap
                     && trig == "manual"
@@ -3446,19 +3449,123 @@ fn matches_event_filter(trigger: &Value, payload: &Value) -> bool {
     })
 }
 
+fn safe_http_event_url(raw: Option<&str>) -> &str {
+    raw.filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("")
+}
+
+fn string_id_array(val: Option<&Value>) -> Vec<Value> {
+    val.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| Value::String(s.to_string()))
+        .collect()
+}
+
+pub(crate) fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
+    if event_type == "session.pr_feedback" {
+        return json!({
+            "sessionId": payload.get("sessionId").cloned().unwrap_or(Value::Null),
+            "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+            "repository": payload.get("repository").cloned().unwrap_or(Value::Null),
+            "prNumber": payload.get("prNumber").cloned().unwrap_or(Value::Null),
+            "headSha": payload.get("headSha").cloned().unwrap_or(Value::Null),
+            "category": payload.get("category").cloned().unwrap_or(Value::Null),
+            "url": safe_http_event_url(payload.get("url").and_then(Value::as_str)),
+            "inboxItemId": payload.get("inboxItemId").cloned().unwrap_or(Value::Null),
+            "reviewIds": string_id_array(payload.get("reviewIds")),
+            "commentIds": string_id_array(payload.get("commentIds")),
+            "untrustedExternal": true,
+        });
+    }
+    if payload
+        .pointer("/item/kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k == "pr_review")
+    {
+        let item = &payload["item"];
+        let pr = item.get("pr");
+        let safe_pr = pr.map(|p| {
+            json!({
+                "repository": p.get("repository").cloned().unwrap_or(Value::Null),
+                "number": p.get("number").cloned().unwrap_or(Value::Null),
+                "url": safe_http_event_url(p.get("url").and_then(Value::as_str)),
+                "headSha": p.get("headSha").cloned().unwrap_or(Value::Null),
+            })
+        });
+        return json!({
+            "item": {
+                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "kind": "pr_review",
+                "status": item.get("status").cloned().unwrap_or(Value::Null),
+                "projectId": item.get("projectId").cloned().unwrap_or(Value::Null),
+                "sessionId": item.get("sessionId").cloned().unwrap_or(Value::Null),
+                "pr": safe_pr.unwrap_or(Value::Null),
+            },
+            "inboxItemId": item.get("id").cloned().unwrap_or(Value::Null),
+            "projectId": item.get("projectId").cloned().unwrap_or(Value::Null),
+            "category": payload.get("category").cloned().unwrap_or(Value::Null),
+            "headSha": payload.get("headSha").cloned().unwrap_or(Value::Null),
+            "untrustedExternal": true,
+        });
+    }
+    payload.clone()
+}
+
+pub(crate) fn pr_feedback_slot_work_key(event_type: &str, payload: &Value) -> Option<String> {
+    if event_type != "session.pr_feedback" {
+        return None;
+    }
+    let repo = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let pr = payload.get("prNumber").and_then(Value::as_i64)?;
+    let head = payload
+        .get("headSha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sid = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!(
+        "pr_feedback:{}:{pr}:{head}:{sid}",
+        repo.to_ascii_lowercase()
+    ))
+}
+
 pub async fn dispatch_automation_event(
     runtime: &AutomationRuntime,
     event_type: &str,
     project_id: Option<&str>,
     payload: &Value,
 ) -> Vec<AutomationRunRecord> {
+    dispatch_automation_event_with_outcome(runtime, event_type, project_id, payload)
+        .await
+        .0
+}
+
+pub(crate) async fn dispatch_automation_event_with_outcome(
+    runtime: &AutomationRuntime,
+    event_type: &str,
+    project_id: Option<&str>,
+    payload: &Value,
+) -> (Vec<AutomationRunRecord>, bool) {
     if is_internal_lifecycle_event(event_type) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Ok(automations) = run_db_err(&runtime.db, DeskDb::list_automations).await else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
+    let safe_payload = sanitize_automation_event_payload(event_type, payload);
+    let slot_work_key = pr_feedback_slot_work_key(event_type, &safe_payload);
     let mut dispatched = Vec::new();
+    let mut deferred = false;
     for auto in automations {
         if !jstr(&auto.trigger, "type")
             .unwrap_or("manual")
@@ -3489,13 +3596,13 @@ pub async fn dispatch_automation_event(
             } else {
                 let global_eff = resolve_project_schedule_state(&auto_c, None, &snap);
                 if !global_eff.effective_auto_enabled {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 resolve_effective_project_id(db, &auto_c, None)
             };
             let eff = resolve_project_schedule_state(&auto_c, check_pid.as_deref(), &snap);
             if !eff.effective_auto_enabled {
-                return Ok(None);
+                return Ok(Ok(None));
             }
             let project_paused = !eff.project_enabled || eff.project_schedule_paused;
             if crate::policy_shadow::enforce_stop_policy(
@@ -3506,28 +3613,51 @@ pub async fn dispatch_automation_event(
             )
             .is_err()
             {
-                return Ok(None);
+                return Ok(Err(()));
             }
-            Ok(Some(check_pid))
+            Ok(Ok(Some(check_pid)))
         })
         .await;
-        let Ok(Some(resolved_pid)) = ev_check else {
-            continue;
+        let resolved_pid = match ev_check {
+            Ok(Ok(Some(pid))) => pid,
+            Ok(Ok(None)) => continue,
+            Ok(Err(())) | Err(_) => {
+                deferred = true;
+                continue;
+            }
         };
-        if let Ok(run) = execute_automation_run(
+        match execute_automation_run(
             runtime,
             &auto.id,
             resolved_pid.as_deref(),
             "event",
-            Some(payload),
-            None,
+            Some(&safe_payload),
+            slot_work_key.as_deref(),
         )
         .await
         {
-            dispatched.push(run);
+            Ok(run) => dispatched.push(run),
+            Err(AutomationExecuteError::PolicyDenied(
+                af_protocol::policy::PolicyDenyReason::HostBootHold
+                | af_protocol::policy::PolicyDenyReason::EstopActive
+                | af_protocol::policy::PolicyDenyReason::ScopePaused
+                | af_protocol::policy::PolicyDenyReason::ProjectPaused,
+            ))
+            | Err(AutomationExecuteError::ProviderUpdateInProgress)
+            | Err(AutomationExecuteError::Conflict(_)) => {
+                deferred = true;
+            }
+            Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                code: "automation_slot_taken",
+                ..
+            })) => {}
+            Err(AutomationExecuteError::Db(_)) => {
+                deferred = true;
+            }
+            Err(AutomationExecuteError::PolicyDenied(_)) => {}
         }
     }
-    dispatched
+    (dispatched, deferred)
 }
 
 pub fn spawn_automation_scheduler(
@@ -3571,6 +3701,9 @@ pub fn spawn_automation_scheduler(
                     if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
+                            if ev.event_type == "session.pr_feedback" {
+                                continue;
+                            }
                             if let Some(sid) = ev.session_id.clone()
                                 && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await.unwrap_or(false)
                             {

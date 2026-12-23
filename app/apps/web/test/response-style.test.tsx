@@ -147,6 +147,11 @@ describe("ResponseStyleSettingsSection", () => {
     );
     expect(within(section).queryByTestId("response-style-custom-textarea")).toBeNull();
 
+    const example = () => within(section).queryByTestId("response-style-example")?.textContent;
+    const inUse = () => within(section).queryByTestId("response-style-in-use")?.textContent;
+    expect(example()).toBe("신청 화면에 모집 기간을 넣었어요. 검사 4개도 모두 통과했어요.");
+    expect(inUse()).toBe("지금 이 말투를 쓰고 있어요.");
+
     fireEvent.click(conciseBtn);
     await waitFor(() => {
       expect(updateSettings).toHaveBeenCalledWith({ responseStyle: { preset: "concise" } });
@@ -162,6 +167,7 @@ describe("ResponseStyleSettingsSection", () => {
       expect(within(section).getByTestId("response-style-preset-description").textContent).toBe(
         "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
       );
+      expect(example()).toContain("이어서 안내 글도 고칠까요?");
     });
 
     fireEvent.click(noneBtn);
@@ -170,6 +176,8 @@ describe("ResponseStyleSettingsSection", () => {
       expect(within(section).getByTestId("response-style-preset-description").textContent).toBe(
         "별도 말투 지침 없이 모델 기본 말투와 공통 지침만 사용합니다.",
       );
+      expect(example()).toBeUndefined();
+      expect(inUse()).toBeUndefined();
     });
 
     const callsBeforeEmptyCustom = updateSettings.mock.calls.length;
@@ -185,6 +193,8 @@ describe("ResponseStyleSettingsSection", () => {
     )) as HTMLTextAreaElement;
     const saveBtn = within(section).getByTestId("response-style-save-button") as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
+    expect(example()).toBeUndefined();
+    expect(inUse()).toBeUndefined();
 
     fireEvent.change(textarea, {
       target: { value: "  핵심 3줄 요약 후 변경 파일만 목록으로 알려줘.  " },
@@ -200,10 +210,12 @@ describe("ResponseStyleSettingsSection", () => {
         },
       });
       expect(saveBtn.disabled).toBe(true);
+      expect(inUse()).toBe("지금 이 말투를 쓰고 있어요.");
     });
 
     fireEvent.change(textarea, { target: { value: "   " } });
     expect(saveBtn.disabled).toBe(true);
+    expect(inUse()).toBeUndefined();
 
     fireEvent.change(textarea, {
       target: { value: "가".repeat(RESPONSE_STYLE_MAX_CUSTOM_CHARS + 1) },

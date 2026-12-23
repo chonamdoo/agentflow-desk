@@ -1258,6 +1258,16 @@ printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,
         );
         assert_eq!(caps["liveTodoStream"], json!(expected_stream));
         assert_eq!(caps["liveSubagentStream"], json!(expected_stream));
+        assert_eq!(
+            caps["oneShot"],
+            json!(
+                SupportedProvider::from_id(id)
+                    .expect("provider")
+                    .descriptor()
+                    .capabilities
+                    .text_only_one_shot
+            )
+        );
     }
 
     let (st_claude, created_claude) = http_req(

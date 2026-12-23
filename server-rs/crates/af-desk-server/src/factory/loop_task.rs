@@ -489,6 +489,7 @@ pub struct FactorySupervisor {
     ports: FactoryPorts,
     config: FactoryLoopConfig,
     attach_supervisor: Mutex<Option<Arc<AfAttachSupervisor>>>,
+    utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     global_kill_switch: AtomicBool,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
@@ -521,6 +522,7 @@ impl FactorySupervisor {
                 .map(PathBuf::from),
             history_root: None,
             attach_supervisor: Mutex::new(None),
+            utility_executor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
             viewer_login_cache: Mutex::new(None),
             local_shutdown_tx,
@@ -537,6 +539,23 @@ impl FactorySupervisor {
             .attach_supervisor
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = attach;
+    }
+
+    pub(crate) fn set_utility_executor(
+        &self,
+        exec: Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>,
+    ) {
+        *self
+            .utility_executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = exec;
+    }
+
+    fn utility_executor(&self) -> Option<Arc<dyn crate::utility_model::UtilityModelExecutor>> {
+        self.utility_executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn attach_supervisor(&self) -> Option<Arc<AfAttachSupervisor>> {
@@ -3056,8 +3075,32 @@ impl FactorySupervisor {
                         kind,
                         priority,
                     } => {
-                        let notice =
+                        let mut notice =
                             build_inbox_notice(project_id, &row.state, &item_id, kind, priority);
+                        let already_open = self
+                            .ports
+                            .inbox
+                            .open_kind(project_id, &item_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !already_open
+                            && let Some(detail_text) = notice.detail.as_deref()
+                            && detail_text.chars().count() > 200
+                        {
+                            let settings = af_desk_db::read_settings_json(&self.data_dir);
+                            let util_exec = self.utility_executor();
+                            notice.detail = Some(
+                                summarize_factory_notice_detail(
+                                    &settings,
+                                    &format!("factory:{project_id}:{item_id}"),
+                                    detail_text,
+                                    util_exec.as_ref(),
+                                )
+                                .await,
+                            );
+                        }
                         match self.ports.inbox.raise(notice).await {
                             Ok(()) => {
                                 raised = raised.saturating_add(1);
@@ -4075,6 +4118,27 @@ fn detect_open_pr_head_drift(
     Some(trimmed.to_string())
 }
 
+async fn summarize_factory_notice_detail(
+    settings: &Value,
+    notice_id: &str,
+    detail_text: &str,
+    executor: Option<&Arc<dyn crate::utility_model::UtilityModelExecutor>>,
+) -> String {
+    if let Some(summary) = crate::utility_model::resolve_notice_summary_with_executor(
+        settings,
+        notice_id,
+        detail_text,
+        Some(crate::utility_model::global_notice_dedup()),
+        executor,
+    )
+    .await
+        && !detail_text.starts_with(summary.trim())
+    {
+        return format!("{summary}\n\n{detail_text}");
+    }
+    detail_text.to_string()
+}
+
 fn build_inbox_notice(
     project_id: &str,
     item: &ItemState,
@@ -4328,7 +4392,7 @@ fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
     None
 }
 
-fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
+pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
     let stripped = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))
@@ -9552,5 +9616,60 @@ mod tests {
         assert_eq!(st["loop"]["loop"]["resumeSeq"], 1);
         assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 0);
         assert_eq!(st["loop"]["loop"]["pausedReason"], "daily_budget");
+    }
+
+    #[tokio::test]
+    async fn factory_notice_summary_uses_async_executor_and_falls_back_without_duplicating() {
+        struct FixedNoticeExec(std::sync::atomic::AtomicUsize, &'static str);
+        impl crate::utility_model::UtilityModelExecutor for FixedNoticeExec {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                _request: &'a crate::utility_model::UtilityModelRequest,
+            ) -> crate::utility_model::UtilityModelFuture<'a> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out = self.1.to_string();
+                Box::pin(async move { Ok(out) })
+            }
+        }
+        let long_detail = format!("First line of notice\n{}", "x".repeat(240));
+        let enabled_settings = json!({
+            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "utilityModel": {
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "jobs": { "noticeSummaries": true }
+            }
+        });
+        let exec_impl = Arc::new(FixedNoticeExec(
+            std::sync::atomic::AtomicUsize::new(0),
+            "Short factory summary",
+        ));
+        let exec: Arc<dyn crate::utility_model::UtilityModelExecutor> = exec_impl.clone();
+        let summarized = summarize_factory_notice_detail(
+            &enabled_settings,
+            "factory:p-1:item-1",
+            &long_detail,
+            Some(&exec),
+        )
+        .await;
+        assert!(summarized.starts_with("Short factory summary\n\nFirst line of notice"));
+        assert_eq!(exec_impl.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let fallback = summarize_factory_notice_detail(
+            &json!({
+                "utilityModel": {
+                    "provider": "auto",
+                    "jobs": { "noticeSummaries": true }
+                }
+            }),
+            "factory:p-1:item-2",
+            &long_detail,
+            Some(&exec),
+        )
+        .await;
+        assert_eq!(fallback, long_detail);
+        assert_eq!(exec_impl.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

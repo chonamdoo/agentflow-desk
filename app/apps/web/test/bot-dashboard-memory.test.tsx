@@ -75,6 +75,57 @@ afterEach(() => {
 });
 
 describe("BotDashboardPanel and dashboard API", () => {
+  it("adds a decision to the latest saved list and stops at the server limit", async () => {
+    const saved = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        itemId: `saved-${index}`,
+        title: `Saved ${index}`,
+        reason: "Agreed in review",
+        status: "resolved",
+        evidenceLinks: [
+          { kind: "work_item", targetId: `wi-${index}`, label: "Schedule", verified: true },
+        ],
+        updatedAt: 1700000000000,
+      }));
+    let decisionItems = saved(1);
+    const sent: Array<{ decisionItems: Array<Record<string, unknown>> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const body = JSON.parse(String(init.body));
+        sent.push(body);
+        decisionItems = body.decisionItems.map((item: object) => ({
+          reason: "",
+          evidenceLinks: [],
+          ...item,
+          updatedAt: 1700000001000,
+        }));
+        return jsonResp({ botId: "bot-1", decisionItems });
+      }
+      return jsonResp({ ...makeEmptyDashboard("bot-1"), decisionItems });
+    });
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-saved-0");
+
+    decisionItems = saved(63);
+    const title = screen.getByTestId("bot-dashboard-decision-title-input");
+    fireEvent.change(title, { target: { value: "Send a reminder first" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await screen.findByText("Send a reminder first");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.decisionItems).toHaveLength(64);
+    const { updatedAt: _updatedAt, ...first } = saved(1)[0] ?? {};
+    expect(sent[0]?.decisionItems[0]).toEqual(first);
+
+    fireEvent.change(title, { target: { value: "One too many" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain("64"),
+    );
+    expect(sent).toHaveLength(1);
+    expect((title as HTMLInputElement).value).toBe("One too many");
+  });
+
   it("wires preview, confirm with requestId, metrics (null vs 0, invalid number rejected), decisions, starter-draft, diagnostics, delete, restore, and confirmed revoke", async () => {
     let state: Record<string, unknown> = makeEmptyDashboard("bot-1");
     const calls: string[] = [];

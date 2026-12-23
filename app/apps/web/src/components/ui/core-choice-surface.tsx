@@ -201,6 +201,7 @@ export type CoreChoiceSurfaceProps = CoreChoiceSurfaceBaseProps &
         surface?: Rec;
         indexedSurface?: never;
         onConfirm: (replyText: string) => void;
+        onWriteOwn?: () => void;
         onConfirmOptionId?: never;
         strictSurface?: never;
       }
@@ -211,6 +212,7 @@ export type CoreChoiceSurfaceProps = CoreChoiceSurfaceBaseProps &
         onConfirmOptionId: (optionId: string) => void;
         strictSurface: true;
         onConfirm?: never;
+        onWriteOwn?: never;
       }
   );
 
@@ -345,6 +347,11 @@ export function CoreChoiceSurface(props: CoreChoiceSurfaceProps) {
             >
               {view.confirmLabel}
             </Button>
+            {props.onWriteOwn && canPick && (
+              <Button type="button" variant="ghost" size="sm" onClick={props.onWriteOwn}>
+                직접 쓸게요
+              </Button>
+            )}
             {pending && <span className="t-3xs text-fg3">전송 중…</span>}
             {submitted && <span className="t-3xs text-fg3">전송됨</span>}
             {error && !pending && !submitted && (

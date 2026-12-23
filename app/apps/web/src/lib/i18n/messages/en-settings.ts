@@ -46,6 +46,32 @@ export const enSettings = {
   "settings.nav.codeReview": "Code review",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "Voice",
+  "models.title": "Models in the picker",
+  "models.desc":
+    "Models you turn off are only hidden from the picker. Chats and schedules that already use one keep it.",
+  "models.shown": "{shown} of {total} shown",
+  "models.none": "No models loaded. Refresh to ask again.",
+  "models.show": "Show {name} in the picker",
+  "models.refresh": "Refresh",
+  "models.refreshNamed": "Refresh {name}'s models",
+  "models.refreshAll": "Refresh every provider's models",
+  "models.refreshing": "Refreshing models…",
+  "models.refreshed": "Refreshed {name}'s models.",
+  "models.refreshFailed": "Couldn't refresh {name}'s models",
+  "models.customTitle": "Custom models",
+  "models.customDesc":
+    "Add the id of a model the list doesn't show yet. It is sent as is; if the provider doesn't know it, the turn fails with its error. Effort levels follow the default model.",
+  "models.customCount": "{count} custom",
+  "models.customNone": "None yet",
+  "models.customId": "Model id",
+  "models.customIdFor": "{name} custom model id",
+  "models.customLabel": "Label (optional)",
+  "models.customLabelFor": "{name} custom model label",
+  "models.customAdd": "Add",
+  "models.customRemove": "Remove {name}",
+  "models.customNoId": "Enter a model id",
+  "models.customDuplicate": "{id} is already a custom model",
+  "models.customListed": "{name} already lists {id}",
   "settings.providers.mediaModels": "Image and utility models",
   "settings.providers.mediaModelsHelp": "Models for image generation and summaries",
   "settings.providers.modelSettings": "Model settings",
@@ -105,7 +131,7 @@ export const enSettings = {
   "settings.general.sessionsDesc": "What AgentFlow does by itself to keep agent sessions going.",
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
-    "In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. Project conversations follow up on work they started.",
+    'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
@@ -133,15 +159,24 @@ export const enSettings = {
   "settings.responseStyle.desc":
     "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
   "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.inUse": "This is the style in use.",
+  "settings.responseStyle.exampleLabel": "Sounds like this",
+  "settings.responseStyle.exampleHelp": "A written example. Real answers will vary.",
   "settings.responseStyle.preset.default.label": "Plain & concise",
   "settings.responseStyle.preset.default.desc":
     "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.default.example":
+    "The sign-up page now shows the application period. All 4 checks passed.",
   "settings.responseStyle.preset.concise.label": "Practical & brief",
   "settings.responseStyle.preset.concise.desc":
     "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.concise.example":
+    "Added the application period to the sign-up page. 4 checks passed.",
   "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
   "settings.responseStyle.preset.friendly.desc":
     "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.friendly.example":
+    "The application period is now at the top of the sign-up page. After the deadline, the button turns off and says why. All 4 checks passed. Shall I update the notice next?",
   "settings.responseStyle.preset.custom.label": "Custom",
   "settings.responseStyle.preset.custom.desc":
     "Applies your custom tone rules across Claude · Codex · Antigravity.",
@@ -518,7 +553,7 @@ export const enSettings = {
   "settings.network.tsNotConnectedBadge": "Not connected",
   "settings.network.tsPairDevice": "Pair a mobile device",
   "settings.network.tsPairDeviceHelp":
-    "Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once.",
+    "Scan the QR code in AgentFlow Mobile within 5 minutes. Each code can only be used once.",
   "settings.network.tsScopeAria": "Pairing access scope",
   "settings.network.tsScopeStandard": "Standard access",
   "settings.network.tsScopeReadonly": "Read-only",
@@ -529,6 +564,10 @@ export const enSettings = {
   "settings.network.tsCopyUriToast": "Pairing URI copied",
   "settings.network.tsCopyMobileLink": "Copy mobile link",
   "settings.network.tsCopyMobileLinkToast": "Mobile deep link copied",
+  "settings.network.tsExpiresAt": "Works once, until {time}.",
+  "settings.network.tsExpired": "This QR code no longer works.",
+  "settings.network.tsRenew": "Make a new one",
+  "settings.network.tsRecheck": "Check again",
   "settings.network.tsHide": "Hide",
   "settings.network.tsPairedDevices": "Paired mobile devices ({count})",
   "settings.network.tsNoPairedDevices": "No mobile devices paired.",
@@ -537,7 +576,7 @@ export const enSettings = {
   "settings.network.tsOnToast": "Tailscale mobile pairing is on",
   "settings.network.tsOffToast": "Tailscale mobile pairing is off",
   "settings.network.tsChangeError": "Tailscale mobile not changed",
-  "settings.network.tsQrToast": "Pairing QR generated (valid for 2 minutes)",
+  "settings.network.tsQrToast": "Pairing QR generated (valid for 5 minutes)",
   "settings.network.tsQrError": "Could not generate pairing QR",
   "settings.network.tsState.disabled": "Off",
   "settings.network.tsState.checking": "Checking…",
@@ -713,4 +752,27 @@ export const enSettings = {
   "settings.features.reasonUnsupportedPlatform": "unsupported on this operating system",
   "settings.features.reasonReleasePrerequisiteUnmet": "release prerequisites are not met",
   "settings.features.reasonUnknown": "unavailable on this server",
+  "settings.utility.title": "Utility model",
+  "settings.utility.desc":
+    "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
+  "settings.utility.model": "Model",
+  "settings.utility.modelHelp": "Only providers that support one-shot text calls are listed.",
+  "settings.utility.incapableWarning":
+    "{provider} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.",
+  "settings.utility.noCapableProviders":
+    "None of the connected providers support one-shot text calls. Auto (no model) will be used.",
+  "settings.utility.autoPlaceholder": "Auto (no model)",
+  "settings.utility.autoFooter": "Auto: no model, local rules only",
+  "settings.utility.oneShotUnavailableError":
+    "The selected provider does not support one-shot text calls and cannot be saved as the utility model. Pick another provider or Auto.",
+  "settings.utility.job.followups.label": "Follow-up suggestions",
+  "settings.utility.job.followups.help": "When the agent didn't suggest any itself.",
+  "settings.utility.job.sessionTitles.label": "Session titles",
+  "settings.utility.job.sessionTitles.help":
+    "Short titles from the first reply, for sessions without one.",
+  "settings.utility.job.noticeSummaries.label": "Notice summaries",
+  "settings.utility.job.noticeSummaries.help": "Short summaries on long inbox notices.",
+  "settings.utility.job.handoffSummaries.label": "Handoff summaries",
+  "settings.utility.job.handoffSummaries.help":
+    "What a session did, in the brief of a handoff. Off: its last reply.",
 } as const;
