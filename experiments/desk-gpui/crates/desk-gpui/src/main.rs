@@ -4017,6 +4017,10 @@ impl DeskApp {
             pane.on_connect_provider = Some(Arc::new(move |pid| {
                 let _ = thread_connect_tx.try_send(BackendMsg::OpenProviderConnect(pid));
             }));
+            let thread_login_tx = backend.ui_tx.clone();
+            pane.on_sign_in_again = Some(Arc::new(move |session_id| {
+                let _ = thread_login_tx.try_send(BackendMsg::OpenSessionLogin(session_id));
+            }));
             let thread_open_image_tx = backend.ui_tx.clone();
             pane.on_open_image_preview = Some(Arc::new(move |items, active_index| {
                 let _ = thread_open_image_tx.try_send(BackendMsg::OpenImagePreview {
@@ -7751,6 +7755,7 @@ impl DeskApp {
                 cx,
             );
         });
+        self.sync_session_login(cx);
         self.sync_setup_model_preview();
     }
 
@@ -7873,7 +7878,32 @@ impl DeskApp {
             .collect()
     }
 
+    fn sync_session_login(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        if self.pending_auth_expired_sessions.contains_key(&session_id) {
+            return;
+        }
+        let account = self
+            .sessions_meta
+            .get(&session_id)
+            .and_then(|meta| meta.account_id.as_deref())
+            .filter(|id| !id.is_empty());
+        let needed = match (account, self.session_providers.get(&session_id)) {
+            (Some(id), _) => self.provider_accounts_state.is_account_auth_expired(id),
+            (None, Some(provider)) => {
+                self.provider_reauth_info(provider).0 || self.setup_unready_for_provider(provider)
+            }
+            (None, None) => return,
+        };
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_session_login_needed(&session_id, needed, cx);
+        });
+    }
+
     fn sync_picker_auth_needed(&mut self, cx: &mut Context<Self>) {
+        self.sync_session_login(cx);
         let auth_needed = self.auth_needed_picker_providers();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_auth_needed_providers(auth_needed.clone(), cx);
@@ -10968,6 +10998,9 @@ impl DeskApp {
                     code.eq_ignore_ascii_case(working_card::AUTH_REQUIRED_ERROR_CODE)
                 });
                 if is_auth_required {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_session_login_needed(&session_id, true, cx);
+                    });
                     if let Some((provider, account_id)) = self
                         .sessions_meta
                         .get(&session_id)
@@ -14759,6 +14792,31 @@ impl DeskApp {
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
                 self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::OpenSessionLogin(session_id) => {
+                let provider = self
+                    .session_providers
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let account = self
+                    .sessions_meta
+                    .get(&session_id)
+                    .and_then(|meta| meta.account_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| self.provider_reauth_info(&provider).1);
+                if let Some(account_id) = account {
+                    self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
+                    let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
+                    self.backend
+                        .fetch_account_login_command(view_gen, account_id);
+                } else {
+                    let _ = self
+                        .backend
+                        .ui_tx
+                        .try_send(BackendMsg::OpenProviderConnect(provider));
+                }
                 cx.notify();
             }
             BackendMsg::OpenProviderConnect(provider_id) => {

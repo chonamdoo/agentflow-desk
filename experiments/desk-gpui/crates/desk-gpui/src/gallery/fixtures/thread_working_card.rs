@@ -9,7 +9,7 @@ use crate::theme::{ThemePalette, space};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind, build_thread_working_card_data};
 use crate::working_card::{WorkingCardCallbacks, format_elapsed_ko, render_working_card};
 
-const SOURCES: &[&str] = &["working_card.rs", "thread_pane.rs"];
+const SOURCES: &[&str] = &["working_card.rs", "thread_pane.rs", "login_again.rs"];
 const SESSION_ID: &str = "session-demo";
 const ELAPSED_MS: u64 = 12_000;
 
