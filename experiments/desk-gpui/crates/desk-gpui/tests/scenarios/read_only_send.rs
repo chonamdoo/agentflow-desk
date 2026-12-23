@@ -17,6 +17,7 @@ struct Wire {
     closed: bool,
     sockets: Vec<TcpStream>,
     sent: Vec<Vec<u8>>,
+    reroute: Option<(String, String)>,
 }
 
 struct HostRewrite {
@@ -183,8 +184,16 @@ impl Relay {
                 }
                 let bytes = match &mut log {
                     Some((wire, slot, rewrite)) => {
-                        let bytes = rewrite.push(&buf[..n]);
-                        wire.lock().expect("wire").sent[*slot].extend_from_slice(&bytes);
+                        let mut bytes = rewrite.push(&buf[..n]);
+                        let mut wire = wire.lock().expect("wire");
+                        if let Some((from, to)) = &wire.reroute
+                            && let Some(at) = bytes
+                                .windows(from.len())
+                                .position(|window| window == from.as_bytes())
+                        {
+                            bytes.splice(at..at + from.len(), to.bytes());
+                        }
+                        wire.sent[*slot].extend_from_slice(&bytes);
                         bytes
                     }
                     None => buf[..n].to_vec(),
@@ -206,6 +215,12 @@ impl Relay {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
             }
         }
+    }
+
+    pub(crate) fn answer_messages_from(&self, chats: Option<(&str, &str)>) {
+        let request = |id: &str| format!("POST /api/sessions/{id}/messages ");
+        let reroute = chats.map(|(sent_to, moved_to)| (request(sent_to), request(moved_to)));
+        self.wire.lock().expect("wire").reroute = reroute;
     }
 
     pub(crate) fn posts(&self, path: &str) -> usize {

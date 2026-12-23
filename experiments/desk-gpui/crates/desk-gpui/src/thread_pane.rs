@@ -2,6 +2,8 @@
 pub mod chat_send;
 #[path = "dictation.rs"]
 pub(crate) mod dictation;
+#[path = "moved_chat.rs"]
+pub(crate) mod moved_chat;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "session_tool_approvals.rs"]
@@ -1959,6 +1961,7 @@ pub struct ThreadPane {
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
     outbox: SendOutbox,
+    moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
     pub(crate) draft_scope_locked: bool,
@@ -2174,6 +2177,7 @@ impl ThreadPane {
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
             outbox: SendOutbox::default(),
+            moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
             draft_scope_locked: false,
@@ -4836,8 +4840,11 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
+        let elsewhere = self.moved_chats.sent_elsewhere.remove(&id);
         if failed {
             self.waiting_sends.forget(id);
+        } else if !elsewhere && let Some(entry) = self.outbox.entries.get(&id) {
+            self.moved_chats.forget(&entry.intent.origin);
         }
         let active = self.outbox.finish(id, result.err());
         if !failed && !completed_files.is_empty() {
@@ -8951,6 +8958,10 @@ impl Render for ThreadPane {
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(card)),
             );
+        }
+
+        if let Some(card) = self.render_moved_chat(palette) {
+            root = root.child(card);
         }
 
         let mut out = root.child(
