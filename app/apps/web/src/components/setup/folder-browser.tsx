@@ -68,7 +68,7 @@ export function FolderBrowser({
             );
           })}
         </div>
-        <label className="flex shrink-0 items-center gap-1 text-3xs text-muted-foreground">
+        <label className="ml-1 flex shrink-0 items-center gap-2 text-3xs text-muted-foreground">
           <input
             type="checkbox"
             checked={showHidden}
