@@ -641,6 +641,31 @@ class BotParityViewModelTest {
     }
 
     @Test
+    fun everyProvidersBotSendsTheReadVersionAndRecoversFromAConflict() = runTest {
+        listOf("claude", "codex", "agy", "local-llm").forEach { provider ->
+            val repo = DecisionRepo(listOf(decision(provider)))
+            repo.version = "v1"
+            val vm = BotParityViewModel(repo)
+            vm.bind(hostA, "bot-$provider")
+            advanceUntilIdle()
+            repo.savedElsewhere = { repo.version = "v2" }
+
+            vm.confirmDecision(shownDecisions(vm).single())
+            advanceUntilIdle()
+
+            assertEquals(provider, "open", shownDecisions(vm).single().status)
+            assertNotNull(provider, vm.state.value.dashboardError)
+
+            vm.confirmDecision(shownDecisions(vm).single())
+            advanceUntilIdle()
+
+            assertEquals(provider, listOf<String?>("v1", "v2"), repo.versions)
+            assertEquals(provider, "resolved", shownDecisions(vm).single().status)
+            assertNull(provider, vm.state.value.dashboardError)
+        }
+    }
+
+    @Test
     fun aConflictWhoseNewListCannotBeReadKeepsTheShownList() = runTest {
         val repo = DecisionRepo(listOf(decision("a")))
         val vm = BotParityViewModel(repo)
