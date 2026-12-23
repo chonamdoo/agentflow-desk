@@ -25,15 +25,27 @@ extension AppStores {
             default:
                 Self.mirrorDraft(from: shared, to: store, after: intent, previous: previous)
             }
+            Self.mirrorSending(from: shared, to: store, previous: previous)
         }
         store.onReduced = { [weak shared, weak store] intent, previous in
             guard let shared, let store else { return }
             Self.mirrorDraft(from: store, to: shared, after: intent, previous: previous)
+            Self.mirrorSending(from: store, to: shared, previous: previous)
         }
         return { next in
             fetch.current = next
             return store
         }
+    }
+
+    private static func mirrorSending(
+        from source: ProjectSessionStore,
+        to target: ProjectSessionStore,
+        previous: ProjectSessionState
+    ) {
+        let sending = source.state.sessionsSendingHere
+        guard sending != previous.sessionsSendingHere else { return }
+        target.send(.adoptSendingElsewhere(sending))
     }
 
     private static func mirrorDraft(
