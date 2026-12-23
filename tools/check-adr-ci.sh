@@ -165,6 +165,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "bot_runtime_4axis_routes"
   "bot_skill_health_api"
   "bot_skills_g4_e2e"
+  "bot_browser_switch_e2e"
   "bot_skills_g67_e2e"
   "bot_subagents_e2e"
   "bot_templates_g15_e2e"

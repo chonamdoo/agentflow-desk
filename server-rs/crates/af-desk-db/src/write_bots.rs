@@ -10,6 +10,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::bot_capability_switches::{apply_capability_list_on_tx, parse_capability_list};
 use crate::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
     BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC, GuardMode,
@@ -2986,8 +2987,16 @@ impl DeskDb {
     }
 
     pub fn create_bot_with_actor(&self, input: &Value, actor: &str) -> Result<Value, DbError> {
-        let bot_id =
-            self.with_conn(|conn| with_write_tx(conn, |tx| create_bot_on_tx(tx, input, actor)))?;
+        let capabilities = parse_capability_list(input)?;
+        let bot_id = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let bot_id = create_bot_on_tx(tx, input, actor)?;
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bot_id, list)?;
+                }
+                Ok(bot_id)
+            })
+        })?;
         self.get_bot(&bot_id)
     }
 
@@ -3003,6 +3012,7 @@ impl DeskDb {
         is_owner: bool,
     ) -> Result<Value, DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
+        let capabilities = parse_capability_list(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
         let avatar_seed_patch = parse_optional_clean_patch_text(
             patch,
@@ -3135,6 +3145,9 @@ impl DeskDb {
                     && let Some(ref host_id) = exec_host_id
                 {
                     validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
+                }
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bid, list)?;
                 }
                 if wants_workspace_write {
                     let flag_locked: bool = tx
