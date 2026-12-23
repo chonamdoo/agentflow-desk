@@ -19,7 +19,7 @@ use crate::meta_guard::{MetaGuardInput, check_meta_policy_weakening};
 use crate::schema::{ArchRulesConfig, ArchViolation, RuleKind, RuleMode, validate_config};
 use crate::toml_io::parse_rules_toml;
 use crate::universal::{
-    evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded,
+    evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree_cached, is_excluded,
 };
 
 #[derive(Debug, Clone)]
@@ -186,6 +186,7 @@ fn evaluate_all_rules(
 ) -> Result<Vec<ArchViolation>, CheckFailClosedError> {
     let mut violations = Vec::new();
     let mut graph_cache: BTreeMap<Vec<String>, crate::adapter::GraphPayload> = BTreeMap::new();
+    let mut line_cache = BTreeMap::new();
 
     for rule in &config.rules {
         if !rule.enabled {
@@ -202,10 +203,11 @@ fn evaluate_all_rules(
                     );
                     violations.extend(found);
                 } else {
-                    let found = evaluate_universal_rule_on_tree(
+                    let found = evaluate_universal_rule_on_tree_cached(
                         rule,
                         &config.repo.exclude_globs,
                         repo_root,
+                        &mut line_cache,
                     );
                     violations.extend(found);
                 }

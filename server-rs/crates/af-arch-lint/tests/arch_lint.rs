@@ -20,7 +20,7 @@ use af_arch_lint::baseline::{ArchBaseline, BaselineEntry, compute_entries_digest
 use af_arch_lint::bootstrap::{
     build_bootstrap_plan, build_bootstrap_plan_with_fixtures_rel, write_bootstrap_files,
 };
-use af_arch_lint::check::{CheckOptions, run_check};
+use af_arch_lint::check::{CheckOptions, collect_active_full_violations, run_check};
 use af_arch_lint::graph::evaluate_graph_rule;
 use af_arch_lint::meta_guard::{META_WEAKENED_RULE_ID, compare_configs_for_weakening};
 use af_arch_lint::schema::{
@@ -28,7 +28,7 @@ use af_arch_lint::schema::{
     RuleKind, RuleMode, validate_config,
 };
 use af_arch_lint::toml_io::{parse_rules_toml, serialize_rules_toml};
-use af_arch_lint::universal::evaluate_universal_rule_on_diff;
+use af_arch_lint::universal::{evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1201,4 +1201,47 @@ fn cli_handles_relative_repo_root_for_bootstrap_and_check() {
     );
 
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn token_rules_sharing_files_report_the_same_hits_as_separate_scans() {
+    let dir = temp_dir("shared-token-scan");
+    fs::write(
+        dir.join("shared.rs"),
+        "const TEXT: &str = \"FORBIDDEN_CALL\";\nfn run() { FORBIDDEN_CALL(); }\n",
+    )
+    .expect("write rust source");
+    fs::write(dir.join("notes.txt"), "FORBIDDEN_CALL\n").expect("write plain text");
+
+    let rules = ["first-token", "second-token"].map(|id| {
+        let mut rule = RuleConfig::new_base(id, RuleKind::DiffTokenRatchet, RuleMode::Blocking);
+        rule.tokens = vec!["FORBIDDEN_CALL".to_string()];
+        rule
+    });
+    let config = ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: rules.to_vec(),
+    };
+
+    let shared = collect_active_full_violations(&dir, &config).expect("full scan");
+    let separate: Vec<_> = rules
+        .iter()
+        .flat_map(|rule| evaluate_universal_rule_on_tree(rule, &[], &dir))
+        .collect();
+    assert_eq!(shared, separate);
+    let hits: Vec<_> = shared
+        .iter()
+        .map(|v| (v.rule_id.as_str(), v.path.as_str(), v.line))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("first-token", "notes.txt", 1),
+            ("first-token", "shared.rs", 2),
+            ("second-token", "notes.txt", 1),
+            ("second-token", "shared.rs", 2),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
