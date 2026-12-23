@@ -3,6 +3,8 @@ package com.agentflow.mobile.e2e
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -11,18 +13,22 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.EvidenceDetail
+import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
-import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.repository.EvidenceImageRepository
+import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.ui.screens.workActions
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import java.io.File
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -43,22 +49,25 @@ class WorkApprovalServerTest : WiringServerCase() {
         """["decision","answer","--worktree","int-$run","--run","$run","--option","1","--if-unanswered","--","dec-1"]"""
     private val textArgv = """["decision","answer","--worktree","int-$run","--run","$run","--id","dec-2","--text-stdin"]"""
 
-    private fun startBoard() {
-        val repo = File(root, "work").canonicalPath
-        val actions = """
-            [{"op":"approve","label":"Approve","approval_id":"tok-1","argv":$approveArgv},
-             {"op":"decide","label":"Choose","decision":"dec-1","question":"어느 쪽으로 할까요?","choices":[{"label":"안전한 길 / \"A\"","argv":$choiceArgv}]},
-             {"op":"decide","label":"Write","decision":"dec-2","question":"이름은?","input":"text","argv":$textArgv}]
-        """.trimIndent()
-        File(root, "board.json").writeText(
-            """
+    private fun board(repo: String, actions: List<String>) = """
             {"schema":"af-board/1","state_root":"${File(root, "state").absolutePath}","global":{"hold":null,"roles":[]},"self":{"version":"0.1.0"},
              "projects":[{"id":"proj-2637","path":"$repo","kit":{"version":"2.0.0-alpha.2"},"board":{"schema":"af-board/1",
-               "runs":[{"run":"$run","origin":"card:c1","desired":"live","card_state":"NEEDS_YOU","actions":$actions}],
+               "runs":[{"run":"$run","origin":"card:c1","desired":"live","card_state":"NEEDS_YOU","actions":[${actions.joinToString(",")}]}],
                "requests":[],"cards":[{"key":"c1","origin":"card:c1","title":"승인할 작업","provider":"never-seen-provider","host":"h1","request_id":"q1","run":"$run","card_state":"NEEDS_YOU"}],
                "prs":[],"roles":[],"scope":null,"control":{"hold":null},"project":{"id":"proj-2637"},"capacity":{"max_live_runs":2,"counted":1}}}]}
-            """.trimIndent(),
+    """.trimIndent()
+
+    private fun startBoard(everyAnswerConsumesItsAction: Boolean = false) {
+        val repo = File(root, "work").canonicalPath
+        val actions = listOf(
+            """{"op":"approve","label":"Approve","approval_id":"tok-1","argv":$approveArgv}""",
+            """{"op":"decide","label":"Choose","decision":"dec-1","question":"어느 쪽으로 할까요?","choices":[{"label":"안전한 길 / \"A\"","argv":$choiceArgv}]}""",
+            """{"op":"decide","label":"Write","decision":"dec-2","question":"이름은?","input":"text","argv":$textArgv}""",
         )
+        File(root, "board.json").writeText(board(repo, actions))
+        if (everyAnswerConsumesItsAction) {
+            actions.indices.forEach { File(root, "board-$it.json").writeText(board(repo, actions.drop(it + 1))) }
+        }
         val af = File(root, "bin/af").apply {
             writeText(
                 """
@@ -72,6 +81,10 @@ class WorkApprovalServerTest : WiringServerCase() {
                     for arg in "${'$'}@"; do line="${'$'}line|${'$'}arg"; done
                     case "${'$'}*" in *--text-stdin) line="${'$'}line|stdin=${'$'}(/bin/cat)" ;; esac
                     printf '%s\n' "${'$'}line" >> "${root.absolutePath}/acts.log"
+                    for next in "${root.absolutePath}"/board-*.json; do
+                      if [ -f "${'$'}next" ]; then /bin/mv "${'$'}next" "${root.absolutePath}/board.json"; fi
+                      break
+                    done
                     echo '{"ok":true}' ;;
                   *) echo '{"ok":true}' ;;
                 esac
@@ -141,7 +154,7 @@ class WorkApprovalServerTest : WiringServerCase() {
 
     @Test
     fun aPhoneApprovesDecidesAndAnswersFromTheScreenAndAReadonlyPhoneCannot() {
-        startBoard()
+        startBoard(everyAnswerConsumesItsAction = true)
         val token = pairedToken(MobileScope.MOBILE_STANDARD)
         val phone = Device(token, MobileScope.MOBILE_STANDARD.wire)
         val target = waitForTarget(phone)
@@ -154,32 +167,55 @@ class WorkApprovalServerTest : WiringServerCase() {
         val stale = target.actions.first().copy(actionKey = "stale")
         val late = runBlocking { repository(token, phone).act(target, stale, AfActionAnswer()).getOrThrow() }
         assertEquals("작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요.", late.detail)
+        assertTrue(late.awaitingSnapshot)
         assertEquals(emptyList<String>(), acts())
 
-        val state = MutableStateFlow<ActionButtonState>(ActionButtonState.Idle)
+        val viewModel = EvidenceViewModel(
+            object : EvidenceRepository {
+                override suspend fun loadEvidence(target: EvidenceTarget) = Result.failure<EvidenceDetail>(IllegalStateException())
+            },
+            repository(token, phone),
+            object : EvidenceImageRepository {
+                override suspend fun load(visual: VisualEvidence) = Result.failure<EvidenceImage>(IllegalStateException())
+            },
+        )
+        var shown by mutableStateOf(target)
         compose.setContent {
-            val shown by state.collectAsState()
+            val state by viewModel.state.collectAsState()
             AgentFlowTheme {
                 LazyColumn {
-                    workActions(target.actions, shown, null) { action, answer ->
-                        val outcome = runBlocking { repository(token, phone).act(target, action, answer).getOrThrow() }
-                        state.value = ActionButtonReducer.outcome(outcome)
+                    workActions(shown.actions, state.attempts[run], null, { viewModel.reread(run) }) { action, answer ->
+                        viewModel.act(shown, action, answer)
                     }
                 }
             }
         }
-        compose.onNodeWithText("승인").performClick()
-        compose.waitForIdle()
-        assertTrue(state.value.toString(), state.value is ActionButtonState.Accepted)
-        state.value = ActionButtonReducer.onSnapshot(state.value)
-        compose.onNodeWithText("안전한 길 / \"A\"").performClick()
-        compose.waitForIdle()
-        assertTrue(state.value.toString(), state.value is ActionButtonState.Accepted)
-        state.value = ActionButtonReducer.onSnapshot(state.value)
-        compose.onNodeWithTag("work-action-text-2").performTextInput("새 이름")
-        compose.onNodeWithText("답변 보내기").performClick()
-        compose.waitForIdle()
-        assertTrue(state.value.toString(), state.value is ActionButtonState.Accepted)
+
+        fun answer(action: AfActionRef, press: () -> Unit) {
+            press()
+            await {
+                val button = viewModel.state.value.attempts[run]?.button
+                assertTrue(button.toString(), button !is ActionButtonState.Refused)
+                button is ActionButtonState.Accepted
+            }
+            await {
+                val evidence = runBlocking { phone.snapshots.fetchSnapshot().getOrThrow() }.evidence
+                shown = evidence.firstOrNull { it.runId == run } ?: shown.copy(actions = emptyList())
+                viewModel.onSnapshot(evidence)
+                val waiting = viewModel.state.value.attempts[run]?.isWaiting == true
+                assertTrue("the sent action can be pressed again", waiting || shown.actions.none { it.actionKey == action.actionKey })
+                !waiting
+            }
+        }
+
+        answer(target.actions[0]) { compose.onNodeWithText("승인").performClick() }
+        assertEquals(target.actions.drop(1).map { it.actionKey }, shown.actions.map { it.actionKey })
+        assertEquals(listOf(0, 1), shown.actions.map { it.index })
+        answer(target.actions[1]) { compose.onNodeWithText("안전한 길 / \"A\"").performClick() }
+        answer(target.actions[2]) {
+            compose.onNodeWithTag("work-action-text-0").performTextInput("새 이름")
+            compose.onNodeWithText("답변 보내기").performClick()
+        }
         assertEquals(expectedActs, acts())
     }
 

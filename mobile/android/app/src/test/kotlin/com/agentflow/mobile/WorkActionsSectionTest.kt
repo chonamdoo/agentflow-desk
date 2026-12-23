@@ -19,8 +19,11 @@ import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionChoice
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.mvi.WorkActionAttempt
+import com.agentflow.mobile.domain.mvi.WorkActionWait
 import com.agentflow.mobile.ui.screens.workActions
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import org.junit.Assert.assertEquals
@@ -49,7 +52,7 @@ class WorkActionsSectionTest {
         compose.setContent {
             AgentFlowTheme {
                 LazyColumn {
-                    workActions(listOf(approve, decide, write), ActionButtonState.Idle, null) { action, answer ->
+                    workActions(listOf(approve, decide, write), null, null, {}) { action, answer ->
                         sent += action.index to answer
                     }
                 }
@@ -69,14 +72,29 @@ class WorkActionsSectionTest {
 
     @Test
     fun nothingCanBePressedTwiceAndARefusalIsShown() {
-        var state by mutableStateOf<ActionButtonState>(ActionButtonState.Submitting)
+        var reread = 0
+        var attempt by mutableStateOf(WorkActionAttempt(approve, CardState.NEEDS_YOU))
         compose.setContent {
-            AgentFlowTheme { LazyColumn { workActions(listOf(approve, decide), state, null) { _, _ -> } } }
+            AgentFlowTheme { LazyColumn { workActions(listOf(approve, decide), attempt, null, { reread++ }) { _, _ -> } } }
         }
         compose.onNodeWithText("보내는 중").assertIsNotEnabled()
         compose.onNodeWithText("안전하게").assertIsNotEnabled()
 
-        state = ActionButtonState.Refused("작업 상태가 바뀌었어요", AfExitCode.REFUSED)
+        attempt = attempt.copy(
+            button = ActionButtonState.Refused("작업 상태가 바뀌었어요", AfExitCode.REFUSED), wait = WorkActionWait.CONFIRMING,
+        )
+        compose.onNodeWithText("작업 상태가 바뀌었어요").assertIsDisplayed()
+        compose.onNodeWithText("다음 스냅샷 대기").assertIsNotEnabled()
+        compose.onNodeWithText("안전하게").assertIsNotEnabled()
+
+        attempt = attempt.copy(wait = WorkActionWait.UNCONFIRMED)
+        compose.onNodeWithText("승인").assertIsNotEnabled()
+        compose.onNodeWithText("작업 상태가 아직 그대로예요. 잠시 뒤 다시 확인해 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("다시 확인").performClick()
+        assertEquals(1, reread)
+
+        attempt = attempt.copy(wait = WorkActionWait.NONE)
+        compose.onAllNodesWithText("다시 확인").assertCountEquals(0)
         compose.onNodeWithText("작업 상태가 바뀌었어요").assertIsDisplayed()
         compose.onNodeWithText("승인").assertIsEnabled()
         compose.onNodeWithText("안전하게").assertIsEnabled()
@@ -86,7 +104,7 @@ class WorkActionsSectionTest {
     fun aDeviceThatCannotActKeepsTheButtonsAndSaysWhy() {
         var reason by mutableStateOf(workActionsBlockedReason(MobileScope.MOBILE_READONLY.wire, offline = false))
         compose.setContent {
-            AgentFlowTheme { LazyColumn { workActions(listOf(approve), ActionButtonState.Idle, reason) { _, _ -> } } }
+            AgentFlowTheme { LazyColumn { workActions(listOf(approve), null, reason, {}) { _, _ -> } } }
         }
         compose.onNodeWithText("승인").assertIsNotEnabled()
         compose.onNodeWithText("이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요.").assertIsDisplayed()
@@ -103,7 +121,7 @@ class WorkActionsSectionTest {
     fun aNewQuestionInTheSamePlaceStartsEmpty() {
         var actions by mutableStateOf(listOf(write.copy(index = 0)))
         compose.setContent {
-            AgentFlowTheme { LazyColumn { workActions(actions, ActionButtonState.Idle, null) { _, _ -> } } }
+            AgentFlowTheme { LazyColumn { workActions(actions, null, null, {}) { _, _ -> } } }
         }
         compose.onNodeWithTag("work-action-text-0").performTextInput("새 이름")
         actions = emptyList()
@@ -119,7 +137,7 @@ class WorkActionsSectionTest {
         val unknown = AfActionRef(0, "never-seen-op", "새 조치", null)
         val empty = AfActionRef(1, "decide", "고르기", "k-empty", question = "어느 쪽?")
         compose.setContent {
-            AgentFlowTheme { LazyColumn { workActions(listOf(unknown, empty), ActionButtonState.Idle, null) { _, _ -> } } }
+            AgentFlowTheme { LazyColumn { workActions(listOf(unknown, empty), null, null, {}) { _, _ -> } } }
         }
         compose.onNodeWithText("새 조치").assertIsNotEnabled()
         compose.onNodeWithText("고르기").assertIsNotEnabled()
