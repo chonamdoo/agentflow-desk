@@ -438,8 +438,12 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.browserUnavailableBefore": "이 환경에서는 음성 인식을 사용할 수 없습니다.",
   "settings.voice.browserUnavailableAction": "로컬 (Whisper) 사용",
   "settings.voice.browserUnavailableAfter": "하거나 클라우드 엔진을 선택하세요.",
+  "settings.voice.browserUnavailableSetup":
+    "클라우드 엔진을 선택하세요. 로컬 (Whisper)은 준비가 필요하고, 고르면 준비 방법이 보여요.",
   "settings.voice.localHelp":
     "AgentFlow 서버를 통해 이 컴퓨터에서 Whisper를 실행하며 오디오가 외부로 전송되지 않습니다.",
+  "settings.voice.localSetup":
+    "아직 쓸 수 없어요. whisper-cli를 설치하고, 그 실행 파일의 위치와 SHA-256을 환경 변수 두 개로 알려 준 뒤 AgentFlow를 다시 켜 주세요. 변수 이름과 순서는 README의 ‘이 컴퓨터에서 음성을 글로 바꾸기’에 있어요.",
   "settings.voice.cloudHelp":
     "말을 잠시 멈출 때마다 AgentFlow 서버를 통해 구절을 변환하여 말하는 동안 텍스트가 표시됩니다.",
   "settings.voice.addKeyHelp": "이 엔진을 사용하려면 아래에 {provider} 키를 추가하세요.",

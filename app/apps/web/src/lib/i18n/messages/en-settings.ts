@@ -441,8 +441,12 @@ export const enSettings = {
   "settings.voice.browserUnavailableBefore": "Speech recognition isn't available here.",
   "settings.voice.browserUnavailableAction": "Use Local (Whisper)",
   "settings.voice.browserUnavailableAfter": ", which runs on this machine, or a cloud engine.",
+  "settings.voice.browserUnavailableSetup":
+    "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
     "Runs Whisper on this machine through the AgentFlow server; audio never leaves it.",
+  "settings.voice.localSetup":
+    "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart AgentFlow. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
     "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",
