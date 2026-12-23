@@ -86,7 +86,7 @@ interface HostProfileStore {
     suspend fun saveProfiles(profiles: List<HostProfile>)
     suspend fun saveToken(profileId: String, token: String?)
     suspend fun readToken(profileId: String): String?
-    suspend fun forgetUnlistedTokens() = Unit
+    suspend fun forgetUnlistedTokens()
 }
 
 @Singleton
@@ -114,20 +114,16 @@ class EncryptedHostProfileStore @Inject constructor(
     }
 
     override suspend fun saveToken(profileId: String, token: String?) {
-        val currentMap = readEncryptedTokenMap().toMutableMap()
-        if (token.isNullOrBlank()) {
-            currentMap.remove(profileId)
-        } else {
-            currentMap[profileId] = cipher.encrypt(token)
-        }
-        val encoded = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), currentMap)
+        val encrypted = token?.takeIf { it.isNotBlank() }?.let(cipher::encrypt)
         context.agentFlowHostStore.edit { prefs ->
-            prefs[tokensKey] = encoded
+            val others = decodeTokenMap(prefs[tokensKey]) - profileId
+            val updated = if (encrypted == null) others else others + (profileId to encrypted)
+            prefs[tokensKey] = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), updated)
         }
     }
 
     override suspend fun readToken(profileId: String): String? {
-        val encrypted = readEncryptedTokenMap()[profileId] ?: return null
+        val encrypted = decodeTokenMap(context.agentFlowHostStore.data.first()[tokensKey])[profileId] ?: return null
         return cipher.decrypt(encrypted)
     }
 
@@ -137,8 +133,8 @@ class EncryptedHostProfileStore @Inject constructor(
         }
     }
 
-    private suspend fun readEncryptedTokenMap(): Map<String, String> {
-        val raw = context.agentFlowHostStore.data.first()[tokensKey] ?: return emptyMap()
+    private fun decodeTokenMap(raw: String?): Map<String, String> {
+        if (raw == null) return emptyMap()
         return runCatching {
             json.decodeFromString(MapSerializer(String.serializer(), String.serializer()), raw)
         }.getOrDefault(emptyMap())
