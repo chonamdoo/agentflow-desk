@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
-use af_desk_db::write_bots::bot_retries_approved_action;
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
@@ -1306,33 +1305,6 @@ async fn handle_tickets_issue(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> 
     Response::from_parts(parts, Full::new(bytes))
 }
 
-fn requires_biometric_approval(action_class: &str) -> bool {
-    matches!(action_class, "financial" | "destructive")
-}
-
-pub(crate) async fn reject_unsigned_bot_retry_approval(
-    ctx: &Batch3Context<'_>,
-    approval_id: &str,
-) -> Result<(), Box<Response<Full<Bytes>>>> {
-    if is_owner_approval_actor(ctx.actor) {
-        return Ok(());
-    }
-    let aid = approval_id.to_string();
-    let summary = run_db(ctx.db, move |db| db.get_approval_push_summary(&aid))
-        .await
-        .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))?;
-    if summary.is_some_and(|s| {
-        bot_retries_approved_action(&s.action_id) && requires_biometric_approval(&s.action_class)
-    }) {
-        return Err(Box::new(ctx.err(
-            StatusCode::FORBIDDEN,
-            "biometric_required",
-            "Financial and destructive approvals require a verified biometric signature.",
-        )));
-    }
-    Ok(())
-}
-
 async fn verify_mobile_ticket_dispatch_biometric(
     ctx: &Batch3Context<'_>,
     body: &Value,
@@ -1382,7 +1354,7 @@ async fn verify_mobile_ticket_dispatch_biometric(
     let is_high_risk_approve = ticket.action == "approve"
         && summary
             .as_ref()
-            .is_some_and(|s| requires_biometric_approval(&s.action_class));
+            .is_some_and(|s| matches!(s.action_class.as_str(), "financial" | "destructive"));
     let challenge_id = body
         .get("biometricChallengeId")
         .and_then(Value::as_str)

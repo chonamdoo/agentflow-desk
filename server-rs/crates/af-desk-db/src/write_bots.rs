@@ -285,14 +285,11 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
 pub const COMPUTER_USE_ACTION_ID_PREFIX: &str = "cu-act-";
 pub const QA_MOBILE_ACTION_ID_PREFIX: &str = "qa-act-";
 
-pub fn bot_retries_approved_action(action_id: &str) -> bool {
-    [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
-        .iter()
-        .any(|prefix| action_id.starts_with(prefix))
-}
-
 fn bot_consumes_approval_itself(action_id: &str, action_class: &str) -> bool {
-    action_class == ActionClass::AfDelegate.as_str() || bot_retries_approved_action(action_id)
+    action_class == ActionClass::AfDelegate.as_str()
+        || [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
+            .iter()
+            .any(|prefix| action_id.starts_with(prefix))
 }
 
 pub struct ConsumeBotApprovalInput<'a> {
@@ -3855,7 +3852,7 @@ impl DeskDb {
                 if input.decision != "deny" {
                     reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
                 }
-                Self::consume_bot_approval_on_tx(tx, &input, None, false)
+                Self::decide_bot_approval_on_tx(tx, &input, None)
             })?
         })
     }
@@ -3867,25 +3864,32 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let approval: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT action_id, action_class FROM bot_approvals \
-                         WHERE approval_id = ?1 LIMIT 1",
-                        [input.approval_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if intent_spec.is_none()
-                    && input.decision == "approve"
-                    && approval.is_some_and(|(action_id, action_class)| {
-                        bot_consumes_approval_itself(&action_id, &action_class)
-                    })
-                {
-                    return approve_bot_retry_on_tx(tx, &input).map(Ok);
-                }
-                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
+                Self::decide_bot_approval_on_tx(tx, &input, intent_spec.as_ref())
             })?
         })
+    }
+
+    fn decide_bot_approval_on_tx(
+        tx: &Connection,
+        input: &ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<&RecordToolIntentInput<'_>>,
+    ) -> Result<Result<Value, DbError>, DbError> {
+        let approval: Option<(String, String)> = tx
+            .query_row(
+                "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                [input.approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if intent_spec.is_none()
+            && input.decision == "approve"
+            && approval.is_some_and(|(action_id, action_class)| {
+                bot_consumes_approval_itself(&action_id, &action_class)
+            })
+        {
+            return approve_bot_retry_on_tx(tx, input).map(Ok);
+        }
+        Self::consume_bot_approval_on_tx(tx, input, intent_spec, false)
     }
 
     pub(crate) fn consume_bot_approval_on_tx(
