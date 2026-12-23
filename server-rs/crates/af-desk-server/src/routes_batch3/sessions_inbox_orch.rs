@@ -3938,15 +3938,17 @@ async fn account_change_in_patch(
     if !crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir)) {
         return Ok(false);
     }
+    let next_provider = body
+        .get("provider")
+        .map(|raw| raw.as_str().and_then(normalize_session_provider_id));
+    if next_provider == Some(None) {
+        return Ok(false);
+    }
     let sid = sid.to_string();
     let current = run_db(ctx.db, move |db| db.get_session(&sid)).await?;
-    let provider_changes = body
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(normalize_session_provider_id)
-        .is_some_and(|next| {
-            normalize_session_provider_id(&current.provider).as_deref() != Some(next.as_str())
-        });
+    let provider_changes = next_provider
+        .flatten()
+        .is_some_and(|next| normalize_session_provider_id(&current.provider) != Some(next));
     if provider_changes || requested == current.account_id.as_deref() {
         return Ok(false);
     }
@@ -4315,6 +4317,7 @@ async fn handle_session_switch_account(
             provider_update_in_progress: updating,
             target_verification_state,
             target_isolation_unsupported,
+            accept_accounts_without_login: from_patch,
             initiator_kind,
         };
         if mobile_allowed_projects.is_some()

@@ -1108,7 +1108,8 @@ LOGGED_OUT = os.path.exists(os.path.join(ROOT, f"logged-out-{ACCOUNT}"))
 
 def record(text):
     with open(os.path.join(ROOT, "calls"), "a+") as log:
-        log.write(json.dumps({"cli": NAME, "account": ACCOUNT, "text": text}) + "\n")
+        log.write(json.dumps({"cli": NAME, "account": ACCOUNT, "text": text,
+                              "key": os.environ.get("ANTHROPIC_API_KEY", "")}) + "\n")
         log.seek(0)
         return len(log.readlines())
 
@@ -1137,6 +1138,8 @@ elif NAME == "claude" and ARGS[:2] == ["auth", "status"]:
 elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
     number = record(" ".join(ARGS) + sys.stdin.read())
     if LOGGED_OUT:
+        emit({"type": "assistant", "message": {"id": "m1", "model": "claude", "content": [],
+                                               "usage": {"input_tokens": 0, "output_tokens": 0}}})
         sys.stderr.write("HTTP 401 token_expired: Please log in again\n")
         sys.exit(1)
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "answer",
@@ -1373,6 +1376,72 @@ async fn changing_the_account_by_patch_starts_a_new_chat_like_switch_account() {
         assert_eq!(same_st, StatusCode::OK, "{same}");
         assert_eq!(same["id"], *opened);
         assert_eq!(same["title"], "renamed");
+    }
+}
+
+#[tokio::test]
+async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provider_first() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("patch-key", true).await;
+        fs::write(
+            fx.sub("data").join("secrets.json"),
+            r#"{"test_api_key":"fake-key-value"}"#,
+        )
+        .expect("secret");
+        let project = fx.create_project("Key", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        let (made_st, made) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": "acc-key",
+                    "providerKind": provider,
+                    "label": "Key",
+                    "authMode": "api_key",
+                    "vaultSecretRef": "vault:test_api_key"
+                })),
+            )
+            .await;
+        assert_eq!(made_st, StatusCode::CREATED, "{made}");
+        let path = format!("/api/sessions/{chat}");
+
+        for unknown in [json!("no-such-provider"), json!(null), json!(7)] {
+            let (st, refused) = fx
+                .api(
+                    Method::PATCH,
+                    &path,
+                    Some(json!({ "accountId": "acc-key", "provider": unknown })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(refused["error"]["code"], "unknown_provider", "{refused}");
+        }
+
+        let (st, patched) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": "acc-key", "provider": provider })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {patched}");
+        let opened = patched["id"].as_str().expect("new chat id");
+        assert_ne!(opened, chat);
+        assert_eq!(patched["accountId"], "acc-key");
+        let (_, source) = fx.api(Method::GET, &path, None).await;
+        assert!(source["session"]["accountId"].is_null(), "{source}");
+
+        if provider == "claude" {
+            let answered = fx.send_and_wait(opened, "next question").await;
+            assert_eq!(answered["turns"][0]["status"], "completed", "{answered}");
+            let received = fx.received();
+            let last = received.last().expect("call with the key");
+            assert_eq!(last["key"], "fake-key-value", "{last}");
+            let text = last["text"].as_str().expect("text");
+            assert!(text.contains("next question"), "{text}");
+            assert!(!text.contains(EARLIER_TEXT), "{text}");
+        }
     }
 }
 

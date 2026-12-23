@@ -3539,7 +3539,8 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         let first_enabled =
             select_active_account_for_provider(&accounts, &norm_provider, account_id);
-        match login_in_use {
+        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        match login_in_use.filter(|_| !host_chosen) {
             None => first_enabled,
             Some(login) => login
                 .filter(|id| {
@@ -11671,7 +11672,7 @@ async fn execute_session_failover_attempt(
             ctx.data_dir,
             ctx.provider.id(),
             account_id_override,
-            None,
+            (!is_account_failover).then_some((session.id.as_str(), ctx.turn_id)),
         )
         .await
         {
@@ -15696,6 +15697,53 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect_err("explicit disabled account must fail closed");
         assert_eq!(disabled_err.code, "account_unavailable");
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chosen_host_login_wins_over_the_account_in_older_usage_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-session-host-choice-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        db.create_provider_account(&json!({
+            "id": "acc-old",
+            "providerKind": "agy",
+            "label": "Old",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-old"
+        }))
+        .expect("account");
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "accountId": "default:agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-old"))
+            .expect("older login");
+
+        for (chosen, expected) in [(Some("default:agy"), None), (None, Some("acc-old"))] {
+            let (_, _, resolved, _) = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await
+            .expect("resolve");
+            assert_eq!(resolved.as_deref(), expected);
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
