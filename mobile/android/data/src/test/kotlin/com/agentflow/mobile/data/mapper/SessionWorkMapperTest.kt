@@ -146,6 +146,17 @@ class SessionWorkMapperTest {
     }
 
     @Test
+    fun answersWithoutAnIdKeepSeparateRows() {
+        val files = """"fileEvidence":{"truncated":false,"files":[{"path":"a.kt","action":"edit","state":"applied"}]}"""
+        val mapped = messages(
+            item(question, 1),
+            item("""{"kind":"assistant_message","id":null,"text":"하나",$files}""", 2),
+            item("""{"kind":"assistant_message","id":null,"text":"둘",$files}""", 3),
+        )
+        assertEquals(listOf("t1-2:file:0", "t1-3:file:0"), mapped.flatMap { it.work }.map { it.rowId })
+    }
+
+    @Test
     fun aCompletedCallWithAnErrorReadsAsFailed() {
         providers.forEach { provider ->
             val mapped = messages(
