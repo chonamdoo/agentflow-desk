@@ -268,6 +268,7 @@ export const enPages = {
   "inbox.group.triage": "Triage decisions",
   "inbox.group.automation_result": "Automation results",
   "inbox.group.message": "Messages",
+  "inbox.group.other": "Other notices",
   "channels.title": "Channels",
   "channels.meta": "{connected}/4 connected · {paired} paired · {tickets} pending tickets",
   "channels.refresh": "Refresh",
