@@ -785,7 +785,7 @@ async fn keeping_shared_mcp_servers(
             "entries": [unknown],
         })),
     );
-    let before = PROVIDERS.map(|provider| (provider, desk.mcp_used_by(provider)));
+    let before = PROVIDERS.map(|provider| (provider.to_string(), desk.mcp_used_by(provider)));
     for (provider, used) in &before {
         assert!(
             ["edited", "deleted", "other"]
@@ -805,48 +805,107 @@ async fn keeping_shared_mcp_servers(
         .expect("load the shared MCP servers");
     idle_config(cx, pane).await;
 
-    let mut edited = spec("old-command");
-    edited["command"] = json!("new-command");
+    let mut expected = BTreeMap::from(before);
     for step in ["editing", "adding", "deleting"] {
-        pane.update(cx, |pane, cx| match step {
-            "editing" => {
-                let item = listed(pane, "edited");
-                pane.edit_mcp_server(&item, cx);
-                pane.mcp_target = typed("new-command");
-                pane.save_mcp_server(cx);
-            }
-            "adding" => {
-                pane.choose_mcp_place("codex", "user", cx);
-                pane.mcp_name = typed("added");
-                pane.mcp_target = typed("added-command");
-                pane.save_mcp_server(cx);
-            }
-            _ => {
-                let item = listed(pane, "deleted");
-                pane.delete_mcp_server(item, cx);
-            }
-        })
-        .expect("change one MCP server");
+        let changed = pane
+            .update(cx, |pane, cx| match step {
+                "editing" => {
+                    let item = listed(pane, "edited");
+                    pane.edit_mcp_server(&item, cx);
+                    pane.mcp_target = typed("new-command");
+                    pane.save_mcp_server(cx);
+                    item.provider
+                }
+                "adding" => {
+                    pane.choose_mcp_place("codex", "user", cx);
+                    pane.mcp_name = typed("added");
+                    pane.mcp_target = typed("added-command");
+                    pane.save_mcp_server(cx);
+                    "codex".to_string()
+                }
+                _ => {
+                    let item = listed(pane, "deleted");
+                    pane.delete_mcp_server(item.clone(), cx);
+                    item.provider
+                }
+            })
+            .expect("change one MCP server");
         let failed = mcp_error(cx, pane).await;
         desk.judge(
             &format!("{step} beside shared MCP servers"),
             &json!(null),
             &json!(failed),
         );
-        for (provider, used) in &before {
+        let used = expected
+            .get_mut(&changed)
+            .expect("the changed row belongs to a provider that uses the shared MCP servers");
+        match step {
+            "editing" => {
+                used.get_mut("edited").expect("the edited MCP server")["command"] =
+                    json!("new-command")
+            }
+            "adding" => {}
+            _ => drop(used.remove("deleted")),
+        }
+        for (provider, used) in &expected {
             let now = desk.mcp_used_by(provider);
-            let deleted = used.get("deleted").filter(|_| step != "deleting");
-            for (name, expected) in [
-                ("other", used.get("other")),
-                ("edited", Some(&edited)),
-                ("deleted", deleted),
-            ] {
+            for name in ["other", "edited", "deleted"] {
                 desk.judge(
                     &format!("shared MCP server {name} in {provider} after {step}"),
-                    &json!(expected),
+                    &json!(used.get(name)),
                     &json!(now.get(name)),
                 );
             }
+            desk.judge(
+                &format!("the added MCP server in {provider} after {step}"),
+                &json!(step != "editing" && provider == "codex"),
+                &json!(now.contains_key("added")),
+            );
+        }
+        let shown = pane
+            .read_with(cx, |pane, _| {
+                pane.mcp_servers
+                    .iter()
+                    .map(|item| json!([item.name, item.provider, item.command]))
+                    .collect::<Vec<_>>()
+            })
+            .expect("read the settings screen");
+        let saved = desk
+            .mcp_entries(PROJECT)
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| json!([entry["name"], entry["provider"], entry["spec"]["command"]]))
+            .collect::<Vec<_>>();
+        desk.judge(
+            &format!("the MCP list on the screen after {step}"),
+            &json!(saved),
+            &json!(shown),
+        );
+        for (name, split) in [
+            ("other", false),
+            ("edited", true),
+            ("deleted", step == "deleting"),
+        ] {
+            let users = expected
+                .values()
+                .filter(|used| used.contains_key(name))
+                .count();
+            let rows = shown
+                .iter()
+                .filter(|row| {
+                    row[0] == name
+                        && row[1]
+                            .as_str()
+                            .is_some_and(|provider| expected.contains_key(provider))
+                })
+                .count();
+            desk.judge(
+                &format!("rows of shared MCP server {name} after {step}"),
+                &json!(if split { users } else { 1 }),
+                &json!(rows),
+            );
         }
     }
 
