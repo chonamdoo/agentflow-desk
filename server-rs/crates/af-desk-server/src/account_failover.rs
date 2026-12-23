@@ -7,9 +7,7 @@ use af_desk_db::{
     DbError, DeskDb, RateLimitWindowRecord, RateLimitWriteScope, RecordRateLimitWindowInput,
     SessionRecord,
 };
-use af_protocol::providers::{
-    provider_window_model_scope, window_covers_model, window_model_scope,
-};
+use af_protocol::providers::{provider_window_model_scope, window_covers_model};
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -143,7 +141,8 @@ pub fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) 
     {
         return dt.timestamp_millis() > now_ms;
     }
-    (window.window_id == "account" || window_model_scope(&window.window_id).is_some())
+    (window.window_id == "account"
+        || provider_window_model_scope(&window.provider, &window.window_id).is_some())
         && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
             now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
         })
@@ -2280,9 +2279,17 @@ mod tests {
             .iter()
             .map(|p| p.id());
         for provider in ids.chain(["newcli"]) {
+            let blocks_only_the_account = af_protocol::providers::ProviderId::resolve(provider)
+                .is_some_and(|known| {
+                    known.registration().limit_scope == af_protocol::providers::LimitScope::Account
+                });
             assert_eq!(
                 classify(provider, "alpha-large", &["model:alpha-large"]),
-                per_model("model:alpha-large"),
+                if blocks_only_the_account {
+                    RateLimitScope::AccountWide
+                } else {
+                    per_model("model:alpha-large")
+                },
                 "{provider}"
             );
             assert_eq!(

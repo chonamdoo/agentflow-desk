@@ -342,12 +342,15 @@ pub fn window_model_scope(window_id: &str) -> Option<&str> {
 
 /// Returns the model this provider limits `window_id` to, or `None` when it blocks the whole account.
 pub fn provider_window_model_scope<'a>(provider: &str, window_id: &'a str) -> Option<&'a str> {
-    explicit_model_window(window_id).or_else(|| {
-        ProviderId::resolve(provider)?
-            .registration()
-            .limit_scope
-            .model_scope(window_id)
-    })
+    let Some(registered) = ProviderId::resolve(provider) else {
+        return explicit_model_window(window_id);
+    };
+    match registered.registration().limit_scope {
+        LimitScope::Account => None,
+        scope @ LimitScope::AccountAndModel(_) => {
+            explicit_model_window(window_id).or_else(|| scope.model_scope(window_id))
+        }
+    }
 }
 
 fn is_model_family_keyword(scope: &str) -> bool {
@@ -757,7 +760,12 @@ mod tests {
         assert_eq!(window_model_scope("한도"), None);
         assert!(window_covers_model("newcli", "model:Alpha", "alpha"));
         assert!(!window_covers_model("newcli", "model:alpha", "alpha-large"));
-        assert!(!window_covers_model("codex", "model:gpt-5", "gpt-5.4-mini"));
+        assert!(!window_covers_model("codex", "model:gpt-5", "gpt-5"));
+        assert!(!window_covers_model(
+            "claude",
+            "model:gpt-5",
+            "gpt-5.4-mini"
+        ));
         assert!(window_covers_model(
             "newcli",
             "model:opus",

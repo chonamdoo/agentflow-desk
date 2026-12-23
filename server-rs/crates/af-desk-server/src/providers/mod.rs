@@ -2975,6 +2975,7 @@ pub(crate) mod tests {
                 for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
                     let scope = window
                         .strip_prefix("model:")
+                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
                         .or_else(|| descriptor.limit_scope.model_scope(window));
                     assert_eq!(
                         af_protocol::providers::window_covers_model(provider.id(), window, model),
