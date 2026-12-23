@@ -9,6 +9,7 @@ import AppKit
 #endif
 
 final class SessionWorkTests: XCTestCase {
+    private let providers: [String?] = ["claude", "codex", "agy", "never-seen-provider", nil]
     private let question = #"{"kind":"user_message","id":"u1","input":{"text":"해 줘"}}"#
     private let answer = #"{"kind":"assistant_message","id":"a1","text":"끝"}"#
 
@@ -16,18 +17,23 @@ final class SessionWorkTests: XCTestCase {
         #"{"kind":"tool_call","id":"c1","toolKind":"command","toolName":"run","status":"\#(status)","command":"ls -al"\#(extra)}"#
     }
 
+    private let stoppedAnswer = #"{"kind":"assistant_message","id":"interrupted-files:t1","status":"cancelled","text":"","fileEvidence":{"truncated":false,"files":[{"path":"a.swift","action":"add","state":"applied"}]}}"#
+
     private func messages(_ items: [String], provider: String? = "claude", turns: [String]? = nil) throws -> [ProjectSessionMessage] {
+        try detail(items, provider: provider, turns: turns).messages
+    }
+
+    private func detail(_ items: [String], provider: String?, turns: [String]? = nil) throws -> ProjectSessionDetail {
         let providerField = provider.map { #""provider":"\#($0)","# } ?? ""
         let records = items.enumerated().map { index, item in
             #"{"sessionId":"s1","turnId":"\#(turns?[index] ?? "t1")","position":\#(index + 1),"item":\#(item)}"#
         }
         let json = #"{"session":{"id":"s1",\#(providerField)"status":"idle"},"items":[\#(records.joined(separator: ","))]}"#
         let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: Data(json.utf8))
-        return DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s1").messages
+        return DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s1")
     }
 
     func testToolCallsBecomeOneGroupOnTheFollowingAnswerForEveryProvider() throws {
-        let providers: [String?] = ["claude", "codex", "agy", "never-seen-provider", nil]
         for provider in providers {
             let mapped = try messages([
                 question,
@@ -53,30 +59,90 @@ final class SessionWorkTests: XCTestCase {
     }
 
     func testStoredFileChangesAreShownOnAnswersAndErrors() throws {
-        let mapped = try messages([
-            question,
-            #"{"kind":"assistant_message","id":"a1","text":"고쳤어요","fileEvidence":{"truncated":true,"files":[{"path":"a.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":true},{"path":"b.swift","action":"teleport","state":"humming","patchTruncated":false}]}}"#,
-            #"{"kind":"error","id":"e1","error":{"message":"멈춤"},"fileEvidence":{"truncated":false,"files":[{"path":"c.swift","action":"read","state":"failed"}]}}"#
-        ], turns: ["t1", "t1", "t2"])
-        XCTAssertEqual(mapped.map(\.id), ["u1", "a1", "e1"])
-        XCTAssertEqual(mapped[1].work.map(\.title), ["파일 수정", "teleport", "파일 기록 일부만 표시"])
-        XCTAssertEqual(mapped[1].work.map(\.status), ["적용됨", "humming", ""])
-        XCTAssertEqual(mapped[1].work.first?.detail, "a.swift\n\n+one\n\n… 변경 내용 일부만 표시")
-        XCTAssertEqual(mapped[1].work.map(\.id), ["a1:file:0", "a1:file:1", "a1:file:more"])
-        XCTAssertEqual(SessionWorkRow.headline(mapped[1].work), "작업 2건")
-        XCTAssertEqual(mapped[2].work.map(\.title), ["파일 읽기"])
-        XCTAssertEqual(mapped[2].work.map(\.isFailed), [true])
+        for provider in providers {
+            let mapped = try messages([
+                question,
+                #"{"kind":"assistant_message","id":"a1","text":"고쳤어요","fileEvidence":{"truncated":true,"files":[{"path":"a.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":true},{"path":"b.swift","action":"teleport","state":"humming","patchTruncated":false}]}}"#,
+                #"{"kind":"error","id":"e1","error":{"message":"멈춤"},"fileEvidence":{"truncated":false,"files":[{"path":"c.swift","action":"read","state":"failed"}]}}"#
+            ], provider: provider, turns: ["t1", "t1", "t2"])
+            let context = provider ?? "none"
+            XCTAssertEqual(mapped.map(\.id), ["u1", "a1", "e1"], context)
+            XCTAssertEqual(mapped[1].work.map(\.title), ["파일 수정", "teleport", "파일 기록 일부만 표시"], context)
+            XCTAssertEqual(mapped[1].work.map(\.status), ["적용됨", "humming", ""], context)
+            XCTAssertEqual(mapped[1].work.first?.detail, "a.swift\n\n+one\n\n… 변경 내용 일부만 표시", context)
+            XCTAssertEqual(mapped[1].work.map(\.id), ["a1:file:0", "a1:file:1", "a1:file:more"], context)
+            XCTAssertEqual(SessionWorkRow.headline(mapped[1].work), "작업 2건", context)
+            XCTAssertEqual(mapped[2].work.map(\.title), ["파일 읽기"], context)
+            XCTAssertEqual(mapped[2].work.map(\.isFailed), [true], context)
+        }
     }
 
     func testAStoppedAnswerWithOnlyFileChangesStillShowsThem() throws {
-        let mapped = try messages([
-            question,
-            #"{"kind":"assistant_message","id":"interrupted-files:t1","status":"cancelled","text":"","fileEvidence":{"truncated":false,"files":[{"path":"a.swift","action":"add","state":"applied"}]}}"#
-        ])
-        XCTAssertEqual(mapped.count, 2)
-        XCTAssertEqual(mapped.last?.role, .system)
-        XCTAssertEqual(mapped.last?.content, "")
-        XCTAssertEqual(mapped.last?.work.map(\.title), ["파일 추가"])
+        for provider in providers {
+            let mapped = try messages([question, stoppedAnswer], provider: provider)
+            let context = provider ?? "none"
+            XCTAssertEqual(mapped.count, 2, context)
+            XCTAssertEqual(mapped.last?.role, .system, context)
+            XCTAssertEqual(mapped.last?.content, "", context)
+            XCTAssertEqual(mapped.last?.work.map(\.title), ["파일 추가"], context)
+        }
+    }
+
+    func testAStoppedTurnsFilesStayBeforeTheNextQuestion() throws {
+        let next = #"{"kind":"user_message","id":"u2","input":{"text":"그만하고 이거"}}"#
+        let mapped = try messages([question, next, stoppedAnswer], turns: ["t1", "t2", "t1"])
+        XCTAssertEqual(mapped.map(\.id), ["u1", "work-interrupted-files:t1:file:0", "u2"])
+    }
+
+    func testAMissingFileListIsNamedInTheHeadline() throws {
+        for provider in providers {
+            let mapped = try messages([
+                question,
+                #"{"kind":"assistant_message","id":"a1","text":"끝","fileEvidence":{"files":[],"truncated":true}}"#
+            ], provider: provider)
+            let work = try XCTUnwrap(mapped.last?.work)
+            XCTAssertEqual(SessionWorkRow.headline(work), "파일 기록이 일부 빠졌습니다", provider ?? "none")
+        }
+    }
+
+    func testOneEditStoredAsProposedAndAppliedIsOneRow() throws {
+        for provider in providers {
+            let mapped = try messages([
+                question,
+                #"{"kind":"assistant_message","id":"a1","text":"끝","fileEvidence":{"truncated":false,"files":[{"path":"a.swift","action":"edit","state":"proposed","patch":"+one","patchTruncated":false},{"path":"b.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":false},{"path":"a.swift","action":"edit","state":"applied","patch":"+one","patchTruncated":false},{"path":"a.swift","action":"edit","state":"applied","patch":"+two","patchTruncated":false}]}}"#
+            ], provider: provider)
+            let work = try XCTUnwrap(mapped.last?.work)
+            let context = provider ?? "none"
+            XCTAssertEqual(work.map(\.id), ["a1:file:0", "a1:file:1", "a1:file:3"], context)
+            XCTAssertEqual(work.map(\.status), ["적용됨", "적용됨", "적용됨"], context)
+            XCTAssertEqual(SessionWorkRow.headline(work), "작업 3건", context)
+        }
+    }
+
+    func testACompletedCallWithAnErrorReadsAsFailed() throws {
+        for provider in providers {
+            let mapped = try messages([
+                question,
+                command("completed", extra: #","error":{"message":"권한 없음"}"#),
+                answer
+            ], provider: provider)
+            let context = provider ?? "none"
+            XCTAssertEqual(mapped.last?.work.map(\.status), ["실패"], context)
+            XCTAssertEqual(mapped.last?.work.map(\.isFailed), [true], context)
+        }
+    }
+
+    func testTheHomeConversationKeepsTheStoppedAnswersFiles() throws {
+        for provider in providers {
+            let stored = try detail([question, stoppedAnswer], provider: provider)
+            let loaded = OrchestratorReducer().reduce(
+                state: OrchestratorState(loadGeneration: 1),
+                intent: .sessionLoaded(stored, generation: 1)
+            ).state
+            let context = provider ?? "none"
+            XCTAssertEqual(loaded.messages.map(\.work.count), [0, 1], context)
+            XCTAssertEqual(loaded.messages.last?.work.map(\.title), ["파일 추가"], context)
+        }
     }
 
     func testTheSameItemStaysOneRowFromRunningToAnswered() throws {
@@ -102,6 +168,19 @@ final class SessionWorkTests: XCTestCase {
     }
 
     #if os(macOS)
+    @MainActor
+    func testTheHomeRowForFilesOnlyIsTheCardAlone() {
+        let work = [SessionWorkRow(id: "a1:file:0", title: "파일 추가", status: "적용됨", summary: "a.swift")]
+        let message = OrchestratorMessage(id: "work-a1", role: .system, text: "", timestamp: Date(), work: work)
+        func height(_ view: some View) -> CGFloat {
+            NSHostingView(rootView: view.frame(width: 360)).fittingSize.height
+        }
+        let row = height(HomeAssistantProse(text: message.text).sessionWork(message))
+        let card = height(SessionWorkCardView(rows: work))
+        XCTAssertGreaterThanOrEqual(card, 44)
+        XCTAssertEqual(row, card, accuracy: 0.5)
+    }
+
     @MainActor
     func testTheWorkCardFitsANarrowPhoneWithLargeTextAndOpens() {
         let rows = [

@@ -27,7 +27,7 @@ enum SessionWorkMapper {
                 createdAt: pendingAt
             )
             entry.work = pending
-            woven.append(entry)
+            woven.insert(entry, at: endOfTurn(entry.turnId, in: woven))
             pending = []
         }
 
@@ -73,6 +73,11 @@ enum SessionWorkMapper {
         return woven
     }
 
+    private static func endOfTurn(_ turnId: String?, in messages: [ProjectSessionMessage]) -> Int {
+        guard let turnId, let own = messages.lastIndex(where: { $0.turnId == turnId }) else { return messages.count }
+        return messages[(own + 1)...].firstIndex { $0.turnId != nil && $0.turnId != turnId } ?? messages.count
+    }
+
     static func itemRow(_ item: [String: JsonValue], id: String) -> SessionWorkRow? {
         let kind = trimmed(item["kind"]?.stringValue)
         guard !kind.isEmpty, !shownElsewhere.contains(kind.lowercased()) else { return nil }
@@ -96,7 +101,7 @@ enum SessionWorkMapper {
         return SessionWorkRow(
             id: id,
             title: headline.title,
-            status: exitCode != nil && rawStatus == "completed" ? statusLabel("failed") : statusLabel(rawStatus),
+            status: statusLabel(failed && (rawStatus == "completed" || rawStatus.isEmpty) ? "failed" : rawStatus),
             summary: headline.summary,
             detail: parts.joined(separator: "\n\n"),
             isFailed: failed
@@ -106,21 +111,32 @@ enum SessionWorkMapper {
     static func fileRows(_ item: [String: JsonValue], itemId: String) -> [SessionWorkRow] {
         guard let evidence = item["fileEvidence"]?.objectValue else { return [] }
         let files = evidence["files"]?.arrayValue ?? []
-        var rows: [SessionWorkRow] = files.enumerated().compactMap { index, raw in
-            guard let file = raw.objectValue, let path = nonBlank(file["path"]?.stringValue) else { return nil }
+        var rows: [SessionWorkRow] = []
+        var shown: [[String]: Int] = [:]
+        for (index, raw) in files.enumerated() {
+            guard let file = raw.objectValue, let path = nonBlank(file["path"]?.stringValue) else { continue }
+            let action: String = file["action"]?.stringValue ?? ""
             let state = file["state"]?.stringValue ?? ""
             let patch: String = file["patch"]?.stringValue ?? ""
             let cut: String = file["patchTruncated"]?.boolValue == true ? "… 변경 내용 일부만 표시" : ""
             let pieces: [String] = [path, patch, cut]
             let detail = pieces.filter { !trimmed($0).isEmpty }.joined(separator: "\n\n")
-            return SessionWorkRow(
-                id: "\(itemId):file:\(index)",
-                title: actionLabel(file["action"]?.stringValue ?? ""),
+            let key: [String] = [path, action, patch, cut]
+            let earlier = shown[key]
+            let row = SessionWorkRow(
+                id: earlier.map { rows[$0].id } ?? "\(itemId):file:\(index)",
+                title: actionLabel(action),
                 status: fileStateLabel(state),
                 summary: path,
                 detail: detail,
                 isFailed: state == "failed"
             )
+            if let earlier {
+                rows[earlier] = row
+            } else {
+                shown[key] = rows.count
+                rows.append(row)
+            }
         }
         if evidence["truncated"]?.boolValue == true {
             rows.append(SessionWorkRow(id: "\(itemId):file:more", title: "파일 기록 일부만 표시", isNote: true))

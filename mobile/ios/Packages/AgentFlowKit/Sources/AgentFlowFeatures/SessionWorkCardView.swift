@@ -2,6 +2,33 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+extension View {
+    func sessionWork(_ message: OrchestratorMessage) -> some View {
+        modifier(SessionWorkMessageModifier(message: message))
+    }
+}
+
+private struct SessionWorkMessageModifier: ViewModifier {
+    let message: OrchestratorMessage
+
+    private var hasProse: Bool {
+        message.isError
+            || message.genuiBlocksJson != nil
+            || !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func body(content: Content) -> some View {
+        if message.work.isEmpty {
+            content
+        } else {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                SessionWorkCardView(rows: message.work)
+                if hasProse { content }
+            }
+        }
+    }
+}
+
 struct SessionWorkCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     let rows: [SessionWorkRow]

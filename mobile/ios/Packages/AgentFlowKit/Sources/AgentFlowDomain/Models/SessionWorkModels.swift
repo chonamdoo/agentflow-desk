@@ -30,6 +30,7 @@ public struct SessionWorkRow: Identifiable, Codable, Sendable, Equatable, Hashab
     public static func headline(_ rows: [SessionWorkRow]) -> String {
         let count = rows.filter { !$0.isNote }.count
         let failed = rows.filter(\.isFailed).count
+        if count == 0 && rows.contains(where: \.isNote) { return "파일 기록이 일부 빠졌습니다" }
         return failed > 0 ? "작업 \(count)건 · 실패 \(failed)건" : "작업 \(count)건"
     }
 }
