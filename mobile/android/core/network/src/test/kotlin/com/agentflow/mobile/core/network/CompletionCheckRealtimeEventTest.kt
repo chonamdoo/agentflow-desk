@@ -23,6 +23,20 @@ class CompletionCheckRealtimeEventTest {
     }
 
     @Test
+    fun aLiveMessageOnlyAsksForTheConversationWhateverItsOriginIs() {
+        for (origin in listOf("\"completion_check\"", "\"a_new_origin\"", "\"\"", "null", "7", "true", "{}", "[]")) {
+            val event = DeskRealtimeEventParser.parseFrame(
+                """{"type":"agent.item.completed","seq":8,"payload":{"type":"item.completed","sessionId":"s-1","threadId":"th-1",
+                    "turnId":"t-2","item":{"id":"u-2","kind":"user_message","status":"completed",
+                    "input":{"text":"자동으로 보낸 실패 로그","attachments":[],"origin":$origin}}}}""",
+                fallbackNowMs = 1_000L,
+            ).single() as DeskRealtimeEvent.SessionUpdated
+            assertEquals(origin, "s-1", event.sessionId)
+            assertEquals(origin, null, event.status)
+        }
+    }
+
+    @Test
     fun otherUnknownKindsStayIgnored() {
         assertTrue(parse("agent.item.started", "something_new").isEmpty())
         assertTrue(parse("agent.item.completed", "something_new").isEmpty())

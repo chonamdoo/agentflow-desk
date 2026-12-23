@@ -38,6 +38,7 @@ import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import kotlinx.coroutines.Dispatchers
@@ -165,6 +166,40 @@ class CompletionCheckConversationTest {
         assertEquals(shown, reopened.state.value.completionChecks)
         assertEquals(listOf("u-2"), reopened.state.value.automaticReturns.map { it.id })
         reopened.closeSession("s-1")
+    }
+
+    @Test
+    fun anAutomaticMessageThatArrivesLiveIsOneThinLineAndNeverABubble() = runTest(testDispatcher) {
+        val live = DeskRealtimeEventParser.parseFrame(
+            """{"type":"agent.item.completed","payload":{"type":"item.completed","sessionId":"s-1","threadId":"th-1","turnId":"t-2",
+                "item":{"id":"u-2","kind":"user_message","status":"completed","clientMessageId":"dedup",
+                "input":{"text":"자동으로 보낸 실패 로그","attachments":[],"origin":"completion_check"}}}}""",
+            fallbackNowMs = 1_000L,
+        ).single()
+        val desk = Desk(running)
+        val realtime = Realtime()
+        val viewModel = ProjectSessionViewModel(repository = desk, realtimeRepository = realtime)
+        viewModel.openSession("s-1", "프로젝트")
+        runCurrent()
+
+        realtime.events.emit(live)
+        runCurrent()
+        assertEquals(listOf("u-1", "a-1"), viewModel.state.value.messages.map { it.messageId })
+        assertEquals(emptyList<AutomaticReturn>(), viewModel.state.value.automaticReturns)
+
+        desk.stored = retrying
+        repeat(2) {
+            realtime.events.emit(live)
+            runCurrent()
+            val state = viewModel.state.value
+            assertEquals(listOf("u-1", "a-1", "a-2"), state.messages.map { it.messageId })
+            assertEquals(listOf(AutomaticReturn("u-2", 1, "a-1")), state.automaticReturns)
+            assertEquals(
+                listOf("u-1", "a-1", "completion-check-cc_1", "automatic-return-u-2", "a-2"),
+                sessionTranscriptRows(state.messages, state.completionChecks, state.automaticReturns).map { it.key },
+            )
+        }
+        viewModel.closeSession("s-1")
     }
 
     @Test
