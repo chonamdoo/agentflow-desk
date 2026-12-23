@@ -1063,6 +1063,17 @@ async fn probe_home_sessions(root: &Path) {
                     error["code"], "invalid_session_cwd",
                     "{provider} {project_id:?}: {error}"
                 );
+                let advice = if project_id.is_some() {
+                    "다시 추가"
+                } else {
+                    "다시 골라"
+                };
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(advice)),
+                    "{provider} {project_id:?}: {error}"
+                );
             }
         }
     }
