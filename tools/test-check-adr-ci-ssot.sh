@@ -1361,8 +1361,6 @@ assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
 build_sandbox "$MUT_BOX"
 rm "$MUT_BOX/tools/dev-check.py"
-grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
-mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
 assert_fails "neg_stage_10_python_listed_file_missing" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
 build_sandbox "$MUT_BOX"
 grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
