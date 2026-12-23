@@ -54,9 +54,9 @@ final class CompletionCheckTests: XCTestCase {
         """
     }
 
-    private func detail(_ items: [String], turns: [String] = []) throws -> ProjectSessionDetail {
+    private func detail(_ items: [String], turns: [String] = [], provider: String = "local-llm") throws -> ProjectSessionDetail {
         let body = """
-        {"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"local-llm"},
+        {"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"\(provider)"},
          "threads":[],"turns":[\(turns.joined(separator: ","))],"items":[\(items.joined(separator: ","))],"queuedMessages":[]}
         """
         let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: Data(body.utf8)) {
@@ -92,6 +92,21 @@ final class CompletionCheckTests: XCTestCase {
             CompletionCheckFailure(command: "pnpm test", exitCode: 1),
             CompletionCheckFailure(command: "sleep 900", timedOut: true)
         ])
+    }
+
+    func testEveryProviderReadsTheSameCheckAndHidesTheSameAutomaticMessage() throws {
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            let loaded = try detail([
+                row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+                row(2, "t-1", check("retry_running")),
+                row(3, "t-2", userMessage("u-2", "실패 로그", origin: "completion_check"))
+            ], provider: provider)
+            XCTAssertEqual(loaded.session.provider, provider, provider)
+            XCTAssertEqual(loaded.messages.map(\.id), ["u-1"], provider)
+            XCTAssertEqual(loaded.completionChecks.map(\.state), ["retry_running"], provider)
+            XCTAssertEqual(loaded.automaticReturns.map(\.id), ["u-2"], provider)
+            XCTAssertEqual(loaded.automaticReturns.map(\.number), [1], provider)
+        }
     }
 
     func testAnAutomaticMessageIsRecognizedByEachServerMarkAlone() throws {
