@@ -290,6 +290,7 @@ fun EvidenceDetailScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     workActionsBlocked: String? = null,
+    onRereadWork: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
@@ -334,7 +335,9 @@ fun EvidenceDetailScreen(
                 item { NoticeBox("작업 증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
-            is Loadable.Loaded -> evidenceBody(detail.value, target.actions, workActionsBlocked, state, onSetMode, onAct, onLoadImage)
+            is Loadable.Loaded -> evidenceBody(
+                detail.value, target.actions, workActionsBlocked, state, onSetMode, onAct, onRereadWork, onLoadImage,
+            )
         }
     }
 }
@@ -346,6 +349,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     state: EvidenceViewModel.State,
     onSetMode: (DiffMode) -> Unit,
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
+    onRereadWork: () -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
 ) {
     item {
@@ -415,7 +419,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
             )
         }
     }
-    workActions(actions, state.action, workActionsBlocked, onAct)
+    workActions(actions, state.attempts[detail.target.runId], workActionsBlocked, onRereadWork, onAct)
     item {
         val facts = detail.runDone
         CollapsibleDiagnosticsCard(

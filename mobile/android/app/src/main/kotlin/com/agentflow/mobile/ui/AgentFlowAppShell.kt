@@ -40,7 +40,6 @@ import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
-import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -254,7 +253,7 @@ fun AgentFlowAppShell(
         if (snapshot != null) {
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
-            evidenceViewModel.onSnapshot()
+            evidenceViewModel.onSnapshot(snapshot.evidence)
         }
     }
 
@@ -363,8 +362,8 @@ fun AgentFlowAppShell(
             }
         }
     }
-    LaunchedEffect(evidenceState.action) {
-        if (evidenceState.action is ActionButtonState.Refused) homeViewModel.refresh()
+    LaunchedEffect(evidenceViewModel) {
+        evidenceViewModel.rereads.collect { homeViewModel.refresh() }
     }
     LaunchedEffect(evidenceViewModel) {
         evidenceViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
@@ -1222,6 +1221,7 @@ fun AgentFlowAppShell(
                         workActionsBlocked = workActionsBlockedReason(actionScope, homeState.isHostOffline, homeState.authExpired),
                         onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
+                        onRereadWork = { evidenceViewModel.reread(key.runId) },
                         onBack = ::pop,
                     )
                 }

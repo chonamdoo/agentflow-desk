@@ -27,6 +27,8 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.mvi.WorkActionAttempt
+import com.agentflow.mobile.domain.mvi.WorkActionWait
 
 internal fun workActionsBlockedReason(scope: String, offline: Boolean, authExpired: Boolean = false): String? = when {
     authExpired -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
@@ -37,18 +39,27 @@ internal fun workActionsBlockedReason(scope: String, offline: Boolean, authExpir
 
 internal fun LazyListScope.workActions(
     actions: List<AfActionRef>,
-    state: ActionButtonState,
+    attempt: WorkActionAttempt?,
     blockedReason: String?,
+    onReread: () -> Unit,
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
 ) {
     if (actions.isEmpty()) return
     items(actions, key = { "work-action-${it.index}-${it.actionKey}" }) { action ->
-        WorkAction(action, state, blockedReason == null, onAct)
+        WorkAction(action, attempt, blockedReason == null, onAct)
     }
     item(key = "work-actions-status") {
         val tokens = AgentFlowTokens.colors
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-            (state as? ActionButtonState.Refused)?.let { StatusPill(it.detail, StatusTone.REFUSAL) }
+            (attempt?.button as? ActionButtonState.Refused)?.let { StatusPill(it.detail, StatusTone.REFUSAL) }
+            if (attempt?.wait == WorkActionWait.UNCONFIRMED || attempt?.wait == WorkActionWait.ASKED) {
+                Text(
+                    "작업 상태가 아직 그대로예요. 잠시 뒤 다시 확인해 주세요.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+                SecondaryActionButton("다시 확인", onReread, Modifier.fillMaxWidth().testTag("work-action-reread"))
+            }
             Text(
                 blockedReason ?: "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -61,11 +72,17 @@ internal fun LazyListScope.workActions(
 @Composable
 private fun WorkAction(
     action: AfActionRef,
-    state: ActionButtonState,
+    attempt: WorkActionAttempt?,
     allowed: Boolean,
     onAct: (AfActionRef, AfActionAnswer) -> Unit,
 ) {
-    val ready = allowed && state !is ActionButtonState.Submitting && state !is ActionButtonState.Accepted
+    val ready = allowed && attempt?.isWaiting != true
+    val phase = when {
+        attempt?.action?.actionKey != action.actionKey -> ButtonPhase.IDLE
+        attempt?.button is ActionButtonState.Submitting -> ButtonPhase.SUBMITTING
+        attempt?.wait == WorkActionWait.CONFIRMING -> ButtonPhase.WAITING_SNAPSHOT
+        else -> ButtonPhase.IDLE
+    }
     Column(
         modifier = Modifier.fillMaxWidth().testTag("work-action-${action.index}"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -91,14 +108,11 @@ private fun WorkAction(
                     enabled = ready,
                 )
             }
-            !allowed -> PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
+            !ready && phase == ButtonPhase.IDLE || !allowed ->
+                PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
             else -> PhasedActionButton(
                 label = action.label,
-                phase = when (state) {
-                    ActionButtonState.Submitting -> ButtonPhase.SUBMITTING
-                    is ActionButtonState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
-                    else -> ButtonPhase.IDLE
-                },
+                phase = phase,
                 onClick = { onAct(action, AfActionAnswer()) },
                 modifier = Modifier.fillMaxWidth(),
             )

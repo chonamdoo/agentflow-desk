@@ -40,7 +40,10 @@ class AfActionRepositoryImpl @Inject constructor(
         )
         val body = response.body()
         if (response.isSuccessful && body != null) {
-            return@runSuspendCatching DeskMappers.mapAfExit(target.runId, body.code, body.timedOut)
+            val outcome = DeskMappers.mapAfExit(target.runId, body.code, body.timedOut)
+            return@runSuspendCatching outcome.copy(
+                awaitingSnapshot = outcome.awaitingSnapshot || outcome.exitCode == AfExitCode.REMOTE_UNREACHABLE,
+            )
         }
         val detail = when (response.code()) {
             403 -> "이 기기의 권한으로는 실행할 수 없어요 (HTTP 403)"
@@ -49,6 +52,6 @@ class AfActionRepositoryImpl @Inject constructor(
             else -> parseApiError(response.errorBody()?.string())?.message ?: "전송 오류 (HTTP ${response.code()})"
         }
         val exit = if (response.code() == 403 || response.code() == 409) AfExitCode.REFUSED else AfExitCode.IO_OR_CORRUPT
-        ApprovalOutcome(target.runId, false, exit, false, detail)
+        ApprovalOutcome(target.runId, false, exit, awaitingSnapshot = response.code() == 409 || response.code() == 504, detail = detail)
     }
 }
