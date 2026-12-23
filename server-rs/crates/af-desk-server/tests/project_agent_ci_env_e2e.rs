@@ -194,22 +194,22 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
         }
     }
 
-    async fn wait_session_replies(&self, session_id: &str, count: usize) {
-        let db = DeskDb::open(&self.data_dir.join("agentflow.db"), None).expect("open db");
+    fn session_replies(&self, session_id: &str) -> usize {
+        DeskDb::open(&self.data_dir.join("agentflow.db"), None)
+            .expect("open db")
+            .list_items(session_id)
+            .expect("items")
+            .iter()
+            .filter(|item| item.item.to_string().contains(REPLY))
+            .count()
+    }
+
+    async fn wait_session_replies_past(&self, session_id: &str, before: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let replies = db
-                .list_items(session_id)
-                .expect("items")
-                .iter()
-                .filter(|item| item.item.to_string().contains(REPLY))
-                .count();
-            if replies >= count {
-                return;
-            }
+        while self.session_replies(session_id) <= before {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for {count} replies in session {session_id}"
+                "timed out waiting for a new reply in session {session_id}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -238,17 +238,18 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
         }
     }
 
-    async fn wait_for_replies(&self, path: &str, count: usize) {
+    async fn replies(&self, path: &str) -> usize {
+        let (status, body) = self.call(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body.to_string().matches(REPLY).count()
+    }
+
+    async fn wait_replies_past(&self, path: &str, before: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let (status, body) = self.call(Method::GET, path, None).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            if body.to_string().matches(REPLY).count() >= count {
-                return;
-            }
+        while self.replies(path).await <= before {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for {count} replies at {path}: {body}"
+                "timed out waiting for a new reply at {path}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -318,7 +319,7 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
     async fn session_run_env(&self, project: &(String, PathBuf), provider: &str) -> Vec<String> {
         self.clear_log();
         let session = self.start_session(project, provider, "ci env run").await;
-        self.wait_session_replies(&session, 1).await;
+        self.wait_session_replies_past(&session, 0).await;
         self.wait_idle(&session).await;
         self.lines()
     }
@@ -345,6 +346,7 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
     async fn bot_run_env(&self, bot_id: &str) -> Vec<String> {
         self.clear_log();
         let path = format!("/api/bots/{bot_id}/messages");
+        let before = self.replies(&path).await;
         let (status, body) = self
             .call(
                 Method::POST,
@@ -353,13 +355,14 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
             )
             .await;
         assert!(status.is_success(), "{body}");
-        self.wait_for_replies(&path, 1).await;
+        self.wait_replies_past(&path, before).await;
         self.lines()
     }
 
-    async fn room_run_env(&self, room_id: &str, bot_id: &str, replies: usize) -> Vec<String> {
+    async fn room_run_env(&self, room_id: &str, bot_id: &str) -> Vec<String> {
         self.clear_log();
         let path = format!("/api/rooms/{room_id}/messages");
+        let before = self.replies(&path).await;
         let (status, body) = self
             .call(
                 Method::POST,
@@ -371,7 +374,7 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
             )
             .await;
         assert!(status.is_success(), "{body}");
-        self.wait_for_replies(&path, replies).await;
+        self.wait_replies_past(&path, before).await;
         self.lines()
     }
 
@@ -470,10 +473,11 @@ async fn project_agent_ci_env_change_waits_for_the_next_run() {
     harness.set_ci_env(&project.0, false).await;
     fs::write(&harness.release, "go").expect("release the running turn");
     harness.wait_for_line("held-end:true").await;
-    harness.wait_session_replies(&session, 1).await;
+    harness.wait_session_replies_past(&session, 0).await;
     harness.wait_idle(&session).await;
 
     harness.clear_log();
+    let before = harness.session_replies(&session);
     let (status, body) = harness
         .call(
             Method::POST,
@@ -482,7 +486,7 @@ async fn project_agent_ci_env_change_waits_for_the_next_run() {
         )
         .await;
     assert!(status.is_success(), "{body}");
-    harness.wait_session_replies(&session, 2).await;
+    harness.wait_session_replies_past(&session, before).await;
     harness.wait_idle(&session).await;
     assert_ci_absent(&harness.lines(), "the run after turning it off");
 
@@ -516,9 +520,9 @@ async fn project_agent_ci_env_follows_the_bot_and_room_member_project() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{room}");
 
-    let lines = harness.room_run_env("room-ci", "bot-ci-off", 1).await;
+    let lines = harness.room_run_env("room-ci", "bot-ci-off").await;
     assert_ci_absent(&lines, "room member of the off project");
-    let lines = harness.room_run_env("room-ci", "bot-ci-on", 2).await;
+    let lines = harness.room_run_env("room-ci", "bot-ci-on").await;
     assert_ci_added(&lines, "room member of the on project");
 
     harness.shutdown().await;
