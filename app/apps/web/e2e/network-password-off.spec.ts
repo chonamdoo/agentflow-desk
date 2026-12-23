@@ -50,6 +50,16 @@ test("password access stays off on a real server and nothing is sent", async ({ 
     await page.getByRole("button", { name: "자동 만들기" }).click({ force: true });
     await expect(toggle).not.toBeChecked();
     expect(sent).toEqual([]);
+
+    const addresses = page.getByTestId("network-address");
+    await expect(addresses).toHaveCount(1);
+    await page.getByTestId("tailscale-toggle").click();
+    await expect(page.getByTestId("tailscale-toggle")).toBeChecked();
+    await page.reload();
+    await expect(addresses).toHaveCount(2);
+    await expect(addresses.nth(1)).toContainText("desk.example-tailnet.ts.net");
+    await expect(addresses.nth(1).getByTestId("qr-code")).toBeVisible();
+    await expect(toggle).toBeDisabled();
   } finally {
     await server.stop();
   }
