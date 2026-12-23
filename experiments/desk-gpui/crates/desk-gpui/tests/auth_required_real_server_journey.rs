@@ -581,6 +581,7 @@ fn resolved_thread_loaded(
             work_items: Vec::new(),
             seq,
             archived: false,
+            af_bound: false,
             project_archived: false,
             project_id: None,
             last_user_prompt: None,

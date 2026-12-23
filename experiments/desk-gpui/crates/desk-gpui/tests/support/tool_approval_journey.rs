@@ -9,6 +9,8 @@ use crate::scenarios::state_journey_real_server::provision_mobile_token_named;
 use crate::scenarios::state_journey_real_server::read_only_send::Relay;
 use crate::thread_pane::session_tool_approvals::ToolApprovalCard;
 
+const LIVE_PROVIDERS: [(&str, &str); 2] =
+    [("claude", "claude-sonnet-4-6"), ("agy", "gemini-4-neon")];
 const APPROVE: &str = "thread-inline-approve";
 const REJECT: &str = "thread-inline-reject";
 const LIMIT: Duration = Duration::from_secs(45);
@@ -23,7 +25,7 @@ pub(super) struct Screen<'a> {
     pub(super) project_id: &'a str,
     pub(super) workspace_dir: &'a Path,
     pub(super) logs_dir: &'a Path,
-    pub(super) db: &'a Path,
+    pub(super) journey: &'a Journey,
 }
 
 pub(super) async fn verify(mut screen: Screen<'_>) -> Result<(), String> {
@@ -38,14 +40,19 @@ pub(super) async fn verify(mut screen: Screen<'_>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     screen.connect(&relay.url, HOST_TOKEN)?;
 
-    approving_runs_the_tool_once(&mut screen, &relay, &probe).await?;
-    denying_keeps_the_tool_from_running(&mut screen, &relay, &probe).await?;
+    for live in LIVE_PROVIDERS {
+        approving_runs_the_tool_once(&mut screen, &relay, &probe, live).await?;
+        denying_keeps_the_tool_from_running(&mut screen, &relay, &probe, live).await?;
+    }
     another_device_can_answer_first(&mut screen, &relay).await?;
     nothing_leaves_while_disconnected(&mut screen, &relay, &probe).await?;
     every_provider_gets_the_same_card(&mut screen, &relay, &probe).await?;
     an_expired_request_is_told(&mut screen, &relay, &probe).await?;
     a_read_only_device_is_locked(&mut screen, &relay, &probe).await?;
+    a_restarted_server_is_told(&mut screen, &relay).await?;
     a_full_stop_is_told(&mut screen, &relay).await?;
+    a_full_stop_still_lets_us_reject(&mut screen, &relay, &probe).await?;
+    a_full_stop_leaves_a_bound_run_alone(&mut screen, &relay, &probe).await?;
     println!("tool_approval_journey: PASSED");
     Ok(())
 }
@@ -54,12 +61,14 @@ async fn approving_runs_the_tool_once(
     screen: &mut Screen<'_>,
     relay: &Relay,
     probe: &LayoutProbe,
+    live: (&str, &str),
 ) -> Result<(), String> {
+    let case = format!("approve_{}", live.0);
     let other = screen.session("다른 대화")?;
-    let sid = screen.ask("approve").await?;
-    let shown = screen.ready_card("approve").await?;
+    let sid = screen.ask_with(&case, live).await?;
+    let shown = screen.ready_card(&case).await?;
     ensure(
-        shown.item.body.contains("$ touch done-approve"),
+        shown.item.body.contains(&format!("$ touch done-{case}")),
         "the command is not on the card",
     )?;
     screen.select(&other).await?;
@@ -72,7 +81,7 @@ async fn approving_runs_the_tool_once(
     screen
         .cards("the approved card is gone", <[_]>::is_empty)
         .await?;
-    let ran = screen.logs_dir.join("ran-approve");
+    let ran = screen.logs_dir.join(format!("ran-{case}"));
     wait_for(screen.cx, "the approved tool ran", LIMIT, |_| {
         Ok(ran.exists())
     })
@@ -93,21 +102,23 @@ async fn denying_keeps_the_tool_from_running(
     screen: &mut Screen<'_>,
     relay: &Relay,
     probe: &LayoutProbe,
+    live: (&str, &str),
 ) -> Result<(), String> {
-    let sid = screen.ask("deny").await?;
-    screen.ready_card("deny").await?;
+    let case = format!("deny_{}", live.0);
+    let sid = screen.ask_with(&case, live).await?;
+    screen.ready_card(&case).await?;
     screen.press_twice(probe, REJECT)?;
     screen
         .cards("the denied card is gone", <[_]>::is_empty)
         .await?;
     wait_turn_completed(screen.cx, screen.base_url, &sid).await?;
-    let reply = read_reply_log(screen.logs_dir, "reply_tool_deny.json")?;
+    let reply = read_reply_log(screen.logs_dir, &format!("reply_tool_{case}.json"))?;
     ensure(
         reply.first().is_some_and(|step| step["behavior"] == "deny"),
         "the tool was not told about the denial",
     )?;
     ensure(
-        !screen.logs_dir.join("ran-deny").exists(),
+        !screen.logs_dir.join(format!("ran-{case}")).exists(),
         "a denied tool ran",
     )?;
     screen.expect_status(&sid, &["denied"])?;
@@ -187,7 +198,7 @@ async fn every_provider_gets_the_same_card(
     screen.select(&sid).await?;
     let cards = screen
         .cards("a card for every provider", |cards| {
-            cards.len() == providers.len() && cards.iter().all(|card| card.enabled)
+            cards.len() == providers.len() && cards.iter().all(ready)
         })
         .await?;
     let looks: BTreeSet<_> = cards
@@ -199,7 +210,7 @@ async fn every_provider_gets_the_same_card(
         screen.press_twice(probe, REJECT)?;
         screen
             .cards("the next provider's card", |cards| {
-                cards.len() == left && cards.iter().all(|card| card.enabled)
+                cards.len() == left && cards.iter().all(ready)
             })
             .await?;
     }
@@ -244,6 +255,7 @@ async fn a_read_only_device_is_locked(
         "mobile:readonly",
         "read-only-approvals",
     )?;
+    let other = screen.session("보기 전용의 다른 대화")?;
     let sid = screen.session("보기 전용")?;
     screen.store_request(&sid, "never-seen-local", Duration::from_secs(600))?;
     screen.connect(&relay.url, &token)?;
@@ -252,6 +264,13 @@ async fn a_read_only_device_is_locked(
     screen.press_twice(probe, APPROVE)?;
     screen
         .cards("the read-only card is locked", |cards| {
+            blocked_with(cards, "보기 전용")
+        })
+        .await?;
+    screen.select(&other).await?;
+    screen.select(&sid).await?;
+    screen
+        .cards("the read-only card is still locked", |cards| {
             blocked_with(cards, "보기 전용")
         })
         .await?;
@@ -264,6 +283,36 @@ async fn a_read_only_device_is_locked(
         "a locked read-only card still sent an answer",
     )?;
     screen.connect(&relay.url, HOST_TOKEN)
+}
+
+async fn a_restarted_server_is_told(screen: &mut Screen<'_>, relay: &Relay) -> Result<(), String> {
+    let sid = screen.ask("restart").await?;
+    screen.ready_card("restart").await?;
+    let port = screen
+        .base_url
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .ok_or("no port in the server address")?;
+    screen.journey.stop_server();
+    screen
+        .cards("the card is blocked while the server is down", |cards| {
+            blocked_with(cards, "연결이 끊겼어요")
+        })
+        .await?;
+    ensure(
+        start_isolated_server(screen.journey, HOST_TOKEN, port) == screen.base_url,
+        "the server came back somewhere else",
+    )?;
+    screen
+        .cards("the card ended by the restart is gone", <[_]>::is_empty)
+        .await?;
+    screen.expect_told("서버 다시 시작")?;
+    screen.expect_status(&sid, &["expired"])?;
+    ensure(
+        relay.posts(&decisions(&sid)) == 0,
+        "a request ended by the restart was answered",
+    )
 }
 
 async fn a_full_stop_is_told(screen: &mut Screen<'_>, relay: &Relay) -> Result<(), String> {
@@ -285,6 +334,60 @@ async fn a_full_stop_is_told(screen: &mut Screen<'_>, relay: &Relay) -> Result<(
     ensure(
         !screen.logs_dir.join("ran-stop").exists() && relay.posts(&decisions(&sid)) == 0,
         "a stopped request was answered",
+    )
+}
+
+async fn a_full_stop_still_lets_us_reject(
+    screen: &mut Screen<'_>,
+    relay: &Relay,
+    probe: &LayoutProbe,
+) -> Result<(), String> {
+    let sid = screen.session("정지 중 거절")?;
+    screen.store_request(&sid, "never-seen-local", Duration::from_secs(600))?;
+    screen.select(&sid).await?;
+    screen
+        .cards("only rejecting is left", |cards| {
+            matches!(cards, [card] if !card.can_approve && card.can_reject && told(card, "전체 정지"))
+        })
+        .await?;
+    screen.press_twice(probe, APPROVE)?;
+    screen.rest(SETTLE).await;
+    screen.expect_status(&sid, &["pending"])?;
+    ensure(
+        relay.posts(&decisions(&sid)) == 0,
+        "an approval left during a full stop",
+    )?;
+    screen.press_twice(probe, REJECT)?;
+    screen
+        .cards("the rejected card is gone", <[_]>::is_empty)
+        .await?;
+    screen.expect_status(&sid, &["denied"])?;
+    ensure(
+        relay.posts(&decisions(&sid)) == 1,
+        "rejecting did not send exactly one answer",
+    )
+}
+
+async fn a_full_stop_leaves_a_bound_run_alone(
+    screen: &mut Screen<'_>,
+    relay: &Relay,
+    probe: &LayoutProbe,
+) -> Result<(), String> {
+    let sid = screen.session("묶인 작업")?;
+    screen.sql(&format!(
+        "UPDATE sessions SET af_run = 'run-journey' WHERE id = '{sid}';"
+    ))?;
+    screen.store_request(&sid, "never-seen-local", Duration::from_secs(600))?;
+    screen.select(&sid).await?;
+    screen.ready_card("a bound run").await?;
+    screen.press_twice(probe, APPROVE)?;
+    screen
+        .cards("the bound run's card is gone", <[_]>::is_empty)
+        .await?;
+    screen.expect_status(&sid, &["approved"])?;
+    ensure(
+        relay.posts(&decisions(&sid)) == 1,
+        "approving a bound run did not send exactly one answer",
     )
 }
 
@@ -313,7 +416,12 @@ impl Screen<'_> {
     }
 
     async fn ask(&mut self, case: &str) -> Result<String, String> {
-        let sid = self.session(case)?;
+        self.ask_with(case, LIVE_PROVIDERS[0]).await
+    }
+
+    async fn ask_with(&mut self, case: &str, live: (&str, &str)) -> Result<String, String> {
+        let (url, project, folder) = (self.base_url, self.project_id, self.workspace_dir);
+        let sid = create_provider_session(url, project, folder, case, live)?;
         self.select(&sid).await?;
         send_session_message(self.base_url, &sid, &format!("SCENARIO:TOOL:{case}"))?;
         Ok(sid)
@@ -361,7 +469,7 @@ impl Screen<'_> {
     async fn ready_card(&mut self, case: &str) -> Result<ToolApprovalCard, String> {
         self.cards(
             &format!("one ready card for {case}"),
-            |cards| matches!(cards, [card] if card.enabled),
+            |cards| matches!(cards, [card] if ready(card)),
         )
         .await?
         .pop()
@@ -506,16 +614,20 @@ impl Screen<'_> {
             created = now.to_rfc3339(),
             expires = (now + life).to_rfc3339(),
         );
+        self.sql(&sql)
+    }
+
+    fn sql(&self, sql: &str) -> Result<(), String> {
         let output = Command::new("sqlite3")
             .args(["-cmd", ".timeout 5000"])
-            .arg(self.db)
+            .arg(self.journey.root.join("data/agentflow.db"))
             .arg(sql)
             .output()
             .map_err(|e| format!("spawn sqlite3: {e}"))?;
         ensure(
             output.status.success(),
             &format!(
-                "store a request: {}",
+                "write to the test database: {}",
                 String::from_utf8_lossy(&output.stderr)
             ),
         )
@@ -526,8 +638,16 @@ fn decisions(sid: &str) -> String {
     format!("/api/sessions/{sid}/tool-approvals/")
 }
 
+fn ready(card: &ToolApprovalCard) -> bool {
+    card.can_approve && card.can_reject
+}
+
+fn told(card: &ToolApprovalCard, reason: &str) -> bool {
+    card.notice.is_some_and(|text| text.contains(reason))
+}
+
 fn blocked_with(cards: &[ToolApprovalCard], reason: &str) -> bool {
-    matches!(cards, [card] if !card.enabled && card.notice.is_some_and(|text| text.contains(reason)))
+    matches!(cards, [card] if !card.can_approve && !card.can_reject && told(card, reason))
 }
 
 fn ensure(ok: bool, message: &str) -> Result<(), String> {

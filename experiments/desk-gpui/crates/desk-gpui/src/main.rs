@@ -7025,6 +7025,7 @@ impl DeskApp {
             connected: self.surface_state.connection.connected,
             signed_out: self.backend.is_session_revoked(),
             archived: false,
+            af_bound: false,
             read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
             full_stop: self.bots_estop,
             host_hold: self.surface_state.host_mode.mode != HostMode::Normal,
@@ -11097,6 +11098,8 @@ impl DeskApp {
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
+                                pane.af_bound_session =
+                                    payload.af_bound.then(|| session_id.clone());
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }

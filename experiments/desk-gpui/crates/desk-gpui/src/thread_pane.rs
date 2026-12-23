@@ -1920,6 +1920,7 @@ pub struct ThreadPane {
     pub session_title: String,
     pub session_status: String,
     pub session_archived: bool,
+    pub(crate) af_bound_session: Option<String>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -2123,6 +2124,7 @@ impl ThreadPane {
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
             session_archived: false,
+            af_bound_session: None,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -3978,12 +3980,12 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> Option<ToolApprovalLoad> {
         let before = self.approval_cards();
-        let archived = self.is_session_archived();
-        let load = self.tool_approvals.sync(
-            session_id,
-            generation,
-            ToolApprovalGate { archived, ..gate },
-        );
+        let gate = ToolApprovalGate {
+            archived: self.is_session_archived(),
+            af_bound: session_id.is_some() && self.af_bound_session.as_deref() == session_id,
+            ..gate
+        };
+        let load = self.tool_approvals.sync(session_id, generation, gate);
         if before != self.approval_cards() {
             cx.notify();
         }
@@ -4056,7 +4058,7 @@ impl ThreadPane {
     ) {
         if is_tool_approval_item(&item.id) {
             if let Some(send) = self.on_decide_tool_approval.clone()
-                && let Some(approval) = self.tool_approvals.begin(&item.id)
+                && let Some(approval) = self.tool_approvals.begin(&item.id, approve)
             {
                 send(approval, approve);
             }
@@ -8559,9 +8561,9 @@ impl Render for ThreadPane {
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
                 for (ix, approval) in approval_cards.iter().enumerate() {
                     let item = &approval.item;
-                    let enabled = approval.enabled;
-                    let (approve_bg, approve_fg) = primary_action_style(palette, enabled);
-                    let (reject_fg, reject_bg, reject_border) = if enabled {
+                    let (can_approve, can_reject) = (approval.can_approve, approval.can_reject);
+                    let (approve_bg, approve_fg) = primary_action_style(palette, can_approve);
+                    let (reject_fg, reject_bg, reject_border) = if can_reject {
                         danger_pill_colors(palette)
                     } else {
                         (
@@ -8682,7 +8684,7 @@ impl Render for ThreadPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(reject_fg)
                                     .whitespace_nowrap()
-                                    .when(enabled, |button| {
+                                    .when(can_reject, |button| {
                                         button
                                             .cursor_pointer()
                                             .hover(|s| s.shadow(palette.lift_2()))
@@ -8708,7 +8710,7 @@ impl Render for ThreadPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(approve_fg)
                                     .whitespace_nowrap()
-                                    .when(enabled, |button| {
+                                    .when(can_approve, |button| {
                                         button
                                             .shadow(palette.lift_1())
                                             .cursor_pointer()

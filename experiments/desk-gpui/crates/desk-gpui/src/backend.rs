@@ -75,7 +75,9 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
-use crate::thread_pane::session_tool_approvals::{ToolApprovalFailure, ToolApprovalLoad};
+use crate::thread_pane::session_tool_approvals::{
+    ToolApprovalFailure, ToolApprovalLoad, is_af_bound,
+};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +133,7 @@ pub struct ThreadLoadedPayload {
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
     pub archived: bool,
+    pub af_bound: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
@@ -3128,6 +3131,7 @@ impl BackendController {
                         .archived_at
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty());
+                    let af_bound = is_af_bound(&snap.session);
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
                     Ok(ThreadLoadedPayload {
@@ -3140,6 +3144,7 @@ impl BackendController {
                         work_items,
                         seq,
                         archived,
+                        af_bound,
                         project_archived,
                         project_id,
                         last_user_prompt,

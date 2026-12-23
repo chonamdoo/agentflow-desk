@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use desk_protocol::{
-    ApprovalOutcome, DeskError, FoldedApprovalDecision, FoldedApprovalRecord, SessionToolApproval,
-    ToolApprovalStatus,
+    ApprovalOutcome, DeskError, FoldedApprovalDecision, FoldedApprovalRecord, Session,
+    SessionToolApproval, ToolApprovalStatus,
 };
 use serde_json::Value;
 
 use crate::inbox_pane::InboxItemView;
 
 const ITEM_PREFIX: &str = "tool-approval:";
+const AF_SESSION_PREFIX: &str = "af:";
 const BODY_CHAR_LIMIT: usize = 4000;
 const COMMAND_KEYS: [&str; 2] = ["command", "cmd"];
 const PATH_KEYS: [&str; 4] = ["file_path", "path", "filePath", "notebook_path"];
@@ -33,6 +34,15 @@ pub struct ToolApprovalGate {
     pub read_only: bool,
     pub full_stop: bool,
     pub host_hold: bool,
+    pub af_bound: bool,
+}
+
+pub fn is_af_bound(session: &Session) -> bool {
+    session.id.starts_with(AF_SESSION_PREFIX)
+        || session
+            .af_run
+            .as_deref()
+            .is_some_and(|run| !run.trim().is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +57,7 @@ pub enum ToolApprovalFailure {
     SignedOut,
     ReadOnly,
     FullStop,
+    HostHold,
     MobileRisk,
     Settled,
     Unsupported,
@@ -61,6 +72,7 @@ impl From<&DeskError> for ToolApprovalFailure {
             (_, Some("tool_approval_actor_forbidden")) => Self::ReadOnly,
             (_, Some("mobile_tool_risk_blocked")) => Self::MobileRisk,
             (_, Some("estop_active")) => Self::FullStop,
+            (_, Some("host_boot_hold")) => Self::HostHold,
             (
                 _,
                 Some(
@@ -110,13 +122,16 @@ impl ToolApprovals {
         let session_changed = self.session_id.as_deref() != session_id;
         let server_changed = self.generation != generation;
         if session_changed || server_changed {
-            let latest_request = self.latest_request + 1;
-            *self = Self {
-                session_id: session_id.map(str::to_string),
-                generation,
-                latest_request,
-                ..Self::default()
-            };
+            let before = std::mem::take(self);
+            self.session_id = session_id.map(str::to_string);
+            self.generation = generation;
+            self.latest_request = before.latest_request + 1;
+            if !server_changed {
+                self.deciding = before.deciding;
+                self.answered = before.answered;
+                self.unconfirmed = before.unconfirmed;
+                self.read_only = before.read_only;
+            }
         }
         let was_reachable = self.gate.connected && !self.gate.signed_out;
         let reachable = gate.connected && !gate.signed_out;
@@ -228,8 +243,8 @@ impl ToolApprovals {
         settled
     }
 
-    pub fn begin(&mut self, item_id: &str) -> Option<SessionToolApproval> {
-        if self.gate_reason().is_some() {
+    pub fn begin(&mut self, item_id: &str, approve: bool) -> Option<SessionToolApproval> {
+        if self.gate_reason().is_some() || (approve && self.stop_reason().is_some()) {
             return None;
         }
         let record = self
@@ -250,14 +265,16 @@ impl ToolApprovals {
         result: Result<SessionToolApproval, ToolApprovalFailure>,
     ) -> (Option<FoldedApprovalRecord>, Option<ToolApprovalLoad>) {
         let id = approval.approval_id.as_str();
-        if self.session_id.as_deref() != Some(approval.session_id.as_str())
-            || !self.deciding.remove(id)
-        {
+        if !self.deciding.remove(id) {
             return (None, None);
         }
+        let open_here = self.session_id.as_deref() == Some(approval.session_id.as_str());
         let failure = match result {
             Ok(saved) => {
                 self.answered.insert(id.to_string());
+                if !open_here {
+                    return (None, None);
+                }
                 self.pending.retain(|record| record.approval_id != id);
                 self.latest_request += 1;
                 let approved = matches!(
@@ -283,15 +300,19 @@ impl ToolApprovals {
                 self.read_only = true;
                 None
             }
+            ToolApprovalFailure::Unreachable => {
+                self.unconfirmed.insert(id.to_string());
+                None
+            }
             ToolApprovalFailure::Settled => None,
-            ToolApprovalFailure::Unreachable => Some(OUTCOME_UNKNOWN),
             ToolApprovalFailure::SignedOut => Some(SIGNED_OUT),
             ToolApprovalFailure::FullStop => Some(FULL_STOP),
+            ToolApprovalFailure::HostHold => Some(HOST_HOLD),
             ToolApprovalFailure::MobileRisk => Some(MOBILE_RISK),
             ToolApprovalFailure::Unsupported | ToolApprovalFailure::Rejected => Some(DECIDE_FAILED),
         };
-        if failure == ToolApprovalFailure::Unreachable {
-            self.unconfirmed.insert(id.to_string());
+        if !open_here {
+            return (None, None);
         }
         if let Some(notice) = notice {
             self.notices.insert(id.to_string(), notice);
@@ -312,6 +333,7 @@ impl ToolApprovals {
 
     pub fn cards(&self) -> Vec<ToolApprovalCard> {
         let gate_reason = self.gate_reason();
+        let stop_reason = self.stop_reason();
         self.pending
             .iter()
             .map(|record| {
@@ -320,10 +342,18 @@ impl ToolApprovals {
                     .contains(&record.approval_id)
                     .then_some(SENDING);
                 let blocked = gate_reason.or(sending);
+                let unconfirmed = self
+                    .unconfirmed
+                    .contains(&record.approval_id)
+                    .then_some(OUTCOME_UNKNOWN);
                 ToolApprovalCard {
                     item: view_of(record),
-                    enabled: blocked.is_none(),
-                    notice: blocked.or_else(|| self.notices.get(&record.approval_id).copied()),
+                    can_approve: blocked.is_none() && stop_reason.is_none(),
+                    can_reject: blocked.is_none(),
+                    notice: blocked
+                        .or(stop_reason)
+                        .or_else(|| self.notices.get(&record.approval_id).copied())
+                        .or(unconfirmed),
                 }
             })
             .collect()
@@ -337,14 +367,20 @@ impl ToolApprovals {
             Some(SIGNED_OUT)
         } else if self.read_only || gate.read_only || gate.archived {
             Some(READ_ONLY)
-        } else if gate.full_stop {
-            Some(FULL_STOP)
-        } else if gate.host_hold {
-            Some(HOST_HOLD)
         } else if let Some(notice) = self.load_notice {
             Some(notice)
         } else if !self.verified {
             Some(CHECKING)
+        } else {
+            None
+        }
+    }
+
+    fn stop_reason(&self) -> Option<&'static str> {
+        if self.gate.host_hold {
+            Some(HOST_HOLD)
+        } else if self.gate.full_stop && !self.gate.af_bound {
+            Some(FULL_STOP)
         } else {
             None
         }
@@ -354,7 +390,8 @@ impl ToolApprovals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolApprovalCard {
     pub item: InboxItemView,
-    pub enabled: bool,
+    pub can_approve: bool,
+    pub can_reject: bool,
     pub notice: Option<&'static str>,
 }
 
@@ -362,7 +399,8 @@ impl ToolApprovalCard {
     pub fn from_inbox(item: InboxItemView) -> Self {
         Self {
             item,
-            enabled: true,
+            can_approve: true,
+            can_reject: true,
             notice: None,
         }
     }
@@ -405,15 +443,18 @@ fn settled_without_answer(
         }
         ToolApprovalStatus::Expired => {
             let reason = match now.decision_reason.as_deref() {
-                Some("estop_active") => "전체 정지",
-                Some("turn_cancelled") => "대화 멈춤",
-                _ => "승인 시간 지남",
+                Some("expired") => Some("승인 시간 지남"),
+                Some("estop_active") => Some("전체 정지"),
+                Some("turn_cancelled") => Some("대화 멈춤"),
+                Some("server_restarted") => Some("서버 다시 시작"),
+                Some("process_exited") => Some("실행이 먼저 끝남"),
+                _ => None,
             };
             FoldedApprovalRecord::with_outcome(
                 item_id,
                 title,
                 FoldedApprovalDecision::Unknown,
-                ApprovalOutcome::not_run(Some(reason.to_string())),
+                ApprovalOutcome::not_run(reason.map(str::to_string)),
             )
         }
         ToolApprovalStatus::Pending | ToolApprovalStatus::Unknown => {

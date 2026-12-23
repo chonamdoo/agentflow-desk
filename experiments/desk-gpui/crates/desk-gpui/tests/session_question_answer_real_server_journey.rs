@@ -304,15 +304,28 @@ sys.stdout.flush()
     claude_path
 }
 
-fn seed_settings(data_dir: &Path, claude_bin: &Path) {
+fn write_fake_agy(bin_dir: &Path, logs_dir: &Path) -> PathBuf {
+    let path = bin_dir.join("agy");
+    let script = include_str!("support/fake_agy_tool_approval.py").replace(
+        "__LOGS_DIR__",
+        &serde_json::to_string(&logs_dir.display().to_string()).expect("encode logs_dir"),
+    );
+    fs::write(&path, script).expect("write fake agy");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod agy");
+    path
+}
+
+fn seed_settings(data_dir: &Path, claude_bin: &Path, agy_bin: &Path) {
     fs::create_dir_all(data_dir).expect("mkdir data_dir");
     let settings = json!({
         "setupCompleted": true,
         "setup": { "completed": true },
         "providers": {
             "claude": { "path": claude_bin.display().to_string() },
+            "agy": { "path": agy_bin.display().to_string() },
             "allowlist": [
-                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                { "provider": "agy", "model": "gemini-4-neon", "account": "default" }
             ]
         }
     });
@@ -323,7 +336,7 @@ fn seed_settings(data_dir: &Path, claude_bin: &Path) {
     .expect("write settings.json");
 }
 
-fn start_isolated_server(journey: &Journey, token: &str) -> String {
+fn start_isolated_server(journey: &Journey, token: &str, port: u16) -> String {
     let root = &journey.root;
     let data_dir = root.join("data");
     let lock_home = root.join("lock-home");
@@ -336,7 +349,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
     cmd.arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg("0")
+        .arg(port.to_string())
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("--lock-home")
@@ -351,7 +364,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_bin)
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
-        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("bin/agy"))
         .env("AGENT_FLOW_STATE_ROOT", &state_root)
         .env("PATH", format!("{}:{base_path}", root.join("bin").display()))
         .env_remove("AGY_HOME")
@@ -445,6 +458,17 @@ fn create_supervised_session(
     workspace_dir: &Path,
     title: &str,
 ) -> Result<String, String> {
+    let claude = ("claude", "claude-sonnet-4-6");
+    create_provider_session(base_url, project_id, workspace_dir, title, claude)
+}
+
+fn create_provider_session(
+    base_url: &str,
+    project_id: &str,
+    workspace_dir: &Path,
+    title: &str,
+    (provider, model): (&str, &str),
+) -> Result<String, String> {
     let (st, created) = http_json(
         base_url,
         "POST",
@@ -452,8 +476,8 @@ fn create_supervised_session(
         HOST_TOKEN,
         Some(&json!({
             "projectId": project_id,
-            "provider": "claude",
-            "model": "claude-sonnet-4-6",
+            "provider": provider,
+            "model": model,
             "role": "worker",
             "autonomy": "supervised",
             "title": title,
@@ -2553,9 +2577,10 @@ pub fn run() {
     let workspace_dir = root.join("workspace");
     fs::create_dir_all(&workspace_dir).expect("mkdir workspace");
     let claude_bin = write_fake_claude_question_script(&bin_dir, &logs_dir);
-    seed_settings(&data_dir, &claude_bin);
+    let agy_bin = write_fake_agy(&bin_dir, &logs_dir);
+    seed_settings(&data_dir, &claude_bin, &agy_bin);
 
-    let base_url = start_isolated_server(&journey, HOST_TOKEN);
+    let base_url = start_isolated_server(&journey, HOST_TOKEN, 0);
 
     let (st_proj, proj_json) = http_json(
         &base_url,
@@ -2674,7 +2699,7 @@ pub fn run() {
                             project_id: &project_id,
                             workspace_dir: &workspace_dir,
                             logs_dir: &logs_dir,
-                            db: &journey_app.root.join("data").join("agentflow.db"),
+                            journey: &journey_app,
                         })
                         .await
                     }
