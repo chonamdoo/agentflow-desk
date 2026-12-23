@@ -34,8 +34,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -204,12 +204,13 @@ class BotParityViewModelsAndContractTest {
         vm.resolveBrowserWall("bot-1", "finish", "run-1", "wall-key-1")
         runCurrent()
         assertTrue("wall-key-1" in vm.state.value.dismissedWallKeys)
-        assertEquals("브라우저 작업을 마무리했습니다", vm.messages.first())
-
         vm.resolveBrowserWall("bot-1", "abort", "run-2", "wall-key-2")
         runCurrent()
         assertTrue("wall-key-2" in vm.state.value.dismissedWallKeys)
-        assertEquals("브라우저 작업을 그만뒀어요", vm.messages.first())
+        val said = mutableListOf<String>()
+        backgroundScope.launch { vm.messages.collect { said += it } }
+        runCurrent()
+        assertEquals(listOf("브라우저 작업을 마무리했습니다", "브라우저 작업을 그만뒀어요"), said.takeLast(2))
         assertEquals(listOf("finish" to "run-1", "abort" to "run-2"), resolvedWalls)
     }
 
