@@ -1026,6 +1026,27 @@ mod tests {
         .expect("read deleted history state")
     }
 
+    fn purge_and_expect_history_gone(data_dir: &std::path::Path) {
+        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open restored db");
+        for _ in 0..4 {
+            db.run_history_purge_batch(50).expect("purge batch");
+        }
+        db.with_conn(|conn| {
+            let left: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM p4_room_messages WHERE room_id = 'room-2977')
+                      + (SELECT COUNT(*) FROM bot_chat_messages
+                         WHERE conversation_id = 'conv-2977')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .expect("purged rows stay purged");
+        db.close().expect("close restored db");
+    }
+
     #[tokio::test]
     async fn restored_backup_keeps_deleted_rooms_and_bot_conversations_deleted() {
         let root = temp_root("restore-keeps-deletions");
@@ -1158,25 +1179,9 @@ mod tests {
         assert_eq!(messages["messages"], json!([]), "{messages}");
         h.shutdown().await;
 
-        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
-            .expect("open restored db");
-        for _ in 0..4 {
-            db.run_history_purge_batch(50).expect("purge batch");
-        }
-        db.with_conn(|conn| {
-            let left: i64 = conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM p4_room_messages WHERE room_id = 'room-2977')
-                      + (SELECT COUNT(*) FROM bot_chat_messages
-                         WHERE conversation_id = 'conv-2977')",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(left, 0);
-            Ok(())
-        })
-        .expect("purged rows stay purged");
-        db.close().expect("close restored db");
-        drop(db);
+        purge_and_expect_history_gone(&data_dir);
+        restore(&before);
+        purge_and_expect_history_gone(&data_dir);
 
         for name in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
             let _ = fs::remove_file(data_dir.join(name));

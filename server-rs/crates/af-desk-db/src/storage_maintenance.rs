@@ -594,6 +594,12 @@ pub fn read_live_memory_restore_snapshot(
     Ok(snapshot)
 }
 
+#[derive(Default)]
+struct LiveDeletions {
+    memory: MemoryRestoreSnapshot,
+    purges: Vec<HistoryPurgeRecord>,
+}
+
 struct HistoryPurgeRecord {
     kind: String,
     owner_id: String,
@@ -1247,8 +1253,7 @@ fn prepare_staged_backup_file<T>(
     backup_byte_len: u64,
     migrations_dir: Option<&Path>,
     staged_path: &Path,
-    live_memory_snapshot: &MemoryRestoreSnapshot,
-    live_purges: &[HistoryPurgeRecord],
+    live: &LiveDeletions,
     sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
 ) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
     cleanup_sqlite_staging_files(staged_path);
@@ -1304,8 +1309,8 @@ fn prepare_staged_backup_file<T>(
             crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)?;
         }
         let outcome = sanitize_staged(db_path, staged_path)?;
-        let memory_report = reconcile_staged_memory_tombstones(staged_path, live_memory_snapshot)?;
-        reapply_staged_history_purges(staged_path, live_purges)?;
+        let memory_report = reconcile_staged_memory_tombstones(staged_path, &live.memory)?;
+        reapply_staged_history_purges(staged_path, &live.purges)?;
         verify_sqlite_snapshot_readonly(staged_path, false)?;
         fsync_file(staged_path)?;
         Ok((outcome, memory_report))
@@ -1343,7 +1348,7 @@ pub fn restore_offline_verified_backup_staged<T>(
     }
 
     let mut live_journal_guard = LiveJournalModeGuard::new(db_path);
-    let live_memory_snapshot = if db_path.is_file() {
+    let live = if db_path.is_file() {
         {
             let live_conn = Connection::open(db_path)?;
             live_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
@@ -1364,15 +1369,12 @@ pub fn restore_offline_verified_backup_staged<T>(
             live_journal_guard.restore_wal = previous_mode.eq_ignore_ascii_case("wal");
             live_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
         }
-        read_live_memory_restore_snapshot(db_path)?
+        LiveDeletions {
+            memory: read_live_memory_restore_snapshot(db_path)?,
+            purges: read_live_history_purges(db_path)?,
+        }
     } else {
-        MemoryRestoreSnapshot::default()
-    };
-
-    let live_purges = if db_path.is_file() {
-        read_live_history_purges(db_path)?
-    } else {
-        Vec::new()
+        LiveDeletions::default()
     };
 
     let file_name = db_path
@@ -1390,8 +1392,7 @@ pub fn restore_offline_verified_backup_staged<T>(
         meta.len(),
         migrations_dir,
         &staged_path,
-        &live_memory_snapshot,
-        &live_purges,
+        &live,
         sanitize_staged,
     )?;
 
