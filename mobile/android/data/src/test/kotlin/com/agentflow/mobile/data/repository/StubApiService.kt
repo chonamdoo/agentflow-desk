@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
+import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
@@ -143,6 +144,8 @@ open class StubApiService : AgentFlowApiService {
         Response.success(EstopResponseDto())
     override suspend fun resolveInboxItem(id: String, request: ResolveInboxRequestDto): Response<Unit> =
         Response.success(Unit)
+    override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
+        Response.success(AfOperationResponseDto())
     // Paths under test must not reach these endpoints; fail loudly if they do.
     override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
     override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
@@ -159,6 +162,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun resumeRoomDelivery(roomId: String, request: Map<String, String>, binding: HostBinding): Response<JsonObject> = unused()
     override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto, binding: HostBinding): Response<JsonObject> = unused()
     override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
+    override suspend fun haltRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun commitRoomCard(roomId: String, cardId: String, request: CommitRoomCardRequestDto): Response<JsonObject> = unused()
     override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()

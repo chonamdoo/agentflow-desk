@@ -447,6 +447,11 @@ interface RoomRepository {
         roomId: String,
         reason: String? = null,
     ): Result<RoomSummary>
+    suspend fun stopRoom(
+        roomId: String,
+        reason: String? = null,
+        botId: String?,
+    ): Result<RoomSummary>
     suspend fun commitRoomCard(
         roomId: String,
         cardId: String,
