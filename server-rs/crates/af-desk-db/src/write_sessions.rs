@@ -4965,6 +4965,8 @@ impl DeskDb {
         let (autonomy, autonomy_explicit) =
             if let Some(explicit) = body_autonomy.filter(|_| body_explicit_flag != Some(false)) {
                 (explicit.to_string(), true)
+            } else if crate::models::is_read_only_chat(source.forked_from.as_ref()) {
+                ("read_only".to_string(), true)
             } else if source_explicit {
                 (source.autonomy.clone(), true)
             } else {
@@ -7436,6 +7438,70 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn forking_a_review_or_side_chat_starts_read_only_unless_a_permission_is_written() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let providers = crate::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .chain(["acme-local"]);
+        for provider in providers {
+            let is_registered = af_protocol::providers::ProviderId::ALL
+                .iter()
+                .any(|registered| registered.id() == provider);
+            let stand_in = if is_registered { provider } else { "claude" };
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for is_explicit in [true, false] {
+                    let (source, _) = db
+                        .create_session(
+                            &json!({
+                                "provider": stand_in,
+                                "autonomy": "auto",
+                                "startMeta": { "autonomyExplicit": is_explicit },
+                                "forkedFrom": { "sessionId": "source", "kind": kind },
+                                "cwd": "/tmp",
+                            }),
+                            crate::write_usage::UsageInitiatorKind::Unknown,
+                        )
+                        .expect("create source");
+                    db.with_conn(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                            rusqlite::params![source.id, provider],
+                        )?)
+                    })
+                    .expect("store provider");
+                    let fork = |mut body: serde_json::Value| {
+                        if !is_registered {
+                            body["provider"] = json!(stand_in);
+                        }
+                        db.fork_session(
+                            &source.id,
+                            &body,
+                            crate::write_usage::UsageInitiatorKind::Unknown,
+                        )
+                        .expect("fork")
+                        .0
+                        .autonomy
+                    };
+                    let is_read_only = matches!(kind, "review" | "side_chat");
+                    let label = format!("{provider} {kind} {is_explicit}");
+                    let inherited = if is_read_only { "read_only" } else { "auto" };
+                    assert_eq!(fork(json!({})), inherited, "{label}");
+                    let from_settings =
+                        json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } });
+                    let expected = match (is_read_only, is_explicit) {
+                        (true, _) => "read_only",
+                        (false, true) => "auto",
+                        (false, false) => "full",
+                    };
+                    assert_eq!(fork(from_settings), expected, "{label}");
+                    assert_eq!(fork(json!({ "autonomy": "full" })), "full", "{label}");
+                }
+            }
+        }
     }
 
     #[test]
