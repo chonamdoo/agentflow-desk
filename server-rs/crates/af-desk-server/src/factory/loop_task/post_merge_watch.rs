@@ -13,29 +13,16 @@ use super::{
     FactorySupervisor, GhRepoState, PassReport, PassWorkCtx, build_inbox_notice,
     parse_github_remote_url, record_error, with_inbox_input,
 };
-use crate::capability::{Reason, State};
+use crate::capability::Reason;
+pub(crate) use crate::capability::misc::regression_watch_state as capability_state;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::factory::ports::{InboxNotice, PortError, RepoRef};
-use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch1::run_db;
 
 pub const UNSHIP_TRIGGER: &str = "Remove the polling in factory/loop_task/post_merge_watch.rs (read_signals and its call to GithubPort::commit_runs) and the factory.regression_watch capability gate when the af core reports post-merge CI, deployment and health results as events. Keep the state transitions, the pause, the inbox notice and the manual resume in af-factory-core and af-desk-db. Behavior after removal must equal AFDESK_B_OFF=1: no new watch starts, a running watch closes as unknown without reading, and a confirmed failure stays paused until a person resumes the factory.";
 
-const BUILT_STATE: State = State::Unavailable(Reason::Disabled);
 const CI_RUN_LIMIT: usize = 100;
 const LATEST_DEADLINE: Timestamp = 253_402_300_799;
-
-fn state_for(built: State, class_b_off: bool) -> State {
-    if class_b_off {
-        State::Unavailable(Reason::Disabled)
-    } else {
-        built
-    }
-}
-
-pub(crate) fn capability_state() -> State {
-    state_for(BUILT_STATE, is_class_b_off())
-}
 
 fn watch_deadline(since: Timestamp, limits: &FactoryLimits) -> Timestamp {
     let seconds = i64::try_from(limits.main_ci_watch_seconds).unwrap_or(i64::MAX);
@@ -323,6 +310,8 @@ pub(super) fn skip_stale<T>(result: Result<T, DbError>) -> Result<Option<T>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::State;
+    use crate::capability::misc::regression_watch_state_for as state_for;
 
     #[test]
     fn class_b_off_closes_an_open_watch() {
