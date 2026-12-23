@@ -758,6 +758,7 @@ pub struct ProviderDescriptor {
     pub min_usage_interval_secs: u64,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
+    pub login_store: Option<LoginStoreSpec>,
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
@@ -765,6 +766,74 @@ pub struct ProviderDescriptor {
 }
 
 impl ProviderDescriptor {
+    /// Returns the settings directories this provider keeps under a home or project root.
+    pub fn settings_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let config_dir = self.config_root.map(|spec| spec.dir);
+        let sync_dir = self
+            .cli_sync
+            .map(|spec| spec.user_dir)
+            .filter(|dir| Some(*dir) != config_dir);
+        config_dir.into_iter().chain(sync_dir)
+    }
+
+    /// Returns home-relative directories that hold this provider's settings or login.
+    pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let settings_dirs: Vec<&str> = self.settings_dirs().collect();
+        let login_dirs = self.login_store.map_or(&[][..], |spec| spec.home_dirs);
+        self.settings_dirs()
+            .chain(login_dirs.iter().copied().filter(move |dir| {
+                !settings_dirs
+                    .iter()
+                    .any(|root| Path::new(dir).starts_with(root))
+            }))
+    }
+
+    /// Returns credential files as home-relative `<dir>/<file>` paths.
+    pub fn credential_files(&self) -> impl Iterator<Item = String> + use<> {
+        let in_config_root = self.config_root.into_iter().flat_map(|spec| {
+            spec.blocked_files
+                .iter()
+                .map(move |file| format!("{}/{file}", spec.dir))
+        });
+        let in_login_store = self.login_store.into_iter().flat_map(|spec| {
+            spec.home_dirs
+                .iter()
+                .flat_map(move |dir| spec.files.iter().map(move |file| format!("{dir}/{file}")))
+        });
+        in_config_root.chain(in_login_store)
+    }
+
+    /// Returns the bare names of this provider's credential files.
+    pub fn credential_file_names(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let blocked_files = self.config_root.map_or(&[][..], |spec| spec.blocked_files);
+        let login_files = self.login_store.map_or(&[][..], |spec| spec.files);
+        blocked_files.iter().chain(login_files).copied()
+    }
+
+    /// Returns environment variables that can carry this provider's credentials or billing route.
+    pub fn credential_env_vars(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.account_env
+            .subscription_env_removals
+            .iter()
+            .copied()
+            .chain(
+                self.account_env
+                    .isolated_only_subscription_removals
+                    .iter()
+                    .copied(),
+            )
+            .chain([self.account_env.api_key.api_key_var])
+            .chain(self.account_env.api_key.base_url_var)
+            .chain(
+                self.account_env
+                    .api_key
+                    .clear_vars_without_endpoint
+                    .iter()
+                    .copied(),
+            )
+            .chain(self.account_env.api_key.always_clear_vars.iter().copied())
+    }
+
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
     pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
         self.to_dto_with_lock(
@@ -1078,6 +1147,13 @@ pub struct ConfigRootSpec {
     pub write_root: ConfigWriteRoot,
 }
 
+/// Login locations of a CLI whose credentials are not covered by `config_root`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginStoreSpec {
+    pub home_dirs: &'static [&'static str],
+    pub files: &'static [&'static str],
+}
+
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
 #[derive(Debug, Clone, Copy)]
 pub struct AccountEnvSpec {
@@ -1104,8 +1180,8 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
-    #[cfg(feature = "synthetic-provider")]
-    SyntheticHome,
+    #[cfg(any(test, feature = "synthetic-provider"))]
+    Custom(&'static str),
 }
 
 impl ProfileDirEnv {
@@ -1115,8 +1191,8 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
-            #[cfg(feature = "synthetic-provider")]
-            Self::SyntheticHome => "SYNTHETIC_HOME",
+            #[cfg(any(test, feature = "synthetic-provider"))]
+            Self::Custom(name) => name,
         }
     }
 }
@@ -1318,6 +1394,106 @@ pub struct ProviderCapabilitiesDto {
     pub hooks: bool,
     pub skill_switches: bool,
     pub visual_decision: VisualDecisionSupport,
+}
+
+const fn is_guardable_login_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'.' {
+        return false;
+    }
+    let mut segment_start = 0;
+    let mut index = 0;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            let is_relative_segment = match index - segment_start {
+                0 => true,
+                1 => bytes[segment_start] == b'.',
+                2 => bytes[segment_start] == b'.' && bytes[segment_start + 1] == b'.',
+                _ => false,
+            };
+            if is_relative_segment {
+                return false;
+            }
+            segment_start = index + 1;
+        } else if matches!(
+            bytes[index],
+            0..=b' ' | 0x7f | b'\\' | b'A'..=b'Z' | b'*' | b'?'
+        ) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn is_guardable_settings_dir(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' {
+            return false;
+        }
+        index += 1;
+    }
+    is_guardable_login_dir(dir)
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let config_ok = match descriptor.config_root {
+        Some(spec) => is_guardable_settings_dir(spec.dir),
+        None => true,
+    };
+    let sync_ok = match descriptor.cli_sync {
+        Some(spec) => is_guardable_settings_dir(spec.user_dir),
+        None => true,
+    };
+    config_ok && sync_ok
+}
+
+const fn has_guardable_login_dirs(descriptor: &ProviderDescriptor) -> bool {
+    let Some(spec) = descriptor.login_store else {
+        return true;
+    };
+    let mut index = 0;
+    while index < spec.home_dirs.len() {
+        if !is_guardable_login_dir(spec.home_dirs[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < SupportedProvider::ALL.len() {
+        assert!(
+            has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
+            "config_root and cli_sync must use a lowercase single-segment dot directory"
+        );
+        assert!(
+            has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
+            "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments"
+        );
+        index += 1;
+    }
+};
+
+pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+    let registered = SupportedProvider::ALL
+        .into_iter()
+        .map(SupportedProvider::descriptor);
+    #[cfg(test)]
+    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR, &tests::LOCAL_DESCRIPTOR]);
+    registered
+}
+
+pub(crate) fn private_home_dirs_of_other_providers(
+    owner: SupportedProvider,
+) -> impl Iterator<Item = &'static str> {
+    registered_descriptors()
+        .filter(move |descriptor| descriptor.id != owner.descriptor().id)
+        .flat_map(ProviderDescriptor::private_home_dirs)
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -2541,8 +2717,145 @@ impl SupportedProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic",
+        aliases: &[],
+        cli_sync: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".synthetic",
+            blocked_files: &["synthetic-login.json"],
+            write_root: ConfigWriteRoot::Home,
+        }),
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".synthetic-store", ".config/synthetic"],
+            files: &["synthetic-store.json"],
+        }),
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
+            subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
+            isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
+            api_key: ApiKeyEnv {
+                api_key_var: "SYNTHETIC_API_KEY",
+                base_url_var: Some("SYNTHETIC_BASE_URL"),
+                clear_vars_without_endpoint: &["SYNTHETIC_API_BASE"],
+                always_clear_vars: &["SYNTHETIC_ALT_KEY"],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
+    pub(crate) static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic-local",
+        aliases: &[],
+        cli_sync: None,
+        config_root: None,
+        login_store: None,
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom(""),
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            api_key: ApiKeyEnv {
+                api_key_var: "",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
+    #[test]
+    fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
+        for descriptor in registered_descriptors() {
+            assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
+            assert!(has_guardable_login_dirs(descriptor), "{}", descriptor.id);
+            let is_local = descriptor.id == LOCAL_DESCRIPTOR.id;
+            assert_eq!(
+                descriptor.settings_dirs().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                descriptor.credential_files().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            let env_vars: Vec<&str> = descriptor.credential_env_vars().collect();
+            assert!(
+                env_vars.contains(&descriptor.account_env.api_key.api_key_var),
+                "{}",
+                descriptor.id
+            );
+            for key in descriptor.account_env.isolated_only_subscription_removals {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            if let Some(base_url_var) = descriptor.account_env.api_key.base_url_var {
+                assert!(
+                    env_vars.contains(&base_url_var),
+                    "{} {base_url_var}",
+                    descriptor.id
+                );
+            }
+            for key in descriptor.account_env.api_key.clear_vars_without_endpoint {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+            for key in descriptor.account_env.api_key.always_clear_vars {
+                assert!(env_vars.contains(key), "{} {key}", descriptor.id);
+            }
+        }
+        assert_eq!(
+            registered_descriptors().count(),
+            SupportedProvider::ALL.len() + 2
+        );
+        let unguardable = ProviderDescriptor {
+            config_root: Some(ConfigRootSpec {
+                dir: "plain",
+                blocked_files: &[],
+                write_root: ConfigWriteRoot::Home,
+            }),
+            ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+        };
+        assert!(!has_guardable_settings_dirs(&unguardable));
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "plain",
+            ".config/nested",
+            ".config\\nested",
+            ".Mixed",
+            ".glob*",
+            ".wild?",
+            ".with space",
+            ".tab\tname",
+        ] {
+            assert!(!is_guardable_settings_dir(rejected), "{rejected}");
+        }
+        assert!(is_guardable_settings_dir(".synthetic-cli"));
+        for rejected in [
+            "",
+            "synthetic/login",
+            "/.synthetic",
+            ".synthetic/",
+            ".synthetic//login",
+            ".synthetic/./login",
+            ".synthetic/../login",
+            ".synthetic/Login",
+            ".Synthetic/login",
+            ".synthetic\\login",
+            ".synthetic/*",
+        ] {
+            assert!(!is_guardable_login_dir(rejected), "{rejected}");
+        }
+        for accepted in [".synthetic", ".synthetic/login", ".config/synthetic"] {
+            assert!(is_guardable_login_dir(accepted), "{accepted}");
+        }
+    }
 
     #[test]
     fn every_descriptor_repeats_its_shared_registration() {

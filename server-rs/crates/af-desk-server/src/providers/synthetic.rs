@@ -64,8 +64,9 @@ impl ProviderAdapter for SyntheticAdapter {
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: None,
         config_root: None,
+        login_store: None,
         account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::SyntheticHome,
+            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
             api_key: ApiKeyEnv {

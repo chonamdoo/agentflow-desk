@@ -4944,8 +4944,6 @@ fn build_login_command_payload(
                 &home_dir,
             )
         }
-        #[cfg(feature = "synthetic-provider")]
-        ProfileDirEnv::SyntheticHome => None,
         ProfileDirEnv::CodexHome => {
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
@@ -4979,6 +4977,8 @@ fn build_login_command_payload(
                 "profileDir": dir,
             }))
         }
+        #[cfg(any(test, feature = "synthetic-provider"))]
+        ProfileDirEnv::Custom(_) => None,
     }
 }
 

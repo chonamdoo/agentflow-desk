@@ -1099,6 +1099,7 @@ impl ProviderAdapter for ClaudeAdapter {
             write_root: ConfigWriteRoot::Claude,
             blocked_files: &[".credentials.json"],
         }),
+        login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
