@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { findCardAttachBlocked } from "./af-attach";
 import type { ExecuteAf } from "./af-card-actions";
@@ -57,6 +58,7 @@ export function AfCardList({
   onFilterChange?: () => void;
   abortDeadlineMs?: number;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
@@ -561,6 +563,8 @@ export function AfCardList({
         }
         if (result.code === 4 && op === "resume") {
           toast.warning("정리가 남아 있어 작업을 재개하지 못했습니다.");
+        } else if (result.code === 4 && op === "merge") {
+          toast.warning(t("project.mergeUnconfirmed"));
         } else if (result.code === 4) {
           toast.info(afPendingMessage(op));
         } else {

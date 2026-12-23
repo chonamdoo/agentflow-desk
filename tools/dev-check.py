@@ -4,6 +4,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +52,8 @@ TOOLCHAINS = {
     "server": [["rustc", "-vV"], ["cargo", "-V"]],
 }
 
-VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE"}
+VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
+                "CARGO_INCREMENTAL"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
 
 STATE_TASKS = ("server", "gpui")
@@ -62,6 +65,15 @@ TTL = 86400
 RUST_SLOT_CPUS = 4
 RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
+
+GALLERY_TARGET = "experiments/desk-gpui/target/gallery"
+RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target",
+                f"{GALLERY_TARGET}/observe-target", f"{GALLERY_TARGET}/base-observe-target")
+CACHE_FOLDERS = ("incremental", "deps")
+SWEEP_EVERY = 1800
+CACHE_IDLE = 12 * 3600
+CACHE_GRACE = 3600
+CACHE_BUDGET = 100 * 2**30
 
 
 def rust_slots(cpus, memory):
@@ -83,9 +95,9 @@ def pressure():
         return None
 
 
-def lock_file(path, create=True):
+def lock_file(path, create=True, folder=None):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(path, flags, 0o600, dir_fd=folder)
     handle = os.fdopen(fd, "r+b", buffering=0)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
@@ -156,6 +168,117 @@ def git(*args, feed=b""):
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
+
+
+def linked_worktrees():
+    code, out = git("worktree", "list", "--porcelain", "-z")
+    blocks = [] if code else [block.split(b"\0") for block in out.split(b"\0\0") if block]
+    return [Path(os.fsdecode(fields[0].removeprefix(b"worktree "))) for fields in blocks[1:]
+            if not any(field.split(b" ")[0] == b"locked" for field in fields)]
+
+
+def cache_profiles(root):
+    root = Path(os.path.realpath(root))
+    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release")]
+    return [folder for folder in folders
+            if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
+
+
+def caches(profile):
+    return [profile / name for name in CACHE_FOLDERS if (profile / name).is_dir()]
+
+
+def last_use(profile):
+    return max(path.stat().st_mtime for path in [profile, *caches(profile)])
+
+
+def disk_bytes(folders):
+    if not folders:
+        return 0
+    done = subprocess.run(["du", "-sk", "--", *map(str, folders)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return sum(int(line.split(b"\t")[0]) for line in done.stdout.splitlines()) * 1024
+
+
+def in_use(root):
+    opened = subprocess.run(["lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fpn"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    commands = subprocess.run(["ps", "-axww", "-o", "command="], stdout=subprocess.PIPE).stdout
+    if b"p%d" % os.getpid() not in opened.splitlines() or not commands:
+        raise OSError("lsof or ps did not list the running processes")
+    names = "|".join(re.escape(name) for name in {str(root), os.path.realpath(root)})
+    return re.search(rf"(?:{names})(?![\w.-])", os.fsdecode(opened + commands)) is not None
+
+
+def clean_profile(root, profile, idle):
+    with ExitStack() as stack:
+        folder = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, folder)
+        handle = stack.enter_context(lock_file(".cargo-lock", create=False, folder=folder))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if root not in linked_worktrees() or time.time() - last_use(profile) <= idle or in_use(root):
+            return False
+        if profile not in cache_profiles(root) or not os.path.samestat(os.fstat(folder), profile.stat()):
+            return False
+        for cache in caches(profile):
+            shutil.rmtree(cache.name, dir_fd=folder)
+        return True
+
+
+def sweep(automatic=False):
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
+    code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code:
+        raise ValueError("sweep needs a Git repository")
+    with lock_file(Path(os.fsdecode(out.rstrip(b"\n"))) / "af-dev-check-sweep.log") as log:
+        def note(**fields):
+            line = json.dumps({"event": "af-dev-check-sweep", "timestamp": int(time.time()), **fields})
+            log.write(line.encode() + b"\n")
+            if not automatic:
+                print(line, flush=True)
+
+        try:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("dev-check: another sweep is running", file=sys.stderr)
+            return
+        last = os.fstat(log.fileno())
+        if automatic and last.st_size and time.time() - last.st_mtime < SWEEP_EVERY:
+            return
+        log.truncate(0)
+        found, cleaned = [], []
+        for root in linked_worktrees():
+            try:
+                found += [(last_use(profile), root, profile, disk_bytes(caches(profile)))
+                          for profile in cache_profiles(root)]
+            except OSError as exc:
+                note(skipped=str(root), error=str(exc))
+        total = sum(size for *_, size in found)
+        for used, root, profile, size in sorted(found):
+            idle = CACHE_GRACE if total > CACHE_BUDGET else CACHE_IDLE
+            if not size or time.time() - used <= idle:
+                continue
+            try:
+                if clean_profile(root, profile, idle):
+                    cleaned.append(str(profile))
+                    total -= size
+            except OSError as exc:
+                note(skipped=str(profile), error=str(exc))
+        note(cleaned=cleaned, kept_bytes=total)
+
+
+def start_sweep():
+    try:
+        for profile in cache_profiles(ROOT):
+            os.utime(profile)
+        subprocess.Popen([sys.executable, str(ROOT / "tools/dev-check.py"), "sweep", "--automatic"], cwd="/",
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        print(f"dev-check: build folder sweep not started: {exc}", file=sys.stderr)
 
 
 def covers(prefix, path):
@@ -299,15 +422,25 @@ def surroundings(task):
     return [variables, binaries, env_files, extra, state]
 
 
-def gpui_observe_required(task, args):
-    if task != "gpui" or sys.platform != "darwin":
-        return False
+def package_name(spec):
+    if "://" not in spec:
+        return spec.split("@", 1)[0].split(":", 1)[0]
+    url, _, fragment = spec.partition("#")
+    return re.split("[@:]", fragment)[0] if fragment[:1].isalpha() else url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+def manifest_package(path):
+    try:
+        return tomllib.loads(path.read_text()).get("package", {}).get("name")
+    except (OSError, ValueError):
+        return None
+
+
+def selects_package(name, args, folder):
     flags = iter(args[:args.index("--")] if "--" in args else args)
-    packages, excluded, named_tests = [], [], []
-    workspace = all_tests = other_targets = False
+    packages, excluded = [], []
+    workspace, manifest = False, None
     for flag in flags:
-        if flag in ("-h", "--help", "-V", "--version"):
-            return False
         if flag in ("--workspace", "--all"):
             workspace = True
         elif flag in ("-p", "--package"):
@@ -318,6 +451,36 @@ def gpui_observe_required(task, args):
             excluded.append(next(flags, ""))
         elif flag.startswith("--exclude="):
             excluded.append(flag.split("=", 1)[1])
+        elif flag == "--manifest-path":
+            manifest = next(flags, "")
+        elif flag.startswith("--manifest-path="):
+            manifest = flag.split("=", 1)[1]
+    if manifest and not packages and not workspace:
+        packages = [found for found in [manifest_package(ROOT / folder / manifest)] if found]
+
+    def matches(spec):
+        return fnmatch.fnmatchcase(name, package_name(spec))
+
+    return not any(map(matches, excluded)) and (workspace or not packages or any(map(matches, packages)))
+
+
+def server_test_features(task, args):
+    if task != "server" or not selects_package("af-desk-server", args, TASKS[task][1]):
+        return []
+    return ["--features", "af-desk-server/test-support"]
+
+
+def gpui_observe_required(task, args):
+    if task != "gpui" or sys.platform != "darwin" or not selects_package("desk-gpui", args, TASKS[task][1]):
+        return False
+    flags = iter(args[:args.index("--")] if "--" in args else args)
+    named_tests = []
+    all_tests = other_targets = False
+    for flag in flags:
+        if flag in ("-h", "--help", "-V", "--version"):
+            return False
+        if flag in ("-p", "--package", "--exclude", "--manifest-path"):
+            next(flags, None)
         elif flag in ("--all-targets", "--tests"):
             all_tests = True
         elif flag == "--test":
@@ -332,13 +495,6 @@ def gpui_observe_required(task, args):
         ):
             other_targets = True
 
-    def match_pkg(spec):
-        return fnmatch.fnmatchcase("desk-gpui", spec.split("@", 1)[0].split(":", 1)[0])
-
-    if any(match_pkg(spec) for spec in excluded) or (
-        packages and not workspace and not any(match_pkg(spec) for spec in packages)
-    ):
-        return False
     if all_tests or not (named_tests or other_targets):
         return True
     return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
@@ -546,6 +702,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.pop("CARGO_INCREMENTAL", None)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
@@ -568,13 +725,15 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             spent.append(admitted - start)
         if record and fingerprint(task, args, tools) != key:
             record = None
-        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else []
+        extra = gpui_observe_args(stack, env) if gpui_observe_required(task, args) else server_test_features(task, args)
         code, rss, cpu = execute(command + extra + args, ROOT / directory if directory else None, env)
         if record and code == 0 and fingerprint(task, args, tools) == key:
             mark(record)
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            cpu_s=cpu, max_rss_bytes=rss)
+    if lane == "rust":
+        start_sweep()
     return code
 
 
@@ -598,6 +757,13 @@ def main():
     parser.add_argument("--force", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join([*TASKS, "changed"]))
     opts = parser.parse_args()
+    if opts.command in (["sweep"], ["sweep", "--automatic"]):
+        try:
+            sweep(automatic=len(opts.command) == 2)
+            return 0
+        except (OSError, ValueError) as exc:
+            print(f"dev-check: {exc}", file=sys.stderr)
+            return 1
     if not opts.command or opts.command[0] not in [*TASKS, "changed"]:
         parser.error("expected one of " + ", ".join([*TASKS, "changed"]))
     task, *args = opts.command

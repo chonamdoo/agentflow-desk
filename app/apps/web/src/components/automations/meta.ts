@@ -9,6 +9,7 @@ import type {
 } from "@codeden/contracts";
 import type { DsStatusTone } from "@/components/ui/badge";
 import { describeCron } from "@/lib/cron";
+import type { MessageKey } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 
 /** Plain names of the events an automation can react to (§10), read after "When". */
@@ -160,24 +161,24 @@ export const TRIGGER_TYPE_LABEL: Record<AutomationTrigger["type"], string> = {
   manual: "Manual",
 };
 
-export const RUN_STATUS: Record<AutomationRunStatus, { label: string; tone: DsStatusTone }> = {
-  queued: { label: "Queued", tone: "idle" },
-  running: { label: "Running", tone: "running" },
-  completed: { label: "Completed", tone: "done" },
-  failed: { label: "Failed", tone: "failed" },
-  skipped: { label: "Skipped", tone: "refusal" },
-  cancelled: { label: "Cancelled", tone: "idle" },
+export const RUN_STATUS: Record<AutomationRunStatus, { label: MessageKey; tone: DsStatusTone }> = {
+  queued: { label: "status.run.queued", tone: "idle" },
+  running: { label: "status.run.running", tone: "running" },
+  completed: { label: "status.run.completed", tone: "done" },
+  failed: { label: "status.run.failed", tone: "failed" },
+  skipped: { label: "status.run.skipped", tone: "refusal" },
+  cancelled: { label: "status.run.cancelled", tone: "idle" },
 };
 
-export const SKIP_REASON: Record<NonNullable<AutomationRun["skipReason"]>, string> = {
-  overlap: "Previous run still going",
-  concurrency: "Concurrency cap reached",
-  quiet_hours: "Inside quiet hours",
-  daily_cap: "Daily maximum reached",
-  disabled: "Automation was off",
-  skipped_by_pm: "Skipped ahead of time",
-  conflict_skip: "Skipped on conflict",
-  factory_intake: "The factory loop owns intake",
+export const SKIP_REASON: Record<NonNullable<AutomationRun["skipReason"]>, MessageKey> = {
+  overlap: "status.skip.overlap",
+  concurrency: "status.skip.concurrency",
+  quiet_hours: "status.skip.quiet_hours",
+  daily_cap: "status.skip.daily_cap",
+  disabled: "status.skip.disabled",
+  skipped_by_pm: "status.skip.skipped_by_pm",
+  conflict_skip: "status.skip.conflict_skip",
+  factory_intake: "status.skip.factory_intake",
 };
 
 export const TRIGGERED_BY: Record<AutomationRun["triggeredBy"], string> = {

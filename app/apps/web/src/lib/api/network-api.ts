@@ -2,6 +2,10 @@ import {
   AuthStatus,
   DeskEnvironment,
   DeskSessionIdentity,
+  type DeviceDiscoveryRequest,
+  DeviceDiscoveryRequestSchema,
+  type DeviceDiscoveryResponse,
+  DeviceDiscoveryResponseSchema,
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
@@ -36,6 +40,7 @@ export interface NetworkApi {
   ): Promise<SetNetworkPasswordResponse>;
   signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
   signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
+  discoverDeviceQueries(input: DeviceDiscoveryRequest): Promise<DeviceDiscoveryResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -117,6 +122,12 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
   const parseTailscale = (v: unknown) => TailscaleStatus.parse(v);
   return {
     status: () => http.get("/network", parse),
+    discoverDeviceQueries: (input) =>
+      http.post(
+        "/personal-connections/device/discovery",
+        DeviceDiscoveryRequestSchema.parse(input),
+        DeviceDiscoveryResponseSchema.parse,
+      ),
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
@@ -252,6 +263,18 @@ export function mockNetworkApi(): NetworkApi {
   const words = ["maple", "river", "quiet", "orbit", "candle", "lantern", "harbor", "violet"];
   return {
     status: async () => structuredClone(status),
+    async discoverDeviceQueries(input) {
+      const parsed = DeviceDiscoveryRequestSchema.parse(input);
+      return DeviceDiscoveryResponseSchema.parse({
+        schema: 1,
+        deviceId: parsed.deviceId,
+        online: false,
+        supportedKinds: [],
+        allowedKinds: [],
+        availableKinds: [],
+        presenceExpiresInMs: 0,
+      });
+    },
     async setEnabled(enabled) {
       if (enabled && !status.passwordSet) {
         throw new ApiRequestError(400, "password_required", "Set a password first.");
@@ -338,7 +361,7 @@ export function mockNetworkApi(): NetworkApi {
         const scope = input?.scope ?? "mobile:standard";
         const code = `afp_mock_pair_${pairSeq}`;
         const pairId = `pair-${pairSeq}`;
-        const expiresAt = new Date(Date.now() + 120_000).toISOString();
+        const expiresAt = new Date(Date.now() + 300_000).toISOString();
         const params = new URLSearchParams({
           url: baseUrl,
           code,

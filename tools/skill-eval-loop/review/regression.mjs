@@ -75,8 +75,10 @@ export const manual = [
 
 function execute(check) {
   const target = check.target === "--lib" ? ["--lib"] : ["--test", check.target];
+  const pkg = check.pkg ?? server;
+  const features = pkg === server ? ["--features", "test-support"] : [];
   const args = ["test", "--locked", "--manifest-path", "server-rs/Cargo.toml", "-p",
-    check.pkg ?? server, ...target, "--", "--exact", ...check.tests];
+    pkg, ...features, ...target, "--", "--exact", ...check.tests];
   const output = run("cargo", args);
   const lines = new Set(output.split(/\r?\n/));
   for (const test of check.tests) {

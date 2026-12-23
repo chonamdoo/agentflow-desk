@@ -2,8 +2,6 @@ import {
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
-  DeviceDiscoveryRequestSchema,
-  DeviceDiscoveryResponseSchema,
   FeatureStatusResponseSchema,
   type MessageSender,
   Settings,
@@ -698,18 +696,6 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
           reason: null,
         },
         claudeSubscriptionVerificationRequired: true,
-      });
-    },
-    async discoverDeviceQueries(input) {
-      const parsed = DeviceDiscoveryRequestSchema.parse(input);
-      return DeviceDiscoveryResponseSchema.parse({
-        schema: 1,
-        deviceId: parsed.deviceId,
-        online: false,
-        supportedKinds: [],
-        allowedKinds: [],
-        availableKinds: [],
-        presenceExpiresInMs: 0,
       });
     },
     async retryAfAttach(input) {

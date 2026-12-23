@@ -22,6 +22,7 @@ const live = vi.hoisted(() => ({
 const navigate = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/realtime", () => ({
+  onBotEvent: () => () => {},
   onLiveEvent: (listener: (env: EventEnvelope) => void) => {
     live.listener = listener;
     return () => {
@@ -30,7 +31,7 @@ vi.mock("@/lib/realtime", () => ({
   },
 }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
-vi.mock("@/lib/api", () => ({ useClient: () => ({}) }));
+vi.mock("@/lib/api", () => ({ isMockMode: true, serverOrigin: "", useClient: () => ({}) }));
 vi.mock("@/lib/voice/read-aloud", () => ({ startReadAloud: () => () => {} }));
 vi.mock("@/components/shell/use-attention", () => ({ useAttention: () => {} }));
 vi.mock("@/lib/queries", () => ({

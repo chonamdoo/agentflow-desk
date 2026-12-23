@@ -187,7 +187,7 @@ export function SetupPage() {
                     )}
                   >
                     <span className="step-n">
-                      {i < step ? <Check className="size-3.5" strokeWidth={2.5} /> : i + 1}
+                      {i < step ? <Check className="size-4" strokeWidth={2.5} /> : i + 1}
                     </span>
                     <span>{t(key)}</span>
                   </button>

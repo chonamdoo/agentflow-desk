@@ -17,6 +17,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { coversTranscript } from "@/lib/transcript/merge";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
@@ -350,6 +351,33 @@ describe("subagent individual stop (#1747)", () => {
         itemId: "sub-1",
         controlId: "ctrl-child-1",
       });
+    });
+  });
+
+  it.each([
+    ["an open chat", {}, true],
+    ["an archived chat", { archivedAt: "2026-12-23T00:00:00.000Z" }, false],
+    ["a chat in an archived project", { projectId: "p-gone" }, false],
+  ] as const)("says where to talk instead only in %s", async (_name, change, shown) => {
+    const child1 = makeSubagent();
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const current = { ...session, projectId: snapshot.projects[0]?.id ?? null, ...change };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      sessions: [...snapshot.sessions, current as Session],
+    });
+    useTranscriptsStore.getState().load(makeSnapshot(current as Session, [child1]));
+    const { queryClient } = renderWithClient(
+      <ChildThreadPanel sessionId={session.id} threadId={child1.childThreadId} />,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByText("Worker child1");
+    await waitFor(() => {
+      expect(queryClient.getQueryData(snapshotKey)).toBeDefined();
+      expect(screen.queryByTestId("child-thread-stop-button") !== null).toBe(shown);
+      expect(screen.queryByText(/You can't message a helper directly/) !== null).toBe(shown);
     });
   });
 
