@@ -62,7 +62,7 @@ try {
   const added = ids.filter(id => !base.has(id));
   const setup = added.filter(id => id.startsWith("setup-"));
   const flows = added.filter(id => !id.startsWith("setup-"));
-  assert.equal(base.size, 354);
+  assert.equal(base.size, 356);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(new Set(ids), new Set([...base, ...added]));
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
