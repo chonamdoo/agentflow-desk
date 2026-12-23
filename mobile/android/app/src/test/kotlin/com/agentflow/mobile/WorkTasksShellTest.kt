@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isSelectable
@@ -82,6 +83,9 @@ class WorkTasksShellTest {
     @Volatile private var alreadyDone = false
     @Volatile private var archived = false
     @Volatile private var stopFails = true
+    @Volatile private var stopRefused = false
+    @Volatile private var archiveBoard = false
+    @Volatile private var allFinished = false
     @Volatile private var socket: WebSocket? = null
 
     private val store by lazy {
@@ -143,11 +147,24 @@ class WorkTasksShellTest {
 
     private val inbox = """[{"id":"wreq-2","kind":"question","status":"open","notify":"needs_you","title":"시안을 골라 주세요",
         "projectId":"p","sessionId":"s-poster","createdAt":"2026-12-23T00:00:00.123456Z"}]"""
-    private val archiveRefusal = """{"error":{"code":"work_tasks_active","message":"Some work tasks are not finished"},"tasks":[
-        {"id":"t-copy","title":"모집 문구","status":"running","reason":null,"activity":"두 번째 문구 쓰는 중"},
-        {"id":"t-poster","title":"포스터 시안","status":"needs_review","reason":"start_unknown"}]}"""
-    private val stopRefusal = """{"error":{"code":"work_tasks_active","message":"Some work tasks are not finished"},"tasks":[
-        {"id":"t-poster","title":"포스터 시안","status":"needs_review","reason":"start_unknown"}]}"""
+    private val stopRefusal =
+        """{"error":{"code":"work_tasks_not_stopped","message":"Some work tasks could not be stopped"},"openCount":1}"""
+
+    private fun archiveTasks(): String {
+        val copy = if (stopRefused) {
+            """"status":"paused","reason":"user""""
+        } else {
+            """"status":"running","reason":null,"activity":"두 번째 문구 쓰는 중""""
+        }
+        val open = if (allFinished) {
+            ""
+        } else {
+            """{"id":"t-copy","title":"모집 문구",$copy},{"id":"t-poster","title":"포스터 시안","status":"needs_review","reason":"start_unknown"},"""
+        }
+        return """{"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"$revision","pm":{"answerCount":0,"latestAnswerAt":null},"tasks":[
+            $open{"id":"t-old","title":"자료 조사","status":"done","reason":null},
+            {"id":"t-gone","title":"지난 작업","status":"failed","reason":"cancelled"}]}"""
+    }
 
     private val recipients = (1..12).map { "reader$it@example.com" }
 
@@ -172,7 +189,7 @@ class WorkTasksShellTest {
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
                     path == "/api/sessions/s-pm/work-tasks" -> if (tasksStatus == 200) {
-                        MockResponse().setBody(tasks())
+                        MockResponse().setBody(if (archiveBoard) archiveTasks() else tasks())
                     } else {
                         MockResponse().setResponseCode(tasksStatus).setBody("""{"error":{"code":"http_$tasksStatus","message":"denied"}}""")
                     }
@@ -209,13 +226,12 @@ class WorkTasksShellTest {
                     path == "/api/sessions/s-pm/archive" -> {
                         val body = request.body.readUtf8()
                         bodies += body
-                        when {
-                            body == "{}" -> MockResponse().setResponseCode(409).setBody(archiveRefusal)
-                            stopFails && "stop" in body -> MockResponse().setResponseCode(409).setBody(stopRefusal)
-                            else -> {
-                                archived = true
-                                MockResponse().setBody("""{"session":$pm}""")
-                            }
+                        if (stopFails && "stop" in body) {
+                            stopRefused = true
+                            MockResponse().setResponseCode(409).setBody(stopRefusal)
+                        } else {
+                            archived = true
+                            MockResponse().setBody("""{"session":$pm}""")
                         }
                     }
                     path == "/api/projects/p/sessions/archived" -> MockResponse().setBody("""{"sessions":[${if (archived) pm else ""}],"nextCursor":null}""")
@@ -297,6 +313,7 @@ class WorkTasksShellTest {
         tasksStatus = 403
         launch()
         awaitText("이 프로젝트의 작업을 볼 권한이 없어요")
+        composeRule.onNodeWithText("Mac에서 확인", substring = true).assertDoesNotExist()
         composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
         composeRule.onNodeWithTag("work-tasks-retry").assertDoesNotExist()
     }
@@ -398,11 +415,12 @@ class WorkTasksShellTest {
     }
 
     @Test
-    fun aProposedPlanCanBeReadButOnlyApprovedOnTheMac() {
+    fun aProposedPlanCanBeReadBeforeItIsApproved() {
         proposed = true
         launch()
         openList("승인할 계획 · 작업 2개")
-        awaitText("Mac에서 승인해 주세요")
+        composeRule.onNodeWithText("승인할 계획").assertExists()
+        composeRule.onNode(hasText("Mac에서", substring = true) and hasAnyAncestor(hasTestTag("work-plan"))).assertDoesNotExist()
         awaitText("결과를 승인하면 완료 · 모집 문구 뒤에 시작")
         composeRule.onNodeWithTag("work-plan-copy").performScrollTo().performClick()
         composeRule.onNodeWithText("모집 문구 세 가지를 써 주세요").performScrollTo().assertIsDisplayed()
@@ -497,7 +515,7 @@ class WorkTasksShellTest {
         assertFalse(requests.any { it.startsWith("POST /api/inbox/") })
     }
 
-    private fun askToArchive() {
+    private fun confirmArchive() {
         launch()
         composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("project-p").fetchSemanticsNodes().isNotEmpty() }
@@ -505,7 +523,50 @@ class WorkTasksShellTest {
         composeRule.onNodeWithText("담당 봇").performClick()
         composeRule.onNodeWithText("보관").performScrollTo().performClick()
         composeRule.onNode(hasText("보관") and hasAnyAncestor(isDialog())).performClick()
+    }
+
+    private fun askToArchive() {
+        archiveBoard = true
+        confirmArchive()
         awaitText("끝나지 않은 작업이 2개 있어요")
+        assertEquals(emptyList<String>(), bodies.toList())
+    }
+
+    private fun awaitArchiveRequest() = composeRule.waitUntil(30_000) {
+        composeRule.waitForIdle()
+        bodies.isNotEmpty()
+    }
+
+    @Test
+    fun aTaskListThatCannotBeReadIsSaidSoAndStillLetsThePhoneArchive() {
+        tasksStatus = 500
+        confirmArchive()
+        awaitText("작업 목록을 읽지 못했어요")
+        composeRule.onNodeWithTag("archive-tasks-stop").assertExists()
+        assertEquals(emptyList<String>(), bodies.toList())
+        composeRule.onNodeWithTag("archive-tasks-keep").performScrollTo().performClick()
+        awaitText("작업은 멈추지 않았어요.")
+        assertEquals(listOf("{}"), bodies.toList())
+    }
+
+    @Test
+    fun finishedTasksDoNotHoldUpArchiving() {
+        archiveBoard = true
+        allFinished = true
+        confirmArchive()
+        awaitArchiveRequest()
+        composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        assertEquals(listOf("{}"), bodies.toList())
+    }
+
+    @Test
+    fun aServerWithoutTheCapabilityArchivesWithoutReadingTasks() {
+        capability = "disabled"
+        confirmArchive()
+        awaitArchiveRequest()
+        composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
+        assertEquals(listOf("{}"), bodies.toList())
+        assertTrue(requests.none { "work-tasks" in it })
     }
 
     @Test
@@ -518,11 +579,12 @@ class WorkTasksShellTest {
         composeRule.onNodeWithText("시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요.").assertIsDisplayed()
         composeRule.onNodeWithTag("archive-task-t-copy").assertDoesNotExist()
         composeRule.onNodeWithTag("archive-tasks-stop").assertDoesNotExist()
+        assertEquals(listOf("""{"workTasks":"stop"}"""), bodies.toList())
         composeRule.onNodeWithTag("archive-tasks-keep").assertTextContains("이 작업은 두고 보관하기").performScrollTo().performClick()
         awaitText("확인하지 못한 작업 1개는 그대로 뒀어요.")
         composeRule.onNodeWithTag("archive-tasks-open").performScrollTo().performClick()
         awaitText("보관됨")
-        assertEquals(listOf("{}", """{"workTasks":"stop"}""", """{"workTasks":"keep"}"""), bodies.toList())
+        assertEquals(listOf("""{"workTasks":"stop"}""", "{}"), bodies.toList())
     }
 
     @Test
@@ -549,7 +611,7 @@ class WorkTasksShellTest {
         askToArchive()
         composeRule.onNodeWithTag("archive-tasks-stop").performScrollTo().performClick()
         awaitText("작업 2개를 모두 멈췄어요. 바뀐 파일은 남아 있어요.")
-        assertEquals(listOf("{}", """{"workTasks":"stop"}"""), bodies.toList())
+        assertEquals(listOf("""{"workTasks":"stop"}"""), bodies.toList())
     }
 
     @Test
@@ -557,7 +619,7 @@ class WorkTasksShellTest {
         askToArchive()
         composeRule.onNodeWithTag("archive-tasks-cancel").performScrollTo().performClick()
         composeRule.onNodeWithTag("archive-tasks").assertDoesNotExist()
-        assertEquals(listOf("{}"), bodies.toList())
+        assertEquals(emptyList<String>(), bodies.toList())
         assertFalse(archived)
     }
 

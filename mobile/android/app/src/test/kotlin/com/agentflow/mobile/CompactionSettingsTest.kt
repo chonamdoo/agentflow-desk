@@ -128,7 +128,7 @@ class CompactionSettingsTest {
     fun turningIdleCompactionOnShowsItsLevelAndSavesOnlyTheChangedField() {
         open()
         awaitText("모델에 맡겨요.")
-        listOf("AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요.", "지금은 Claude 대화에만 적용돼요.").forEach {
+        listOf("AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요.", "지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.").forEach {
             compose.onNodeWithText(it, substring = true).performScrollTo().assertIsDisplayed()
         }
         compose.onAllNodesWithTag("compaction-idle-percent").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }

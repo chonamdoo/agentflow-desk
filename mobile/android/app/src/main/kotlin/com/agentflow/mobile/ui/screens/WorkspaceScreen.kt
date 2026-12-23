@@ -52,8 +52,9 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
-import com.agentflow.mobile.domain.repository.OpenTasksChoice
-import com.agentflow.mobile.domain.repository.OpenTasksException
+import com.agentflow.mobile.core.model.WorkTaskBoard
+import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.domain.repository.TasksNotStoppedException
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
@@ -100,6 +101,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    loadWorkTasks: suspend (HostProfile, String) -> Result<WorkTaskBoard?> = { _, _ -> Result.success(null) },
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -131,6 +133,9 @@ internal fun WorkspaceScreen(
         error = null
         restored = null
     }
+    suspend fun openTasks(session: String) = openTasksOf(
+        snapshot.workTasksAvailable, snapshot.projects.flatMap { it.sessions }, session,
+    ) { loadWorkTasks(host, it) }
     fun apply(change: WorkspaceEdit, restoring: ProjectSessionSummary? = null) {
         if (busy || !writable) return
         busy = true
@@ -138,6 +143,14 @@ internal fun WorkspaceScreen(
         restored = null
         coroutine.launch {
             try {
+                if (change is WorkspaceEdit.Archive && !change.restore && change.openTasks == null) {
+                    val found = openTasks(change.session).getOrNull()
+                    if (found == null || found.isNotEmpty()) {
+                        show(null)
+                        archiveStep = ArchiveStep.Ask(change.session, found.orEmpty())
+                        return@launch
+                    }
+                }
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
                     onAddProjectAf(change.path)
                 } else {
@@ -156,8 +169,9 @@ internal fun WorkspaceScreen(
                         else -> Unit
                     }
                 }.onFailure {
-                    if (it is OpenTasksException && change is WorkspaceEdit.Archive) {
-                        archiveStep = ArchiveStep.Ask(change.session, it.tasks, stopFailed = change.openTasks == OpenTasksChoice.STOP)
+                    if (it is TasksNotStoppedException && change is WorkspaceEdit.Archive) {
+                        val left = openTasks(change.session).getOrNull().orEmpty().filter { task -> task.status != WorkTaskStatus.PAUSED }
+                        archiveStep = ArchiveStep.Ask(change.session, left, notStopped = it.openCount)
                     } else {
                         error = it.message
                     }

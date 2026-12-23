@@ -144,7 +144,7 @@ private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
         if (ui.state.refused) {
             NoticeBox(
                 "작업을 볼 수 없어요",
-                "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요. Mac에서 확인해 주세요.",
+                "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요.",
                 Modifier.testTag("work-tasks-refused"),
                 tone = NoticeTone.WARN,
             )
