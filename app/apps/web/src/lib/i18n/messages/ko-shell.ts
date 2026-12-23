@@ -49,7 +49,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요.",
   "hostHold.lost": "서버의 답을 받지 못했어요. 연결을 확인하고, 아직 멈춰 있으면 다시 눌러 주세요.",
   "hostHold.outside":
-    "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터에서 다시 시작해 주세요.",
+    "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터의 터미널에서 실행한 다음, AgentFlow 서버를 다시 켜 주세요.",
   "hostHold.busy": "이미 다시 시작하는 중이거나 멈춰 있지 않아요. 잠시 뒤 상태를 확인해 주세요.",
   "hostHold.refused": "다시 시작하지 못했어요. 서버가 {status}번 오류로 답했어요.",
   "hostHold.lockedTitle": "읽기만 할 수 있어요",

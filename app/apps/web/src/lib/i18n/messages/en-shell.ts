@@ -45,7 +45,7 @@ export const enShell = {
   "hostHold.lost":
     "No answer from the server. Check the connection, and if it is still stopped, try again.",
   "hostHold.outside":
-    "This server can't be started again from the app. Start it again on the computer it is on.",
+    "This server can't be started again from the app. Run this in a terminal on the computer it is on, then restart the AgentFlow server.",
   "hostHold.busy": "It is already starting again, or it isn't stopped. Check again in a moment.",
   "hostHold.refused": "Couldn't start again. The server answered with error {status}.",
   "hostHold.lockedTitle": "Read-only for now",

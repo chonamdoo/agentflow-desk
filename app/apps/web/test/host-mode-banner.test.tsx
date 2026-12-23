@@ -151,6 +151,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     [500, "host_resume_unavailable", "이 서버는 앱에서 다시 시작할 수 없어요"],
     [409, "host_resume_forbidden", "이미 다시 시작하는 중이거나 멈춰 있지 않아요"],
     [503, "something_new", "서버가 503번 오류로 답했어요"],
+    [500, "toString", "서버가 500번 오류로 답했어요"],
     [0, "", "서버의 답을 받지 못했어요"],
   ])("tells a %i %s refusal without the raw server answer", async (status, code, text) => {
     const snap = await snapshotWithMode("boot-hold");

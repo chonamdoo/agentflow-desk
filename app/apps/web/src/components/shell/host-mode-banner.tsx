@@ -8,6 +8,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { formatDisconnectClock, probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
 const hostStatusQueryKey = ["host", "status"] as const;
@@ -103,11 +104,11 @@ function HostCommands({ commands }: { commands: readonly (readonly string[])[] }
   );
 }
 
-const RESUME_FAILURES = {
-  host_resume_failed: "failed",
-  host_resume_unavailable: "outside",
-  host_resume_forbidden: "busy",
-} as const;
+const RESUME_FAILURES = new Map<unknown, "failed" | "outside" | "busy">([
+  ["host_resume_failed", "failed"],
+  ["host_resume_unavailable", "outside"],
+  ["host_resume_forbidden", "busy"],
+]);
 
 function resumeFailure(
   err: unknown,
@@ -116,7 +117,7 @@ function resumeFailure(
   if (!(err instanceof ApiRequestError) || err.status === 0) {
     return { outside: false, text: t("hostHold.lost") };
   }
-  const kind = RESUME_FAILURES[err.code as keyof typeof RESUME_FAILURES];
+  const kind = RESUME_FAILURES.get(err.code);
   return kind
     ? { outside: kind === "outside", text: t(`hostHold.${kind}`) }
     : { outside: false, text: t("hostHold.refused", { status: err.status }) };
@@ -156,35 +157,40 @@ function BootHoldNote({ canResume }: { canResume: boolean | undefined }) {
       data-testid="host-mode-banner"
       data-mode="boot-hold"
       data-m="hold"
-      className="rm-mode animate-rise shrink-0"
+      className="rm-mode animate-rise shrink-0 flex-wrap"
     >
       <span className="g">
         <PauseCircle className="size-4" aria-hidden="true" />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className={cn("min-w-0 grow", folded ? "basis-auto" : "basis-48")}>
         <div className="font-semibold text-[var(--fg)]">{t("hostHold.title")}</div>
         {!folded && <p className="mt-0.5 text-3xs text-[var(--fg3)]">{body}</p>}
+        {!folded && outside && (
+          <HostCommands commands={[["sudo", "-n", "/usr/local/sbin/afdesk-hostctl", "resume"]]} />
+        )}
       </div>
-      <button
-        type="button"
-        aria-expanded={!folded}
-        onClick={() => setFolded(!folded)}
-        className="btn sm shrink-0"
-      >
-        {t(folded ? "hostHold.unfold" : "hostHold.fold")}
-      </button>
-      {canResume && (
+      <div className="ml-auto flex flex-wrap justify-end gap-2">
         <button
           type="button"
-          data-testid="host-mode-resume-button"
-          disabled={resuming || disconnected}
-          onClick={() => void onResume()}
-          className="btn action sm shrink-0"
+          aria-expanded={!folded}
+          onClick={() => setFolded(!folded)}
+          className="btn sm shrink-0"
         >
-          <Play className="size-3 fill-current" aria-hidden="true" />
-          <span>{t(resuming ? "hostHold.resuming" : "hostHold.resume")}</span>
+          {t(folded ? "hostHold.unfold" : "hostHold.fold")}
         </button>
-      )}
+        {canResume && (
+          <button
+            type="button"
+            data-testid="host-mode-resume-button"
+            disabled={resuming || disconnected}
+            onClick={() => void onResume()}
+            className="btn action sm shrink-0"
+          >
+            <Play className="size-3 fill-current" aria-hidden="true" />
+            <span>{t(resuming ? "hostHold.resuming" : "hostHold.resume")}</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }
