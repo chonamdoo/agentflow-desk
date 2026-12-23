@@ -926,8 +926,13 @@ fn pr_diff_file(row: &Value) -> Option<Value> {
     } else {
         format!("b/{path}")
     };
+    let mode = match status {
+        "added" => "new file mode 100644\n",
+        "removed" => "deleted file mode 100644\n",
+        _ => "",
+    };
     let patch = row["patch"].as_str().map(|hunks| {
-        format!("diff --git a/{old} b/{path}\n--- {old_header}\n+++ {new_header}\n{hunks}\n")
+        format!("diff --git a/{old} b/{path}\n{mode}--- {old_header}\n+++ {new_header}\n{hunks}\n")
     });
     let mut file = serde_json::json!({
         "path": path,

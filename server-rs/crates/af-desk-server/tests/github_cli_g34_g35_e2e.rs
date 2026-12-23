@@ -487,11 +487,11 @@ exit 1
             { "path": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1,
               "patch": "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n" },
             { "path": "new.txt", "status": "added", "additions": 1, "deletions": 0,
-              "patch": "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n" },
+              "patch": "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n" },
             { "path": "moved.rs", "previousPath": "old.rs", "status": "renamed", "additions": 0,
               "deletions": 0, "patch": null },
             { "path": "gone.txt", "status": "removed", "additions": 0, "deletions": 1,
-              "patch": "diff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n" }
+              "patch": "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n" }
         ])
     );
 
