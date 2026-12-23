@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 const TOKEN: &str = "usage-ledger-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SHOP_PHONE: &str = "usage-ledger-shop-phone-0123456789abcdef";
+const OPEN_PHONE: &str = "usage-ledger-open-phone-0123456789abcdef";
 
 struct Fixture {
     server: RunningServer,
@@ -1885,23 +1886,32 @@ async fn a_budget_of_a_project_registered_later_counts_its_usage_and_alerts() {
     fx.finish().await;
 }
 
-fn pair_phone(fx: &Fixture, token: &str, project_id: &str) {
-    let mut hash = String::with_capacity(64);
-    for byte in Sha256::digest(token.as_bytes()) {
-        hash.push_str(&format!("{byte:02x}"));
-    }
+fn pair_phones(fx: &Fixture, phones: &[(&str, &str, &[&str])]) {
     let expires_at = (Utc::now() + chrono::Duration::hours(2))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let devices = json!({ "devices": [{
-        "id": "shop-phone",
-        "tokenHash": hash,
-        "label": "shop-phone",
-        "scope": "mobile:standard",
-        "boundHost": format!("127.0.0.1:{}", fx.server.port()),
-        "expiresAt": expires_at,
-        "projectIds": [project_id]
-    }]});
-    fs::write(fx.root.join("data/remote-access.json"), devices.to_string()).expect("pair phone");
+    let devices: Vec<Value> = phones
+        .iter()
+        .map(|(id, token, project_ids)| {
+            let mut hash = String::with_capacity(64);
+            for byte in Sha256::digest(token.as_bytes()) {
+                hash.push_str(&format!("{byte:02x}"));
+            }
+            json!({
+                "id": id,
+                "tokenHash": hash,
+                "label": id,
+                "scope": "mobile:standard",
+                "boundHost": format!("127.0.0.1:{}", fx.server.port()),
+                "expiresAt": expires_at,
+                "projectIds": project_ids
+            })
+        })
+        .collect();
+    fs::write(
+        fx.root.join("data/remote-access.json"),
+        json!({ "devices": devices }).to_string(),
+    )
+    .expect("pair phones");
 }
 
 async fn replayed_events(fx: &Fixture, token: &str, until: &str) -> String {
@@ -2004,7 +2014,7 @@ async fn a_phone_limited_to_one_project_sees_only_that_projects_budget_alert() {
     assert!(quiet.starts_with("budget:quiet:"), "{alerts:?}");
     assert!(shop.starts_with("budget:shop:"), "{alerts:?}");
 
-    pair_phone(&fx, SHOP_PHONE, &projects[0]);
+    pair_phones(&fx, &[("shop-phone", SHOP_PHONE, &[projects[0].as_str()])]);
     for path in ["/api/inbox?status=open", "/api/snapshot"] {
         let (status, body) = fx.request_as(SHOP_PHONE, Method::GET, path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -2041,5 +2051,119 @@ async fn a_phone_limited_to_one_project_sees_only_that_projects_budget_alert() {
     assert!(owner.contains(quiet), "{owner}");
     let phone = replayed_events(&fx, SHOP_PHONE, shop).await;
     assert!(!phone.contains(quiet), "{phone}");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn a_limited_phone_never_sees_the_all_projects_budget_alert() {
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let dir = fx.root.join("Shop");
+    fs::create_dir_all(&dir).expect("project dir");
+    let (status, body) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "Shop", "path": dir })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let shop_project = body["project"]["id"].as_str().expect("project id");
+    let settings = json!({
+        "timezone": "UTC",
+        "prices": [],
+        "budgets": [
+            budget("all", None, "monthly"),
+            budget("shop", Some(shop_project), "monthly")
+        ]
+    });
+    let (status, saved) = fx
+        .request(Method::PUT, "/api/usage/settings", Some(settings))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, created) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": shop_project,
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "input": { "text": "claude-ok" },
+                "cwd": dir
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session = created["sessionId"].as_str().expect("session id");
+    fx.wait_session_idle(session, 1).await;
+    let alerts = wait_budget_alerts(&fx, 2).await;
+    let all = alerts[0]["id"].as_str().expect("alert id");
+    let shop = alerts[1]["id"].as_str().expect("alert id");
+    assert!(all.starts_with("budget:all:"), "{alerts:?}");
+    assert!(shop.starts_with("budget:shop:"), "{alerts:?}");
+
+    pair_phones(
+        &fx,
+        &[
+            ("shop-phone", SHOP_PHONE, &[shop_project]),
+            ("open-phone", OPEN_PHONE, &[]),
+        ],
+    );
+    let mut open = Vec::new();
+    for token in [SHOP_PHONE, OPEN_PHONE, TOKEN] {
+        let mut seen = Vec::new();
+        for path in [
+            "/api/inbox?status=open",
+            "/api/snapshot",
+            "/api/inbox/counts",
+            "/api/activity",
+        ] {
+            let (status, body) = fx.request_as(token, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            seen.push(body);
+        }
+        let limited = token == SHOP_PHONE;
+        for body in &seen[..2] {
+            let text = body.to_string();
+            assert!(text.contains(shop), "{token}: {text}");
+            assert_eq!(text.contains(all), !limited, "{token}: {text}");
+        }
+        open.push((
+            seen[2]["open"].as_i64().expect("open"),
+            seen[2]["needsYou"].as_i64().expect("needs you"),
+            seen[3]["inbox"].as_i64().expect("activity inbox"),
+        ));
+
+        let path = format!("/api/inbox/{all}");
+        let (status, body) = fx.request_as(token, Method::GET, &path, None).await;
+        let expected = if limited {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected, "{token}: {body}");
+
+        let replayed = replayed_events(&fx, token, shop).await;
+        assert_eq!(replayed.contains(all), !limited, "{token}: {replayed}");
+    }
+    let (hidden, shown, owner) = (open[0], open[1], open[2]);
+    assert_eq!(shown, owner);
+    assert_eq!(hidden, (owner.0 - 1, owner.1 - 1, owner.2 - 1));
+
+    let (status, body) = fx
+        .request_as(
+            SHOP_PHONE,
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": all })),
+        )
+        .await;
+    assert!(
+        status != StatusCode::OK || body["updated"] == 0,
+        "{status} {body}"
+    );
+    assert_eq!(open_budget_alerts(&fx).await.len(), 2);
     fx.finish().await;
 }
