@@ -1986,7 +1986,11 @@ impl DeskDb {
 
             finalize_summary(&mut totals, total_sessions.len());
             let by_day = map_session_buckets(day_map, None);
-            let by_provider = map_session_buckets(provider_map, None);
+            let provider_names: HashMap<String, String> = provider_map
+                .keys()
+                .map(|id| (id.clone(), usage_provider_label(id).to_string()))
+                .collect();
+            let by_provider = map_session_buckets(provider_map, Some(&provider_names));
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -4871,7 +4875,7 @@ fn usage_provider_label(provider: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "agy" => "AGY",
+        "agy" => "Antigravity",
         _ => provider,
     }
 }
