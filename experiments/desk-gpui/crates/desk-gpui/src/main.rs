@@ -4110,6 +4110,7 @@ impl DeskApp {
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
         let inbox_bot_answer_tx = backend.ui_tx.clone();
+        let inbox_recheck_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
                 cx,
@@ -4142,6 +4143,9 @@ impl DeskApp {
                     card.card_id.clone(),
                 ));
                 backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
+            .with_recheck_handler(Arc::new(move || {
+                let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
             }))
             .with_shared_question_in_flight(inbox_question_in_flight)
             .with_question_respond_handler(Arc::new(move |inbox_id, sid, req_id, response| {
@@ -5820,6 +5824,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_inbox_connection(cx);
                     app.sync_tool_approvals(cx);
                     app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
@@ -7035,6 +7040,38 @@ impl DeskApp {
             pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
         });
         self.load_tool_approvals(load);
+    }
+
+    fn recheck_inbox_again(&mut self, cx: &mut Context<Self>) {
+        let round = self.inbox_pane.update(cx, |pane, cx| {
+            let round = pane.recheck_again();
+            if round.is_some() {
+                cx.notify();
+            }
+            round
+        });
+        if let Some(round) = round {
+            self.backend.recheck_inbox(round);
+        }
+    }
+
+    fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
+        let connected = self.surface_state.connection.connected;
+        let generation = self.backend.connection_generation();
+        let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
+            let before = pane.connection.notice();
+            let round = pane.sync_connection(connected, generation);
+            let notice = pane.connection.notice();
+            if before != notice {
+                cx.notify();
+            }
+            (round, notice)
+        });
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        if let Some(round) = round {
+            self.backend.recheck_inbox(round);
+        }
     }
 
     fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
@@ -9273,6 +9310,7 @@ impl DeskApp {
                     .thread_pane
                     .update(cx, |pane, _| pane.retry_tool_approvals());
                 self.load_tool_approvals(load);
+                self.recheck_inbox_again(cx);
                 if !self.surface_state.connection.connected {
                     self.sync_factory_stop(cx);
                     self.factory_stop
@@ -10977,6 +11015,23 @@ impl DeskApp {
                 });
                 self.recalculate_confirm_counts(cx);
                 cx.notify();
+            }
+            BackendMsg::RecheckInbox => {
+                if self.surface_state.connection.connected {
+                    self.recheck_inbox_again(cx);
+                } else {
+                    self.server_error = None;
+                    self.handle_backend_msg(BackendMsg::RetryRemoteAttach, session_slot, cx);
+                }
+            }
+            BackendMsg::InboxRechecked { round, result } => {
+                let changed = self.inbox_pane.update(cx, |pane, cx| {
+                    cx.notify();
+                    pane.finish_recheck(round, result)
+                });
+                if changed {
+                    self.recalculate_confirm_counts(cx);
+                }
             }
             BackendMsg::OpenWebUi(path_suffix) => {
                 self.open_web_ui(path_suffix.as_deref(), cx);

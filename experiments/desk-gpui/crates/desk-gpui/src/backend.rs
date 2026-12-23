@@ -1,5 +1,7 @@
 #[path = "chat_transport.rs"]
 mod chat_transport;
+#[path = "inbox_recheck.rs"]
+mod inbox_recheck;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -471,6 +473,11 @@ pub enum BackendMsg {
         bindings: Vec<BotChannelBinding>,
     },
     BotApprovalCardsLoaded(Vec<BotApprovalCard>),
+    RecheckInbox,
+    InboxRechecked {
+        round: u64,
+        result: crate::inbox_pane::inbox_connection::InboxRecheck,
+    },
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
@@ -1292,6 +1299,7 @@ impl BackendMsg {
                 | Self::BotBrowserCapabilities { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
+                | Self::InboxRechecked { .. }
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -12336,7 +12344,7 @@ async fn refresh_connection_snapshot(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
-) {
+) -> bool {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -12345,12 +12353,12 @@ async fn refresh_connection_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let Ok(snap) = client.get_snapshot().await else {
-        return;
+        return false;
     };
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
-            return;
+            return false;
         }
         if let Some(handle) = guard.as_ref() {
             if handle.same_connection(client.gate()) {
@@ -12359,7 +12367,7 @@ async fn refresh_connection_snapshot(
                     None => handle.replace_snapshot(snap),
                 }
             } else {
-                return;
+                return false;
             }
         } else {
             let inbox = snap.inbox.clone();
@@ -12379,7 +12387,7 @@ async fn refresh_connection_snapshot(
         Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),
         None => BackendMsg::StateUpdated(state),
     };
-    let _ = tx.send(message).await;
+    tx.send(message).await.is_ok()
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
