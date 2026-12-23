@@ -90,9 +90,7 @@ fn saving(pane: &AutomationsPane) -> bool {
 }
 
 fn closed_failure(pane: &AutomationsPane) -> Option<&str> {
-    pane.error_message
-        .as_deref()
-        .filter(|text| text.starts_with("닫은 자동화"))
+    pane.closed_failures.last().map(String::as_str)
 }
 
 struct Screen<'a> {
