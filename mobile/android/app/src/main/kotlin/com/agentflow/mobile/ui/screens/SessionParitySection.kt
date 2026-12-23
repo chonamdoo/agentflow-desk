@@ -63,7 +63,7 @@ fun SessionCompactAction(
             onDismissRequest = { confirming = false },
             title = { Text("이 세션을 압축할까요?") },
             text = {
-                Text("실행 중이거나 대기 중인 턴을 중단하고 재개 토큰을 제거합니다. 진행 중인 작업이 있을 수 있습니다.")
+                Text("실행 중인 턴을 중단하고 재개 토큰을 제거합니다. 실행 중이었다면 줄 선 말을 압축한 뒤 차례로 보냅니다.")
             },
             confirmButton = {
                 TextButton(onClick = {

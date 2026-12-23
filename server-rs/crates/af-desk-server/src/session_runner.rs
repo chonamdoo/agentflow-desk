@@ -3025,7 +3025,7 @@ where
     Err(DbError::Poisoned)
 }
 
-async fn drain_next_queued_turn(
+pub(crate) async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
     realtime: &Arc<Batch4State>,
@@ -3118,7 +3118,7 @@ async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
+pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
     state.bump_session_limit_retry_epoch(session_id);
     let handle = {
         let mut guard = state
@@ -3127,10 +3127,12 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(session_id)
     };
-    if let Some(handle) = handle {
-        state.unregister_active_account_turn(session_id);
-        let _ = handle.cancel_tx.send(());
-    }
+    let Some(handle) = handle else {
+        return false;
+    };
+    state.unregister_active_account_turn(session_id);
+    let _ = handle.cancel_tx.send(());
+    true
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
@@ -3319,6 +3321,12 @@ struct ActiveTurnSlotGuard {
     state: Arc<Batch3State>,
     session_id: String,
     turn_id: String,
+}
+
+impl ActiveTurnSlotGuard {
+    fn leave_to_next_turn(mut self) {
+        self.turn_id.clear();
+    }
 }
 
 impl Drop for ActiveTurnSlotGuard {
@@ -8411,6 +8419,23 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
     spawn_session_turn_with_provenance(params, provenance);
 }
 
+fn keep_turn_rights_until_start(
+    params: &SpawnTurnParams,
+    provenance: crate::policy_shadow::TurnProvenance,
+) {
+    let (session_id, turn_id) = (&params.session.id, &params.turn_id);
+    if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
+        &params.db, session_id, turn_id, provenance,
+    ) {
+        eprintln!("Failed to keep turn provenance for {session_id}:{turn_id}: {err}");
+    }
+    if let Some(wake) = params.turn_wake.clone() {
+        params
+            .state
+            .park_queued_turn_wake(session_id, turn_id.clone(), wake);
+    }
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
@@ -8540,6 +8565,9 @@ pub fn spawn_session_turn_with_provenance(
             .state
             .take_queued_turn_wake(&params.session.id, &params.turn_id);
     }
+    if params.is_queued_recovery {
+        keep_turn_rights_until_start(&params, provenance);
+    }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -8639,15 +8667,22 @@ pub fn spawn_session_turn_with_provenance(
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if cancel_rx.try_recv().is_ok() {
+                slot_guard.leave_to_next_turn();
                 return;
             }
             let sid = session.id.clone();
             let tid = thread_id.clone();
             let trid = turn_id.clone();
-            let started = run_db(&db, move |d| d.start_queued_session_turn(&sid, &tid, &trid))
-                .await
-                .unwrap_or(false);
-            if !started {
+            let started = run_db(&db, move |d| {
+                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                Ok(started)
+            })
+            .await;
+            if started.is_ok() {
+                state.take_queued_turn_wake(&session.id, &turn_id);
+            }
+            if !started.unwrap_or(false) {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
