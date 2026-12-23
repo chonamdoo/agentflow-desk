@@ -271,6 +271,35 @@ final class ProjectNoteThinkTests: XCTestCase {
         }
     }
 
+    func testAnUnansweredStartReloadsTheListEvenAfterTheMemoWasClosed() async throws {
+        for reopened in [false, true] {
+            let phone = try await phone()
+            phone.desk.server.reply(create, status: 502, "")
+            phone.desk.server.hold(held)
+            let memo = MemoSwitch()
+            var effects: [ProjectsEffect] = []
+            let screen = HostedScreen(SwitchedMemo(memo: memo, scratchpad: sheet(
+                "아이디어", on: phone, projects: projects { effects.append($0) }
+            )))
+            defer { screen.close() }
+            XCTAssertTrue(screen.press("project-note-think"))
+            await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+            memo.isShown = false
+            screen.settle()
+            if reopened {
+                memo.isShown = true
+                screen.settle()
+                XCTAssertNotNil(screen.element("project-note-think"))
+            }
+            phone.desk.server.release(held)
+            await failed(phone)
+            screen.settle()
+
+            XCTAssertEqual(effects, [.fetchProjects])
+            XCTAssertEqual(phone.note, "아이디어")
+        }
+    }
+
     func testPressingTheButtonStartsAndOpensTheConversation() async throws {
         let phone = try await phone()
         var opened: [String] = []
