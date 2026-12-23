@@ -461,6 +461,13 @@ impl ServerState {
                 }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
+                    && let Err(err) =
+                        af_desk_db::ProjectionWriter::for_data_dir(dir).recover_interrupted_write()
+                {
+                    eprintln!("Projection database recovery warning: {err}");
+                }
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
                     && db_path.is_file()
                 {
                     let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
