@@ -1382,6 +1382,7 @@ async fn pr_notice_with(label: &str, case: NoticeCase) -> (String, usize) {
         let raw = fs::read(&path).expect("read settings");
         let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
         settings["utilityModel"]["provider"] = json!("future-cli");
+        settings["providers"]["allowlist"] = Value::Null;
         fs::write(&path, settings.to_string()).expect("write settings");
     }
 

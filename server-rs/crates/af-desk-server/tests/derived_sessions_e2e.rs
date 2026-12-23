@@ -3279,15 +3279,19 @@ fn install_utility_cli(harness: &DerivedHarness) {
         r#"#!/bin/sh
 case "$*" in
   *"utility job 'sessionTitles'"*)
+    code=0
+    [ ! -f "{root}/title-fails" ] || code=1
     echo sessionTitles >> "{root}/utility-calls"
-    while [ -f "{root}/title-waits" ]; do sleep 0.05; done
-    [ ! -f "{root}/title-fails" ] || exit 1
+    [ "$code" = 0 ] || exit "$code"
+    while [ -f "{root}/title-waits" ]; do /bin/sleep 0.05; done
     printf '%s\n' '{{"type":"result","result":"- Fix the login button\nsecond line","session_id":"utility-2","usage":{{"input_tokens":5,"output_tokens":5}}}}'
     exit 0
     ;;
   *"utility job 'followups'"*)
+    code=0
+    [ ! -f "{root}/utility-fails" ] || code=1
     echo followups >> "{root}/utility-calls"
-    [ ! -f "{root}/utility-fails" ] || exit 1
+    [ "$code" = 0 ] || exit "$code"
     printf '%s\n' '{{"type":"result","result":"- Add one more test\n- Update the guide","session_id":"utility-1","usage":{{"input_tokens":5,"output_tokens":5}}}}'
     exit 0
     ;;
@@ -3315,11 +3319,16 @@ async fn patch_settings_ok(harness: &DerivedHarness, patch: Value) {
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
+fn claude_only() -> Value {
+    json!({ "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] })
+}
+
 fn save_unknown_utility_provider(data_dir: &Path) {
     let path = data_dir.join("settings.json");
     let raw = fs::read(&path).expect("read settings");
     let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
     settings["utilityModel"]["provider"] = json!("future-cli");
+    settings["providers"]["allowlist"] = Value::Null;
     fs::write(
         &path,
         serde_json::to_vec(&settings).expect("encode settings"),
@@ -3408,7 +3417,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     patch_settings_ok(
         &harness,
         json!({
-            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "providers": claude_only(),
             "utilityModel": utility(false)
         }),
     )
@@ -3466,7 +3475,11 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     settle_post_turn_jobs().await;
     assert_eq!(utility_calls(&harness, "followups"), 0);
 
-    patch_settings_ok(&harness, json!({ "utilityModel": utility(true) })).await;
+    patch_settings_ok(
+        &harness,
+        json!({ "providers": claude_only(), "utilityModel": utility(true) }),
+    )
+    .await;
     fs::write(harness.root.join("utility-fails"), "").expect("make the utility cli fail");
     send_and_wait(&harness, &sid, 4).await;
     wait_for_session_detail(&harness, &sid, "the failed utility call", |_| {
@@ -3564,7 +3577,7 @@ async fn session_title_from_the_first_line_is_replaced_once_and_only_by_the_util
     patch_settings_ok(
         &harness,
         json!({
-            "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+            "providers": claude_only(),
             "utilityModel": utility(true)
         }),
     )
@@ -3581,7 +3594,11 @@ async fn session_title_from_the_first_line_is_replaced_once_and_only_by_the_util
     settle_post_turn_jobs().await;
     kept.push((unknown, "Unknown provider"));
 
-    patch_settings_ok(&harness, json!({ "utilityModel": utility(false) })).await;
+    patch_settings_ok(
+        &harness,
+        json!({ "providers": claude_only(), "utilityModel": utility(false) }),
+    )
+    .await;
     let off = start_titled_by_first_line(&harness, pid, "Switched off", None).await;
     wait_for_session_detail(&harness, &off, "follow-ups with titles off", has_followups).await;
     kept.push((off, "Switched off"));

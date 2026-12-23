@@ -5732,6 +5732,7 @@ esac
     let raw = fs::read(&settings_path).expect("read settings");
     let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
     settings["utilityModel"]["provider"] = json!("future-cli");
+    settings["providers"]["allowlist"] = Value::Null;
     fs::write(&settings_path, settings.to_string()).expect("write settings");
     let unknown = held_notice_body(&env, 952).await;
     assert!(unknown.starts_with("보호 경로: "), "{unknown}");
