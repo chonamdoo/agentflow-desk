@@ -17,6 +17,7 @@ use crate::bots_pane::{
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
+use crate::model_picker::PickerProvider;
 use crate::theme::{ThemeMode, ThemePalette, space};
 
 const SOURCES: &[&str] = &[
@@ -24,15 +25,21 @@ const SOURCES: &[&str] = &[
     "room_execution_hold.rs",
     "bot_workflows_view.rs",
     "bot_genui_skills_view.rs",
+    "bot_dictation.rs",
+    "dictation.rs",
 ];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 
 fn expected_composer_actions() -> Vec<String> {
-    super::sv(&[
+    let mut expected = super::sv(&[
         "svg-button:bots-attach-btn",
         "svg-button:bots-run-submit-btn",
-    ])
+    ]);
+    if cfg!(target_os = "macos") {
+        expected.push("svg-button:voice-start".into());
+    }
+    expected
 }
 
 pub const ENTRIES: &[GalleryEntry] = &[
@@ -71,6 +78,28 @@ pub const ENTRIES: &[GalleryEntry] = &[
             expected.push("!id:bot-pages".into());
             expected
         }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "provider-not-seen-before",
+        class: StateClass::Typical,
+        build: provider_not_seen_before,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_composer_actions),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "paused",
+        class: StateClass::Blocked,
+        build: paused,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| super::sv(&["!id:voice-start", "svg-button:bots-attach-btn"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -296,14 +325,47 @@ fn chat_with_pages(
     messages: Vec<BotChatMessageView>,
     pages_enabled: bool,
 ) -> GalleryView {
-    let theme = fx.theme;
-    let pane = fx.app.new(|cx| {
-        let mut pane = BotsPane::new(cx, noop_callbacks());
+    chat_with(fx, messages, demo_bot(), |pane, _| {
         if pages_enabled {
             pane.on_pages = Some(Arc::new(|_, _, _| {}));
         }
+    })
+}
+
+fn paused(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        state: "paused".to_string(),
+        ..demo_bot()
+    };
+    chat_with(fx, Vec::new(), bot, |_, _| {})
+}
+
+fn provider_not_seen_before(fx: &mut FixtureCx) -> GalleryView {
+    chat_with(fx, Vec::new(), demo_bot(), |pane, cx| {
+        let provider = PickerProvider {
+            id: "provider-not-seen-before".to_string(),
+            display_name: "처음 보는 프로바이더".to_string(),
+            supports_effort: false,
+            discovery_status: None,
+            discovery_error: None,
+            models: Vec::new(),
+        };
+        pane.set_picker_providers(vec![provider], cx);
+    })
+}
+
+fn chat_with(
+    fx: &mut FixtureCx,
+    messages: Vec<BotChatMessageView>,
+    bot: BotListItemView,
+    prepare: impl FnOnce(&mut BotsPane, &mut Context<BotsPane>),
+) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        prepare(&mut pane, cx);
         pane.set_theme(theme, cx);
-        pane.set_bots(vec![demo_bot()], Some(BOT_ID.to_string()), cx);
+        pane.set_bots(vec![bot], Some(BOT_ID.to_string()), cx);
         pane.select_bot_external(BOT_ID.to_string(), cx);
         pane.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         pane.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));

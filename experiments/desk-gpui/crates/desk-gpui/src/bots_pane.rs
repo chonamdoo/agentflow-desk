@@ -47,6 +47,8 @@ use gpui::{
 use crate::backend::BotChatSettings;
 use crate::project_home_starters::{DraftConnectionScope, DraftTargetKey, ScopedDraftOwnerKey};
 
+#[path = "bot_dictation.rs"]
+mod bot_dictation;
 #[path = "bot_pages_view.rs"]
 mod bot_pages_view;
 #[path = "bot_workflows_view.rs"]
@@ -2937,6 +2939,9 @@ pub struct BotsPane {
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<UpgradeBotInstructionsHandler>,
     page_viewer: Option<bot_pages_view::Viewer>,
+    dictation: Option<bot_dictation::BotDictation>,
+    pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
+    pub(crate) dictation_language: Option<String>,
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
@@ -3172,6 +3177,9 @@ impl BotsPane {
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
             page_viewer: None,
+            dictation: None,
+            dictation_owner: None,
+            dictation_language: None,
             page_serial: 0,
             on_pages: None,
             on_pages_revoke: None,
@@ -5512,6 +5520,7 @@ impl BotsPane {
             self.clear_hold_actions();
             self.invalidate_reply_progress();
             self.page_viewer = None;
+            self.dictation = None;
         }
         if self.composer.is_composing() && self.composer_owner() != previous {
             self.composer.unmark_text();
@@ -5576,6 +5585,7 @@ impl BotsPane {
         );
         if reset {
             self.page_viewer = None;
+            self.dictation = None;
             self.usage = Default::default();
             self.usage_conversation_id = None;
             self.context_panel_for = None;
@@ -8589,6 +8599,9 @@ impl BotsPane {
     }
 
     pub(crate) fn trigger_submit(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.is_some() {
+            return;
+        }
         self.close_composer_tools();
         if self.composer.is_composing() {
             return;
@@ -9890,12 +9903,12 @@ impl gpui::Element for BotsComposerInputHook {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         self.pane.update(cx, |pane, cx| {
-            let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            let next = crate::composer::ComposerLayout::from_input(Some(bounds));
+            let old = crate::thread_pane::dictation::thread_layout(pane.composer_bounds);
+            let next = crate::thread_pane::dictation::thread_layout(Some(bounds));
             if old.full != next.full || old.inline_tools != next.inline_tools {
                 pane.close_composer_tools();
             }
-            if old != next
+            if bot_dictation::layout_changed(pane.composer_bounds, bounds)
                 || (pane.context_panel_for.is_some() && pane.composer_bounds != Some(bounds))
             {
                 cx.notify();
@@ -14845,7 +14858,8 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_room_remove = cx.entity().clone();
-        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
+        let layout = crate::thread_pane::dictation::thread_layout(self.composer_bounds);
+        let voice_toolbar = self.composer_voice_toolbar(layout, palette, cx);
         let mut composer_card = render_composer_card(palette, is_focused && !disabled)
             .id("bots-room-composer-card")
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -15080,6 +15094,7 @@ impl BotsPane {
         } else {
             "bots-room-send-arrow-btn"
         };
+        right_actions = right_actions.children(self.composer_microphone(layout, palette, cx));
         right_actions = right_actions.child(
             div()
                 .flex_shrink_0()
@@ -15458,8 +15473,8 @@ impl BotsPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
-            .children(tray)
-            .child(
+            .children(tray.filter(|_| voice_toolbar.is_none()))
+            .child(voice_toolbar.unwrap_or_else(|| {
                 layout
                     .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
@@ -15475,8 +15490,8 @@ impl BotsPane {
                         })
                     })
                     .child(left)
-                    .child(right_actions),
-            );
+                    .child(right_actions)
+            }));
 
         let mut composer_stack = div()
             .w_full()
@@ -15685,7 +15700,8 @@ impl BotsPane {
             wrapper = wrapper.child(chips);
         }
 
-        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
+        let layout = crate::thread_pane::dictation::thread_layout(self.composer_bounds);
+        let voice_toolbar = self.composer_voice_toolbar(layout, palette, cx);
         let pane_for_attach = cx.entity().clone();
         let usage = self.usage_button(layout, palette, cx);
         let attach_btn = render_attach_button(
@@ -15918,8 +15934,8 @@ impl BotsPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
-            .children(tray)
-            .child(
+            .children(tray.filter(|_| voice_toolbar.is_none()))
+            .child(voice_toolbar.unwrap_or_else(|| {
                 layout
                     .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
@@ -15988,6 +16004,7 @@ impl BotsPane {
                                         ),
                                 )
                             })
+                            .children(self.composer_microphone(layout, palette, cx))
                             .child(
                                 if should_render_bot_composer_stop(
                                     self.is_active_bot_working_turn(bot),
@@ -16022,8 +16039,8 @@ impl BotsPane {
                                     )
                                 },
                             ),
-                    ),
-            );
+                    )
+            }));
 
         div()
             .flex_shrink_0()
