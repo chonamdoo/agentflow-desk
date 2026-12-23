@@ -710,9 +710,19 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
     git(&nested, &["init", "-q", "-b", "main"]);
     git(&nested, &["config", "user.name", "Test"]);
     git(&nested, &["config", "user.email", "test@example.com"]);
-    let nested_head = commit_file(&nested, "tracked.txt");
+    commit_file(&nested, "tracked.txt");
+    let nested_outside = desk.root.join("nested-worktree");
+    let nested_inside = proj_a.join("nested-worktree");
+    for (folder, branch) in [(&nested_outside, "outside"), (&nested_inside, "inside")] {
+        let folder = folder.to_str().expect("path");
+        git(&nested, &["worktree", "add", "-q", "-b", branch, folder]);
+    }
+    let nested_refs = refs(&nested);
+    let plain = desk.root.join("plain");
+    fs::create_dir_all(&plain).expect("create project without git");
     let body = json!({ "name": "nested", "path": nested });
     desk.owner_post("/api/projects", body).await;
+    let project_plain = desk.create_project("plain").await;
 
     let only_a = desk
         .phone("mobile:standard", Some(json!([desk.project_a])))
@@ -730,6 +740,12 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
         ("a worktree of proj-b", &outside),
         ("a worktree of proj-b inside proj-a", &inside_a),
         ("a registered project inside proj-a", &nested),
+        ("a worktree of the project inside proj-a", &nested_outside),
+        (
+            "a worktree of the project inside proj-a, in proj-a",
+            &nested_inside,
+        ),
+        ("a registered project without git", &plain),
     ] {
         desk.session = desk.create_session(&desk.project_a, folder).await;
         for request in desk.requests() {
@@ -744,7 +760,7 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
         }
     }
     assert_no_problems(&problems);
-    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), nested_head);
+    assert_eq!(refs(&nested), nested_refs);
 
     let inside_b = desk.work.join("docs");
     fs::create_dir_all(&inside_b).expect("create a folder in proj-b");
@@ -757,6 +773,12 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
     let (project_a, project_b) = (desk.project_a.clone(), desk.project_b.clone());
     for (what, caller, project, folder) in [
         ("own worktree", &only_b, &project_b, &outside),
+        (
+            "own worktree inside another project",
+            &only_b,
+            &project_b,
+            &inside_a,
+        ),
         ("own subfolder", &only_b, &project_b, &inside_b),
         (
             "own repository in a subfolder",
@@ -787,4 +809,16 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let side = git(&outside, &["rev-parse", "HEAD"]);
     assert_eq!(desk.origin_branch("side"), side);
+
+    let only_plain = desk
+        .phone("mobile:standard", Some(json!([project_plain])))
+        .await;
+    desk.session = desk.create_session(&project_plain, &plain).await;
+    for action in ["commit", "push"] {
+        let reply = desk
+            .session_git(&only_plain, action, json!({ "message": "plain" }))
+            .await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(reply.code(), "not_a_repo", "{action}");
+    }
 }

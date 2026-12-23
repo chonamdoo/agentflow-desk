@@ -22,6 +22,7 @@ use crate::routes_batch3::qa_evidence_contract::{
     qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::worktree_retirement::resolve_git_path;
 
 pub async fn handle(
     method: &Method,
@@ -1411,85 +1412,109 @@ async fn historical_diff(
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
 }
 
+struct ProjectFolder {
+    root: PathBuf,
+    allowed: bool,
+}
+
+fn closest_folder<'a>(folders: &'a [ProjectFolder], path: &Path) -> Option<&'a ProjectFolder> {
+    folders
+        .iter()
+        .filter(|folder| path.starts_with(&folder.root))
+        .max_by_key(|folder| (folder.root.components().count(), folder.allowed))
+}
+
+async fn belongs_to_allowed_project(
+    workdir: &Path,
+    projects: Vec<(PathBuf, bool)>,
+) -> std::io::Result<bool> {
+    let mut folders = Vec::new();
+    for (path, allowed) in projects {
+        if path.is_absolute()
+            && let Ok(root) = tokio::fs::canonicalize(&path).await
+            && root.is_dir()
+        {
+            folders.push(ProjectFolder { root, allowed });
+        }
+    }
+    let container = closest_folder(&folders, workdir);
+    let Some(repository) = resolve_git_path(workdir, "--git-common-dir").await? else {
+        return Ok(container.is_some_and(|folder| folder.allowed));
+    };
+    if let Some(folder) = container {
+        let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
+        if work_tree.is_some()
+            && work_tree == resolve_git_path(&folder.root, "--show-toplevel").await?
+        {
+            return Ok(folder.allowed);
+        }
+    }
+    let mut is_registered = false;
+    let mut parents = Vec::new();
+    for folder in &folders {
+        let Some(found) = resolve_git_path(&folder.root, "--git-common-dir").await? else {
+            continue;
+        };
+        if found == repository {
+            if folder.allowed {
+                return Ok(true);
+            }
+            is_registered = true;
+        } else if repository.starts_with(&found) {
+            parents.push(folder);
+        }
+    }
+    if is_registered {
+        return Ok(false);
+    }
+    let owner = container
+        .filter(|folder| parents.iter().any(|parent| parent.root == folder.root))
+        .or_else(|| parents.into_iter().max_by_key(|parent| parent.allowed))
+        .or_else(|| closest_folder(&folders, &repository));
+    Ok(owner.is_some_and(|folder| folder.allowed))
+}
+
 async fn refuse_phone_outside_folder(
     ctx: &Batch3Context<'_>,
     project_id: &str,
     workdir: &Path,
 ) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD
-        || matches!(
-            ctx.as_batch1().recall_scope,
-            Ok(RecallProjectScope::Unrestricted)
-        )
-    {
+    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
         return None;
     }
-    let forbidden = || {
-        ctx.err(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "This session works outside the projects this device may change.",
-        )
+    let scope = match ctx.as_batch1().recall_scope {
+        Ok(RecallProjectScope::Unrestricted) => return None,
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let id = project_id.to_string();
-    let (session_project, projects) = match run_db(ctx.db, move |db| {
-        Ok((db.get_project(&id)?, db.list_projects(false)?))
+    let projects = match run_db(ctx.db, move |db| {
+        let session_project = db.get_project(&id)?;
+        let active_projects = db.list_projects(false)?;
+        let is_allowed = scope.project_filter(db)?;
+        Ok(std::iter::once(session_project)
+            .chain(active_projects)
+            .map(|project| (PathBuf::from(&project.path), is_allowed(&project.id)))
+            .collect::<Vec<_>>())
     })
     .await
     {
         Ok(found) => found,
         Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
     };
-    let mut session_root = None;
-    let mut owner: Option<(String, PathBuf)> = None;
-    for project in std::iter::once(session_project).chain(projects) {
-        if !Path::new(&project.path).is_absolute() {
-            continue;
-        }
-        let Ok(root) = tokio::fs::canonicalize(&project.path).await else {
-            continue;
-        };
-        if project.id == project_id {
-            session_root = Some(root.clone());
-        }
-        let is_closer = owner
-            .as_ref()
-            .is_none_or(|(_, best)| root.components().count() > best.components().count());
-        if workdir.starts_with(&root) && is_closer {
-            owner = Some((project.id, root));
-        }
+    match belongs_to_allowed_project(workdir, projects).await {
+        Ok(true) => None,
+        Ok(false) => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session works outside the projects this device may change.",
+        )),
+        Err(err) => Some(ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_repository_check_failed",
+            &err.to_string(),
+        )),
     }
-    let Some((owner_id, root)) =
-        owner.or_else(|| session_root.map(|root| (project_id.to_string(), root)))
-    else {
-        return Some(forbidden());
-    };
-    if let Some(refusal) =
-        crate::features::af_cli::access::refuse_phone_outside_project(&owner_id, &ctx.as_batch2())
-            .await
-    {
-        return Some(refusal);
-    }
-    let common_dir = "--git-common-dir";
-    let repositories = tokio::try_join!(
-        crate::worktree_retirement::resolve_git_path(workdir, common_dir),
-        crate::worktree_retirement::resolve_git_path(&root, common_dir),
-    );
-    let (repository, root_repository) = match repositories {
-        Ok(found) => found,
-        Err(err) => {
-            return Some(ctx.err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_repository_check_failed",
-                &err.to_string(),
-            ));
-        }
-    };
-    let belongs = repository.is_some_and(|repository| {
-        repository.starts_with(&root)
-            || root_repository.is_some_and(|allowed| repository.starts_with(allowed))
-    });
-    (!belongs).then(forbidden)
 }
 
 async fn handle_workbench(
@@ -1552,16 +1577,6 @@ async fn handle_workbench(
             "Session working directory does not exist",
         ));
     };
-    match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
-        Ok(out) if out.status.success() => {}
-        _ => {
-            return Some(ctx.err(
-                StatusCode::CONFLICT,
-                "not_a_repo",
-                "Session working directory is not a git repository",
-            ));
-        }
-    }
     if changes_repository
         && let Some(refusal) = refuse_phone_outside_folder(
             ctx,
@@ -1571,6 +1586,16 @@ async fn handle_workbench(
         .await
     {
         return Some(refusal);
+    }
+    match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
+        Ok(out) if out.status.success() => {}
+        _ => {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "not_a_repo",
+                "Session working directory is not a git repository",
+            ));
+        }
     }
 
     match (method, sub) {
