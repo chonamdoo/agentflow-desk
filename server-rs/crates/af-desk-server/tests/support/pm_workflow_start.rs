@@ -439,6 +439,26 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         starts[0]
     );
 
+    let mut default_model = start_args("0190a1b2-c3d4-7e5f-8a9b-000000001236", Some("bugfix"));
+    default_model["model"] = json!("default");
+    default_model["ownedPaths"] = json!(["src/c.rs"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start with the default worker model",
+        json!([["default", "start_session", default_model]]),
+    )
+    .await;
+    assert_ok_envelope(pm_entry(&record, "default"), "afdesk.pm-start-session/1");
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(
+        starts[1].contains("--model plan=claude:claude-opus-5-5 --effort plan=high")
+            && !starts[1].contains("worker="),
+        "{}",
+        starts[1]
+    );
+
     let mut other_model = start_args("0190a1b2-c3d4-7e5f-8a9b-000000001235", Some("bugfix"));
     other_model["model"] = json!("claude-haiku-4-5");
     other_model["ownedPaths"] = json!(["src/b.rs"]);
@@ -454,7 +474,7 @@ async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
         Some("model_not_allowed"),
         "{record}"
     );
-    assert_eq!(fx.af_start_lines().len(), 1, "{:?}", fx.af_start_lines());
+    assert_eq!(fx.af_start_lines().len(), 2, "{:?}", fx.af_start_lines());
 }
 
 #[tokio::test]

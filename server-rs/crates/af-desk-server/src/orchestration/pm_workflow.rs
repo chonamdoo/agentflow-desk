@@ -6,8 +6,6 @@ use super::pm_mcp::{INVALID_PARAMS_CODE, PmStatusRow, PmToolError};
 use crate::features::af_cli::cli::{FactoryStageOverrideParams, apply_factory_stage_overrides};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
 use crate::features::af_cli::compositions;
-use crate::features::af_cli::start_model::requested_start_model;
-use crate::policy_shadow::extract_explicit_worker_model;
 
 const ROW_KIND: &str = "workflow";
 const PLAN_REFUSAL: &str = "`composition` is not supported in `plan_slices` yet: the approval card cannot show it. Omit it, or start one worker with `start_session`";
@@ -146,10 +144,6 @@ pub(super) async fn with_step_models(
     .map_err(|(code, message)| PmToolError::new(code, message))
 }
 
-pub(super) fn worker_model(body: &Value, argv: &[String]) -> Option<String> {
-    requested_start_model(body).or_else(|| extract_explicit_worker_model(argv))
-}
-
 pub(super) fn refuse_in_plan(slice: &Map<String, Value>) -> Result<(), PmToolError> {
     if slice.contains_key("composition") {
         return Err(PmToolError::new(INVALID_PARAMS_CODE, PLAN_REFUSAL));
@@ -211,27 +205,6 @@ mod tests {
             Usable::Invalid(KIT_TOO_OLD.to_string())
         );
         assert_eq!(usable(&builtin, false), Usable::Ready);
-    }
-
-    #[test]
-    fn a_step_model_is_not_read_as_the_worker_model() {
-        let argv = [
-            "start",
-            "--model",
-            "plan=claude:claude-opus-5-5",
-            "--model",
-            "worker=claude-sonnet-4-5",
-        ]
-        .map(String::from);
-        let body = json!({"model": "claude-sonnet-4-5"});
-        assert_eq!(
-            worker_model(&body, &argv).as_deref(),
-            Some("claude-sonnet-4-5")
-        );
-        assert_eq!(
-            worker_model(&json!({}), &argv[3..]).as_deref(),
-            Some("claude-sonnet-4-5")
-        );
     }
 
     #[test]

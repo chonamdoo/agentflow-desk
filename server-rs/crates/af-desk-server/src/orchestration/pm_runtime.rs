@@ -2029,6 +2029,7 @@ impl DeskPmBackend {
             }
             Err((code, message)) => return Err(PmToolError::new(code, message)),
         };
+        let worker_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
         let argv = pm_workflow::with_step_models(
             &self.data_dir,
             &cwd,
@@ -2059,7 +2060,6 @@ impl DeskPmBackend {
         let pm_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let worker_model = pm_workflow::worker_model(&body, &argv);
         let pm_explicit_model = worker_model.clone();
         run_db(&self.db, move |db| {
             if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
