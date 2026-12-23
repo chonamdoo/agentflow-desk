@@ -90,7 +90,7 @@ class ChatStartShellTest {
                 }
                 return when {
                     path == "/api/snapshot" -> MockResponse().setBody(
-                        """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha"},{"id":"p-beta","name":"Beta"},{"id":"p-empty","name":"Gamma"}],
+                        """{"seq":1,"projects":[{"id":"p-alpha","name":"Alpha","defaultProvider":"brand-new-local"},{"id":"p-beta","name":"Beta"},{"id":"p-empty","name":"Gamma"}],
                            "sessions":[${sessions.joinToString(",")}]}""",
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
@@ -239,6 +239,19 @@ class ChatStartShellTest {
             composeRule.onAllNodes(hasText(WAITS_FOR_SEND)).fetchSemanticsNodes().isEmpty()
         }
         composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun theNewTaskWindowNamesTheAiThatStartsIt() {
+        launch(LastChat("p-beta", "s-beta"))
+        awaitChat("Beta", "Beta 최신 대화")
+        tab("프로젝트")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("project-p-alpha").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("시작 AI: brand-new-local · 기본 계정").assertIsDisplayed()
     }
 
     @Test

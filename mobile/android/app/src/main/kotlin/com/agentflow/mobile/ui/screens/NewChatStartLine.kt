@@ -11,10 +11,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 @Composable
-internal fun NewChatStartLine(text: String) {
+internal fun NewChatStartLine(text: String, modifier: Modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u)) {
     Text(
         text = text,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s4u).testTag("new-chat-start-line"),
+        modifier = modifier.fillMaxWidth().testTag("new-chat-start-line"),
         style = MaterialTheme.typography.labelSmall,
         color = AgentFlowTokens.colors.fg3,
     )

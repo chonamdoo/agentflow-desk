@@ -932,6 +932,7 @@ fun AgentFlowAppShell(
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                             selectedNewChatAccounts = newChatAccounts,
+                            accountSlices = accountFailoverState.slices,
                             holdNewChatAccounts = settingsViewModel::holdNewChatAccounts,
                             waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
                             onAddProjectAf = afParityViewModel::addProjectAwait,

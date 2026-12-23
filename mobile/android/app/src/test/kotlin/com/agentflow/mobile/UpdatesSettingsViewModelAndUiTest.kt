@@ -54,6 +54,8 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderAccountItem
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ProviderCliHealthyCache
 import com.agentflow.mobile.core.model.ProviderCliLastUpdate
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
@@ -276,10 +278,19 @@ class UpdatesSettingsViewModelAndUiTest {
                     onBack = {}, onAllWork = {},
                     selectedNewChatAccounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-1"),
                     holdNewChatAccounts = { { released += it } },
+                    accountSlices = listOf(
+                        ProviderFailoverSlice(
+                            AccountFailoverProvider.CLAUDE,
+                            availableAccounts = persistentListOf(
+                                ProviderAccountItem("acc-1", AccountFailoverProvider.CLAUDE, "업무용", "oauth", true, 0),
+                            ),
+                        ),
+                    ),
                 )
             }
         }
         composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
+        composeRule.onNodeWithText("시작 AI: Claude · 업무용").assertIsDisplayed()
         composeRule.onNode(hasSetTextAction()).performTextInput("정리")
         composeRule.onNodeWithText("대화 열기").performClick()
         composeRule.waitForIdle()

@@ -25,12 +25,20 @@ internal fun newChatStartLabel(
     slices: List<ProviderFailoverSlice>,
 ): String? {
     if (project == null || project.activeProjectSessions().any { it.role == "pm" }) return null
-    val pick = newChatAccount(project.defaultProvider, selected)
+    return newConversationStartLabel(project.defaultProvider, selected, slices)
+}
+
+internal fun newConversationStartLabel(
+    defaultProvider: String?,
+    selected: Map<AccountFailoverProvider, String>,
+    slices: List<ProviderFailoverSlice>,
+): String {
+    val pick = newChatAccount(defaultProvider, selected)
     val picked = pick?.let { AccountFailoverProvider.fromWire(it.provider) }
     if (pick != null && picked != null) {
         val account = slices.flatMap { it.allAccounts }.firstOrNull { it.provider == picked && it.id == pick.accountId }
         return "시작 AI: ${picked.displayName} · ${account?.displayLabel ?: "고른 계정"}"
     }
-    val wire = project.defaultProvider?.takeIf { it.isNotEmpty() } ?: return "시작 AI: 컴퓨터에 정한 기본 AI"
+    val wire = defaultProvider?.takeIf { it.isNotEmpty() } ?: return "시작 AI: 컴퓨터에 정한 기본 AI"
     return "시작 AI: ${AccountFailoverProvider.fromWire(wire)?.displayName ?: wire} · 기본 계정"
 }
