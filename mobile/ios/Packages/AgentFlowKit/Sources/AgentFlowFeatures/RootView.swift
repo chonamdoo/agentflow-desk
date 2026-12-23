@@ -294,6 +294,13 @@ public struct RootView: View {
         }
     }
 
+    private func conversationTitles(
+        _ sessionId: String, projectName: String, fallback: String
+    ) -> (title: String, subtitle: String?) {
+        let title = sessionTitle(sessionId, fallback: fallback)
+        return projectName.isEmpty ? (title, nil) : (projectName, title)
+    }
+
     private func sessionTitle(_ sessionId: String, fallback: String) -> String {
         let live = stores.projectSession.state.session
         let title = live?.id == sessionId ? live?.title : cachedSession(sessionId)?.title
@@ -332,10 +339,11 @@ public struct RootView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         switch router.chat {
         case .session(let projectId, let sessionId, let projectName, let title):
+            let titles = conversationTitles(sessionId, projectName: projectName, fallback: title)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title)
                 .id(sessionId)
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    chatHeader(title: projectName, subtitle: sessionTitle(sessionId, fallback: title), canSwitch: true)
+                    chatHeader(title: titles.title, subtitle: titles.subtitle, canSwitch: true)
                         .background(palette.bg)
                 }
                 .modifier(workspaceDrawer(currentProjectId: projectId, waits: newChatWaits, onTarget: startNewChat))
@@ -805,12 +813,13 @@ public struct RootView: View {
                 work: true
             )
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
+            let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
                         ConversationTitle(
-                            title: projectName.isEmpty ? sessionTitle(sessionId, fallback: initialTitle) : projectName,
-                            subtitle: projectName.isEmpty ? nil : sessionTitle(sessionId, fallback: initialTitle),
+                            title: titles.title,
+                            subtitle: titles.subtitle,
                             onSwitchProject: { switchingProject = true }
                         )
                     }

@@ -39,6 +39,19 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? { userFacingMessageKo }
 
+    public var isConversationUnavailable: Bool {
+        if case .serverRefused(let code, _) = self, ["session_not_found", "project_not_found"].contains(code) { return true }
+        return isPermissionRefusal
+    }
+
+    public var isPermissionRefusal: Bool {
+        switch self {
+        case .serverRefused(let code, _): ["project_forbidden", "forbidden", "http_403", "mobile_scope_denied"].contains(code)
+        case .networkFailure(let message): message == "HTTP 403"
+        default: false
+        }
+    }
+
     public var userFacingMessageKo: String {
         switch self {
         case .noActiveProfile:
