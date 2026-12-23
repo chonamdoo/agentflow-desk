@@ -6,8 +6,8 @@ use af_desk_db::models::ProjectRecord;
 use af_factory_core::{
     ChangedFile, FactoryLimits, GatePolicy, HumanReason, ItemEvent, MergeCommitFacts,
     MergeEvidence, PostMergeRecord, PullRequestFacts, RevertCheck, RevertComparison, RevertFacts,
-    RevertPrRecord, SignalSource, SignalVerdict, TreeListing, build_protected_path_policy,
-    check_revert_conditions, compare_revert, judge_ci,
+    RevertPrRecord, SignalSource, TreeListing, build_protected_path_policy,
+    check_revert_conditions, compare_revert, judge_ci, judge_deployments,
 };
 
 use super::post_merge_watch::{CI_RUN_LIMIT, belongs_to_repository, skip_stale};
@@ -423,13 +423,22 @@ impl FactorySupervisor {
         let reverts = self.ports.github.reverts();
 
         let reading = self.read_merge(ctx, &mut false, merge, None).await?;
-        let previous_runs = match reading.first_parent() {
+        let parent = reading.first_parent();
+        let previous_runs = match &parent {
             Some(parent) if failed_signals.contains(&SignalSource::Ci) => {
                 let runs = self
                     .ports
                     .github
-                    .commit_runs(merge.repo, &parent, CI_RUN_LIMIT);
+                    .commit_runs(merge.repo, parent, CI_RUN_LIMIT);
                 self.read_github(ctx, runs).await?.ok()
+            }
+            _ => None,
+        };
+        let environments = limits.post_merge_watch.environments.as_slice();
+        let previous_deployments = match &parent {
+            Some(parent) if failed_signals.contains(&SignalSource::Deployment) => {
+                self.read_deployments(ctx, merge.repo, parent, environments)
+                    .await?
             }
             _ => None,
         };
@@ -452,7 +461,7 @@ impl FactorySupervisor {
             same_repository,
             failed_signals,
             previous_ci: judge_ci(previous_runs.as_deref(), CI_RUN_LIMIT),
-            previous_deployment: SignalVerdict::Unknown,
+            previous_deployment: judge_deployments(environments, previous_deployments.as_deref()),
             merge_sha: merge.sha,
             base_tip_sha: base_tip.as_deref(),
             evidence: reading.evidence(),
