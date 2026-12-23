@@ -1,0 +1,523 @@
+const PICK_AND_ANSWER: &[&str] = &[
+    "골라서답",
+    "골라답",
+    "골라서대답",
+    "선택해서답",
+    "선택해답",
+    "선택해서대답",
+    "눌러서답",
+];
+const ENABLED: &[&str] = &[
+    "할수있게",
+    "할수있도록",
+    "하게",
+    "하도록",
+    "변할수있게",
+    "변할수있도록",
+    "변하게",
+];
+const PICK_ONLY: &[&str] = &[
+    "고를수있게",
+    "고를수있도록",
+    "선택할수있게",
+    "선택할수있도록",
+];
+const AS_CHOICES: &[&str] = &["선택지로", "객관식으로"];
+const SHOW_OR_ASK: &[&str] = &[
+    "보여",
+    "물어",
+    "질문해",
+    "제시해",
+    "제안해",
+    "알려",
+    "정리해",
+];
+const REQUEST_ENDINGS: &[&str] = &[
+    "봐줘",
+    "봐주세요",
+    "봐주시겠",
+    "봐주고",
+    "봐주면",
+    "봐줄래",
+    "봐줄수있어",
+    "봐줄수있을",
+    "주세요",
+    "주시겠",
+    "주고",
+    "주면",
+    "줄래",
+    "줄수있어",
+    "줄수있을",
+    "줘요",
+    "줘",
+    "봐",
+    "보고",
+];
+const BUILD: &[&str] = &[
+    "만들",
+    "구현하",
+    "구현해",
+    "추가하",
+    "추가해",
+    "개발하",
+    "개발해",
+    "작성하",
+    "작성해",
+    "수정하",
+    "수정해",
+    "고치",
+    "고쳐",
+    "바꾸",
+    "바꿔",
+];
+const PEOPLE: &[&str] = &[
+    "사용자",
+    "유저",
+    "고객",
+    "회원",
+    "방문자",
+    "참가자",
+    "응답자",
+    "학생",
+    "이용자",
+    "사람들",
+];
+const PLACES: &[&str] = &[
+    "화면",
+    "페이지",
+    "앱",
+    "웹",
+    "폼",
+    "목록",
+    "메뉴",
+    "설정",
+    "드롭다운",
+    "모달",
+    "팝업",
+    "다이얼로그",
+    "컴포넌트",
+];
+
+fn names_a_product_user_or_place(word: &str) -> bool {
+    let ends_with = |nouns: &[&str], particles: &[&str]| {
+        particles
+            .iter()
+            .filter_map(|particle| word.strip_suffix(particle))
+            .any(|stem| nouns.iter().any(|noun| stem.ends_with(noun)))
+    };
+    ends_with(
+        PEOPLE,
+        &["가", "이", "도", "는", "은", "들이", "들도", "에게", "한테"],
+    ) || (!word.starts_with("플랫폼") && ends_with(PLACES, &["에", "에서", "로", "으로"]))
+}
+
+fn someone_else_picks(sentence: &str, picking_starts_at: usize) -> bool {
+    let mut start = 0;
+    let mut before = Vec::new();
+    for word in sentence.split_whitespace() {
+        let end = start + word.len();
+        if let Some(part) = word.get(..word.len().min(picking_starts_at.saturating_sub(start)))
+            && !part.is_empty()
+        {
+            before.push(part);
+        }
+        start = end;
+    }
+    let mut nearest = before
+        .into_iter()
+        .rev()
+        .filter(|word| *word != "직접")
+        .peekable();
+    nearest.next_if(|word| word.ends_with(['을', '를']));
+    nearest.next().is_some_and(names_a_product_user_or_place)
+}
+
+fn is_direct_request(tail: &str) -> bool {
+    tail.is_empty()
+        || REQUEST_ENDINGS
+            .iter()
+            .find_map(|ending| tail.strip_prefix(ending))
+            .is_some_and(|rest| {
+                !rest.starts_with([
+                    '"', '\'', '”', '」', '야', '라', '서', '도', '주', '있', '싶',
+                ])
+            })
+}
+
+fn shows_or_asks(rest: &str) -> bool {
+    let Some((at, verb)) = SHOW_OR_ASK
+        .iter()
+        .filter_map(|verb| rest.find(verb).map(|at| (at, verb)))
+        .min()
+    else {
+        return false;
+    };
+    let between = &rest[..at];
+    !BUILD.iter().any(|build| between.contains(build))
+        && !PEOPLE.iter().any(|person| {
+            ["에게", "한테"]
+                .iter()
+                .any(|particle| between.contains(&format!("{person}{particle}")))
+        })
+        && is_direct_request(&rest[at + verb.len()..])
+}
+
+fn korean_request(sentence: &str) -> bool {
+    let compact = sentence.split_whitespace().collect::<String>();
+    if sentence.split_whitespace().any(|word| word == "왜") {
+        return false;
+    }
+    if compact.contains("번역해줘:") || compact.contains("번역해주세요:") {
+        return false;
+    }
+    let after = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .find_map(|phrase| compact.split_once(phrase))
+            .filter(|(before, _)| !someone_else_picks(sentence, before.len()))
+    };
+    if let Some(rest) = after(PICK_AND_ANSWER)
+        .and_then(|(_, rest)| ENABLED.iter().find_map(|ending| rest.strip_prefix(ending)))
+    {
+        if let Some(card) = rest.strip_prefix("카드로") {
+            return is_direct_request(card)
+                || card.strip_prefix("만들어").is_some_and(is_direct_request)
+                || shows_or_asks(card);
+        }
+        return rest.is_empty()
+            || rest.strip_prefix('해').is_some_and(is_direct_request)
+            || (!rest.starts_with(['하', '한']) && shows_or_asks(rest));
+    }
+    if let Some((_, rest)) = after(PICK_ONLY) {
+        return !rest.starts_with(['하', '한', '해']) && shows_or_asks(rest);
+    }
+    after(AS_CHOICES).is_some_and(|(before, rest)| {
+        !before.ends_with(['번', '째', '이', '그'])
+            && ["보여", "물어", "질문해", "제시해"]
+                .iter()
+                .find_map(|verb| rest.strip_prefix(verb))
+                .is_some_and(is_direct_request)
+    })
+}
+
+const ENGLISH_ASK: &[&str] = &[
+    "show",
+    "give",
+    "ask",
+    "list",
+    "offer",
+    "present",
+    "suggest",
+    "propose",
+    "compare",
+    "summarize",
+    "outline",
+    "recommend",
+    "explain",
+    "tell",
+    "i",
+    "i'd",
+    "what",
+    "which",
+];
+const ENGLISH_BUILD: &[&str] = &[
+    "build",
+    "create",
+    "make",
+    "add",
+    "implement",
+    "write",
+    "fix",
+    "refactor",
+    "design",
+    "update",
+    "change",
+    "develop",
+    "how",
+    "why",
+];
+const ENGLISH_PICK: &[&str] = &[
+    "let me pick",
+    "let me choose",
+    "let me select",
+    "so i can pick",
+    "so i can choose",
+    "so i can select",
+    "so that i can pick",
+    "so that i can choose",
+    "so that i can select",
+    "for me to pick",
+    "for me to choose",
+    "for me to select",
+];
+
+const UI_THINGS: &[&str] = &[
+    "app",
+    "button",
+    "component",
+    "dialog",
+    "dropdown",
+    "form",
+    "list",
+    "menu",
+    "modal",
+    "page",
+    "screen",
+    "ui",
+];
+const SEVERAL: &[&str] = &[
+    "options",
+    "choices",
+    "ways",
+    "ideas",
+    "alternatives",
+    "approaches",
+    "few",
+    "some",
+    "several",
+    "two",
+    "three",
+    "four",
+    "five",
+];
+
+fn is_filler(word: &str) -> bool {
+    matches!(word, "please" | "can" | "could" | "would" | "you" | "just")
+}
+
+fn wants_something_built(before_picking: &str) -> bool {
+    let words = before_picking.split_whitespace().collect::<Vec<_>>();
+    let to_build = matches!(words.first(), Some(&"i" | &"i'd"))
+        && words
+            .iter()
+            .skip(2)
+            .find(|word| !matches!(**word, "you" | "it" | "to"))
+            .is_some_and(|word| ENGLISH_BUILD.contains(word));
+    let new_thing = words.iter().enumerate().any(|(at, word)| {
+        UI_THINGS.contains(word)
+            && words[at.saturating_sub(3)..at]
+                .iter()
+                .any(|word| matches!(*word, "a" | "an"))
+            && !words[..at].iter().any(|word| SEVERAL.contains(word))
+    });
+    to_build || new_thing
+}
+
+fn english_request(sentence: &str) -> bool {
+    let quotes_text = sentence.split_once(':').is_some_and(|(lead, _)| {
+        lead.split_whitespace()
+            .find(|word| !is_filler(word))
+            .is_some_and(|word| word == "translate" || ENGLISH_BUILD.contains(&word))
+    });
+    if quotes_text || sentence.trim_start().starts_with("translate") {
+        return false;
+    }
+    let words = sentence
+        .replace([',', ';', ':'], " then ")
+        .replace('-', " ");
+    let words = words
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let mut asked = false;
+    for clause in words.split(|word| matches!(*word, "then" | "and" | "but")) {
+        let lead = clause.iter().position(|word| !is_filler(word));
+        let Some(clause) = lead.map(|lead| &clause[lead..]) else {
+            continue;
+        };
+        let text = format!(" {} ", clause.join(" "));
+        let says = |phrases: &[&str]| {
+            phrases
+                .iter()
+                .any(|phrase| text.contains(&format!(" {phrase} ")))
+        };
+        if says(&["don't", "do not", "without"]) {
+            asked = false;
+            continue;
+        }
+        if ENGLISH_BUILD.contains(&clause[0]) {
+            asked = false;
+        } else if ENGLISH_ASK.contains(&clause[0]) {
+            asked = matches!(clause[0], "list" | "compare" | "summarize" | "outline")
+                || says(&["me", "want", "need", "are"])
+                || says(SEVERAL);
+        } else if clause[0] == "let" && says(&["options", "choices", "answers"]) {
+            asked = true;
+        }
+        let picking_at = ENGLISH_PICK
+            .iter()
+            .filter_map(|phrase| text.find(&format!(" {phrase} ")))
+            .min();
+        if asked
+            && (picking_at.is_some_and(|at| !wants_something_built(&text[..at]))
+                || says(&["ask me"]) && says(&["multiple choice"]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn requests_choice_card(prompt: &str) -> bool {
+    prompt
+        .to_lowercase()
+        .replace(['’', '‘'], "'")
+        .split(['.', '!', '?', '\n'])
+        .any(|sentence| korean_request(sentence) || english_request(sentence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requests_choice_card;
+
+    #[test]
+    fn plain_requests_to_answer_by_picking_ask_for_a_card() {
+        for prompt in [
+            "골라서 답할 수 있게 보여 줘",
+            "배포 방법을 골라서 답할 수 있게 보여줘",
+            "내가 골라서 답할 수 있게 해 줘",
+            "세 가지 안을 정리하고, 골라서 답할 수 있게 카드로 만들어 줘",
+            "선택해서 답할 수 있게 질문해 주세요",
+            "화면 구성 후보를 내가 고를 수 있게 보여 줘",
+            "다음에 할 일을 선택지로 보여 줘",
+            "필요한 건 객관식으로 물어봐 줘",
+            "설명은 짧게. 고를 수 있도록 제시해 줘!",
+            "Show me the options so I can pick one",
+            "Let me choose from a few options.",
+            "Ask me a multiple-choice question before you start",
+            "Give me three choices and let me select one",
+            "List the deployment strategies so that I can choose an answer",
+            "내가 고를 수 있게 방법을 세 가지 보여 줘",
+            "골라서 답할 수 있게 해결 방법을 보여 줘",
+            "골라서 답할 수 있게 수정 방향을 보여 줘",
+            "골라서 답할 수 있게 보여 주고, 내가 고르면 구현해 줘",
+            "사용자 인증 방식을 고를 수 있게 보여 줘",
+            "모달 문구를 고를 수 있게 세 개 제안해 줘",
+            "골라서 답하게 물어봐 줘",
+            "Show me a few ways to fix this so I can pick one",
+            "Give me options to add caching and let me choose",
+            "Show me the options so I can pick one, then implement it",
+            "Fix the bug, then show me the next steps so I can choose",
+            "Could you please show me names for the dropdown so I can pick one?",
+            "Summarize the approaches and let me pick",
+            "웹으로 할지 앱으로 할지 골라서 답할 수 있게 물어봐 줘",
+            "이 화면에 쓸 색을 골라서 답할 수 있게 보여 줘",
+            "플랫폼에 맞는 배포 방법을 골라서 답할 수 있게 보여 줘",
+            "설정에 넣을 항목을 골라서 답할 수 있게 보여 줘",
+            "사용자가 겪는 문제를 골라서 답할 수 있게 보여 줘",
+            "앱에 쓸 이름을 고를 수 있게 제안해 줘",
+            "골라서 답할 수 있게 카드로 보여 줘",
+            "고를 수 있게 보여 줄 수 있어?",
+            "I want ways to fix this so I can pick one",
+            "I want you to show me the options so I can pick one",
+            "Show me three layouts for a settings page so I can pick one",
+            "I need to add a dropdown, give me options so I can pick one",
+            "로그인 화면 색을 내가 고를 수 있게 몇 가지 보여줘",
+            "테스트 전략을 골라서 답할 수 있게 물어봐줘",
+            "다음 단계를 골라서 답할 수 있게 정리해 줘",
+            "이름 후보 다섯 개를 고를 수 있게 보여줄래?",
+            "앱에서 쓸 글꼴을 고를 수 있게 보여 줘",
+            "고객이 좋아할 문구를 골라서 답할 수 있게 보여 줘",
+            "이 버그를 고치는 방법을 내가 고를 수 있게 알려 줘",
+            "먼저 원인을 찾고, 해결 방법을 골라서 답할 수 있게 보여 줘",
+            "궁금한 점은 선택지로 물어봐 줘",
+            "어떤 순서로 할지 객관식으로 질문해 줘",
+            "두 가지 안을 제가 선택할 수 있게 제시해 주세요",
+            "Give me a few names so I can pick one",
+            "Please ask me multiple-choice questions about the requirements",
+            "Show me two color palettes so I can choose",
+            "I'd like you to show me the choices so I can select one",
+            "What are my options? List them so I can pick",
+            "Suggest some titles and let me choose",
+            "Compare the libraries so that I can pick one",
+        ] {
+            assert!(requests_choice_card(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn requests_that_need_no_card_do_not_ask_for_one() {
+        for prompt in [
+            "선택 카드를 만들어줘",
+            "사용자가 색을 고를 수 있게 화면을 만들어 줘",
+            "사용자가 골라서 답할 수 있게 보여 줘",
+            "설정 화면에서 언어를 선택할 수 있게 해 줘",
+            "드롭다운으로 고를 수 있게 보여 줘",
+            "골라서 답할 수 있게 하는 기능을 구현해 줘",
+            "골라서 답할 수 있게 하는 방법을 알려 줘",
+            "\"골라서 답할 수 있게 보여 줘\"라는 문구를 고쳐 줘",
+            "번역해 줘: 골라서 답할 수 있게 보여 줘",
+            "선택지로 보여 주지 말고 네가 정해 줘",
+            "이 함수를 고쳐 줘",
+            "선택지를 비교해서 알려 줘",
+            "답을 골라 줘",
+            "Let users pick a color and show options",
+            "Add a dropdown so I can pick options",
+            "How can I pick from the options in git rebase?",
+            "Fix the choice parser",
+            "Build a web UI with an input form",
+            "Translate: let me pick from the options",
+            "Don't let me pick; show me your answer",
+            "Choose the best option and show me the result",
+            "Write an answer for the reviewer",
+            "설정에서 언어를 선택할 수 있게 목록을 보여 주는 화면을 만들어 줘",
+            "파일을 고를 수 있게 목록을 보여 주는 CLI를 만들어 줘",
+            "파일을 고를 수 있게 목록을 추가하고 결과를 보여 줘",
+            "언어를 선택할 수 있게 해 주고 결과를 보여 줘",
+            "두 번째 선택지로 진행하고 결과를 알려 줘",
+            "1번 선택지로 정리해 줘",
+            "1번 선택지로 보여 줘",
+            "드롭다운으로 골라서 답할 수 있게 보여 줘",
+            "모달에서 골라서 답할 수 있게 해 줘",
+            "골라서 답할 수 있게 사용자에게 보여 줘",
+            "Build a page so I can choose options",
+            "Create a form so I can select an option",
+            "Show a dropdown in the settings page so I can pick an option",
+            "Show me the diff and build a page so I can choose options",
+            "Don’t let me pick; show me your answer",
+            "Do not ask me a multiple-choice question",
+            "골라서 답할 수 있게 카드로 보여 주는 기능을 만들어 줘",
+            "골라서 답할 수 있게 카드로 렌더링하는 컴포넌트를 구현해 줘",
+            "골라서 답할 수 있게 카드로 만드는 기능을 구현해 줘",
+            "골라서 답할 수 있게 카드로 보여주지 마",
+            "골라서 답할 수 있게 카드로 보여 주지 말고 글로 써 줘",
+            "\"골라서 답할 수 있게 카드로 만들어 줘\"라는 문구를 고쳐 줘",
+            "객관식으로 보여주고 있는 부분을 고쳐 줘",
+            "선택할 수 있게 보여 주고 있는데 버그를 고쳐 줘",
+            "고를 수 있게 보여줄 수 있는 화면을 만들어 줘",
+            "골라서 답할 수 있게 물어봐 주는 화면을 만들어 줘",
+            "사용자가 언어를 고를 수 있게 보여 줘",
+            "사용자에게 선택지로 보여 줘",
+            "I want a dropdown so I can pick a color",
+            "I need a settings page so I can choose options",
+            "I want you to build a page so I can choose options",
+            "I want to build a page so I can choose options",
+            "I need to add a dropdown so I can pick options",
+            "Show me the code for a dropdown so I can pick an option",
+            "Please translate: let me pick from the options",
+            "Fix this label: let me pick from the options",
+            "고객이 상품을 고를 수 있게 보여 줘",
+            "회원이 직접 날짜를 선택할 수 있게 보여 줘",
+            "필터를 선택할 수 있게 하는 버튼을 추가해 줘",
+            "날짜를 고를 수 있게 달력을 만들어 줘",
+            "객관식으로 물어보는 퀴즈 앱을 만들어 줘",
+            "선택지로 보여 주는 코드가 어디 있는지 찾아 줘",
+            "골라서 답할 수 있게 되어 있는지 확인해 줘",
+            "고를 수 있게 보여 주도록 고쳐 줘",
+            "3번 선택지로 해 줘",
+            "그 선택지로 진행해 줘",
+            "왜 객관식으로 물어봐?",
+            "팝업에서 파일을 고를 수 있게 보여 줘",
+            "Create a modal so users can choose a theme",
+            "Make the list selectable so I can pick rows",
+            "I'd like to add a menu so I can choose a theme",
+            "Where is the code that lets me pick a theme?",
+            "Write a test for the picker",
+            "Update the page so that I can select a date",
+            "Explain how the dropdown works",
+            "Give me the code for a menu so I can pick a color",
+        ] {
+            assert!(!requests_choice_card(prompt), "{prompt}");
+        }
+    }
+}
