@@ -487,7 +487,8 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
   const showBotApprovals =
-    conflictsShown && (botCards.length > 0 || Object.keys(decisionFailures).length > 0);
+    conflictsShown &&
+    (botCards.length > 0 || Object.values(decisionFailures).some((failure) => !failure.cardOnly));
   const nothingListed = groups.length === 0 && !showConflicts && !showBotApprovals;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))

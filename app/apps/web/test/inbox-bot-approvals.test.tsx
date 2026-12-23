@@ -205,6 +205,7 @@ const slackSend: BotCardItem = {
     accountLabel: "Shop workspace",
     recipientsOrTarget: ["#sales"],
     bodyPreview: "Sale starts today",
+    attachmentCount: 0,
     attachmentSha256s: [],
     payloadSha256: "a".repeat(64),
   },
@@ -253,4 +254,29 @@ it("keeps the reason when the approval was already handled elsewhere", async () 
   expect(screen.getByRole("alert").textContent).toBe(
     "Copy editor · publish_post: Already handled",
   );
+});
+
+it("drops a not sent yet warning once the card is handled elsewhere", async () => {
+  let handled = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = new URL(url, "http://desk.test").pathname;
+      if (path === "/api/bots/approvals") {
+        return Response.json({ cards: handled ? [] : [slackSend] });
+      }
+      if (path === "/api/bots/tickets/issue") return Response.json({ ticket: "ticket-1" });
+      if (path === "/api/bots/tickets/dispatch") return Response.json({ ok: true });
+      return Response.json({ error: { message: "Channel is busy" } }, { status: 409 });
+    }),
+  );
+  const { queryClient } = renderWithClient(<Approvals />);
+  fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    t("bots.send.retry", { reason: "Channel is busy" }),
+  );
+  handled = true;
+  await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+  await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
 });
