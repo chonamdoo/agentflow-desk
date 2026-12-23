@@ -33,7 +33,11 @@ final class PermissionLevelWordsTests: XCTestCase {
     func testTheProjectDefaultsNameTheLevelTheServerSaved() async throws {
         let desk = try await ScreenActionDesk()
         desk.server.reply("GET /api/snapshot", """
-        {"projects":[{"id":"p1","name":"가","path":"/a","autonomy":"supervised"},{"id":"p2","name":"나","path":"/b","autonomy":"full"}],"sessions":[]}
+        {"projects":[
+         {"id":"p1","name":"가","path":"/a","defaultProvider":"claude","autonomy":"supervised"},
+         {"id":"p2","name":"나","path":"/b","defaultProvider":"codex","autonomy":"full"},
+         {"id":"p3","name":"다","path":"/c","defaultProvider":"agy","autonomy":"read_only"},
+         {"id":"p4","name":"라","path":"/d","defaultProvider":"local-llm","autonomy":"auto"}],"sessions":[]}
         """)
         desk.server.reply("GET /api/health", #"{"ok":true}"#)
         Container.shared.apiClient.register { desk.api }
@@ -43,9 +47,12 @@ final class PermissionLevelWordsTests: XCTestCase {
         let stores = AppStores(receivesSystemNotifications: false)
         let app = HostedScreen(RootView(router: AppRouter(), stores: stores), height: 844)
         defer { app.close() }
-        await waitForScreen("프로젝트") { stores.projects.state.projects.count == 2 }
+        await waitForScreen("프로젝트") { stores.projects.state.projects.count == 4 }
 
-        for (id, name, saved) in [("p1", "승인 후 실행", "supervised"), ("p2", "전체 허용", "full")] {
+        for (id, provider, name, saved) in [
+            ("p1", "claude", "승인 후 실행", "supervised"), ("p2", "codex", "전체 허용", "full"),
+            ("p3", "agy", "읽기 전용", "read_only"), ("p4", "local-llm", "자동", "auto")
+        ] {
             let project = try XCTUnwrap(stores.projects.state.projects.first { $0.id == id })
             let screen = HostedScreen(
                 ProjectWorkspace(
@@ -58,6 +65,7 @@ final class PermissionLevelWordsTests: XCTestCase {
                 ),
                 width: 320
             )
+            XCTAssertTrue(screen.shows(provider), id)
             XCTAssertTrue(screen.shows(name), id)
             XCTAssertFalse(screen.shows(saved), id)
             screen.close()
