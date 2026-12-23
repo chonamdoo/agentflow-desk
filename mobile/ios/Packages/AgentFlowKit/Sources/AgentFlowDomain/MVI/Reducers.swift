@@ -2955,6 +2955,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendDefaultReset: Bool
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
+    public var movedSession: MovedSession?
 
     public init(
         sessionId: String = "",
@@ -3090,6 +3091,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
+    case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
         sessionId: String,
         message: String,
@@ -3211,6 +3213,7 @@ public struct ProjectSessionReducer: MviReducer {
                 let restored = next.draftsBySessionId[sessionId] ?? .empty
                 next.sessionId = sessionId
                 next.projectName = projectName
+                next.movedSession = nil
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
@@ -3614,6 +3617,15 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(
                 state: next,
                 effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: [])]
+            )
+
+        case .messageMoved(let sentSessionId, let destination, let sentText, let sendToken):
+            return moved(
+                state: state,
+                sessionId: sentSessionId,
+                destination: destination,
+                sentText: sentText,
+                sendToken: sendToken
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
