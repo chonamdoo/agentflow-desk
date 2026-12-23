@@ -171,6 +171,7 @@ export type AfIncidentOccurrence = z.infer<typeof AfIncidentOccurrence>;
 export const AfIncidentDraft = z.object({
   schema: z.number().int().default(1),
   draft_id: z.string().min(1),
+  title: z.string().optional(),
   fingerprint: z.string().nullable().optional(),
   aliases: z.array(z.string()).default([]),
   contract_id: z.string(),
@@ -483,24 +484,19 @@ export const AfIncidentsOverviewResponse = z.object({
 export type AfIncidentsOverviewResponse = z.infer<typeof AfIncidentsOverviewResponse>;
 
 export const AfIncidentReportRequest = z.object({
-  occurrenceId: SafeIncidentId,
-  contractId: AfIncidentContractId.default("unclassified"),
-  observationPointId: AfIncidentObservationPointId.default("user_reported_unclassified"),
-  reasonCode: AfIncidentReasonCode.default("user_impact"),
-  source: AfIncidentEvidenceSource.default("user_report"),
-  ownerRepo: AfIncidentOwnerRepo.default("desk"),
-  cliReproduced: z.boolean().optional(),
-  coreSnapshotValid: z.boolean().optional(),
-  deskOnly: z.boolean().optional(),
-  bothConfirmed: z.boolean().optional(),
-  sensitive: z.boolean().optional(),
-  version: z.string().min(1).max(64).optional(),
-  kitVersion: z.string().min(1).max(64).optional(),
-  binarySha256: SafeSha256.optional(),
-  runAlias: SafeIncidentId.optional(),
-  note: z.string().max(1000).optional(),
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().min(1).max(4000),
+  ownerRepo: AfIncidentOwnerRepo,
+  sensitive: z.boolean(),
+  idempotencyKey: SafeIncidentId,
 });
 export type AfIncidentReportRequest = z.infer<typeof AfIncidentReportRequest>;
+
+export const AfIncidentReportResponse = z.object({
+  id: SafeIncidentId,
+  duplicate: z.boolean(),
+});
+export type AfIncidentReportResponse = z.infer<typeof AfIncidentReportResponse>;
 
 export const AfIncidentForwardDiagnosticRequest = z.object({
   diagnosticDraftId: SafeIncidentId,

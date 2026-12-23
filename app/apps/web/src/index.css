@@ -3795,36 +3795,6 @@
       max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
       scroll-padding-block: var(--s1u);
     }
-
-    .message-above {
-      margin-bottom: var(--s1u);
-    }
-
-    .voice-composer:has(.message-above) .candidate-menu {
-      margin-bottom: var(--s0_5u);
-      padding-top: 0;
-    }
-
-    .voice-composer:has(.message-above) .candidate-title {
-      padding-block: var(--s0_5u);
-    }
-
-    .voice-composer:has(.message-above) .candidate-title + [role="listbox"] {
-      max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
-      scroll-padding-block: var(--s1u);
-    }
-  }
-
-  .message-above {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    max-width: 100%;
-    margin-bottom: var(--s1_5u);
-  }
-
-  .message-above:empty {
-    display: none;
   }
 
   .home-target {

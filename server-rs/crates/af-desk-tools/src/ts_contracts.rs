@@ -21,7 +21,7 @@ use af_protocol::host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
 };
 use af_protocol::settings::{
-    AfAttachBackoffSettings, AfProgressSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE,
+    AfAttachBackoffSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_FACTORY_FIX_ATTEMPTS, MAX_REVIEW_ROUNDS, READ_ALOUD_FULL_MAX_CHARS,
     READ_ALOUD_SUMMARY_MAX_CHARS, RESPONSE_STYLE_DEFAULT_PRESET, RESPONSE_STYLE_MAX_CUSTOM_CHARS,
     RESPONSE_STYLE_PRESETS, ReadAloudContent, ResponseStylePreset, UiLanguage,
@@ -238,7 +238,6 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<HostResumeResponse>("host-mode.ts");
     r.register_type::<HostStatusResponse>("host-mode.ts");
     r.register_type::<AfAttachBackoffSettings>("settings.ts");
-    r.register_type::<AfProgressSettings>("settings.ts");
     r.register_type::<ImageEngineSetting>("settings.ts");
     r.register_type::<ReadAloudContent>("settings.ts");
     r.register_type::<ResponseStylePreset>("settings.ts");
