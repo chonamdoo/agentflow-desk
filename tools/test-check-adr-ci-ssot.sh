@@ -476,10 +476,23 @@ node -e '
   }
 ' "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json" "$TMP_DIR/model-meta.json"
 
+DEV_PYTHON_FILES=(
+  native/computer-use-macos/IntegrationTests/background_button.py
+  native/computer-use-macos/IntegrationTests/replay_background.py
+  tools/dev-check.py
+  tools/generate-bot-profiles.py
+  tools/reclaim-merged.py
+  tools/run-android-shell-approvals-v9.py
+  tools/test-dev-check.py
+  tools/test-reclaim-merged.py
+)
+
 build_sandbox() {
   local box="$1"
+  local dev_py
   rm -rf "$box"
   mkdir -p \
+    "$box/native/computer-use-macos/IntegrationTests" \
     "$box/tools" \
     "$box/bin" \
     "$box/src" \
@@ -491,6 +504,11 @@ build_sandbox() {
     "$box/tests/journeys-redlist"
 
   cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
+  : > "$box/tracked-py.txt"
+  for dev_py in "${DEV_PYTHON_FILES[@]}"; do
+    : > "$box/$dev_py"
+    printf '%s\n' "$dev_py" >> "$box/tracked-py.txt"
+  done
   printf '// sample\n' > "$box/src/sample.rs"
   printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
   printf '{}\n' > "$box/tests/journeys/smoke/s01.journey.json"
@@ -818,6 +836,7 @@ for a in "$@"; do
     ls-files)
       case " $* " in
         *" *.py "*)
+          cat "$(dirname "$0")/../tracked-py.txt"
           if [ "${MOCK_FAIL_STAGE:-}" = "10_py" ]; then
             echo "tools/rogue.py"
           fi
@@ -1351,6 +1370,16 @@ assert_fails "neg_stage_10_completion_report" "$MUT_BOX" "10_completion_report" 
 assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
+build_sandbox "$MUT_BOX"
+rm "$MUT_BOX/tools/dev-check.py"
+grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
+mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
+assert_fails "neg_stage_10_python_listed_file_missing" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
+build_sandbox "$MUT_BOX"
+grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
+mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
+assert_fails "neg_stage_10_python_listed_file_untracked" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
+build_sandbox "$MUT_BOX"
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
 assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "12" "[stage 11/12]" --base main
 assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "12" "[stage 11/12]" --base main
