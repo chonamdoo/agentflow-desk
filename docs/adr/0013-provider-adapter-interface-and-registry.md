@@ -41,8 +41,8 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `models: ModelPolicy` | `ModelRefreshPolicy::{BackgroundStale, ManualOnly}`, `reasoning_effort` |
 | `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` |
 | `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
-| `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`) 또는 `None`. 보호할 설정 폴더는 `config_root.dir`과 `cli_sync.user_dir`을 합친 `settings_dirs()`이고, 둘 다 없거나 점으로 시작하는 소문자 한 단계 폴더가 아니면 컴파일되지 않는다(`#2588`) |
-| `login_store: Option<LoginStoreSpec>` | `config_root` 밖에 있는 로그인 저장 위치(`home_dirs`, `files`) 또는 `None`. 로그인 파일 보호는 `credential_files()`, 폴더 보호는 `settings_dirs()`에 이 폴더를 더한 `private_home_dirs()`를 쓴다. DB의 봇 파일 단계는 서버가 `DeskDb::set_protected_login_dirs`로 넘긴 함수로 판정하고, 넘기지 않으면 거절한다(`#2588`) |
+| `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`) 또는 `None`. 보호할 설정 폴더는 `config_root.dir`과 `cli_sync.user_dir`을 합친 `settings_dirs()`이고, 점으로 시작하는 소문자 한 단계 폴더가 아니면 컴파일되지 않는다. 로컬 LLM처럼 설정 폴더가 없으면 둘 다 `None`으로 둔다(`#2588`) |
+| `login_store: Option<LoginStoreSpec>` | `config_root` 밖에 있는 로그인 저장 위치(`home_dirs`, `files`) 또는 `None`. 이 값이 있으면 보호 목록을 만들 때 이 폴더와 `account_env.profile_dir` 환경 변수가 가리키는 폴더의 링크를 풀지 않고 이름으로 막는다. 로그인 파일 보호는 `credential_files()`, 폴더 보호는 `settings_dirs()`에 이 폴더를 더한 `private_home_dirs()`를 쓴다. DB의 봇 파일 단계는 서버가 `DeskDb::set_protected_login_dirs`로 넘긴 함수로 판정하고, 넘기지 않으면 거절한다(`#2588`) |
 | `account_env: AccountEnvSpec` | 격리 프로필 디렉터리 환경 변수(`ProfileDirEnv`), 구독 실행 시 제거할 호스트 키(`subscription_env_removals`, `isolated_only_subscription_removals`), API 키 바인딩(`ApiKeyEnv`), 격리 구독 프로필 지원 여부 |
 | `turn: TurnSpec` | 기동 타임아웃 정책(`StartupTimeout::{Standard, CodexAppServer}`) |
 | `capabilities: Capabilities` | `BotRouting::{ResponseTags, DeskMcpTools}`, `auto_fallback`, `auto_fallback_priority`, `af_coding_delegation`, `text_only_one_shot`, `usage_mode: UsageMode` |

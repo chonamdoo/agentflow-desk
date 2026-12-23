@@ -15,6 +15,7 @@ use super::{
 };
 use crate::config::{Config, HostMode};
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
+use crate::providers::tests::LOCAL_DESCRIPTOR;
 use crate::providers::{ProviderDescriptor, registered_descriptors};
 use crate::server::spawn_server;
 
@@ -284,9 +285,9 @@ fn running_server_guards_every_provider_login_path() {
 #[test]
 fn config_api_filename_guard_covers_every_provider_credential_file() {
     for descriptor in registered_descriptors() {
-        assert_ne!(
-            descriptor.credential_file_names().count(),
-            0,
+        assert_eq!(
+            descriptor.credential_file_names().count() == 0,
+            descriptor.id == LOCAL_DESCRIPTOR.id,
             "{}",
             descriptor.id
         );
@@ -391,6 +392,27 @@ const LINK_CASES: &[LinkCase] = &[
     },
 ];
 
+fn blocked_by_every_guard(target: &Path, base: &Path, home: &str) -> bool {
+    let data = base.join("data");
+    let direct = is_protected_path_for_policy(target, &data, Some(home));
+    let turn =
+        af_protocol::policy::has_protected_write_target(&build_protected_path_input_with_home(
+            &data,
+            Some(home),
+            &WriteTargetsInput::Targets(vec![target.to_path_buf()]),
+        ));
+    let config = is_protected_config_write_target_for_policy(
+        af_protocol::policy::ConfigWriteRoot::Project,
+        base,
+        "notes.md",
+        target,
+        &data,
+        Some(home),
+    );
+    assert_eq!([turn, config], [direct, direct], "{}", target.display());
+    direct
+}
+
 #[test]
 fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed() {
     let root = std::env::temp_dir().join(format!("af-login-links-{}", uuid::Uuid::new_v4()));
@@ -419,27 +441,7 @@ fn linked_login_paths_stay_blocked_by_name_and_only_settings_links_are_followed(
             assert!(guard.resolved_dirs.contains(&shared), "{shared}");
         }
         let rel = format!("{}{}", case.link, case.inner);
-        let blocked = |target: &str| {
-            let target = Path::new(target);
-            let direct = is_protected_path_for_policy(target, &data, Some(home_name));
-            let turn = af_protocol::policy::has_protected_write_target(
-                &build_protected_path_input_with_home(
-                    &data,
-                    Some(home_name),
-                    &WriteTargetsInput::Targets(vec![target.to_path_buf()]),
-                ),
-            );
-            let config = is_protected_config_write_target_for_policy(
-                af_protocol::policy::ConfigWriteRoot::Project,
-                &base,
-                "notes.md",
-                target,
-                &data,
-                Some(home_name),
-            );
-            assert_eq!([turn, config], [direct, direct], "{}", target.display());
-            direct
-        };
+        let blocked = |target: &str| blocked_by_every_guard(Path::new(target), &base, home_name);
         for name in [
             format!("{home_name}/{rel}"),
             format!("{resolved_name}/{rel}"),
@@ -473,4 +475,157 @@ fn login_store_names_ignore_letter_case() {
             "{name}"
         );
     }
+}
+
+const PROFILE_ENV_ROOT: &str = "AF_LOGIN_GUARD_PROFILE_ENV_ROOT";
+const PROFILE_ENV_KEY: &str = "AF_LOGIN_GUARD_PROFILE_ENV_KEY";
+const DEFAULT_LOGIN_DIR: &str = ".gemini/antigravity-cli";
+
+fn check_profile_env_dir(root: &Path, key: &str) {
+    let value = std::path::PathBuf::from(std::env::var_os(key).expect("profile dir"));
+    let home = std::env::var("HOME").expect("HOME");
+    let default_dir = Path::new(&home).join(DEFAULT_LOGIN_DIR);
+    let settings = default_dir.join("settings.json");
+    assert!(
+        !is_protected_config_write_target_for_policy(
+            af_protocol::policy::ConfigWriteRoot::Agy,
+            &default_dir,
+            "settings.json",
+            &settings,
+            &root.join("data"),
+            Some(&home),
+        ),
+        "{key}={}",
+        value.display()
+    );
+    assert!(
+        blocked_by_every_guard(&settings, root, &home),
+        "{key}={}",
+        value.display()
+    );
+    let follows_links = registered_descriptors().any(|descriptor| {
+        descriptor.account_env.profile_dir.env_var_name() == key && descriptor.login_store.is_none()
+    });
+    let real = fs::canonicalize(&value).expect("canonicalize profile dir");
+    let detour = root.join("detour");
+    let _ = fs::remove_file(&detour);
+    std::os::unix::fs::symlink(&value, &detour).expect("symlink detour");
+    let real_blocked = follows_links || real == value || value == default_dir;
+    for (target, expected) in [
+        (value.join("token"), true),
+        (value.join("./missing/../token"), true),
+        (real.join("token"), real_blocked),
+        (detour.join("token"), real_blocked),
+        (format!("{}-notes/a.md", value.display()).into(), false),
+    ] {
+        assert_eq!(
+            blocked_by_every_guard(&target, root, &home),
+            expected,
+            "{key}={} {}",
+            value.display(),
+            target.display()
+        );
+    }
+}
+
+#[test]
+fn profile_env_dirs_stay_blocked_by_name_for_every_provider() {
+    if let Some(root) = std::env::var_os(PROFILE_ENV_ROOT) {
+        let key = std::env::var(PROFILE_ENV_KEY).expect("profile env key");
+        check_profile_env_dir(Path::new(&root), &key);
+        fs::write(Path::new(&root).join(CHILD_FINISHED_FILE), "").expect("mark finished");
+        return;
+    }
+    let root = fs::canonicalize(std::env::temp_dir())
+        .expect("canonicalize temp dir")
+        .join(format!("af-profile-env-{}", uuid::Uuid::new_v4()));
+    for dir in ["plain", "real", "parent/profile", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("mkdir");
+    }
+    fs::create_dir_all(root.join("home").join(DEFAULT_LOGIN_DIR)).expect("mkdir home");
+    for (real, link) in [
+        ("real", "link"),
+        ("parent", "parent-link"),
+        ("home", "home-link"),
+    ] {
+        std::os::unix::fs::symlink(root.join(real), root.join(link)).expect("symlink");
+    }
+    let keys: Vec<&str> = registered_provider_home_env_vars()
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !key.is_empty())
+        .collect();
+    let finished = root.join(CHILD_FINISHED_FILE);
+    for key in &keys {
+        for home in ["home", "home-link"] {
+            let default_dir = format!("{home}/{DEFAULT_LOGIN_DIR}");
+            for value in ["plain", "link", "parent-link/profile", default_dir.as_str()] {
+                let mut child = Command::new(std::env::current_exe().expect("test binary"));
+                child.args([
+                    "--exact",
+                    "policy_shadow::login_guard_tests::profile_env_dirs_stay_blocked_by_name_for_every_provider",
+                    "--nocapture",
+                ]);
+                for other in &keys {
+                    child.env_remove(other);
+                }
+                let output = child
+                    .env(PROFILE_ENV_ROOT, &root)
+                    .env(PROFILE_ENV_KEY, key)
+                    .env("HOME", root.join(home))
+                    .env(key, root.join(value))
+                    .output()
+                    .expect("run child");
+                assert!(
+                    output.status.success() && finished.is_file(),
+                    "{key} {home} {value} {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                fs::remove_file(&finished).expect("reset finished mark");
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provider_without_login_or_settings_leaves_every_other_guard_in_place() {
+    assert_eq!(LOCAL_DESCRIPTOR.private_home_dirs().count(), 0);
+    assert_eq!(LOCAL_DESCRIPTOR.credential_files().count(), 0);
+    assert_eq!(LOCAL_DESCRIPTOR.credential_file_names().count(), 0);
+    assert!(LOCAL_DESCRIPTOR.credential_env_vars().all(str::is_empty));
+    let data = Path::new("/af-local-provider-data");
+    let home = "/af-local-provider-home";
+    let without_registry =
+        af_protocol::policy::collect_protected_login_dirs_with_env(Some(data), Some(home), &[]);
+    let guard = LoginGuard::for_home_and_env(data, Some(home), &[]).into_dirs();
+    for dir in &without_registry {
+        assert!(guard.contains(dir), "{dir}");
+    }
+    let without_home = LoginGuard::for_home_and_env(data, None, &[]).into_dirs();
+    for dirs in [&without_registry, &guard, &without_home] {
+        assert!(dirs.contains(&"/af-local-provider-data/vault".to_string()));
+        for dir in dirs {
+            assert!(dir.len() > 1 && dir != home, "{dir:?}");
+        }
+    }
+    for rel in [".claude", ".codex", ".gemini/antigravity-cli"] {
+        assert!(af_protocol::policy::is_protected_write_target(
+            &format!("{home}/{rel}/token"),
+            &without_registry
+        ));
+    }
+    for (rels, expected) in [(DENIED_LOGIN_PATHS, true), (ALLOWED_PATHS, false)] {
+        for rel in rels {
+            let target = Path::new(home).join(rel);
+            assert_eq!(
+                is_protected_path_for_policy(&target, data, Some(home)),
+                expected,
+                "{rel}"
+            );
+        }
+    }
+    assert!(is_forbidden_config_filename("auth.json"));
+    assert!(!is_forbidden_config_filename("notes.md"));
 }

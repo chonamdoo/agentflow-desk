@@ -1375,7 +1375,7 @@ const fn is_guardable_settings_dir(dir: &str) -> bool {
 const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     let config_ok = match descriptor.config_root {
         Some(spec) => is_guardable_settings_dir(spec.dir),
-        None => descriptor.cli_sync.is_some(),
+        None => true,
     };
     let sync_ok = match descriptor.cli_sync {
         Some(spec) => is_guardable_settings_dir(spec.user_dir),
@@ -1403,7 +1403,7 @@ const _: () = {
     while index < SupportedProvider::ALL.len() {
         assert!(
             has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
-            "every provider needs config_root or cli_sync with a lowercase single-segment dot directory"
+            "config_root and cli_sync must use a lowercase single-segment dot directory"
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
@@ -1418,7 +1418,7 @@ pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static Provider
         .into_iter()
         .map(SupportedProvider::descriptor);
     #[cfg(test)]
-    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR]);
+    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR, &tests::LOCAL_DESCRIPTOR]);
     registered
 }
 
@@ -2672,15 +2672,41 @@ pub(crate) mod tests {
         ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
     };
 
+    pub(crate) static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "synthetic-local",
+        aliases: &[],
+        cli_sync: None,
+        config_root: None,
+        login_store: None,
+        account_env: AccountEnvSpec {
+            profile_dir: ProfileDirEnv::Custom(""),
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            api_key: ApiKeyEnv {
+                api_key_var: "",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        },
+        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+    };
+
     #[test]
     fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
         for descriptor in registered_descriptors() {
             assert!(has_guardable_settings_dirs(descriptor), "{}", descriptor.id);
             assert!(has_guardable_login_dirs(descriptor), "{}", descriptor.id);
-            assert_ne!(descriptor.settings_dirs().count(), 0, "{}", descriptor.id);
-            assert_ne!(
-                descriptor.credential_files().count(),
-                0,
+            let is_local = descriptor.id == LOCAL_DESCRIPTOR.id;
+            assert_eq!(
+                descriptor.settings_dirs().count() == 0,
+                is_local,
+                "{}",
+                descriptor.id
+            );
+            assert_eq!(
+                descriptor.credential_files().count() == 0,
+                is_local,
                 "{}",
                 descriptor.id
             );
@@ -2709,14 +2735,16 @@ pub(crate) mod tests {
         }
         assert_eq!(
             registered_descriptors().count(),
-            SupportedProvider::ALL.len() + 1
+            SupportedProvider::ALL.len() + 2
         );
-        let undeclared = ProviderDescriptor {
-            cli_sync: None,
-            config_root: None,
+        let unguardable = ProviderDescriptor {
+            config_root: Some(ConfigRootSpec {
+                dir: "plain",
+                blocked_files: &[],
+            }),
             ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
         };
-        assert!(!has_guardable_settings_dirs(&undeclared));
+        assert!(!has_guardable_settings_dirs(&unguardable));
         for rejected in [
             "",
             ".",

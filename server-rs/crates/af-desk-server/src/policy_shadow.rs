@@ -1299,10 +1299,9 @@ impl WriteTargetsInput {
 fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     let mut env_vars = Vec::new();
     for descriptor in crate::providers::registered_descriptors() {
-        let profile_dir = descriptor.account_env.profile_dir;
         let entry = (
-            profile_dir.env_var_name(),
-            profile_dir != crate::providers::ProfileDirEnv::AgyHome,
+            descriptor.account_env.profile_dir.env_var_name(),
+            descriptor.login_store.is_none(),
         );
         if !env_vars.contains(&entry) {
             env_vars.push(entry);
@@ -1350,19 +1349,32 @@ impl LoginGuard {
                 resolved_dirs.push(dir);
             }
         }
-        let mut login_store_names = Vec::new();
+        let covered_by_base_home = |candidate: &String| {
+            let prefix = format!("{candidate}/");
+            base_home_dirs
+                .iter()
+                .any(|existing| existing == candidate || existing.starts_with(&prefix))
+        };
+        let mut login_store_names: Vec<String> = provider_home_env_values
+            .iter()
+            .filter(|(_, probe_fs)| !probe_fs)
+            .map(|(value, _)| normalize_lexical_path(Path::new(value.trim())))
+            .filter(|name| !covered_by_base_home(name))
+            .collect();
         if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
             let home_path = PathBuf::from(home_raw);
             let home_names = [
                 PathBuf::from(resolve_path_for_policy(&home_path)),
                 PathBuf::from(normalize_lexical_path(&home_path)),
             ];
-            let covered_by_base_home = |candidate: &String| {
-                let prefix = format!("{candidate}/");
-                base_home_dirs
-                    .iter()
-                    .any(|existing| existing == candidate || existing.starts_with(&prefix))
-            };
+            login_store_names.retain(|name| {
+                !Path::new(name)
+                    .strip_prefix(&home_names[1])
+                    .is_ok_and(|rel| {
+                        let name = home_names[0].join(rel);
+                        covered_by_base_home(&normalize_slash_path(&name.to_string_lossy()))
+                    })
+            });
             for descriptor in crate::providers::registered_descriptors() {
                 let store_dirs = descriptor
                     .login_store
@@ -3527,7 +3539,8 @@ mod tests {
                 ("CLAUDE_CONFIG_DIR", true),
                 ("CODEX_HOME", true),
                 ("AGY_HOME", false),
-                ("SYNTHETIC_HOME", true),
+                ("SYNTHETIC_HOME", false),
+                ("", true),
             ]
         );
     }
