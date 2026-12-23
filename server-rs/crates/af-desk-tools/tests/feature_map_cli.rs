@@ -14,22 +14,28 @@ const NEW_ACTION_MAP: &str = "`testid:probe-new-action`\n";
 const CLEAN_BASELINE: &str = "probe-legacy-action\n";
 const INDIRECT_SOURCE: &str = "function Pick({ testId }: { testId: string }) { return <div data-testid={testId} />; }\nexport const F = () => <Pick testId=\"probe-forwarded\" />;\nexport const T = ({ id }: { id: string }) => <div data-testid={`probe-row-${id}`} />;\n";
 const UNFORWARDED_SOURCE: &str = "export const U = () => <Panel testId=\"probe-unforwarded\" />;\n";
+const DESK_SYNC_SCRIPT: &str = ".agent-flow/checks/control-desk-sync.sh";
+const DESK_SYNC_FIXTURE: &str = ".agent-flow/checks/fixtures/control-desk-sync/positive";
 
 struct Fixture {
     root: PathBuf,
 }
 
+fn temp_root() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "af-fm-webctl-cli-{}-{nanos:x}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 impl Fixture {
     fn new(extra_source: &str, extra_map: &str, baseline: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "af-fm-webctl-cli-{}-{nanos:x}-{}",
-            std::process::id(),
-            FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = temp_root();
         fs::create_dir_all(&root).expect("mkdir fixture");
         write_web_control_fixture(&root, extra_source, extra_map, baseline).expect("fixture");
         Self { root }
@@ -243,6 +249,67 @@ fn absent_template_and_forwarded_testids_still_fail() {
     let unforwarded = fx.run(&["--format", "json"]);
     assert_eq!(unforwarded.status.code(), Some(1));
     assert_eq!(missing_values(&unforwarded), ["probe-unforwarded"]);
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("mkdir copy");
+    for entry in fs::read_dir(from).expect("read fixture") {
+        let entry = entry.expect("fixture entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("fixture file type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy fixture file");
+        }
+    }
+}
+
+#[test]
+fn control_desk_sync_reads_indirect_testids_like_the_rust_checker() {
+    let repo = repo_root();
+    let fx = Fixture { root: temp_root() };
+    copy_tree(&repo.join(DESK_SYNC_FIXTURE), &fx.root);
+    let web = fx.root.join("app/apps/web/src");
+    fs::write(web.join("indirect.tsx"), INDIRECT_SOURCE).expect("write indirect");
+    fs::write(web.join("unforwarded.tsx"), UNFORWARDED_SOURCE).expect("write unforwarded");
+    let map = fx.root.join("docs/qa/desk-feature-map.md");
+    let mut text = fs::read_to_string(&map).expect("read map");
+    for cited in [
+        "probe-forwarded",
+        "probe-row-*",
+        "probe-forwarded-gone",
+        "probe-gone-*",
+        "probe-*",
+        "probe-row-7",
+        "probe-unforwarded",
+    ] {
+        text.push_str(&format!("- `testid:{cited}`\n"));
+    }
+    fs::write(&map, text).expect("write map");
+
+    let out = Command::new(repo.join(DESK_SYNC_SCRIPT))
+        .arg(&fx.root)
+        .output()
+        .expect("run control-desk-sync");
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+    let missing: Vec<&str> = parsed["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .map(|v| v["fingerprint"].as_str().expect("fingerprint"))
+        .map(|f| f.split_once(":missing:testid:").map_or(f, |(_, id)| id))
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            "probe-forwarded-gone",
+            "probe-gone-*",
+            "probe-*",
+            "probe-row-7",
+            "probe-unforwarded"
+        ]
+    );
 }
 
 #[test]
