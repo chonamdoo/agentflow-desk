@@ -8,7 +8,14 @@ CONFIG="${SERVER_TESTS_CONFIG_UNDER_TEST:-$REPO_ROOT/server-rs/.config/nextest.t
 
 RAW_TMP_BASE="${TMPDIR:-/tmp}"
 TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-test-server-tests.XXXXXX")" && pwd -P)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+leftover() {
+  local pid
+  [ -f "$TMP_DIR/fake/hung" ] || return 0
+  while read -r pid; do
+    kill -KILL "$pid" 2>/dev/null || true
+  done < "$TMP_DIR/fake/hung"
+}
+trap 'leftover; rm -rf "$TMP_DIR"' EXIT
 
 FAKE_REPO="$TMP_DIR/repo"
 FAKE_DIR="$TMP_DIR/fake"
@@ -55,11 +62,39 @@ set -euo pipefail
 command="$1"
 shift
 args="$*"
-group=other
-case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
-serial=""
-case "$args" in *"--test-threads 1"*) serial=1 ;; esac
-[ -z "$serial" ] || group=nested
+
+step() {
+  local entry peer waited
+  echo "begin $1" >> "$FAKE_DIR/timeline"
+  : > "$FAKE_DIR/began.$1"
+  case " ${FAKE_HANG:-} " in
+    *" $1 "*)
+      [ -z "${FAKE_IGNORE_TERM:-}" ] || trap '' TERM
+      sleep 300 &
+      echo "$$" >> "$FAKE_DIR/hung"
+      echo "$!" >> "$FAKE_DIR/hung"
+      wait
+      ;;
+  esac
+  for entry in ${FAKE_MEET:-}; do
+    [ "${entry%%:*}" = "$1" ] || continue
+    peer="${entry#*:}"
+    waited=0
+    while [ ! -f "$FAKE_DIR/began.$peer" ]; do
+      if [ "$waited" -ge 100 ]; then
+        echo "no overlap: $1 did not see $peer" >> "$FAKE_DIR/calls"
+        exit 9
+      fi
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+  done
+  case " ${FAKE_SLOW:-} " in *" $1 "*) sleep 1 ;; esac
+}
+
+finished() {
+  echo "end $1" >> "$FAKE_DIR/timeline"
+}
 
 select_tests() {
   local expr="" packages=" " targets="" previous="" arg condition
@@ -93,6 +128,13 @@ select_tests() {
 }
 
 case "$command" in
+  metadata)
+    echo "metadata $args" >> "$FAKE_DIR/calls"
+    step metadata
+    [ -z "${FAKE_FAIL_METADATA:-}" ] || exit 101
+    printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR"
+    finished metadata
+    ;;
   nextest)
     action="$1"
     case "$action" in
@@ -101,14 +143,51 @@ case "$command" in
         echo "cargo-nextest 0.0.0"
         ;;
       list)
-        echo "nextest list $args" >> "$FAKE_DIR/calls"
-        select_tests "$@"
-        [ -z "${FAKE_LEAK:-}" ] || echo "$FAKE_LEAK"
+        case "$args" in
+          *"--list-type binaries-only --message-format json"*)
+            group=other
+            case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
+            echo "nextest build $group $args" >> "$FAKE_DIR/calls"
+            step "build-$group"
+            [ "${FAKE_FAIL_BUILD_GROUP:-}" != "$group" ] || exit 101
+            if [ "${FAKE_EMPTY_LIST:-}" != "$group" ]; then
+              printf '%s\n%s\n' "$CARGO_TARGET_DIR" "$args"
+            fi
+            finished "build-$group"
+            ;;
+          *)
+            echo "nextest list $args" >> "$FAKE_DIR/calls"
+            select_tests "$@"
+            [ -z "${FAKE_LEAK:-}" ] || echo "$FAKE_LEAK"
+            ;;
+        esac
         ;;
       run)
+        case " $args " in
+          *" -p "* | *" --features "* | *" --test "* | *" --lib "* | *" --locked "* | *" --manifest-path "*)
+            echo "error: build reuse cannot be combined with build options" >&2
+            exit 2
+            ;;
+        esac
+        expr="" group="" metadata="" binaries="" previous=""
+        for arg in "$@"; do
+          case "$previous" in
+            -E) expr="$arg" ;;
+            --profile) group="$arg" ;;
+            --cargo-metadata) metadata="$arg" ;;
+            --binaries-metadata) binaries="$arg" ;;
+          esac
+          previous="$arg"
+        done
+        [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
-        select_tests "$@" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
+        echo "fake output-begin $group"
+        step "run-$group"
+        echo "fake output-end $group"
+        target="$(sed -n 1p "$binaries")"
+        select_tests $(sed -n 2p "$binaries") -E "$expr" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
+        echo "targetdir $group $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
         echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
         for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN; do
@@ -117,8 +196,9 @@ case "$command" in
           [ ! -x "$value" ] || holds="$(cat "$value")"
           echo "helper $group $variable=$value holds=$holds" >> "$FAKE_DIR/calls"
         done
-        mkdir -p "$CARGO_TARGET_DIR/nextest/default"
-        echo "$group" > "$CARGO_TARGET_DIR/nextest/default/junit.xml"
+        mkdir -p "$target/nextest/$group"
+        echo "$group" > "$target/nextest/$group/junit.xml"
+        finished "run-$group"
         [ "${FAKE_FAIL_GROUP:-}" != "$group" ] || exit 100
         ;;
     esac
@@ -126,11 +206,18 @@ case "$command" in
   build)
     echo "build $args" >> "$FAKE_DIR/calls"
     name="$(printf '%s\n' "$args" | sed -n 's/.* --bin \([^ ]*\).*/\1/p')"
+    output="$(printf '%s\n' "$args" | sed -n 's/.* --target-dir \([^ ]*\).*/\1/p')"
+    label="$name"
+    [ "$name" != af-desk-server ] || label=plain
+    step "$label"
     [ "${FAKE_FAIL_BUILD:-}" != "$name" ] || exit 101
     [ "${FAKE_NO_ARTIFACT:-}" != "$name" ] || exit 0
-    echo "$name" > "$CARGO_TARGET_DIR/$name"
-    chmod +x "$CARGO_TARGET_DIR/$name"
-    printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' "$name" "$CARGO_TARGET_DIR/$name"
+    output="${output:-$CARGO_TARGET_DIR}"
+    mkdir -p "$output"
+    echo "$name" > "$output/$name"
+    chmod +x "$output/$name"
+    printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' "$name" "$output/$name"
+    finished "$label"
     ;;
   test)
     echo "test $args" >> "$FAKE_DIR/calls"
@@ -269,13 +356,69 @@ fail() {
   exit 1
 }
 
+RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
+  -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
+  -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
+  -u SERVER_TESTS_STOP_SECONDS
+  PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
+
 runner() {
   local rc=0
-  env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN \
-    -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN \
-    PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch" \
-    "$@" > "$OUT" 2>&1 || rc=$?
+  "${RUNNER_ENV[@]}" "$@" > "$OUT" 2>&1 || rc=$?
   return "$rc"
+}
+
+before() {
+  local first second
+  first="$(grep -n -m1 -x "end $1" "$FAKE_DIR/timeline" | cut -d: -f1)"
+  second="$(grep -n -m1 -x "begin $2" "$FAKE_DIR/timeline" | cut -d: -f1)"
+  [ -n "$first" ] && [ -n "$second" ] && [ "$first" -lt "$second" ] || fail "$2 did not wait for $1"
+}
+
+ran_groups() {
+  sed -n 's/^nextest run \([^ ]*\) .*/\1/p' "$CALLS" | LC_ALL=C sort | tr '\n' ' '
+}
+
+interrupted() {
+  local signal="$1" expected="$2" hang="$3" count=0 name pid job rc=0 waited=0
+  shift 3
+  reset_fixtures
+  for name in $hang; do
+    count=$((count + 2))
+  done
+  set -m
+  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
+  job=$!
+  set +m
+  while [ "$(cat "$FAKE_DIR/hung" 2>/dev/null | wc -l | tr -d ' ')" -lt "$count" ]; do
+    if [ "$waited" -ge 100 ]; then
+      kill -KILL -- "-$job" 2>/dev/null || true
+      fail "steps did not all start: $hang"
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  kill "-$signal" -- "-$job"
+  waited=0
+  while kill -0 "$job" 2>/dev/null; do
+    if [ "$waited" -ge 100 ]; then
+      kill -KILL -- "-$job" 2>/dev/null || true
+      fail "still running after $signal"
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  wait "$job" || rc=$?
+  [ "$rc" = "$expected" ] || fail "exit code after $signal: $rc"
+  while read -r pid; do
+    waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+      [ "$waited" -lt 20 ] || fail "child $pid survived $signal"
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+  done < "$FAKE_DIR/hung"
+  [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind after $signal"
 }
 
 run_ok() {
@@ -323,6 +466,9 @@ config_has() {
 config_has "fail-fast = false"
 config_has "retries = 0"
 config_has "path = \"junit.xml\""
+config_has "[profile.server]"
+config_has "[profile.other]"
+config_has "[profile.nested]"
 if grep -q "terminate-after" "$CONFIG"; then
   echo "FAIL: nextest.toml must not terminate slow tests" >&2
   exit 1
@@ -339,16 +485,21 @@ for SHELL_BIN in "${shells[@]}"; do
   CASE="run succeeds"
   reset_fixtures
   run_ok "${run[@]}"
-  server_args="-p af-desk-server --features af-desk-server/test-support --lib --bins --test all --test qa_node_report_evidence_real_node_e2e --test stray -E"
+  server_select="-p af-desk-server --features af-desk-server/test-support --lib --bins --test all --test qa_node_report_evidence_real_node_e2e --test stray"
   server_expr="(package(=af-desk-server) & ((kind(bin) & binary(=desk-doctor)) | (kind(test) & binary(=qa_node_report_evidence_real_node_e2e)) | (kind(test) & binary(=all) & test(/^(alpha|qa_codemode_mcp_e2e)::/)))) | (package(=af-desk-server) & (kind(lib)) & (test(~one::) | test(~two)))"
-  other_args="-p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync -E"
+  other_select="-p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync"
   other_expr="((package(=af-protocol)) | (package(=af-review-gate) & (kind(lib) | kind(bin))) | (package(=af-desk-tools)) | (package(=af-skills-sync) & ((kind(test) & binary(=list_pages)) | (kind(test) & binary(=sync_identity)) | (kind(test) & binary(=sync_matrix)))))"
   nested_expr="(package(=af-desk-tools) & kind(test) & (binary(=release_audit_gate) | binary(=settings_effect_gate)))"
-  base="run --locked --manifest-path server-rs/Cargo.toml"
-  tail_args="--profile default --retries 0 --no-tests fail"
-  has "$CALLS" "nextest run server $base $server_args $server_expr $tail_args"
-  has "$CALLS" "nextest run other $base $other_args $other_expr & not $nested_expr $tail_args"
-  has "$CALLS" "nextest run nested $base $other_args $other_expr & $nested_expr $tail_args --test-threads 1"
+  base="list --locked --manifest-path server-rs/Cargo.toml"
+  list_args="--list-type binaries-only --message-format json"
+  tail_args="--retries 0 --no-tests fail"
+  has "$CALLS" "metadata --format-version 1 --locked --manifest-path server-rs/Cargo.toml"
+  has "$CALLS" "nextest build server $base $server_select $list_args"
+  has "$CALLS" "nextest build other $base $other_select $list_args"
+  [ "$(grep -c '^nextest build ' "$CALLS")" = 2 ] || fail "test executables must be built once per selection"
+  has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
+  has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
+  has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args --test-threads 1"
   [ "$(grep -c -- '--test-threads' "$CALLS")" = 1 ] || fail "only the nested group may be serial"
   [ "$(ran_in server)" = 'af-desk-server one::lib_test
 af-desk-server::all alpha::a_test
@@ -370,10 +521,25 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   lacks "$CALLS" "desk-protocol"
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
   lacks "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server --features"
-  order="$(awk '/^nextest run / { print $3 }
-    /^build / { for (i = 1; i < NF; i++) if ($i == "--bin") print "build:" $(i + 1) }' "$CALLS" | tr '\n' ' ')"
-  [ "$order" = "build:desk-skills build:af-journey-runner build:qa-node server build:af-desk-server other nested " ] \
-    || fail "call order: $order"
+  for name in desk-skills af-journey-runner qa-node metadata; do
+    before "$name" build-server
+  done
+  before build-server run-server
+  before build-server build-other
+  before build-other run-other
+  before build-other run-nested
+  before plain run-other
+  before plain run-nested
+  has "$CALLS" "--message-format=json-render-diagnostics --target-dir $TMP_DIR/target/plain"
+  [ "$(grep -c -- '--target-dir' "$CALLS")" = 1 ] || fail "only the plain server build has its own --target-dir"
+  grep -qxF -- "targetdir server $TMP_DIR/target" "$CALLS" || fail "server group target dir"
+  grep -qxF -- "targetdir other $TMP_DIR/target" "$CALLS" || fail "other group target dir"
+  grep -qxF -- "targetdir nested $TMP_DIR/target/nested" "$CALLS" || fail "nested group target dir"
+  for group in server other nested; do
+    [ "$(grep -x -A1 -- "fake output-begin $group" "$OUT" | tail -1)" = "fake output-end $group" ] \
+      || fail "$group output is not printed as one block"
+    has "$OUT" "$group 끝: 종료값 0"
+  done
   for entry in "${HELPER_BINS[@]}"; do
     read -r pkg binary variable helper <<< "$entry"
     grep -qxF -- "build --locked --manifest-path server-rs/Cargo.toml -p $pkg --bin $binary --message-format=json-render-diagnostics" "$CALLS" \
@@ -439,21 +605,115 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     done
   done
 
+  CASE="steps overlap"
+  reset_fixtures
+  run_ok FAKE_MEET="plain:build-server build-server:plain run-server:build-other run-server:run-other run-server:run-nested run-other:run-nested run-nested:run-other" "${run[@]}" run
+  lacks "$CALLS" "no overlap"
+  [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+
+  for slow in plain build-server build-other; do
+    CASE="slow $slow is waited for"
+    reset_fixtures
+    run_ok FAKE_SLOW="$slow" "${run[@]}" run
+    before plain run-other
+    before plain run-nested
+    before build-server run-server
+    before build-server build-other
+    before build-other run-other
+    before build-other run-nested
+  done
+
+  CASE="stale junit is not reported"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/default" "$TMP_DIR/target/nextest/server"
+  echo stale > "$TMP_DIR/target/nextest/default/junit-server.xml"
+  echo stale > "$TMP_DIR/target/nextest/server/junit.xml"
+  run_blocked FAKE_FAIL_BUILD_GROUP=server "${run[@]}" run
+  [ ! -e "$TMP_DIR/target/nextest/default/junit-server.xml" ] || fail "a skipped group keeps an old junit"
+  [ "$(cat "$TMP_DIR/target/nextest/default/junit-other.xml")" = other ] || fail "junit of this run is missing"
+
   for group in server other nested; do
     CASE="$group group fails"
     reset_fixtures
-    run_blocked FAKE_FAIL_GROUP="$group" "${run[@]}" run
+    run_blocked FAKE_FAIL_GROUP="$group" FAKE_SLOW="run-server run-other run-nested" "${run[@]}" run
     has "$OUT" "nextest 묶음 $group 종료값 100"
+    has "$OUT" "FAIL: 단계 $group: fail"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
     for later in server other nested; do
-      has "$CALLS" "nextest run $later "
+      has "$FAKE_DIR/timeline" "end run-$later"
     done
   done
 
-  CASE="server binary build fails"
+  for broken in FAKE_FAIL_BUILD_GROUP FAKE_EMPTY_LIST; do
+    CASE="server test build gives nothing ($broken)"
+    reset_fixtures
+    run_blocked "$broken=server" "${run[@]}" run
+    has "$OUT" "FAIL: 단계 server_build: fail"
+    has "$OUT" "FAIL: 단계 server: skipped"
+    [ "$(ran_groups)" = "nested other " ] || fail "groups: $(ran_groups)"
+
+    CASE="other test build gives nothing ($broken)"
+    reset_fixtures
+    run_blocked "$broken=other" "${run[@]}" run
+    has "$OUT" "FAIL: 단계 other_build: fail"
+    has "$OUT" "FAIL: 단계 other: skipped"
+    has "$OUT" "FAIL: 단계 nested: skipped"
+    [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+  done
+
+  CASE="cargo metadata fails"
   reset_fixtures
-  run_blocked FAKE_FAIL_BUILD=af-desk-server "${run[@]}" run
-  has "$CALLS" "nextest run other "
-  has "$CALLS" "nextest run nested "
+  run_blocked FAKE_FAIL_METADATA=1 "${run[@]}" run
+  has "$OUT" "FAIL: 단계 prepare: fail"
+  lacks "$CALLS" "nextest run"
+
+  for broken in FAKE_FAIL_BUILD FAKE_NO_ARTIFACT; do
+    CASE="server binary build gives nothing ($broken)"
+    reset_fixtures
+    run_blocked "$broken=af-desk-server" "${run[@]}" run
+    has "$OUT" "기능 없는 af-desk-server 실행 파일"
+    has "$OUT" "FAIL: 단계 plain: fail"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+    for group in server other nested; do
+      has "$CALLS" "env $group AFDESK= AF_DESK="
+    done
+    grep -qxF -- "targetdir other $TMP_DIR/target/nested" "$CALLS" \
+      || fail "other group may rebuild the server binary in the shared target"
+  done
+
+  CASE="relative CARGO_TARGET_DIR"
+  reset_fixtures
+  rm -rf "$FAKE_REPO/reltarget"
+  mkdir -p "$FAKE_REPO/reltarget"
+  run_ok CARGO_TARGET_DIR=reltarget "${run[@]}" run
+  real_repo="$(CDPATH= cd -- "$FAKE_REPO" && pwd)"
+  grep -qxF -- "targetdir nested $real_repo/reltarget/nested" "$CALLS" || fail "nested target dir is not absolute"
+  has "$CALLS" "--target-dir $real_repo/reltarget/plain"
+  rm -rf "$FAKE_REPO/reltarget"
+
+  CASE="thread counts can be set per group"
+  reset_fixtures
+  run_ok SERVER_TEST_THREADS_SERVER=7 SERVER_TEST_THREADS_OTHER=5 SERVER_TEST_THREADS_NESTED=2 "${run[@]}" run
+  for expected_threads in server=7 other=5 nested=2; do
+    grep -qE -- "^nextest run ${expected_threads%%=*} .* --test-threads ${expected_threads#*=}\$" "$CALLS" \
+      || fail "thread count for ${expected_threads%%=*}"
+  done
+
+  CASE="interrupt during the first builds"
+  interrupted INT 130 "plain build-server"
+  [ -z "$(ran_groups)" ] || fail "tests ran after interrupt: $(ran_groups)"
+
+  CASE="interrupt while tests and a build run"
+  interrupted INT 130 "run-server build-other"
+  [ "$(ran_groups)" = "server " ] || fail "groups: $(ran_groups)"
+
+  for stop in TERM=143 HUP=129; do
+    CASE="${stop%%=*} while all groups run"
+    interrupted "${stop%%=*}" "${stop#*=}" "run-server run-other run-nested"
+  done
+
+  CASE="children that ignore TERM are killed"
+  interrupted TERM 143 "run-server run-other" FAKE_IGNORE_TERM=1 SERVER_TESTS_STOP_SECONDS=1
 
   bad_ssot_line "af-protocol|flags:--doc"
   has "$OUT" "--doc"

@@ -43,10 +43,63 @@ cargo nextest --version >/dev/null 2>&1 \
   || die "cargo nextest 가 없습니다. 설치: cargo install --locked cargo-nextest"
 command -v jq >/dev/null 2>&1 || die "jq 가 없습니다."
 
+TARGET_DIR="${CARGO_TARGET_DIR:-server-rs/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="$REPO_ROOT/$TARGET_DIR" ;;
+esac
+PLAIN_TARGET_DIR="$TARGET_DIR/plain"
+NESTED_TARGET_DIR="$TARGET_DIR/nested"
+JOBS=(prepare plain server_build server other_build other nested)
+for job in "${JOBS[@]}"; do
+  printf -v "STATE_$job" '%s' pending
+  printf -v "GROUP_$job" '%s' ""
+done
+
+any_group_alive() {
+  local group
+  for group in "$@"; do
+    ! kill -0 -- "-$group" 2>/dev/null || return 0
+  done
+  return 1
+}
+
+signal_groups() {
+  local signal="$1" group
+  shift
+  for group in "$@"; do
+    kill "-$signal" -- "-$group" 2>/dev/null || true
+  done
+}
+
+cleanup() {
+  local waited=0 limit="${SERVER_TESTS_STOP_SECONDS:-30}" job group
+  local -a groups=()
+  trap '' INT TERM HUP
+  for group in $(jobs -p); do
+    groups+=("$group")
+  done
+  for job in "${JOBS[@]}"; do
+    group="GROUP_$job"
+    [ -z "${!group}" ] || groups+=("${!group}")
+  done
+  signal_groups TERM ${groups[@]+"${groups[@]}"}
+  while any_group_alive ${groups[@]+"${groups[@]}"}; do
+    if [ "$waited" -ge "$((limit * 5))" ]; then
+      signal_groups KILL ${groups[@]+"${groups[@]}"}
+      break
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  rm -rf "$WORK_DIR"
+}
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 LINE_PKGS=()
 LINE_CARGO_FLAGS=()
@@ -244,16 +297,26 @@ load_nested() {
   NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
 }
 
+group_select() {
+  case "$1" in
+    server) SELECT=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}") ;;
+    *) SELECT=("${OTHER_PKGS[@]}") ;;
+  esac
+}
+
+group_expr() {
+  case "$1" in
+    server) printf '%s' "$SERVER_EXPR" ;;
+    other) printf '%s' "($OTHER_EXPR) & not ($NESTED_EXPR)" ;;
+    nested) printf '%s' "($OTHER_EXPR) & ($NESTED_EXPR)" ;;
+  esac
+}
+
 nextest_group() {
   local group="$1" action="$2"
   shift 2
-  local -a args=()
-  case "$group" in
-    server) args=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}" -E "$SERVER_EXPR") ;;
-    other) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & not ($NESTED_EXPR)") ;;
-    nested) args=("${OTHER_PKGS[@]}" -E "($OTHER_EXPR) & ($NESTED_EXPR)") ;;
-  esac
-  cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${args[@]}" "$@"
+  group_select "$group"
+  cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
 nextest_names() {
@@ -371,8 +434,9 @@ verify_sets() {
 
 build_bin() {
   local pkg="$1" name="$2" built
+  shift 2
   built="$(cargo build --locked --manifest-path "$MANIFEST" -p "$pkg" --bin "$name" \
-    --message-format=json-render-diagnostics \
+    --message-format=json-render-diagnostics "$@" \
     | jq -r --arg name "$name" '
         select(.reason == "compiler-artifact" and .target.name == $name
           and .target.kind == ["bin"] and .executable != null)
@@ -381,57 +445,196 @@ build_bin() {
   cp "$built" "$WORK_DIR/$name" || return 1
 }
 
-build_server_bin() {
-  build_bin "$SERVER_PKG" "$SERVER_PKG" || return 1
-  export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
-  export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
-}
-
 provide_test_bins() {
   local entry pkg name variable
   for entry in "${TEST_BINS[@]}"; do
     read -r pkg name variable <<< "$entry"
     [ -z "${!variable:-}" ] || continue
     build_bin "$pkg" "$name" || die "시험이 쓰는 실행 파일을 준비하지 못했습니다: $pkg $name"
-    export "$variable=$WORK_DIR/$name"
   done
 }
 
-provide_server_bin() {
+export_test_bins() {
+  local entry pkg name variable
+  for entry in "${TEST_BINS[@]}"; do
+    read -r pkg name variable <<< "$entry"
+    [ -n "${!variable:-}" ] || export "$variable=$WORK_DIR/$name"
+  done
+}
+
+use_plain_server_bin() {
   local given="${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}"
   if [ -n "$given" ]; then
     export AFDESK_SERVER_BIN="${AFDESK_SERVER_BIN:-$given}"
     export AF_DESK_SERVER_BIN="${AF_DESK_SERVER_BIN:-$given}"
-    return 0
+  elif [ "$STATE_plain" = ok ]; then
+    export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
+    export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
+  else
+    export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
   fi
-  build_server_bin
 }
 
-run_group() {
-  local group="$1" report_dir="${CARGO_TARGET_DIR:-server-rs/target}/nextest/default" rc=0
-  local -a serial=()
-  [ "$group" != "nested" ] || serial=(--test-threads 1)
-  rm -f "$report_dir/junit.xml" "$report_dir/junit-$group.xml"
-  echo "==> nextest run ($group)"
-  nextest_group "$group" run --profile default --retries 0 --no-tests fail \
-    ${serial[@]+"${serial[@]}"} || rc=$?
-  [ ! -f "$report_dir/junit.xml" ] || cp "$report_dir/junit.xml" "$report_dir/junit-$group.xml"
+build_group() {
+  local group="$1" built="$WORK_DIR/$1.binaries.json"
+  group_select "$group"
+  cargo nextest list --locked --manifest-path "$MANIFEST" "${SELECT[@]}" \
+    --list-type binaries-only --message-format json > "$built" || return 1
+  [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
+}
+
+test_group() {
+  local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
+  local -a limit=()
+  [ -z "$threads" ] || limit=(--test-threads "$threads")
+  cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+    --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
+    --profile "$group" --retries 0 --no-tests fail ${limit[@]+"${limit[@]}"} || rc=$?
+  if [ -f "$report/$group/junit.xml" ]; then
+    mkdir -p "$report/default"
+    cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"
+  fi
   [ "$rc" -eq 0 ] || echo "FAIL: nextest 묶음 $group 종료값 $rc" >&2
   return "$rc"
 }
 
-run_all() {
-  local status=0
+job_prepare() {
+  cargo metadata --format-version 1 --locked --manifest-path "$MANIFEST" > "$WORK_DIR/cargo.json" || return 1
   provide_test_bins
+}
+
+job_plain() {
+  build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
+    || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+}
+
+job_server_build() {
+  build_group server
+}
+
+job_server() {
+  test_group server server "${SERVER_TEST_THREADS_SERVER:-}"
+}
+
+job_other_build() {
+  build_group other
+}
+
+job_other() {
+  use_plain_server_bin
+  test_group other other "${SERVER_TEST_THREADS_OTHER:-}"
+}
+
+job_nested() {
+  use_plain_server_bin
+  export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+  test_group nested other "${SERVER_TEST_THREADS_NESTED:-1}"
+}
+
+job_gate() {
+  GATE=wait
+  case "$1" in
+    prepare | plain) GATE=start ;;
+    server_build)
+      case "$STATE_prepare" in ok) GATE=start ;; esac
+      ;;
+    server)
+      case "$STATE_server_build" in
+        ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    other_build)
+      case "$STATE_server_build" in ok | fail) GATE=start ;; esac
+      ;;
+    other | nested)
+      case "$STATE_other_build" in
+        ok) case "$STATE_plain" in ok | fail | given) GATE=start ;; esac ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+  esac
+}
+
+start_job() {
+  local job="$1"
+  echo "==> [+${SECONDS}s] $job 시작"
+  printf -v "BEGAN_$job" '%s' "$SECONDS"
+  set -m
+  (
+    trap - EXIT INT TERM HUP
+    trap '' TTIN TTOU
+    set +e
+    (
+      set -e
+      "job_$job"
+    )
+    echo "$?" > "$WORK_DIR/$job.rc"
+  ) > "$WORK_DIR/$job.log" 2>&1 < /dev/null &
+  printf -v "GROUP_$job" '%s' "$!"
+  set +m
+  printf -v "STATE_$job" '%s' running
+}
+
+finish_job() {
+  local job="$1" group="GROUP_$1" began="BEGAN_$1" rc state=ok
+  [ -f "$WORK_DIR/$job.rc" ] || ! kill -0 "${!group}" 2>/dev/null || return 0
+  wait "${!group}" 2>/dev/null || true
+  rc="$(cat "$WORK_DIR/$job.rc" 2>/dev/null || echo 1)"
+  [ "$rc" = 0 ] || state=fail
+  printf -v "STATE_$job" '%s' "$state"
+  echo "==> [+${SECONDS}s] $job 끝: 종료값 $rc, $((SECONDS - ${!began}))초"
+  cat "$WORK_DIR/$job.log"
+  echo "<== $job 출력 끝"
+  kill -0 -- "-${!group}" 2>/dev/null || printf -v "$group" '%s' ""
+}
+
+run_all() {
+  local job state busy group status=0 report="$TARGET_DIR/nextest"
+  for group in server other nested; do
+    rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
+  done
   mkdir -m 700 "$WORK_DIR/db-template"
   export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
-  run_group server || status=1
-  if ! provide_server_bin; then
-    echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2
-    status=1
-  fi
-  run_group other || status=1
-  run_group nested || status=1
+  [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
+
+  while :; do
+    busy=0
+    for job in "${JOBS[@]}"; do
+      state="STATE_$job"
+      if [ "${!state}" = pending ]; then
+        job_gate "$job"
+        case "$GATE" in
+          start) start_job "$job" ;;
+          skip)
+            printf -v "$state" '%s' skipped
+            echo "==> [+${SECONDS}s] $job 건너뜀: 앞 단계 실패"
+            ;;
+        esac
+      fi
+      if [ "${!state}" = running ]; then
+        finish_job "$job"
+        if [ "$job" = prepare ] && [ "$STATE_prepare" = ok ]; then
+          export_test_bins
+        fi
+      fi
+      case "${!state}" in pending | running) busy=1 ;; esac
+    done
+    [ "$STATE_prepare" != fail ] || break
+    [ "$busy" -eq 1 ] || break
+    sleep 0.2
+  done
+
+  for job in "${JOBS[@]}"; do
+    state="STATE_$job"
+    case "${!state}" in
+      fail | skipped)
+        echo "FAIL: 단계 $job: ${!state}" >&2
+        status=1
+        ;;
+    esac
+  done
+  echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
   return "$status"
 }
 
