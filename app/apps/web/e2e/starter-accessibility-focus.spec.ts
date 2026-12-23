@@ -413,7 +413,9 @@ test("narrow coarse-pointer /new avoids automatic keyboard on load and route swi
     expect((await input.inputValue()).length).toBeGreaterThan(20);
     await expect(input).toBeFocused();
 
-    await page.goto(`${server.url}/projects/${projectA.id}`, { waitUntil: "networkidle" });
+    await page.locator('[data-testid="project-title-menu"]:visible').tap();
+    await page.getByTestId("project-title-menu-list").locator('[data-current="true"]').tap();
+    await expect(page).toHaveURL(new RegExp(`/projects/${projectA.id}(\\?.*)?$`));
     const newSessionLink = page.locator(`a[href="/projects/${projectA.id}/new"]`).first();
     await expect(newSessionLink).toBeVisible();
     await newSessionLink.tap();

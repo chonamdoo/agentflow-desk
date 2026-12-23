@@ -619,7 +619,7 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     },
   );
 
-  it("switches projects from the AmbientTopBar title and keeps the new conversation route", async () => {
+  it("switches projects from the AmbientTopBar title, and the current one opens its project page", async () => {
     const client = createMockClient();
     const snapshot = await client.getSnapshot();
     const project = snapshot.projects[0];
@@ -660,6 +660,8 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     fireEvent.pointerDown(menu, { button: 0, pointerType: "mouse" });
     const list = await screen.findByTestId("project-title-menu-list");
     const current = list.querySelector('[data-current="true"]');
-    expect(current?.getAttribute("href")).toBe(`/projects/${project.id}/new`);
+    expect(current?.getAttribute("href")).toBe(`/projects/${project.id}`);
+    const other = snapshot.projects.find((p) => p.id !== project.id && !p.archivedAt);
+    expect(list.querySelector(`a[href="/projects/${other?.id}/new"]`)).toBeTruthy();
   });
 });

@@ -56,7 +56,11 @@ export function ProjectTitleMenu({
         {choices.map((choice) => (
           <DropdownMenuItem key={choice.id} asChild>
             <Link
-              to={startingNew ? "/projects/$projectId/new" : "/projects/$projectId"}
+              to={
+                startingNew && choice.id !== project.id
+                  ? "/projects/$projectId/new"
+                  : "/projects/$projectId"
+              }
               params={{ projectId: choice.id }}
               aria-current={choice.id === project.id ? "true" : undefined}
               data-current={choice.id === project.id ? "true" : undefined}
