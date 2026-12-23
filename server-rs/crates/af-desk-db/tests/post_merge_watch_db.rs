@@ -5,9 +5,10 @@ use af_desk_db::post_merge_watch::LimitsWriter;
 use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{
     HumanReason, InboxKind, IssueRef, ItemEvent, ItemStage, ItemState, PauseReason, PrRef,
-    SignalSource, StageData, TrustKind, WatchOutcome, WatchResult, WorkType,
+    SignalSource, StageData, TrustKind, WatchOutcome, WatchResult, WorkType, admit_issue,
 };
 use af_protocol::capabilities::{CapabilityId, CapabilityUnavailableReason};
+use af_protocol::factory::SpotCheckVerdict;
 use serde_json::{Value, json};
 
 const AT: &str = "2026-12-23T00:00:00Z";
@@ -82,14 +83,7 @@ impl Fixture {
     fn watching_item(&self) -> FactoryItemStateRow {
         let state = ItemState {
             id: ITEM.to_string(),
-            issue: IssueRef {
-                repo: "acme/shop".to_string(),
-                number: 7,
-                title: "Fix cart".to_string(),
-                author: "maintainer".to_string(),
-                labels: Vec::new(),
-                created_at: 0,
-            },
+            issue: issue(),
             work_type: Some(WorkType::Bug),
             trust: Some(TrustKind::Trusted),
             last_request_id: None,
@@ -101,11 +95,7 @@ impl Fixture {
                 run: "run-7".to_string(),
                 done_sha: MERGE_SHA.to_string(),
                 head_sha: MERGE_SHA.to_string(),
-                pr: PrRef {
-                    number: 7,
-                    url: "https://github.com/acme/shop/pull/7".to_string(),
-                    head_sha: MERGE_SHA.to_string(),
-                },
+                pr: pull_request(),
             },
         };
         let seen = ItemEvent::IssueSeen {
@@ -171,6 +161,25 @@ impl Fixture {
         self.db
             .with_conn(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
             .expect("count")
+    }
+}
+
+fn issue() -> IssueRef {
+    IssueRef {
+        repo: "acme/shop".to_string(),
+        number: 7,
+        title: "Fix cart".to_string(),
+        author: "maintainer".to_string(),
+        labels: Vec::new(),
+        created_at: 0,
+    }
+}
+
+fn pull_request() -> PrRef {
+    PrRef {
+        number: 7,
+        url: "https://github.com/acme/shop/pull/7".to_string(),
+        head_sha: MERGE_SHA.to_string(),
     }
 }
 
@@ -337,4 +346,121 @@ fn regression_watch_human_reason_updates_the_same_notice() {
     let body = "SELECT COUNT(*) FROM inbox_items WHERE body = '저장소가 바뀌었어요'";
     assert_eq!(fx.count(body), 1);
     assert_eq!(fx.count("SELECT COUNT(*) FROM inbox_items"), 1);
+}
+
+#[test]
+fn regression_watch_record_reads_the_same_in_every_answer_and_keeps_the_stage_times() {
+    let fx = Fixture::new("answers");
+    fx.db
+        .set_project_factory_mode_and_sampling_at(
+            &fx.project,
+            "software_factory",
+            Some(&json!({ "postMergeWatch": { "enabled": true } })),
+            Some(Some(10)),
+            0,
+            LimitsWriter::OWNER,
+        )
+        .expect("on");
+    let ignored = admit_issue(ITEM, issue(), false, WorkType::Bug, None).expect("ignored");
+    let seen = ItemEvent::IssueSeen {
+        trusted: false,
+        work_type: WorkType::Bug,
+        request_id: None,
+    };
+    let mut row = fx
+        .db
+        .insert_factory_item_from_issue(&fx.project, &ignored, &seen, "2026-12-23T00:00:00Z")
+        .expect("insert");
+    let history = [
+        ItemEvent::Admitted {
+            by: "maintainer".to_string(),
+            work_type: WorkType::Bug,
+            request_id: "req-7".to_string(),
+        },
+        ItemEvent::StartAccepted {
+            run: "run-7".to_string(),
+        },
+        ItemEvent::RunDone {
+            sha: MERGE_SHA.to_string(),
+        },
+        ItemEvent::Published { pr: pull_request() },
+        ItemEvent::IssueClosedObserved,
+        ItemEvent::MergedObserved {
+            sha: MERGE_SHA.to_string(),
+            watch_main_ci: true,
+            at: 1_000,
+        },
+        ItemEvent::WatchStarted {
+            until: 8_200,
+            pr: Some(pull_request()),
+        },
+    ];
+    for (minute, event) in history.iter().enumerate() {
+        let at = format!("2026-12-23T00:{:02}:00Z", minute + 1);
+        row = fx
+            .db
+            .apply_item_event(&fx.project, ITEM, row.rev, event, &at)
+            .expect("history");
+    }
+
+    let expected = json!({
+        "result": "watching",
+        "source": null,
+        "since": "1970-01-01T00:16:40Z",
+        "until": "1970-01-01T02:16:40Z",
+        "humanReason": null,
+        "revert": null
+    });
+    let single = fx.db.get_factory_item(&fx.project, ITEM).expect("item");
+    assert_eq!(single["item"]["postMerge"], expected);
+    let stages: Vec<(&str, i64)> = single["stageDurations"]
+        .as_array()
+        .expect("durations")
+        .iter()
+        .filter(|entry| entry["stage"] != "watching")
+        .map(|entry| {
+            (
+                entry["stage"].as_str().expect("stage"),
+                entry["durationMs"].as_i64().expect("duration"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            ("ignored", 60_000),
+            ("queued", 60_000),
+            ("building", 60_000),
+            ("verifying", 120_000),
+            ("held", 60_000),
+        ]
+    );
+
+    let project = || {
+        fx.db
+            .get_factory_project_state(&fx.project)
+            .expect("project")
+    };
+    let listed = project();
+    assert_eq!(listed["items"][0]["item"]["postMerge"], expected);
+    let pending = &listed["spotCheckSummary"]["pending"][0];
+    assert_eq!(pending["item"]["postMerge"], expected);
+    let checked = fx
+        .db
+        .record_factory_spot_check(
+            &fx.project,
+            ITEM,
+            SpotCheckVerdict::Problem,
+            Some("느려졌어요"),
+        )
+        .expect("spot check");
+    assert_eq!(checked["postMerge"], expected);
+    let recent = project()["spotCheckSummary"]["recent"][0].clone();
+    assert_eq!(recent["item"]["postMerge"], expected);
+    let staged = fx
+        .db
+        .update_factory_item_stage(&fx.project, ITEM, "watching", &json!({}))
+        .expect("stage");
+    assert_eq!(staged["item"]["postMerge"], expected);
+    assert_eq!(fx.item().state.post_merge, row.state.post_merge);
 }

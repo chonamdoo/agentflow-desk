@@ -205,7 +205,8 @@ async fn regression_watch_failure_pauses_once_starts_nothing_and_survives_restar
 
     env.gh.clear_calls();
     env.pass().await;
-    env.fresh_supervisor_pass(HostMode::Normal).await;
+    let inbox = Arc::new(DbInboxPort::new(env.db()));
+    env.restarted_pass(HostMode::Normal, inbox, true).await;
     env.pass().await;
     assert_eq!(ci_reads(&env), Vec::<String>::new());
     assert_eq!(env.starts(), Vec::new());

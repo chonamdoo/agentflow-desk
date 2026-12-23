@@ -14,14 +14,14 @@ use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::af_port::AfInvokerPort;
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::loop_task::{
-    DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
-    FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
+    DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, DbInboxPort, FactoryLoopConfig,
+    FactoryPorts, FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
 };
 use af_desk_server::factory::ports::{
     AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry,
     BoardSnapshot, CostSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
-    GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
-    PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+    GithubPort, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable,
+    PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{
@@ -1184,12 +1184,22 @@ impl BuildEnv {
     }
 
     async fn fresh_supervisor_pass(&self, host_mode: HostMode) -> PassReport {
+        self.restarted_pass(host_mode, Arc::new(FakeInbox::new()), false)
+            .await
+    }
+
+    async fn restarted_pass(
+        &self,
+        host_mode: HostMode,
+        inbox: Arc<dyn InboxPort>,
+        watch_open: bool,
+    ) -> PassReport {
         let (_tx, rx) = watch::channel(false);
         let ports = FactoryPorts {
             github: self.gh.clone(),
             af: self.af.clone(),
             clock: self.clock.clone(),
-            inbox: Arc::new(FakeInbox::new()),
+            inbox,
         };
         let mode = HostRuntimeState::new(host_mode).mode_handle();
         let sup = FactorySupervisor::new(
@@ -1201,6 +1211,7 @@ impl BuildEnv {
             s6_loop_cfg(),
             rx,
         );
+        sup.set_post_merge_watch_open(watch_open);
         sup.run_pass(&self.pid, PassTrigger::Tick)
             .await
             .expect("fresh supervisor pass")

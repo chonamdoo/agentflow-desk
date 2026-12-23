@@ -232,7 +232,7 @@ fn spot_check_summary_on_conn(
         let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        filter_closed_unmerged_merge_checks(&mut item);
+        prepare_item_for_api(&mut item);
         let spot = &item["spotCheck"];
         let sampled =
             decidable_spot_check_sample(spot).and_then(|at| DateTime::parse_from_rfc3339(at).ok());
@@ -387,6 +387,11 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
     {
         checks.retain(|entry| !is_closed_unmerged_pr_entry(entry));
     }
+}
+
+fn prepare_item_for_api(item: &mut Value) {
+    filter_closed_unmerged_merge_checks(item);
+    expose_post_merge(item);
 }
 
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
@@ -1803,8 +1808,7 @@ impl DeskDb {
             let mut items = Vec::with_capacity(raw_items.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_items {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
-                expose_post_merge(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 items.push(json!({
                     "id": id,
                     "stage": stage,
@@ -1834,8 +1838,7 @@ impl DeskDb {
             let mut held = Vec::with_capacity(raw_held.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_held {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                filter_closed_unmerged_merge_checks(&mut item_val);
-                expose_post_merge(&mut item_val);
+                prepare_item_for_api(&mut item_val);
                 if is_held_factory_item(&stage, &item_val) {
                     held.push(json!({
                         "id": id,
@@ -2110,8 +2113,6 @@ impl DeskDb {
             };
             let mut item: Value =
                 serde_json::from_str(&raw_item).unwrap_or(Value::String(raw_item));
-            filter_closed_unmerged_merge_checks(&mut item);
-            expose_post_merge(&mut item);
             let mut ev_stmt = conn.prepare(
                 "SELECT seq, event, at FROM factory_item_events \
                  WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
@@ -2134,6 +2135,7 @@ impl DeskDb {
                 &updated_at,
                 Utc::now().timestamp_millis(),
             );
+            prepare_item_for_api(&mut item);
             Ok(json!({
                 "id": id,
                 "projectId": project_id,
@@ -2178,7 +2180,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(item)
             })
         })
@@ -2230,7 +2232,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2379,7 +2381,7 @@ impl DeskDb {
                         None,
                     ),
                 };
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(SpotCheckFilingStep::Reserved(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2433,7 +2435,7 @@ impl DeskDb {
                         && row.attempt_token == attempt_token && row.issue_number == issue_number
                         && row.issue_url.as_deref() == issue_url)
                         && item["spotCheck"]["issue"] == *issue_ref {
-                        filter_closed_unmerged_merge_checks(&mut item);
+                        prepare_item_for_api(&mut item);
                         return Ok(CompleteSpotCheckOutcome::Applied(item));
                     }
                     return Err(spot_check_publication_conflict("filed", existing.as_ref()));
@@ -2477,7 +2479,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item);
+                prepare_item_for_api(&mut item);
                 Ok(CompleteSpotCheckOutcome::Applied(item))
             })
         })?;
@@ -2576,7 +2578,7 @@ impl DeskDb {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": st }),
                 )?;
-                filter_closed_unmerged_merge_checks(&mut item_obj);
+                prepare_item_for_api(&mut item_obj);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,
