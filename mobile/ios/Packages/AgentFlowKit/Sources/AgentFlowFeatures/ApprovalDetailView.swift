@@ -248,7 +248,8 @@ public struct ApprovalDetailView: View {
                     }
                 }
             )
-            .disabled(sendGateBlocked || approveBlocked)
+            .disabled(sendGateBlocked || approveBlocked || approval.needsRunScreen)
+            .accessibilityIdentifier("approve-once")
         case .deny:
             Button {
                 denial = approval
@@ -257,8 +258,13 @@ public struct ApprovalDetailView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
+            .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
+            if approval.runAction != nil || approval.needsRunScreen {
+                Text(approval.needsRunScreen ? UserFacingCopy.runApprovalNeedsRunScreen : UserFacingCopy.runApprovalHasNoReject)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
         }
     }
 
