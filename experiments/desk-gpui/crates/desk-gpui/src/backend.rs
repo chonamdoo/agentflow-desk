@@ -569,6 +569,10 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<(), String>,
     },
+    SessionUnarchived {
+        session_id: String,
+        result: Result<(), &'static str>,
+    },
     RequestRemoveProject(String),
     ProjectRemoved {
         project_id: String,
@@ -1265,6 +1269,7 @@ impl BackendMsg {
                 | Self::HostResumeResult(_)
                 | Self::FinishedTurnLoaded(_)
                 | Self::SubagentStopFailed(_)
+                | Self::SessionUnarchived { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
@@ -1481,7 +1486,7 @@ impl ScopedTx {
         }
     }
 
-    fn connection(&self) -> u64 {
+    pub(crate) fn connection(&self) -> u64 {
         self.connection
     }
 
@@ -12536,7 +12541,7 @@ async fn refresh_snapshot_and_emit(
     refresh_connection_snapshot(client, rt_slot, tx, None).await;
 }
 
-async fn refresh_connection_snapshot(
+pub(crate) async fn refresh_connection_snapshot(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
