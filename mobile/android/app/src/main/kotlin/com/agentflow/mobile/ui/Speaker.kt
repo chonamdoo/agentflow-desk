@@ -47,12 +47,16 @@ internal class Speaker {
     }
 }
 
+private val SENTENCE_END = Regex("[.!?](?=\\s)")
+
 internal fun spokenChunks(text: String, max: Int): List<String> {
     val chunks = mutableListOf<String>()
     var rest = text
     while (rest.length > max) {
-        val end = rest.take(max).lastIndexOfAny(charArrayOf('.', '!', '?', ' '))
-        val cut = if (end > max / 2) end + 1 else max
+        val head = rest.take(max + 1)
+        val cut = SENTENCE_END.findAll(head).lastOrNull()?.let { it.range.last + 1 }
+            ?: head.indexOfLast(Char::isWhitespace).takeIf { it > 0 }
+            ?: max
         chunks += rest.take(cut).trim()
         rest = rest.drop(cut).trim()
     }
