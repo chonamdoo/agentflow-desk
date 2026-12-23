@@ -33,6 +33,7 @@ struct AttachedMaterialBar: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .padding(.vertical, AgentFlowSpace.u1_5)
                 Spacer(minLength: AgentFlowSpace.u1)
                 Button(action: onUnlink) {
                     Image(systemName: "xmark")

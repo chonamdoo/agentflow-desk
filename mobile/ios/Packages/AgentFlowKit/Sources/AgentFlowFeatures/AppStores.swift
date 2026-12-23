@@ -1014,6 +1014,15 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
+                case .postStopBot(let roomId, let botId):
+                    do {
+                        let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
+                        dispatch(.roomStopped(room, roomId: roomId))
+                        updateRoomList(room)
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
+                    }
                 case .postCommitCard(let roomId, let cardId, let actionKind, let optionId, let params):
                     do {
                         let result = try await botRepo.commitRoomCard(
