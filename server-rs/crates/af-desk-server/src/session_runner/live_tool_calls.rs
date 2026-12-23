@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn everyday_code_with_an_open_bracket_is_still_readable() {
-        for (text, kept) in [
+        for (text, kept, hidden) in [
             (
                 concat!(
                     "function List({ items, token }) {\n",
@@ -878,14 +878,22 @@ mod tests {
                     "    <Row key={item.id} token={token} onPick={() => pick(item)} />\n",
                 ),
                 "onPick={() => pick(item)} />\n",
+                None,
             ),
             (
                 "{\n  \"title\": \"caf\\u00e9 \\/menu\",\n  \"next\": {\n",
-                "\"title\": \"caf\\u00e9 \\/menu\"",
+                "\"next\": {\n",
+                Some("title"),
+            ),
+            (
+                "{\n  \"title\": \"cafu00e9 /menu\",\n  \"next\": {\n",
+                "\"title\": \"cafu00e9 /menu\"",
+                None,
             ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), text);
             assert!(shown.contains(kept), "{shown}");
+            assert!(hidden.is_none_or(|piece| !shown.contains(piece)), "{shown}");
         }
     }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use af_redact::{RedactedText, redacted_marker};
 
 use super::redact_text;
@@ -79,6 +81,7 @@ impl Dice {
 }
 
 struct Planted {
+    shape: &'static str,
     key: &'static str,
     value: String,
     body: String,
@@ -94,11 +97,11 @@ fn plant(dice: &mut Dice) -> Planted {
     let tail = dice.word(TAIL_CHARS);
     let lead = dice.pick(&LEADS);
     let password = format!("Pw7{tail}");
-    let (key, value, body, known) = match dice.roll(7) {
+    let (shape, key, value, body, known) = match dice.roll(10) {
         0 => {
             let value = format!("violet-harbor-{tail}");
             let body = format!("{lead}{value}");
-            ("note", value, body, true)
+            ("known", "note", value, body, true)
         }
         1 => {
             let mark = dice.pick(&["/", "\"", "\\"]);
@@ -107,35 +110,63 @@ fn plant(dice: &mut Dice) -> Planted {
             if dice.roll(2) == 0 {
                 written = written.replace('/', "\\/");
             }
-            ("note", value, format!("{lead}{written}"), true)
+            let body = format!("{lead}{written}");
+            ("known with marks", "note", value, body, true)
         }
         2 => {
             let value = format!("{}{}{tail}", token_prefix(), dice.word(26));
             let head = dice.pick(&["g", "g", "g", "\\u0067"]);
             let body = format!("{lead}{head}{}", &value[1..]);
-            ("msg", value, body, false)
+            ("token", "msg", value, body, false)
         }
         3 => {
             let value = format!("{}{{{}{tail}", dice.word(3), dice.word(8));
             let gap = dice.pick(&[" ", "\\t", "\\u0020"]);
             let body = format!("{lead}Bearer{gap}{value}");
-            ("h", value, body, false)
+            ("bearer", "h", value, body, false)
         }
         4 => {
             let body = format!("{lead}{password}");
-            ("password", password, body, false)
+            ("password key", "password", password, body, false)
         }
         5 => {
             let name = dice.pick(&["password=", "note password: "]);
             let body = format!("{lead}{name}{password}");
-            ("log", password, body, false)
+            ("password name in text", "log", password, body, false)
+        }
+        6 => {
+            let body = format!("{lead}machine api.invalid\\nlogin alice\\npassword {password}");
+            ("netrc over lines", "netrc", password, body, false)
+        }
+        7 => {
+            let body = format!("machine api.invalid login alice password {password}");
+            (
+                "netrc right after the quote",
+                "entry",
+                password,
+                body,
+                false,
+            )
+        }
+        8 => {
+            let value = format!("violet-harbor-{tail}");
+            let body = format!("password: {value}");
+            ("name right after the quote", "line", value, body, false)
         }
         _ => {
-            let body = format!("{lead}machine api.invalid\\nlogin alice\\npassword {password}");
-            ("netrc", password, body, false)
+            let value = format!("violet-harbor-{tail}");
+            let body = format!("{lead}note token: {value}");
+            (
+                "token name with text after the string",
+                "log",
+                value,
+                body,
+                false,
+            )
         }
     };
     Planted {
+        shape,
         key,
         value,
         body,
@@ -187,6 +218,7 @@ fn goes_through_the_exception(known: &KnownSecrets, text: &str, shown: &str) -> 
 fn what_a_closed_json_hides_stays_hidden_when_it_is_cut_open() {
     let mut dice = Dice(SEED);
     let (mut hidden_when_closed, mut shown_in_part_when_cut) = (0_usize, 0_usize);
+    let mut leaked = BTreeMap::new();
     for case in 0..CASES {
         let planted = plant(&mut dice);
         let text = closed_text(&mut dice, &planted);
@@ -202,14 +234,22 @@ fn what_a_closed_json_hides_stays_hidden_when_it_is_cut_open() {
         let after_secret = text.find(&planted.tail).expect("planted secret") + TAIL_CHARS;
         let cut = &text[..after_secret + dice.roll(text.len() - after_secret)];
         let shown = redact_text(&known, cut);
-        assert!(
-            !shown.contains(&planted.tail) && !shown.contains(&planted.value),
-            "seed {SEED:#x} case {case}\nclosed: {text:?}\ncut: {cut:?}\nshown: {shown:?}"
-        );
-        if goes_through_the_exception(&known, cut, &shown) {
+        if shown.contains(&planted.tail) || shown.contains(&planted.value) {
+            leaked.entry(planted.shape).or_insert_with(|| {
+                format!(
+                    "{} - seed {SEED:#x} case {case}\nclosed: {text:?}\ncut: {cut:?}\nshown: {shown:?}",
+                    planted.shape
+                )
+            });
+        } else if goes_through_the_exception(&known, cut, &shown) {
             shown_in_part_when_cut += 1;
         }
     }
+    assert!(
+        leaked.is_empty(),
+        "leaked shapes:\n{}",
+        leaked.into_values().collect::<Vec<_>>().join("\n\n")
+    );
     assert!(
         hidden_when_closed > 0 && shown_in_part_when_cut > 0,
         "hidden when closed {hidden_when_closed}, shown in part when cut {shown_in_part_when_cut}"
@@ -226,7 +266,7 @@ fn inputs_from_the_reviews_keep_their_secret() {
     let none = KnownSecrets::default();
     let lantern = KnownSecrets::holding(&["violet-harbor-lantern"]);
     let slashed = KnownSecrets::holding(&["violet/harbor/lantern"]);
-    for (known, text, secret) in [
+    let leaked: Vec<String> = [
         (
             &none,
             format!(r#"{{"body":"see\n{token}","next":{{"#),
@@ -273,10 +313,31 @@ fn inputs_from_the_reviews_keep_their_secret() {
             r#"{"note":"violet\/harbor\/lantern"}"#.to_string(),
             "lantern",
         ),
-    ] {
+        (
+            &none,
+            r#"{"n":"machine h login a password violetpw","next":{"#.to_string(),
+            "violetpw",
+        ),
+        (
+            &none,
+            r#"{"log":"password: violet-harbor-one","next":{"#.to_string(),
+            "violet-harbor-one",
+        ),
+        (
+            &none,
+            r#"{"log":"note token: violet-harbor-one", "next": {"#.to_string(),
+            "violet-harbor-one",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(known, text, secret)| {
         let shown = redact_text(known, &text);
-        assert!(!shown.contains(secret), "{text:?} -> {shown:?}");
-    }
+        shown
+            .contains(secret)
+            .then(|| format!("{text:?} -> {shown:?}"))
+    })
+    .collect();
+    assert!(leaked.is_empty(), "leaked inputs:\n{}", leaked.join("\n"));
 }
 
 #[test]
