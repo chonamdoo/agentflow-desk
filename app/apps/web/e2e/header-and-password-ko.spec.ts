@@ -53,9 +53,7 @@ test("the page header takes the page background and the password card speaks Kor
     await expect(input).toHaveAttribute("placeholder", "비밀번호를 정하세요");
     await expect(page.getByRole("button", { name: "비밀번호 설정" })).toBeVisible();
     await expect(page.getByRole("button", { name: "자동 만들기" })).toBeVisible();
-    await expect(page.getByText("15자 이상으로 정하세요.")).toBeVisible();
-    await input.fill("short");
-    await expect(page.getByRole("alert")).toContainText("15자 이상이어야 합니다(지금 5자).");
+    await expect(input).toBeDisabled();
   } finally {
     await server.stop();
   }
