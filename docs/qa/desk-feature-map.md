@@ -228,7 +228,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web | `testid:usage-limit-card`, `testid:usage-limit-outlook` | 마지막 턴이 `usage_limit_reached`로 실패한 대화(`/sessions/:id`). 계정 고르기는 같은 프로바이더의 확인된 다른 계정이 있을 때만 보인다 (`usage-limit-card.tsx`) | 계정을 고르고 단추를 누르면 `POST /api/sessions/:id/switch-account`를 부른다. 여러 계정 로그인(`providers.multi_account_login`)이 꺼져 있으면 같은 대화의 계정이 바뀌고 `다시 시도하기`가 나온다. 켜져 있으면 새 대화가 열리고 이전 대화는 그대로 남는다. |
+| Web | `testid:usage-limit-card`, `testid:usage-limit-outlook` | 마지막 턴이 `usage_limit_reached`로 실패한 대화(`/sessions/:id`). 계정 고르기는 같은 프로바이더의 확인된 다른 계정이 있을 때만 보인다 (`usage-limit-card.tsx`) | 계정을 고르고 단추를 누르면 `POST /api/sessions/:id/switch-account`를 부른다. 여러 계정 로그인(`providers.multi_account_login`)이 꺼져 있으면 같은 대화의 계정이 바뀌고 `다시 시도하기`가 나온다. 켜져 있으면 새 대화가 열리고 이전 대화는 그대로 남는다. `@봇`을 부른 턴처럼 누구의 한도인지 모르면 계정 이름, 계정 고르기, `다시 시도하기`가 없다. |
 
 ---
 

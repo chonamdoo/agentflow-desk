@@ -783,6 +783,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "authRetry.retry": "이 요청만 다시 시도",
   "authRetry.changed": "원래 요청을 확인할 수 없어요. 대화를 확인해 주세요.",
   "limit.title": "{account}의 사용 한도가 찼어요",
+  "limit.plainTitle": "사용 한도가 찼어요",
   "limit.windowTitle": "{account}의 {window} 한도가 찼어요",
   "limit.outlook.resumes":
     "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
@@ -793,6 +794,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.outlook.passed":
     "한도가 풀릴 시각이 지났어요. 대화가 이어지지 않으면 직접 다시 보내 주세요.",
   "limit.outlook.unknown": "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
+  "limit.outlook.other":
+    "봇이 쓰는 계정의 한도일 수 있어서 언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
   "limit.otherAccount":
     "기다리지 않으려면 다른 계정으로 새 대화를 시작하세요. 이전 대화 내용은 넘어가지 않고 여기에 그대로 남아요.",
   "limit.pick": "새 대화에 쓸 계정",
@@ -813,6 +816,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "이 대화의 계정을 바꿨어요: {account}. 멈춘 요청은 직접 다시 보내 주세요.",
   "limit.switchedResumes":
     "이 대화의 계정을 바꿨어요: {account}. 지금 이어 가려면 직접 다시 보내 주세요. 보내지 않으면 보통 한도가 풀린 뒤 바꾼 계정으로 이어서 해요.",
+  "limit.unconfirmed": "계정이 바뀌었는지 확인하지 못했어요. 입력창 위에서 다시 확인해 주세요.",
   "limit.switchError": "계정을 바꾸지 못했어요",
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",

@@ -148,6 +148,23 @@ for (const multiAccountLogin of [true, false]) {
         await card.getByRole("button", { name: "다시 시도하기" }).click();
         await expect(page.getByTestId("usage-limit-card")).toHaveCount(3);
         await expect(card).toContainText("밤 계정");
+
+        await api("POST", "/bots", {
+          botId: "limitbot",
+          slug: "limitbot",
+          displayName: "limitbot",
+          role: "assistant",
+          agentHarness: "claude",
+        });
+        await api("POST", `/sessions/${session.id}/messages`, {
+          input: { text: "@limitbot 이 변경을 봐 주세요" },
+          mode: "send",
+        });
+        await expect(page.getByTestId("usage-limit-card")).toHaveCount(4);
+        await expect(card).toContainText("봇이 쓰는 계정의 한도일 수 있어서");
+        await expect(card).not.toContainText("밤 계정");
+        await expect(card.getByRole("button")).toHaveCount(0);
+        await page.screenshot({ path: info.outputPath("limit-bot.png") });
         return;
       }
       await expect(page.getByText("이전 대화 내용은 넘어가지 않았어요.")).toBeVisible();

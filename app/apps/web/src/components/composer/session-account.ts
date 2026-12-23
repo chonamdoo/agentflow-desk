@@ -34,6 +34,10 @@ function addSession(queryClient: QueryClient, session: Session) {
   queryClient.setQueryData<Session | null>(sessionRecordKey(session.id), session);
 }
 
+export function isAccountUnconfirmed(queryClient: QueryClient, id: string) {
+  return queryClient.getQueryData<boolean>(unconfirmedKey(id)) === true;
+}
+
 export async function confirmAccount(client: CodeDenClient, queryClient: QueryClient, id: string) {
   try {
     const [latest] = await client.getSessions([id]);

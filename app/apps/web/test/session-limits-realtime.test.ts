@@ -31,8 +31,20 @@ it("keeps the account the conversation used at the limit and forgets it when the
   );
   try {
     await vi.waitFor(() => expect(receive).toBeDefined());
-    const event = {
+    const failed = {
       seq: snapshot.seq + 1,
+      ts: new Date().toISOString(),
+      sessionId: session.id,
+      type: "agent.turn.failed",
+      payload: {
+        type: "turn.failed",
+        threadId: "r",
+        turnId: "t7",
+        error: { code: "usage_limit_reached", message: "limit", retryable: false },
+      },
+    } as EventEnvelope;
+    const event = {
+      seq: snapshot.seq + 2,
       ts: new Date().toISOString(),
       sessionId: session.id,
       type: "provider.limit_reached",
@@ -45,12 +57,13 @@ it("keeps the account the conversation used at the limit and forgets it when the
         accountId: "a1",
       },
     } as EventEnvelope;
-    receive?.({ type: "events", events: [event] });
+    receive?.({ type: "events", events: [failed, event] });
     await vi.waitFor(() =>
       expect(useSessionLimitsStore.getState().byId[session.id]).toMatchObject({
         accountId: "a1",
         sessionAccountId: null,
         resumes: true,
+        turnId: "t7",
       }),
     );
   } finally {

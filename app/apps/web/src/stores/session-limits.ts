@@ -9,6 +9,7 @@ export interface SessionLimit {
   accountId: string | null;
   sessionAccountId: string | null | undefined;
   resumes: boolean;
+  turnId: string | undefined;
 }
 
 interface SessionLimitsState {
@@ -16,7 +17,7 @@ interface SessionLimitsState {
   switchedTurn: Record<string, string>;
   record: (
     payload: ProviderLimitReachedPayload,
-    at: { autoRetry: boolean; sessionAccountId?: string | null },
+    at: { autoRetry: boolean; turnId: string | undefined; sessionAccountId?: string | null },
     now?: number,
   ) => void;
   markSwitched: (sessionId: string, turnId: string) => void;
@@ -26,7 +27,7 @@ interface SessionLimitsState {
 export const useSessionLimitsStore = create<SessionLimitsState>()((set) => ({
   byId: {},
   switchedTurn: {},
-  record: (payload, { autoRetry, sessionAccountId }, now = Date.now()) => {
+  record: (payload, { autoRetry, turnId, sessionAccountId }, now = Date.now()) => {
     const parsed = Timestamp.safeParse(payload.resetsAt);
     const resetsAt = parsed.success ? parsed.data : null;
     const wait = resetsAt ? Date.parse(resetsAt) - now : Number.NaN;
@@ -35,6 +36,7 @@ export const useSessionLimitsStore = create<SessionLimitsState>()((set) => ({
       accountId: payload.accountId ?? sessionAccountId ?? null,
       sessionAccountId,
       resumes: autoRetry && wait >= EARLIEST_RESUME_MS && wait <= LATEST_RESUME_MS,
+      turnId,
     };
     set((s) => ({ byId: { ...s.byId, [payload.sessionId]: limit } }));
   },

@@ -29,6 +29,17 @@ export function lastTurnId(state: TranscriptState | undefined): string | undefin
   return rootTurnIds(state).at(-1);
 }
 
+export function mayCallBot(
+  state: TranscriptState | undefined,
+  turnId: string | null | undefined,
+): boolean {
+  if (!state || !turnId) return false;
+  return Object.values(state.items).some(
+    ({ item, turnId: owner }) =>
+      owner === turnId && item.kind === "user_message" && item.input.text.includes("@"),
+  );
+}
+
 export function limitStreak(state: TranscriptState | undefined): number {
   const ids = rootTurnIds(state);
   let streak = 0;

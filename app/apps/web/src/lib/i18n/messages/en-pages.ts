@@ -787,6 +787,7 @@ export const enPages = {
   "authRetry.retry": "Retry only this request",
   "authRetry.changed": "Could not verify the original request. Check the conversation.",
   "limit.title": "{account} reached its usage limit",
+  "limit.plainTitle": "Usage limit reached",
   "limit.windowTitle": "{account} reached its {window} limit",
   "limit.outlook.resumes":
     "Available again {when}. Keep AgentFlow running and this conversation usually continues after the limit resets. If it does not, send your message again.",
@@ -797,6 +798,8 @@ export const enPages = {
   "limit.outlook.passed":
     "The reset time has passed. If the conversation does not continue, send your message again.",
   "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
+  "limit.outlook.other":
+    "This may be the limit of an account a bot uses, so the reset time is unknown. Send your message again later.",
   "limit.otherAccount":
     "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
   "limit.pick": "Account for the new conversation",
@@ -816,6 +819,7 @@ export const enPages = {
   "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
   "limit.switchedResumes":
     "This conversation now uses {account}. Send the stopped request again to continue now. Otherwise it usually continues on the new account after the limit resets.",
+  "limit.unconfirmed": "Couldn't confirm the account. Check it again above the message box.",
   "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",

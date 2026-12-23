@@ -235,6 +235,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionPending = false;
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
+  const limitedTurns = new Map<string, string>();
 
   const identity = client.draftIdentity;
   let identityRequest: AbortController | undefined;
@@ -522,6 +523,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
+      if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
+        limitedTurns.set(env.sessionId, env.payload.turnId);
+      }
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
@@ -560,6 +564,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
         useSessionLimitsStore.getState().record(env.payload, {
           autoRetry: known?.settings.sessions.autoRetry ?? false,
+          turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
       }

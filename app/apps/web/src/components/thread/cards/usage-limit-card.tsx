@@ -9,7 +9,11 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { switchAccount, useAccountRecovery } from "@/components/composer/session-account";
+import {
+  isAccountUnconfirmed,
+  switchAccount,
+  useAccountRecovery,
+} from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
@@ -27,7 +31,7 @@ import {
   useSession,
   useSnapshotData,
 } from "@/lib/queries";
-import { limitOutlook, limitResetLabel, limitStreak } from "@/lib/usage-limit";
+import { limitOutlook, limitResetLabel, limitStreak, mayCallBot } from "@/lib/usage-limit";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -72,7 +76,12 @@ export function UsageLimitCard({
   const archived = useProjectArchived(session?.projectId);
   const offline = useConnectionStore((s) => s.disconnected);
   const autoRetry = useSnapshotData((s) => s.settings.sessions.autoRetry, false);
-  const live = useSessionLimitsStore((s) => s.byId[sessionId]);
+  const live = useSessionLimitsStore((s) => {
+    const limit = s.byId[sessionId];
+    return latestTurnId && limit?.turnId === latestTurnId ? limit : undefined;
+  });
+  const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
+  const own = Boolean(live) || !calledBot;
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;
@@ -102,9 +111,16 @@ export function UsageLimitCard({
       void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
     },
     onError: (e) =>
-      toast.error(t(opensNew ? "limit.startError" : "limit.switchError"), {
-        description: e.message,
-      }),
+      toast.error(
+        t(
+          isAccountUnconfirmed(queryClient, sessionId)
+            ? "limit.unconfirmed"
+            : opensNew
+              ? "limit.startError"
+              : "limit.switchError",
+        ),
+        { description: e.message },
+      ),
   });
 
   const provider = session?.provider ?? "";
@@ -115,11 +131,11 @@ export function UsageLimitCard({
   const chosenId = session?.accountId ?? null;
   const moved = live?.sessionAccountId !== undefined && chosenId !== live.sessionAccountId;
   const marked = Boolean(latestTurnId) && switchedTurn === latestTurnId;
-  const switched = (moved || marked) && !(live && chosenId === live.accountId);
   const currentId = chosenId ?? `default:${provider}`;
   const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
+  const switched = (moved || marked) && !(live && currentId === limitedId);
   const known =
-    active && (live || !switched)
+    active && own && (live || !switched)
       ? siblings.find((entry) => entry.account.id === limitedId)
       : undefined;
   const quota = known ? accountQuotaSummary(known) : null;
@@ -128,9 +144,11 @@ export function UsageLimitCard({
   const current = siblings.find((entry) => entry.account.id === currentId);
   const account = limited ? nameOf(limited) : providerName;
   const title =
-    windowId && windowId !== "account"
-      ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
-      : t("limit.title", { account });
+    !active || !own
+      ? t("limit.plainTitle")
+      : windowId && windowId !== "account"
+        ? t("limit.windowTitle", { account, window: quotaWindowPeriod(windowId, lang) })
+        : t("limit.title", { account });
 
   const resetsAt = live ? live.resetsAt : quota?.isLimited ? quota.limitingResetsAt : null;
   const outlook = limitOutlook({
@@ -139,12 +157,22 @@ export function UsageLimitCard({
     autoRetry,
   });
   const targets =
-    active && session && !switched && (!opensNew || session.role === "agent")
+    active && own && session && !switched && !unconfirmed && (!opensNew || session.role === "agent")
       ? switchTargets(accounts, session, limitedId)
       : [];
   const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];
-  const busy =
-    Boolean(session && isActiveSession(session)) || switching || unconfirmed || retry.pending;
+  const busy = Boolean(session && isActiveSession(session)) || switching || retry.pending;
+  const outlookText = () => {
+    if (unconfirmed) return t("limit.unconfirmed");
+    if (!own) return t("limit.outlook.other");
+    if (switched)
+      return t(outlook === "resumes" ? "limit.switchedResumes" : "limit.switchedOutlook", {
+        account: current ? nameOf(current) : providerName,
+      });
+    return t(`limit.outlook.${outlook}`, {
+      when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
+    });
+  };
 
   return (
     <div role="status" className="auth-recovery" data-testid="usage-limit-card">
@@ -153,17 +181,7 @@ export function UsageLimitCard({
       </span>
       <div className="min-w-0 flex-1">
         <strong>{title}</strong>
-        {active && (
-          <p data-testid="usage-limit-outlook">
-            {switched
-              ? t(outlook === "resumes" ? "limit.switchedResumes" : "limit.switchedOutlook", {
-                  account: current ? nameOf(current) : providerName,
-                })
-              : t(`limit.outlook.${outlook}`, {
-                  when: resetsAt ? limitResetLabel(resetsAt, lang) : "",
-                })}
-          </p>
-        )}
+        {active && <p data-testid="usage-limit-outlook">{outlookText()}</p>}
         {target && (
           <>
             <p>{t(opensNew ? "limit.otherAccount" : "limit.otherAccountHere")}</p>
@@ -217,7 +235,7 @@ export function UsageLimitCard({
                 {t(opensNew ? "limit.start" : "limit.switch")}
               </Button>
             )}
-            {(switched || outlook === "unknown" || outlook === "passed") && (
+            {own && !unconfirmed && (switched || outlook === "unknown" || outlook === "passed") && (
               <Button
                 variant="outline"
                 className="pointer-coarse:min-h-11"
