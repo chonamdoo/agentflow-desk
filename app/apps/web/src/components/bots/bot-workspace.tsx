@@ -5344,7 +5344,7 @@ export function BotWorkspace({
                 : formatRoomReplyTargetLabel(activeRoomReplyTarget, activeRoomMembers, orderedBots);
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
-                  ? roomWorkingItems
+                  ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
                   : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
                     ? (() => {
                         const participants = activeRoomMembers
