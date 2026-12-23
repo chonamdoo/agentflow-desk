@@ -275,8 +275,10 @@ pub fn render_host_mode_banner(
         .gap(px(space::S2U));
     if can_resume {
         actions = actions.child(
-            render_primary_button("host-mode-resume-btn", "다시 시작", palette, true)
-                .on_click(move |_, _, cx| on_resume(cx)),
+            div().id("host-mode-resume-btn").flex_shrink_0().child(
+                render_primary_button("host-mode-resume-action", "다시 시작", palette, true)
+                    .on_click(move |_, _, cx| on_resume(cx)),
+            ),
         );
     }
     if held {
