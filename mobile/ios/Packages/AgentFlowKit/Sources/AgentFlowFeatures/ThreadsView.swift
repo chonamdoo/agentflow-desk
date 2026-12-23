@@ -593,6 +593,7 @@ public struct BotLiveRunView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let browserCapabilities: BotBrowserCapabilities
+    private let browserWallRequest: BrowserWallRequest?
     private let routines: [BotRoutineSummary]
     private let routineBusyIds: Set<String>
     private let routineError: String?
@@ -624,7 +625,7 @@ public struct BotLiveRunView: View {
     private let onOpenSchedules: (() -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
-    private let onResolveBrowserWall: ((String, String?) -> Void)?
+    private let onResolveBrowserWall: ((String, String?, String) -> Void)?
     private let onResumeSession: ((String) -> Void)?
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
@@ -729,6 +730,7 @@ public struct BotLiveRunView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
+        browserWallRequest: BrowserWallRequest? = nil,
         routines: [BotRoutineSummary] = [],
         routineBusyIds: Set<String> = [],
         routineError: String? = nil,
@@ -760,7 +762,7 @@ public struct BotLiveRunView: View {
         onOpenSchedules: (() -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
-        onResolveBrowserWall: ((String, String?) -> Void)? = nil,
+        onResolveBrowserWall: ((String, String?, String) -> Void)? = nil,
         onResumeSession: ((String) -> Void)? = nil,
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
@@ -826,6 +828,7 @@ public struct BotLiveRunView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.browserCapabilities = browserCapabilities
+        self.browserWallRequest = browserWallRequest
         self.routines = routines
         self.routineBusyIds = routineBusyIds
         self.routineError = routineError
@@ -1072,6 +1075,7 @@ public struct BotLiveRunView: View {
                         botId: botId,
                         activity: mergedBrowserActivity,
                         canResolveWall: MobileBotActionGate.canResolveBrowserWall(scope: sessionScope, estopActive: estopActive),
+                        wallRequest: browserWallRequest,
                         loadScreenshot: onLoadScreenshot,
                         onResolveWall: onResolveBrowserWall
                     )
