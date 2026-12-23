@@ -125,6 +125,8 @@ const NOT_BUILT: Record<string, string> = {
   out_of_scope: "it is out of scope for the vision",
 };
 
+const BUILT = new Set<FactoryItem["stage"]>(["watching", "merged", "reverted"]);
+
 /**
  * After a request for changes: the agent revises its analysis while the item is in building;
  * once it stopped, what the revision decided (or that it stopped before one was submitted).
@@ -134,9 +136,11 @@ function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApprova
   const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}`;
   const inv = item.investigation;
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
+  const unsent = spec.sentAt === null;
+  const ran = item.stage !== "backlog" && (!!item.runId || BUILT.has(item.stage));
   const text = specChangesUnsent(item)
     ? t("factory.spec.changesSaved")
-    : item.stage === "building" && item.runId && spec.sentAt === null
+    : unsent && ran
       ? t("factory.spec.startedWithout")
       : item.stage === "building"
         ? `${asked}: the agent revises its analysis, then asks you again.`
@@ -144,7 +148,9 @@ function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApprova
           ? t("factory.spec.asksAgain")
           : notBuilt
             ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
-            : `${asked}. The item stopped before the agent submitted a revised spec.`;
+            : unsent
+              ? t("factory.spec.stoppedUnsent")
+              : `${asked}. The item stopped before the agent submitted a revised spec.`;
   return (
     <p className="flex items-start gap-2">
       <MessageSquareWarning className="mt-0.5 size-3.5 shrink-0 text-status-waiting" />
