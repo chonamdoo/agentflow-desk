@@ -15,7 +15,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AccountFailoverProjection
@@ -121,7 +120,7 @@ class AnyProviderScreensTest {
                 onRefreshUpdates = {},
             )
         }
-        composeRule.onNodeWithTag("update-cli-card-aurora").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("update-cli-card-aurora").assertIsDisplayed()
         composeRule.onNodeWithText("오로라 CLI", substring = true).assertExists()
         composeRule.onNodeWithTag("update-cli-card-nova-local").assertExists()
     }

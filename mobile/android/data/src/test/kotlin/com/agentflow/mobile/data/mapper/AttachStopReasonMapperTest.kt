@@ -26,7 +26,7 @@ class AttachStopReasonMapperTest {
         val target = DeskMappers.mapEvidenceTargets(state(entry("needs_interactive_session")), emptyList()).single()
 
         assertEquals("비대화형 권한 방식이 없어 대화형 세션이 필요합니다.", target.stopReason?.summary)
-        assertEquals("컴퓨터에서 직접 이어 가거나 프로젝트의 실행 권한 설정을 확인해 주세요.", target.stopReason?.nextStep)
+        assertEquals("컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요.", target.stopReason?.nextStep)
     }
 
     @Test
