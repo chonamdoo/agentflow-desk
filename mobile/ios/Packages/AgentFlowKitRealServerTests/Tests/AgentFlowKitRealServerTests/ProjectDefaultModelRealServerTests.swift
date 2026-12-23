@@ -61,7 +61,7 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
         let server = try RealAfDeskServerHandle.start(
             serverBinPath: bin,
             migrationsDir: repoRoot().appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true),
-            environment: ["AFDESK_ISOLATED_BIN_DIR": discovery.path]
+            extraEnvironment: ["AFDESK_ISOLATED_BIN_DIR": discovery.path]
         )
         let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore())
         var caught: Error?
