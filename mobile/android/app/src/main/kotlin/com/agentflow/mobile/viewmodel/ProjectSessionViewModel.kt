@@ -180,6 +180,7 @@ data class ProjectSessionUiState(
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
     val submittedChoiceMessageId: String? = null,
+    val followSessionId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
@@ -378,11 +379,15 @@ class ProjectSessionViewModel internal constructor(
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
+    private var screenSessionId: String? = null
+    private var followedSessionId: String? = null
     private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
 
     fun resetConnection() {
         visibleSessionId = null
         activeSendId = null
+        screenSessionId = null
+        followedSessionId = null
         loadGeneration += 1L
         expectActivePollsRemaining = 0
         lastProgressTurnId = null
@@ -461,6 +466,7 @@ class ProjectSessionViewModel internal constructor(
         val sameSession = current.sessionId == sessionId
         val wasVisible = visibleSessionId == sessionId
         visibleSessionId = sessionId
+        screenSessionId = sessionId
         mutableState.value = if (sameSession) {
             val nextSubagents = if (!wasVisible) {
                 cancelSubagentStopJobs()
@@ -524,7 +530,12 @@ class ProjectSessionViewModel internal constructor(
         }
         ensureRealtime(sessionId)
         if (!sameSession || !wasVisible || loadJob?.isActive != true) {
-            loadInternal(sessionId, suppressFailureUi = false)
+            val followed = followedSessionId == sessionId
+            if (followed) {
+                followedSessionId = null
+                expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
+            }
+            loadInternal(sessionId, forcePoll = followed, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
         }
     }
@@ -532,6 +543,10 @@ class ProjectSessionViewModel internal constructor(
     fun closeSession(sessionId: String? = null) {
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
+        screenSessionId = null
+        if (mutableState.value.followSessionId != null) {
+            mutableState.value = mutableState.value.copy(followSessionId = null)
+        }
         loadGeneration += 1L
         expectActivePollsRemaining = 0
         loadJob?.cancel()
@@ -2935,7 +2950,7 @@ class ProjectSessionViewModel internal constructor(
         )
         val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
-            repository.sendMessage(
+            repository.deliverMessage(
                 sessionId = sentSessionId,
                 text = sentText,
                 selection = current.selectedModel,
@@ -2944,7 +2959,7 @@ class ProjectSessionViewModel internal constructor(
                 excludeMemoryIds = excludeMemoryIds,
                 clientMessageId = clientMessageId,
             )
-                .onSuccess {
+                .onSuccess { sent ->
                     forgetClientMessageId(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val latest = mutableState.value
@@ -2984,7 +2999,11 @@ class ProjectSessionViewModel internal constructor(
                             },
                         )
                         saveCurrentSessionDraft()
-                        if (visibleSessionId == pending.sessionId) {
+                        val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
+                        if (next != null && screenSessionId == pending.sessionId) {
+                            followedSessionId = next
+                            mutableState.value = mutableState.value.copy(followSessionId = next)
+                        } else if (visibleSessionId == pending.sessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
                             loadInternal(
                                 sessionId = pending.sessionId,
