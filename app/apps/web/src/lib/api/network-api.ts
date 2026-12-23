@@ -367,7 +367,7 @@ export function mockNetworkApi(): NetworkApi {
         const scope = input?.scope ?? "mobile:standard";
         const code = `afp_mock_pair_${pairSeq}`;
         const pairId = `pair-${pairSeq}`;
-        const expiresAt = new Date(Date.now() + 120_000).toISOString();
+        const expiresAt = new Date(Date.now() + 300_000).toISOString();
         const params = new URLSearchParams({
           url: baseUrl,
           code,

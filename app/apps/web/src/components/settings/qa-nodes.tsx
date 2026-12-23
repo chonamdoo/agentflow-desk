@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { agoLocalized } from "@/lib/format";
+import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { NETWORK_KEY } from "./network-password";
 import { SettingsSection } from "./settings-ui";
@@ -140,7 +140,7 @@ export function QaNodes({ nodes }: { nodes: readonly ConnectedQaNode[] }) {
                 ...node.platforms.map((platform) => PLATFORM_NAMES[platform]),
                 t("settings.qaNodes.seen", {
                   seen: node.lastSeenAt
-                    ? agoLocalized(node.lastSeenAt, lang)
+                    ? ago(node.lastSeenAt, lang)
                     : t("settings.network.unknownLastSeen"),
                 }),
               ].join(" · ")}

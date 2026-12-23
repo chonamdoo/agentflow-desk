@@ -227,7 +227,7 @@ function DeviceRow({
   pending: boolean;
   testId?: string;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const mobile = classifyRemoteDevice(device) === "mobile";
   const Icon = mobile ? Smartphone : Monitor;
   return (
@@ -261,9 +261,9 @@ function DeviceRow({
           {t("settings.network.deviceMeta", {
             address: device.address ?? t("settings.network.unknownAddress"),
             seen: device.lastSeenAt
-              ? ago(device.lastSeenAt)
+              ? ago(device.lastSeenAt, lang)
               : t("settings.network.unknownLastSeen"),
-            created: ago(device.createdAt),
+            created: ago(device.createdAt, lang),
           })}
         </div>
       </div>
@@ -294,7 +294,7 @@ function PairingCard({
   onRenew: () => void;
   onHide: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const now = useNow(1000);
   if (now >= Date.parse(pairing.expiresAt)) {
     return (
@@ -340,7 +340,7 @@ function PairingCard({
           </span>
         </div>
         <p className="text-2xs text-muted-foreground" data-testid="tailscale-pair-expiry">
-          {t("settings.network.tsExpiresAt", { time: messageTimestamp(pairing.expiresAt) })}
+          {t("settings.network.tsExpiresAt", { time: messageTimestamp(pairing.expiresAt, lang) })}
         </p>
         <dl className="kv">
           <dt>{t("settings.network.tsHost")}</dt>
@@ -416,7 +416,7 @@ function TailscaleMobileSection({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const serverVersion = useSnapshotData((s) => s.serverVersion, CODEDEN_VERSION);
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
   const [pairing, setPairing] = useState<OpenPairing | null>(null);
@@ -507,9 +507,9 @@ function TailscaleMobileSection({
               <div className="truncate text-2xs text-muted-foreground">
                 {t("settings.network.tsDeviceMeta", {
                   seen: device.lastSeenAt
-                    ? ago(device.lastSeenAt)
+                    ? ago(device.lastSeenAt, lang)
                     : t("settings.network.unknownLastSeen"),
-                  paired: ago(device.createdAt),
+                  paired: ago(device.createdAt, lang),
                 })}
               </div>
             </div>
@@ -770,7 +770,7 @@ function TailscaleMobileSection({
 export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
@@ -876,7 +876,7 @@ export function NetworkSettings() {
             stacked
             help={
               status.passwordSetAt
-                ? t("settings.network.passwordSetHelp", { ago: ago(status.passwordSetAt) })
+                ? t("settings.network.passwordSetHelp", { ago: ago(status.passwordSetAt, lang) })
                 : t("settings.network.passwordUnsetHelp")
             }
           >
