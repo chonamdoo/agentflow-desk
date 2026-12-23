@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, EventRecord};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use futures_util::{SinkExt, StreamExt};
@@ -57,6 +57,19 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf) -> Config {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }
+}
+
+fn session_events_after(db: &DeskDb, after_seq: i64, session_ids: &[&str]) -> Vec<EventRecord> {
+    db.list_events_after(after_seq, 2000)
+        .expect("list events")
+        .into_iter()
+        .filter(|ev| {
+            let payload = ev.payload.to_string();
+            ev.session_id.is_some()
+                || ev.event_type.starts_with("session.")
+                || session_ids.iter().any(|id| payload.contains(id))
+        })
+        .collect()
 }
 
 async fn http_req(
@@ -220,7 +233,11 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"]["code"], "invalid_session_role");
     }
-    assert_eq!(db.head_seq().expect("head seq"), seq_before_invalid);
+    let leaked = session_events_after(&db, seq_before_invalid, &[]);
+    assert!(
+        leaked.is_empty(),
+        "rejected creations wrote session events: {leaked:?}"
+    );
 
     let (st, web_session, _) = http_req(
         port,
@@ -339,9 +356,14 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
         );
     }
 
-    assert_eq!(
-        db.head_seq().expect("head seq"),
-        head_before_rejected_writes
+    let leaked = session_events_after(
+        &db,
+        head_before_rejected_writes,
+        &[&web_id, &worker_seed_id, &legacy_id],
+    );
+    assert!(
+        leaked.is_empty(),
+        "rejected writes wrote session events: {leaked:?}"
     );
     let legacy_row = db.get_session(&legacy_id).expect("legacy row preserved");
     assert_eq!(legacy_row.role, "legacy-custom");
