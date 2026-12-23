@@ -117,6 +117,7 @@ import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -825,6 +826,7 @@ fun AgentFlowAppShell(
                     FollowSessionToolApprovals(
                         homeState.activeHost,
                         key.sessionId,
+                        projectSessionState.takeIf { it.sessionId == key.sessionId }?.lastQuestionId,
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
@@ -903,6 +905,7 @@ fun AgentFlowAppShell(
                                         sessionParityViewModel.decideToolApproval(approval, decision)
                                     },
                                     offline = sessionOffline,
+                                    authExpired = homeState.authExpired,
                                 )
                             }
                         } else {
