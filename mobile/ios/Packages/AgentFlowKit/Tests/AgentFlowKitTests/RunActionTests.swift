@@ -1,7 +1,40 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
+@testable import AgentFlowFeatures
 import AgentFlowAGUI
 import XCTest
+
+private actor HeldEvidenceRepository: EvidenceRepository {
+    private let actions: [RunAction]
+    private var held: CheckedContinuation<Void, Never>?
+
+    init(actions: [RunAction]) { self.actions = actions }
+
+    var isHolding: Bool { held != nil }
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+
+    func fetchEvidence(
+        project: String, run: String, state: CardState, title: String, pullRequests: [RunPullRequest]
+    ) async throws -> RunEvidence {
+        RunEvidence(
+            runId: run, projectId: project, title: title, cardState: state,
+            diffFiles: [], visualItems: [], pullRequest: nil, actions: actions
+        )
+    }
+
+    func performAction(
+        project: String, run: String, action: RunAction, answer: RunActionAnswer
+    ) async throws -> ActionResult {
+        await withCheckedContinuation { held = $0 }
+        return ActionResult(exitCode: 0, stderr: "")
+    }
+
+    func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data { Data() }
+}
 
 final class RunActionTests: XCTestCase {
     private func object(_ raw: String) throws -> [String: JsonValue] {
@@ -98,38 +131,236 @@ final class RunActionTests: XCTestCase {
         XCTAssertTrue(approval.needsRunScreen)
     }
 
-    func testTheRunIsReadAgainAfterAnAnswerAndAfterARefusal() {
-        let evidence = RunEvidence(
-            runId: "r1", projectId: "p1", title: "t", cardState: .needsYou,
-            diffFiles: [], visualItems: [], pullRequest: nil, actions: []
+    private let approve = RunAction(index: 0, op: "approve", label: "승인", actionKey: "k-approve")
+
+    private func write(at index: Int) -> RunAction {
+        RunAction(index: index, op: "decide", label: "쓰기", actionKey: "k-write", takesText: true)
+    }
+
+    private func evidence(_ run: String = "r1", state: CardState = .needsYou, actions: [RunAction] = []) -> RunEvidence {
+        RunEvidence(
+            runId: run, projectId: "p1", title: "t", cardState: state,
+            diffFiles: [], visualItems: [], pullRequest: nil, actions: actions
         )
-        let read = EvidenceEffect.fetchEvidence(project: "p1", run: "r1", state: .needsYou, title: "t")
-        let sent = EvidenceState(evidence: evidence, pendingActionIndex: 0)
-        let done = EvidenceReducer().reduce(state: sent, intent: .performed(ActionResult(exitCode: 0, stderr: "")))
-        XCTAssertEqual(done.effects, [read])
+    }
+
+    private func card(_ run: String) -> BoardCard {
+        BoardCard(
+            id: "run:\(run)", title: "t", cardState: .needsYou, waitingKind: .human,
+            origin: .afRun(project: "p1", run: run), characterSeed: run
+        )
+    }
+
+    private func reduce(_ state: EvidenceState, _ intent: EvidenceIntent) -> ReduceResult<EvidenceState, EvidenceEffect> {
+        EvidenceReducer().reduce(state: state, intent: intent)
+    }
+
+    private func sent(_ actions: [RunAction]) -> EvidenceState {
+        let opened = reduce(EvidenceState(), .open(card("r1"))).state
+        let shown = reduce(opened, .loaded(evidence(actions: actions), generation: opened.generation)).state
+        return reduce(shown, .perform(actions[0])).state
+    }
+
+    private func read(_ state: EvidenceState, delaySeconds: Int = 0) -> [EvidenceEffect] {
+        [.fetchEvidence(
+            project: "p1", run: "r1", state: .needsYou, title: "t",
+            generation: state.generation, delaySeconds: delaySeconds
+        )]
+    }
+
+    func testTheRunIsReadAgainAfterAnAnswerAndAfterARefusal() {
+        let sent = self.sent([approve])
+        let done = reduce(sent, .performed(run: "r1", ActionResult(exitCode: 0, stderr: "")))
+        XCTAssertEqual(done.effects, read(done.state))
         XCTAssertTrue(done.state.isLoading)
         XCTAssertNotNil(done.state.lastResult)
-        let refused = EvidenceReducer().reduce(state: sent, intent: .performFailed("작업 상태가 바뀌었어요"))
-        XCTAssertEqual(refused.effects, [read])
-        let loaded = EvidenceReducer().reduce(state: refused.state, intent: .loaded(evidence))
+        let refused = reduce(sent, .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false))
+        XCTAssertEqual(refused.effects, read(refused.state))
+        let loaded = reduce(refused.state, .loaded(evidence(), generation: refused.state.generation))
         XCTAssertFalse(loaded.state.isLoading)
         XCTAssertEqual(loaded.state.actionError, "작업 상태가 바뀌었어요")
     }
 
-    func testARefusalIsKeptApartFromLoadingErrorsAndAReadonlyDeviceIsTold() {
-        let evidence = RunEvidence(
-            runId: "r1", projectId: "p1", title: "t", cardState: .needsYou,
-            diffFiles: [], visualItems: [], pullRequest: nil, actions: []
+    func testASentActionStaysOffUntilTheServerShowsTheChange() {
+        let before = [approve, write(at: 1)]
+        let answered = reduce(sent(before), .performed(run: "r1", ActionResult(exitCode: 0, stderr: ""))).state
+        let early = reduce(answered, .loaded(evidence(actions: before), generation: answered.generation))
+        XCTAssertEqual(early.state.attempt?.isWaiting, true)
+        XCTAssertEqual(early.effects, read(early.state, delaySeconds: RunActionAttempt.secondsBetweenReads))
+        XCTAssertTrue(reduce(early.state, .perform(before[1])).effects.isEmpty)
+
+        let after = [write(at: 0)]
+        let fresh = reduce(early.state, .loaded(evidence(actions: after), generation: early.state.generation))
+        XCTAssertTrue(fresh.effects.isEmpty)
+        XCTAssertEqual(fresh.state.attempt?.isWaiting, false)
+        XCTAssertEqual(
+            reduce(fresh.state, .perform(after[0])).effects,
+            [.runAction(project: "p1", run: "r1", action: after[0])]
         )
+
+        let moved = reduce(answered, .loaded(evidence(state: .working, actions: before), generation: answered.generation))
+        XCTAssertEqual(moved.state.attempt?.isWaiting, false)
+        XCTAssertEqual(moved.state.evidence?.cardState, .working)
+    }
+
+    func testAnUnchangedRunStopsReadingAndAPersonCanReadAgain() {
+        var state = reduce(sent([approve]), .performed(run: "r1", ActionResult(exitCode: 0, stderr: ""))).state
+        var reads = 1
+        while state.isLoading {
+            let intent: EvidenceIntent = reads % 2 == 0
+                ? .loadFailed("끊김", generation: state.generation)
+                : .loaded(evidence(actions: [approve]), generation: state.generation)
+            let result = reduce(state, intent)
+            state = result.state
+            reads += result.effects.count
+            XCTAssertLessThanOrEqual(reads, RunActionAttempt.confirmReads + 1)
+        }
+        XCTAssertEqual(reads, RunActionAttempt.confirmReads + 1)
+        XCTAssertEqual(state.attempt?.phase, .unconfirmed)
+        XCTAssertTrue(reduce(state, .perform(approve)).effects.isEmpty)
+
+        let asked = reduce(state, .reread)
+        XCTAssertEqual(asked.effects, read(asked.state))
+        XCTAssertTrue(reduce(asked.state, .reread).effects.isEmpty)
+        let failed = reduce(asked.state, .loadFailed("끊김", generation: asked.state.generation)).state
+        XCTAssertEqual(failed.attempt?.phase, .unconfirmed)
+        let again = reduce(failed, .reread).state
+        let shown = reduce(again, .loaded(evidence(actions: [approve]), generation: again.generation)).state
+        XCTAssertFalse(reduce(shown, .perform(approve)).effects.isEmpty)
+    }
+
+    func testAnUnknownOutcomeWaitsWhileARefusalOpensTheButtons() {
+        let sent = self.sent([approve])
+        for unknown in [
+            EvidenceIntent.performFailed(run: "r1", message: "HTTP 504", awaitsChange: true),
+            .performed(run: "r1", ActionResult(exitCode: 75, stderr: "")),
+            .performed(run: "r1", ActionResult(exitCode: 4, stderr: ""))
+        ] {
+            XCTAssertEqual(reduce(sent, unknown).state.attempt?.isWaiting, true)
+        }
+        for refusal in [
+            EvidenceIntent.performFailed(run: "r1", message: "거절", awaitsChange: false),
+            .performed(run: "r1", ActionResult(exitCode: 3, stderr: ""))
+        ] {
+            XCTAssertEqual(reduce(sent, refusal).state.attempt?.isWaiting, false)
+        }
+        for unknown in [
+            DomainError.networkFailure("HTTP 504"), .noActiveProfile, .serverRefused(code: "action_unavailable", message: "")
+        ] {
+            XCTAssertTrue(RunActionGate.awaitsChange(after: unknown))
+        }
+        XCTAssertFalse(RunActionGate.awaitsChange(after: DomainError.serverRefused(code: "owner_approval_required", message: "")))
+        XCTAssertFalse(RunActionGate.awaitsChange(after: DomainError.unauthorized))
+    }
+
+    func testLateAnswersOfOneRunDoNotTouchTheRunOnTheScreen() {
+        let sent = self.sent([approve])
+        let other = reduce(sent, .open(card("r2"))).state
+        XCTAssertNil(other.attempt)
+        for late in [
+            EvidenceIntent.loaded(evidence(actions: [approve]), generation: sent.generation),
+            .loaded(evidence(actions: [approve]), generation: other.generation),
+            .loadFailed("끊김", generation: sent.generation)
+        ] {
+            let result = reduce(other, late)
+            XCTAssertEqual(result.state, other)
+            XCTAssertTrue(result.effects.isEmpty)
+        }
+        for late in [
+            EvidenceIntent.performed(run: "r1", ActionResult(exitCode: 0, stderr: "x")),
+            .performFailed(run: "r1", message: "HTTP 504", awaitsChange: true)
+        ] {
+            let result = reduce(other, late)
+            XCTAssertTrue(result.effects.isEmpty)
+            XCTAssertNil(result.state.lastResult)
+            XCTAssertNil(result.state.actionError)
+            XCTAssertEqual(result.state.isLoading, other.isLoading)
+
+            let back = reduce(result.state, .open(card("r1"))).state
+            XCTAssertEqual(back.attempt?.isWaiting, true)
+            let stale = reduce(back, .loaded(evidence(actions: [approve]), generation: back.generation))
+            XCTAssertEqual(stale.effects.count, 1)
+            XCTAssertTrue(reduce(stale.state, .perform(approve)).effects.isEmpty)
+        }
+        let returned = reduce(other, .open(card("r1"))).state
+        XCTAssertEqual(returned.attempt?.phase, .sending)
+        XCTAssertEqual(
+            reduce(returned, .performed(run: "r2", ActionResult(exitCode: 0, stderr: ""))).state, returned
+        )
+    }
+
+    @MainActor
+    func testTheStoreKeepsALateAnswerOffTheOtherRun() async throws {
+        let repository = HeldEvidenceRepository(actions: [approve])
+        let store = makeEvidenceStore(repository: repository) { [] }
+        store.send(.open(card("r1")))
+        try await waitUntil { store.state.evidence?.runId == "r1" }
+        store.send(.perform(approve))
+        try await waitUntil { await repository.isHolding }
+        store.send(.open(card("r2")))
+        try await waitUntil { store.state.evidence?.runId == "r2" }
+        await repository.release()
+        try await waitUntil { store.state.attempts["r1"]?.phase != .sending }
+        XCTAssertEqual(store.state.evidence?.runId, "r2")
+        XCTAssertNil(store.state.lastResult)
+        XCTAssertFalse(store.state.isLoading)
+        XCTAssertEqual(store.state.attempts["r1"]?.isWaiting, true)
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: @MainActor () async -> Bool) async throws {
+        for _ in 0..<500 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("condition never became true")
+        throw CancellationError()
+    }
+
+    func testTheNextApprovalWithTheSameIdIsNotTakenAsTheOneAlreadySent() throws {
+        func approval(_ key: String) throws -> ApprovalRequest {
+            DtoMapper.mapInboxApproval(try JSONDecoder().decode(InboxItemDTO.self, from: Data("""
+            {"id":"af:p1:c1:approval:0","kind":"approval","status":"open","title":"승인","requestId":"q1","createdAt":1000,
+             "resolution":{"af":{"op":"act","body":{"project":"p1","run":"r1","op":"approve","index":0,"action_key":"\(key)"}}}}
+            """.utf8)))
+        }
+        let reducer = InboxReducer()
+        func loaded(_ state: InboxState, _ item: ApprovalRequest) -> InboxState {
+            let loading = reducer.reduce(state: state, intent: .load).state
+            return reducer.reduce(state: loading, intent: .loaded([item], generation: loading.loadGeneration)).state
+        }
+        let first = try approval("tok-1")
+        let second = try approval("tok-2")
+        XCTAssertEqual(first.id, second.id)
+        let pending = reducer.reduce(state: loaded(InboxState(), first), intent: .decide(approvalId: first.id, decision: .approve)).state
+        let answer = InboxIntent.decisionSubmitted(
+            ApprovalOutcome(approvalId: first.id, decision: .approve, acceptedByServer: true, message: "접수했습니다."),
+            key: ApprovalDraftKey(approval: first), connection: pending.connectionGeneration, attempt: pending.decisionAttempt
+        )
+        let accepted = reducer.reduce(state: pending, intent: answer).state
+        let stale = loaded(accepted, first)
+        XCTAssertEqual(stale.acceptedMessages[first.id], "접수했습니다.")
+        XCTAssertTrue(reducer.reduce(state: stale, intent: .decide(approvalId: first.id, decision: .approve)).effects.isEmpty)
+
+        for next in [loaded(stale, second), reducer.reduce(state: loaded(pending, second), intent: answer).state] {
+            XCTAssertNil(next.acceptedMessages[second.id])
+            guard case .executeDecision(let approval, _, _, _, _)? = reducer.reduce(
+                state: next, intent: .decide(approvalId: second.id, decision: .approve)
+            ).effects.first else { return XCTFail("the next approval is blocked") }
+            XCTAssertEqual(approval.runAction?.action.actionKey, "tok-2")
+        }
+    }
+
+    func testARefusalIsKeptApartFromLoadingErrorsAndAReadonlyDeviceIsTold() {
         let choice = RunActionChoice(label: "안전하게", choiceKey: "k1")
         let action = RunAction(index: 1, op: "decide", label: "고르기", actionKey: "k", choices: [choice])
         let answer = RunActionAnswer(choice: choice)
-        let sent = EvidenceReducer().reduce(state: EvidenceState(evidence: evidence), intent: .perform(action, answer: answer))
+        let sent = EvidenceReducer().reduce(state: EvidenceState(evidence: evidence()), intent: .perform(action, answer: answer))
         XCTAssertEqual(sent.effects, [.runAction(project: "p1", run: "r1", action: action, answer: answer)])
-        let failed = EvidenceReducer().reduce(state: sent.state, intent: .performFailed("작업 상태가 바뀌었어요"))
+        let failed = EvidenceReducer().reduce(state: sent.state, intent: .performFailed(run: "r1", message: "작업 상태가 바뀌었어요", awaitsChange: false))
         XCTAssertEqual(failed.state.actionError, "작업 상태가 바뀌었어요")
         XCTAssertNil(failed.state.errorMessage)
-        XCTAssertNil(failed.state.pendingActionIndex)
+        XCTAssertEqual(failed.state.attempt?.isWaiting, false)
 
         XCTAssertNil(RunActionGate.blockedReason(scope: .standard))
         XCTAssertNotNil(RunActionGate.blockedReason(scope: .readonly))
