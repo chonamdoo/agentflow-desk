@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,6 +74,7 @@ import com.agentflow.mobile.ui.components.AskAside
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ConversationHeader
+import com.agentflow.mobile.ui.components.LocalComposerCompact
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
@@ -292,7 +294,6 @@ internal fun ProjectSessionScreen(
                             onClick = recallActions.onOpenSearchSheet,
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
-                        compactAction?.invoke()
                     }
                 }
             }
@@ -567,55 +568,57 @@ internal fun ProjectSessionScreen(
                 }
                 else -> null
             }
-            UnifiedChatComposer(
-                value = state.inputText,
-                placeholder = "메시지 또는 작업을 입력하세요…",
-                canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
-                isSending = composerBusy,
-                onEdit = onEditInput,
-                onSend = onSendMessage,
-                isRunning = isTurnActive,
-                isStopping = state.isInterrupting,
-                onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
-                onOpenPlus = { showAttachmentSheet = true },
-                modelTargetId = state.sessionId,
-                voiceContext = listOf(session?.projectId, scope),
-                currentModel = session?.model,
-                selectedModel = state.selectedModel,
-                showModelPicker = true,
-                modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
-                onLoadModels = onLoadModels,
-                onSelectModel = onSelectModel,
-                attachments = state.attachments,
-                onRemoveAttachment = onRemoveAttachment,
-                errorBanner = starterNoticeBanner,
-                focusRequester = composerFocusRequester,
-                cursorToEndRevision = state.starter.cursorToEndRevision,
-                headerContextSlot = selectedIssueRef?.let { ref ->
-                    {
-                        SelectedStarterIssueBanner(
-                            ref = ref,
-                            onClear = starterActions.onClearSelectedIssue,
-                        )
-                    }
-                },
-                recallContextSlot = if (showRecallBanner) {
-                    {
-                        AttachedQuotesComposerBanner(
-                            quotes = state.recall.attachedQuotes,
-                            sendBlockReason = state.recall.sendBlockReason,
-                            isVerifying = state.recall.isVerifyingForSend,
-                            isSending = state.isSending,
-                            onRemoveQuote = recallActions.onRemoveAttachedQuote,
-                            onDismissSendBlock = recallActions.onDismissSendBlock,
-                        )
-                    }
-                } else {
-                    null
-                },
-                onImeComposingChanged = starterActions.onImeComposingChanged,
-                directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
-            )
+            CompositionLocalProvider(LocalComposerCompact provides compactAction) {
+                UnifiedChatComposer(
+                    value = state.inputText,
+                    placeholder = "메시지 또는 작업을 입력하세요…",
+                    canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
+                    isSending = composerBusy,
+                    onEdit = onEditInput,
+                    onSend = onSendMessage,
+                    isRunning = isTurnActive,
+                    isStopping = state.isInterrupting,
+                    onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
+                    onOpenPlus = { showAttachmentSheet = true },
+                    modelTargetId = state.sessionId,
+                    voiceContext = listOf(session?.projectId, scope),
+                    currentModel = session?.model,
+                    selectedModel = state.selectedModel,
+                    showModelPicker = true,
+                    modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
+                    onLoadModels = onLoadModels,
+                    onSelectModel = onSelectModel,
+                    attachments = state.attachments,
+                    onRemoveAttachment = onRemoveAttachment,
+                    errorBanner = starterNoticeBanner,
+                    focusRequester = composerFocusRequester,
+                    cursorToEndRevision = state.starter.cursorToEndRevision,
+                    headerContextSlot = selectedIssueRef?.let { ref ->
+                        {
+                            SelectedStarterIssueBanner(
+                                ref = ref,
+                                onClear = starterActions.onClearSelectedIssue,
+                            )
+                        }
+                    },
+                    recallContextSlot = if (showRecallBanner) {
+                        {
+                            AttachedQuotesComposerBanner(
+                                quotes = state.recall.attachedQuotes,
+                                sendBlockReason = state.recall.sendBlockReason,
+                                isVerifying = state.recall.isVerifyingForSend,
+                                isSending = state.isSending,
+                                onRemoveQuote = recallActions.onRemoveAttachedQuote,
+                                onDismissSendBlock = recallActions.onDismissSendBlock,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onImeComposingChanged = starterActions.onImeComposingChanged,
+                    directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
+                )
+            }
             if (showAttachmentSheet) {
                 ChatAttachmentSheet(
                     onDismiss = { showAttachmentSheet = false },
