@@ -13,6 +13,7 @@ NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
 FALLBACK_CPUS=4
 COUNT_PATTERN='^[1-9][0-9]*$'
+HASH_PATTERN='^[0-9a-f]{40}$'
 NEXTEST_EXTRA_TESTS=(
   "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 )
@@ -529,6 +530,7 @@ job_nested() {
   local lists="$WORK_DIR/other.binaries.json"
   [ "$STATE_server_build" != ok ] || lists="$WORK_DIR/server.binaries.json:$lists"
   export AFDESK_TEST_BINARIES="$lists"
+  export AFDESK_TEST_BINARIES_TREE="$TREE_HASH"
   use_plain_server_bin
   export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
   test_group nested other "$NESTED_THREADS"
@@ -617,9 +619,34 @@ resolve_threads() {
   echo "==> 시험 스레드: server=$SERVER_THREADS other=$OTHER_THREADS nested=$NESTED_THREADS (CPU $cpus)"
 }
 
+work_tree_hash() (
+  trap - EXIT INT TERM HUP
+  local name index objects
+  for name in "${!GIT_@}"; do
+    unset "$name"
+  done
+  index="$(git rev-parse --git-path index)" || exit 1
+  objects="$(git rev-parse --git-path objects)" || exit 1
+  case "$objects" in
+    /*) ;;
+    *) objects="$REPO_ROOT/$objects" ;;
+  esac
+  mkdir "$WORK_DIR/tree-objects" || exit 1
+  [ ! -f "$index" ] || cp -p "$index" "$WORK_DIR/tree-index" || exit 1
+  export GIT_INDEX_FILE="$WORK_DIR/tree-index"
+  export GIT_OBJECT_DIRECTORY="$WORK_DIR/tree-objects"
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+  git -c core.splitIndex=false add -A >&2 || exit 1
+  git write-tree
+)
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest"
   resolve_threads
+  unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
+  TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
+    || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
+  echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done

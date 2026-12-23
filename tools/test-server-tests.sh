@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+for name in "${!GIT_@}"; do
+  unset "$name"
+done
+
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 RUNNER="${SERVER_TESTS_UNDER_TEST:-$SCRIPT_DIR/server-tests.sh}"
@@ -44,6 +48,10 @@ for entry in "${HELPER_BINS[@]}"; do
 done
 mkdir -p "$FAKE_REPO/tools" "$FAKE_BIN" "$TMP_DIR/target" "$TMP_DIR/scratch"
 cp "$RUNNER" "$FAKE_REPO/tools/server-tests.sh"
+git init -q "$FAKE_REPO"
+git -C "$FAKE_REPO" config core.excludesFile /dev/null
+git -C "$FAKE_REPO" config core.hooksPath /dev/null
+git -C "$FAKE_REPO" config core.trustctime false
 for entry in "${NESTED_BINARIES[@]}"; do
   read -r pkg binary <<< "$entry"
   [ -f "$REPO_ROOT/server-rs/crates/$pkg/tests/$binary.rs" ] \
@@ -189,6 +197,7 @@ case "$command" in
           lists="${lists:+$lists:}${file##*/}=$state"
         done
         echo "testbinaries $group $lists" >> "$FAKE_DIR/calls"
+        echo "tree $group ${AFDESK_TEST_BINARIES_TREE:-}" >> "$FAKE_DIR/calls"
         echo "fake output-begin $group"
         step "run-$group"
         echo "fake output-end $group"
@@ -375,7 +384,7 @@ fail() {
 RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
-  -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES
+  -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
 runner() {
@@ -397,6 +406,27 @@ test_binaries_are() {
 }
 
 BOTH_LISTS="server.binaries.json=ready:other.binaries.json=ready"
+
+fake_git() {
+  git -C "$FAKE_REPO" "$@"
+}
+
+stage_fake_repo() {
+  fake_git add -A
+  fake_git write-tree
+}
+
+tree_of() {
+  sed -n "s/^tree $1 //p" "$CALLS"
+}
+
+stopped_before_builds() {
+  has "$OUT" "git tree 해시를 계산하지 못했습니다"
+  lacks "$CALLS" "metadata"
+  lacks "$CALLS" "build "
+  lacks "$CALLS" "nextest run"
+  [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind"
+}
 
 before() {
   local first second
@@ -768,6 +798,91 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
       lacks "$CALLS" "nextest run"
     done
   done
+
+  CASE="only nested gets the work tree hash"
+  reset_fixtures
+  expected="$(stage_fake_repo)"
+  run_ok AFDESK_TEST_BINARIES=outer AFDESK_TEST_BINARIES_TREE=outer "${run[@]}" run
+  [[ "$(tree_of nested)" =~ ^[0-9a-f]{40}$ ]] || fail "nested tree is not a hash: $(tree_of nested)"
+  [ "$(tree_of nested)" = "$expected" ] || fail "tree of a staged folder: $(tree_of nested) != $expected"
+  grep -qxF -- "tree server " "$CALLS" || fail "server group got a tree hash"
+  grep -qxF -- "tree other " "$CALLS" || fail "other group got a tree hash"
+  test_binaries_are server ""
+  test_binaries_are other ""
+
+  CASE="an untracked file changes the hash"
+  reset_fixtures
+  expected="$(stage_fake_repo)"
+  echo "untracked $SHELL_BIN" > "$FAKE_REPO/untracked.txt"
+  run_ok "${run[@]}" run
+  [[ "$(tree_of nested)" =~ ^[0-9a-f]{40}$ ]] || fail "nested tree is not a hash: $(tree_of nested)"
+  [ "$(tree_of nested)" != "$expected" ] || fail "untracked file did not change the tree hash"
+
+  CASE="the real index, work folder and object store are not touched"
+  reset_fixtures
+  echo >> "$FAKE_CRATE/Cargo.toml"
+  status_before="$(fake_git --no-optional-locks status --porcelain)"
+  cp "$FAKE_REPO/.git/index" "$TMP_DIR/index.before"
+  run_ok "${run[@]}" run
+  cmp -s "$FAKE_REPO/.git/index" "$TMP_DIR/index.before" || fail "the real index changed"
+  [ "$(fake_git --no-optional-locks status --porcelain)" = "$status_before" ] || fail "the work folder changed"
+  if fake_git cat-file -e "$(fake_git hash-object untracked.txt)" 2>/dev/null; then
+    fail "an object was written into the real repository"
+  fi
+  rm "$FAKE_REPO/untracked.txt"
+
+  CASE="a same-size change in the same instant as git add is seen"
+  reset_fixtures
+  printf 'aaaa\n' > "$FAKE_REPO/racy.txt"
+  touch -t 202001010000 "$FAKE_REPO/racy.txt"
+  expected="$(stage_fake_repo)"
+  printf 'bbbb\n' > "$FAKE_REPO/racy.txt"
+  touch -t 202001010000 "$FAKE_REPO/racy.txt" "$FAKE_REPO/.git/index"
+  run_ok "${run[@]}" run
+  [ "$(tree_of nested)" != "$expected" ] || fail "the change is missing from the tree hash"
+  rm "$FAKE_REPO/racy.txt"
+
+  CASE="outside GIT_ variables are ignored"
+  reset_fixtures
+  expected="$(stage_fake_repo)"
+  run_ok GIT_DIR=/nonexistent GIT_WORK_TREE=/ GIT_INDEX_FILE="$TMP_DIR/outside-index" \
+    GIT_OBJECT_DIRECTORY=/nonexistent GIT_ALTERNATE_OBJECT_DIRECTORIES=/nonexistent "${run[@]}" run
+  [ "$(tree_of nested)" = "$expected" ] || fail "outside GIT_ variables changed the hash: $(tree_of nested)"
+  [ ! -e "$TMP_DIR/outside-index" ] || fail "the outside index was written"
+
+  CASE="linked worktree"
+  reset_fixtures
+  fake_git add -A
+  fake_git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false \
+    commit -q --no-verify --allow-empty -m fixtures
+  fake_git worktree add -q --detach "$TMP_DIR/linked"
+  expected="$(git -C "$TMP_DIR/linked" write-tree)"
+  echo "untracked" > "$TMP_DIR/linked/untracked.txt"
+  cp "$(git -C "$TMP_DIR/linked" rev-parse --git-path index)" "$TMP_DIR/index.before"
+  run_ok "$SHELL_BIN" "$TMP_DIR/linked/tools/server-tests.sh" run
+  [[ "$(tree_of nested)" =~ ^[0-9a-f]{40}$ ]] || fail "nested tree is not a hash: $(tree_of nested)"
+  [ "$(tree_of nested)" != "$expected" ] || fail "untracked file did not change the tree hash"
+  cmp -s "$(git -C "$TMP_DIR/linked" rev-parse --git-path index)" "$TMP_DIR/index.before" \
+    || fail "the real index changed"
+  rm -rf "$TMP_DIR/linked"
+  fake_git worktree prune
+
+  CASE="tree hash fails outside a repository"
+  reset_fixtures
+  mv "$FAKE_REPO/.git" "$TMP_DIR/git.away"
+  run_blocked "${run[@]}" run
+  stopped_before_builds
+  run_ok "${run[@]}" list
+  run_ok "${run[@]}" verify
+  mv "$TMP_DIR/git.away" "$FAKE_REPO/.git"
+
+  CASE="tree hash fails when git add fails"
+  reset_fixtures
+  git init -q "$FAKE_REPO/unborn"
+  : > "$FAKE_REPO/unborn/file"
+  run_blocked "${run[@]}" run
+  stopped_before_builds
+  rm -rf "$FAKE_REPO/unborn"
 
   CASE="interrupt during the first builds"
   interrupted INT 130 "plain build-server"
