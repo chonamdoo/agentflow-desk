@@ -199,7 +199,8 @@ struct ProjectScratchpad: View {
                         opened: { sessionId in
                             projects?.send(.load)
                             if !notes.thinking.isMemoClosed(editor) { opened(sessionId) }
-                        }
+                        },
+                        failedAfterClosing: { projects?.send(.load) }
                     )
                     ProjectNoteEraseButton(
                         hasMemo: !draft.isEmpty || !kept.isEmpty || unread, sending: sending, erase: erase

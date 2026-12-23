@@ -123,7 +123,8 @@ final class ProjectNoteThinking {
         from editor: ProjectNotes.Editor,
         notes: ProjectNotes,
         connection: ConnectionStore,
-        opened: @escaping @MainActor (String) -> Void
+        opened: @escaping @MainActor (String) -> Void,
+        failedAfterClosing: @escaping @MainActor () -> Void = {}
     ) {
         let slot = Slot(editor)
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -148,6 +149,7 @@ final class ProjectNoteThinking {
                 opened(sessionId)
             } catch {
                 failures[slot] = Self.message(for: error)
+                if isMemoClosed(editor), Self.isSameComputer(editor, connection) { failedAfterClosing() }
                 if case DomainError.unauthorized = error, Self.isSameComputer(editor, connection) {
                     connection.send(.sessionUnauthorized)
                 }
@@ -180,6 +182,7 @@ struct ProjectNoteThinkButton: View {
     let notes: ProjectNotes
     let connection: ConnectionStore
     let opened: @MainActor (String) -> Void
+    var failedAfterClosing: @MainActor () -> Void = {}
 
     private var blocked: String? {
         if connection.state.activeProfile?.scope == .readonly {
@@ -193,7 +196,10 @@ struct ProjectNoteThinkButton: View {
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             Button(sending ? "시작하는 중" : "생각 정리 시작") {
-                notes.thinking.start(text, from: editor, notes: notes, connection: connection, opened: opened)
+                notes.thinking.start(
+                    text, from: editor, notes: notes, connection: connection,
+                    opened: opened, failedAfterClosing: failedAfterClosing
+                )
             }
             .buttonStyle(AchromaticPrimaryButtonStyle())
             .disabled(sending || blocked != nil || notes.isUnread(editor) || blank)
