@@ -305,7 +305,6 @@ export interface BotDetailPayload {
     readonly triggerKind: string;
     readonly state: string;
     readonly watchDisabled?: boolean;
-    readonly lastTickResult?: string | null;
     readonly title?: string | null;
     readonly promptMd?: string | null;
     readonly cron?: string | null;
@@ -507,16 +506,6 @@ function mapReceiptStatus(state: string): "sealed" | "pending_signoff" | "failed
   return "pending_signoff";
 }
 
-function mapPrecheckStatus(
-  state: string,
-  watchDisabled?: boolean,
-): "ok" | "quiet" | "failed" | "paused" {
-  if (watchDisabled || state === "paused") return "paused";
-  if (state === "failed" || state === "error") return "failed";
-  if (state === "quiet" || state === "quiet_skip") return "quiet";
-  return "ok";
-}
-
 export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   return {
     botId: row.botId,
@@ -635,8 +624,7 @@ export function mergeBotDetailIntoRosterItem(
       routineId: r.routineId,
       name: r.title?.trim() || r.routineId,
       triggerKind: r.triggerKind,
-      precheckStatus: mapPrecheckStatus(r.state, r.watchDisabled),
-      lastTickResult: r.lastTickResult ?? r.state,
+      paused: r.watchDisabled === true || r.state === "paused",
       ...(r.promptMd ? { promptMd: r.promptMd } : {}),
       ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
       ...(r.timezone ? { timezone: r.timezone } : {}),
