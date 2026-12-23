@@ -3,30 +3,19 @@ use std::path::Path;
 
 use af_desk_db::memory_scope::MemorySourceKind;
 
-use crate::agent_instructions::RepoInstructionFiles;
+use crate::agent_instructions::{
+    MAX_INSTRUCTIONS_BYTES, RepoInstructionFile, RepoInstructionFiles, read_regular_utf8_guarded,
+};
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::providers::{InstructionPolicy, SupportedProvider};
 
-pub const UNSHIP_TRIGGER: &str = "Remove once every provider CLI reads the same root instruction file by itself in both session and bot turns: root_instruction_fallback.rs and its export in lib.rs; RepoInstructionFiles::UnreadByCli and its branch in agent_instructions.rs; the for_session call in session_runner.rs and the for_bot call in bot_chat_runner.rs; InstructionPolicy.session_self_read_root_files and bot_self_read_root_files with their provider values; MemorySourceKind::ProjectGeminiMd; tests/root_instruction_fallback/ with its mod line in c48_project_agents_hooks_compaction_e2e.rs. After removal the behavior must equal AFDESK_B_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove once every provider CLI reads the same root instruction file by itself in both session and bot turns: root_instruction_fallback.rs and its export in lib.rs; RepoInstructionFile, RepoInstructionFiles::Single and its branch in agent_instructions.rs; the for_session call in session_runner.rs and the for_bot call in bot_chat_runner.rs; InstructionPolicy.session_self_read_root_files and bot_self_read_root_files with their provider values; MemorySourceKind::ProjectGeminiMd; tests/root_instruction_fallback/ with its mod line in c48_project_agents_hooks_compaction_e2e.rs. After removal the behavior must equal AFDESK_B_OFF=1.";
 
 const ROOT_FILES: [(&str, MemorySourceKind); 3] = [
     ("AGENTS.md", MemorySourceKind::ProjectAgentsMd),
     ("CLAUDE.md", MemorySourceKind::ProjectClaudeMd),
     ("GEMINI.md", MemorySourceKind::ProjectGeminiMd),
 ];
-
-#[derive(Debug, Clone, Copy)]
-pub struct UnreadRoot<'a> {
-    dir: &'a Path,
-    self_read_files: &'static [&'static str],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreadRootFile {
-    pub name: &'static str,
-    pub source: MemorySourceKind,
-    pub text: String,
-}
 
 pub struct SessionCheckout<'a> {
     pub worktree_path: Option<&'a str>,
@@ -49,10 +38,10 @@ impl<'a> SessionCheckout<'a> {
     }
 }
 
-pub fn for_session<'a>(
+pub fn for_session(
     policy: &InstructionPolicy,
-    checkout: &SessionCheckout<'a>,
-) -> RepoInstructionFiles<'a> {
+    checkout: &SessionCheckout<'_>,
+) -> RepoInstructionFiles {
     unread_by_cli(
         checkout.root(),
         policy.session_self_read_root_files,
@@ -60,7 +49,7 @@ pub fn for_session<'a>(
     )
 }
 
-pub fn for_bot<'a>(provider: &str, project_dir: &'a Path) -> RepoInstructionFiles<'a> {
+pub fn for_bot(provider: &str, project_dir: &Path) -> RepoInstructionFiles {
     match SupportedProvider::from_id(provider) {
         Ok(provider) => unread_by_cli(
             Some(project_dir),
@@ -71,45 +60,42 @@ pub fn for_bot<'a>(provider: &str, project_dir: &'a Path) -> RepoInstructionFile
     }
 }
 
-fn unread_by_cli<'a>(
-    dir: Option<&'a Path>,
-    self_read_files: &'static [&'static str],
+fn unread_by_cli(
+    dir: Option<&Path>,
+    self_read_files: &[&str],
     class_b_off: bool,
-) -> RepoInstructionFiles<'a> {
+) -> RepoInstructionFiles {
     match dir {
-        Some(dir) if !class_b_off => RepoInstructionFiles::UnreadByCli(UnreadRoot {
-            dir,
-            self_read_files,
-        }),
+        Some(dir) if !class_b_off => {
+            first_unread_file(dir, self_read_files, MAX_INSTRUCTIONS_BYTES)
+                .map_or(RepoInstructionFiles::Omitted, RepoInstructionFiles::Single)
+        }
         _ => RepoInstructionFiles::Omitted,
     }
 }
 
-impl UnreadRoot<'_> {
-    pub fn first_file(
-        &self,
-        max_bytes: u64,
-        read: impl Fn(&Path, &Path) -> Option<String>,
-    ) -> Option<UnreadRootFile> {
-        let cli_reads_one = self
-            .self_read_files
-            .iter()
-            .any(|name| fs::metadata(self.dir.join(name)).is_ok_and(|meta| meta.is_file()));
-        if cli_reads_one {
-            return None;
-        }
-        ROOT_FILES.into_iter().find_map(|(name, source)| {
-            let path = self.dir.join(name);
-            let text = if is_regular_file_over(&path, max_bytes) {
-                format!(
-                    "{name} 파일이 지침 상한({max_bytes}바이트)을 넘어 내용을 넣지 않았다. 필요한 부분은 파일을 직접 읽는다."
-                )
-            } else {
-                read(&path, self.dir)?.trim().to_string()
-            };
-            (!text.is_empty()).then_some(UnreadRootFile { name, source, text })
-        })
+fn first_unread_file(
+    dir: &Path,
+    self_read_files: &[&str],
+    max_bytes: u64,
+) -> Option<RepoInstructionFile> {
+    let cli_reads_one = self_read_files
+        .iter()
+        .any(|name| fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()));
+    if cli_reads_one || !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return None;
     }
+    ROOT_FILES.into_iter().find_map(|(name, source)| {
+        let path = dir.join(name);
+        let text = if is_regular_file_over(&path, max_bytes) {
+            format!(
+                "{name} 파일이 지침 상한({max_bytes}바이트)을 넘어 내용을 넣지 않았다. 필요한 부분은 파일을 직접 읽는다."
+            )
+        } else {
+            read_regular_utf8_guarded(&path, Some(dir))?.trim().to_string()
+        };
+        (!text.is_empty()).then_some(RepoInstructionFile { name, source, text })
+    })
 }
 
 fn is_regular_file_over(path: &Path, max_bytes: u64) -> bool {
@@ -123,7 +109,6 @@ mod tests {
     use crate::providers::InstructionChannel;
     use std::path::PathBuf;
 
-    const CLAUDE_SESSION: &[&str] = &["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
     const MADE_UP_POLICY: InstructionPolicy = InstructionPolicy {
         channel: InstructionChannel::FirstTurnPrompt,
         handoff_on_resume: false,
@@ -155,8 +140,8 @@ mod tests {
             }
         }
 
-        fn load(&self, files: RepoInstructionFiles<'_>) -> Option<String> {
-            load_core_instructions_for_session(&self.data_dir, Some(&self.project), false, files)
+        fn load(&self, files: RepoInstructionFiles) -> Option<String> {
+            load_core_instructions_for_session(&self.data_dir, Some(&self.project), false, &files)
         }
 
         fn load_unread(&self, self_read: &'static [&'static str]) -> Option<String> {
@@ -211,17 +196,34 @@ mod tests {
     }
 
     #[test]
-    fn bot_lists_match_session_lists_except_where_the_bot_turn_loads_no_project_settings() {
+    fn bot_list_is_the_session_list_or_empty_for_every_provider() {
         for provider in SupportedProvider::ALL {
             let policy = provider.descriptor().instructions;
-            if provider == SupportedProvider::Claude {
-                assert!(policy.bot_self_read_root_files.is_empty());
-            } else {
-                assert_eq!(
-                    policy.bot_self_read_root_files,
-                    policy.session_self_read_root_files
-                );
-            }
+            assert!(
+                policy.bot_self_read_root_files.is_empty()
+                    || policy.bot_self_read_root_files == policy.session_self_read_root_files,
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_project_instructions_under_its_own_folder_count_as_self_read() {
+        let policy = SupportedProvider::Claude.descriptor().instructions;
+        for name in [".claude/CLAUDE.md", ".claude/AGENTS.md"] {
+            let fixture = Fixture::new(&["GEMINI.md"]);
+            fs::create_dir_all(fixture.project.join(".claude")).expect("folder");
+            fs::write(fixture.project.join(name), "OWN RULE").expect("own file");
+            assert_eq!(
+                fixture.load_unread(policy.session_self_read_root_files),
+                None,
+                "{name}"
+            );
+            assert_eq!(
+                fixture.load_unread(policy.bot_self_read_root_files),
+                Some(section("GEMINI.md")),
+                "{name}"
+            );
         }
     }
 
@@ -304,15 +306,9 @@ mod tests {
     #[test]
     fn file_over_the_cap_is_replaced_by_a_notice() {
         let fixture = Fixture::new(&["AGENTS.md"]);
-        let RepoInstructionFiles::UnreadByCli(root) =
-            unread_by_cli(Some(&fixture.project), &[], false)
-        else {
-            panic!("expected a root to read");
-        };
-        let read = |path: &Path, _: &Path| fs::read_to_string(path).ok();
-        let exact = root.first_file(15, read).expect("file at the cap");
+        let exact = first_unread_file(&fixture.project, &[], 15).expect("file at the cap");
         assert_eq!(exact.text, "RULE AGENTS.md");
-        let over = root.first_file(14, read).expect("notice over the cap");
+        let over = first_unread_file(&fixture.project, &[], 14).expect("notice over the cap");
         assert_eq!(over.name, "AGENTS.md");
         assert!(over.text.contains("상한(14바이트)"), "{}", over.text);
         assert!(!over.text.contains("RULE"), "{}", over.text);
@@ -328,12 +324,22 @@ mod tests {
         fs::write(&secret, "OUTSIDE SECRET").expect("secret");
         symlink(&secret, fixture.project.join("AGENTS.md")).expect("link");
         assert_eq!(fixture.load_unread(&[]), Some(section("GEMINI.md")));
-        assert_eq!(fixture.load_unread(CLAUDE_SESSION), None);
+        assert_eq!(fixture.load_unread(&["AGENTS.md"]), None);
         fs::remove_file(&secret).expect("break link");
         assert_eq!(
-            fixture.load_unread(CLAUDE_SESSION),
+            fixture.load_unread(&["AGENTS.md"]),
             Some(section("GEMINI.md"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folder_gives_neither_content_nor_the_cap_notice() {
+        let fixture = Fixture::new(&["GEMINI.md"]);
+        let link = fixture.root.join("link");
+        std::os::unix::fs::symlink(&fixture.project, &link).expect("link");
+        assert_eq!(first_unread_file(&link, &[], u64::MAX), None);
+        assert_eq!(first_unread_file(&link, &[], 1), None);
     }
 
     #[test]

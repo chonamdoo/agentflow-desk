@@ -232,6 +232,7 @@ pub fn normalize_source_ref(raw: Option<&str>) -> MemorySourceKind {
         }
         "project:agents.md" | "agents.md" => MemorySourceKind::ProjectAgentsMd,
         "project:claude.md" | "claude.md" => MemorySourceKind::ProjectClaudeMd,
+        "project:gemini.md" | "gemini.md" => MemorySourceKind::ProjectGeminiMd,
         "bot:instructions" => MemorySourceKind::BotInstructions,
         "managed:block" | "managed:global" => MemorySourceKind::ManagedBlock,
         _ => MemorySourceKind::ImportedRef(trimmed.to_string()),
@@ -758,6 +759,34 @@ mod tests {
                 .prepare_note(&note("bot-b", "n-own-2", "Copy", &dup_own, None, None))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn note_copied_from_a_delivered_project_root_file_is_not_sent_twice() {
+        for (source, source_ref) in [
+            (MemorySourceKind::ProjectAgentsMd, "AGENTS.md"),
+            (MemorySourceKind::ProjectClaudeMd, "CLAUDE.md"),
+            (MemorySourceKind::ProjectGeminiMd, "GEMINI.md"),
+        ] {
+            let mut deduper = StructuredMemoryDeduper::default();
+            deduper
+                .dedup_instruction_document(
+                    "ROOT RULE",
+                    source,
+                    MemorySubject::Project("proj-alpha".to_string()),
+                    Some("proj-alpha".to_string()),
+                )
+                .expect("root file kept");
+            let copied = note(
+                "bot-a",
+                "n-root",
+                "Root file",
+                "ROOT RULE",
+                Some(source_ref),
+                Some("proj-alpha"),
+            );
+            assert!(deduper.prepare_note(&copied).is_none(), "{source_ref}");
+        }
     }
 
     #[test]

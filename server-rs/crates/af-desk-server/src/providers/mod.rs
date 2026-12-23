@@ -1778,7 +1778,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            RepoInstructionFiles::outside_checkout(outside_checkout),
+            &RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -1787,7 +1787,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        repo_instruction_files: RepoInstructionFiles<'_>,
+        repo_instruction_files: &RepoInstructionFiles,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
@@ -1807,7 +1807,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        repo_instruction_files: RepoInstructionFiles<'_>,
+        repo_instruction_files: &RepoInstructionFiles,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {

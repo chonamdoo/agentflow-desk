@@ -4923,7 +4923,7 @@ async fn prepare_session_turn_context_with_options(
             data_dir,
             project_dir.as_deref(),
             inject_no_comment_policy,
-            repo_instruction_files,
+            &repo_instruction_files,
             &role_lower,
             session.project_id.as_deref(),
         );
@@ -4936,7 +4936,7 @@ async fn prepare_session_turn_context_with_options(
         data_dir,
         project_dir.as_deref(),
         inject_no_comment_policy,
-        repo_instruction_files,
+        &repo_instruction_files,
     );
     let core_combined = match (
         role_prompt

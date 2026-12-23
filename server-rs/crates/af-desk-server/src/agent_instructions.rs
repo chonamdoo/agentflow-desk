@@ -116,7 +116,7 @@ pub fn load_active_response_style(data_dir: &Path) -> (ResponseStyleSettingsData
     (style, prompt)
 }
 
-const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
 const DIFF_CONTEXT_LINES: usize = 3;
 
@@ -1478,7 +1478,10 @@ fn read_regular_utf8_guarded_outcome(
     }
 }
 
-fn read_regular_utf8_guarded(path: &Path, guard_parent: Option<&Path>) -> Option<String> {
+pub(crate) fn read_regular_utf8_guarded(
+    path: &Path,
+    guard_parent: Option<&Path>,
+) -> Option<String> {
     match read_regular_utf8_guarded_outcome(path, guard_parent) {
         GuardedReadOutcome::Present(text) => Some(text),
         GuardedReadOutcome::NotFound | GuardedReadOutcome::Rejected => None,
@@ -1572,14 +1575,21 @@ pub fn load_active_token_saver(
     (level, resolve_token_saver_prompt(level))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum RepoInstructionFiles<'a> {
-    Omitted,
-    OutsideCheckout,
-    UnreadByCli(crate::root_instruction_fallback::UnreadRoot<'a>),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInstructionFile {
+    pub name: &'static str,
+    pub source: af_desk_db::memory_scope::MemorySourceKind,
+    pub text: String,
 }
 
-impl RepoInstructionFiles<'_> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoInstructionFiles {
+    Omitted,
+    OutsideCheckout,
+    Single(RepoInstructionFile),
+}
+
+impl RepoInstructionFiles {
     pub const fn outside_checkout(outside: bool) -> Self {
         if outside {
             Self::OutsideCheckout
@@ -1611,7 +1621,7 @@ pub fn load_effective_instructions_with_options(
         project_dir,
         None,
         no_comment_policy,
-        RepoInstructionFiles::Omitted,
+        &RepoInstructionFiles::Omitted,
         true,
         None,
     )
@@ -1629,7 +1639,7 @@ pub fn load_effective_instructions_outside_checkout(
         project_dir,
         None,
         no_comment_policy,
-        RepoInstructionFiles::OutsideCheckout,
+        &RepoInstructionFiles::OutsideCheckout,
         true,
         None,
     )
@@ -1640,7 +1650,7 @@ pub fn load_effective_instructions_structured_for_bot(
     data_dir: &Path,
     project_dir: Option<&Path>,
     project_id: Option<&str>,
-    repo_instruction_files: RepoInstructionFiles<'_>,
+    repo_instruction_files: &RepoInstructionFiles,
     include_response_style: bool,
 ) -> LoadedEffectiveInstructions {
     load_effective_instructions_structured_inner(
@@ -1668,7 +1678,7 @@ pub fn load_effective_instructions_for_session(
         project_dir,
         project_id,
         no_comment_policy,
-        RepoInstructionFiles::outside_checkout(outside_checkout),
+        &RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         Some((role, project_id)),
     )
@@ -1687,7 +1697,7 @@ pub fn load_effective_instructions_structured_with_options(
         project_dir,
         project_id,
         no_comment_policy,
-        RepoInstructionFiles::outside_checkout(outside_checkout),
+        &RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         None,
     )
@@ -1697,7 +1707,7 @@ pub fn load_effective_instructions_structured_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    repo_instruction_files: RepoInstructionFiles<'_>,
+    repo_instruction_files: &RepoInstructionFiles,
     role: &str,
     project_id: Option<&str>,
 ) -> LoadedEffectiveInstructions {
@@ -1716,7 +1726,7 @@ pub fn load_core_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    repo_instruction_files: RepoInstructionFiles<'_>,
+    repo_instruction_files: &RepoInstructionFiles,
 ) -> Option<String> {
     load_effective_instructions_structured_inner(
         data_dir,
@@ -1735,7 +1745,7 @@ fn load_effective_instructions_structured_inner(
     project_dir: Option<&Path>,
     project_scope_id: Option<&str>,
     no_comment_policy: bool,
-    repo_instruction_files: RepoInstructionFiles<'_>,
+    repo_instruction_files: &RepoInstructionFiles,
     include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> LoadedEffectiveInstructions {
@@ -1839,13 +1849,10 @@ fn load_effective_instructions_structured_inner(
                     sections.push(format!("[Project CLAUDE.md]\n{clean}"));
                 }
             }
-        } else if let RepoInstructionFiles::UnreadByCli(root) = repo_instruction_files
-            && let Some(file) = root.first_file(MAX_INSTRUCTIONS_BYTES, |path, parent| {
-                read_regular_utf8_guarded(path, Some(parent))
-            })
+        } else if let RepoInstructionFiles::Single(file) = repo_instruction_files
             && let Some(clean) = deduper.dedup_instruction_document(
                 &file.text,
-                file.source,
+                file.source.clone(),
                 MemorySubject::Project(scope_label.clone()),
                 Some(scope_label),
             )

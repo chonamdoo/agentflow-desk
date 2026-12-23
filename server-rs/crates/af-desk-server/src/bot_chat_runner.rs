@@ -6311,7 +6311,7 @@ fn resolve_bot_shared_instructions(
         data_dir,
         Some(effective_project_dir),
         project_id,
-        repo_instruction_files,
+        &repo_instruction_files,
         include_response_style,
     )
 }
