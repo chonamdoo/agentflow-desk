@@ -478,6 +478,53 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
     }
 
     @MainActor
+    func testAConflictWhoseNewListIsRefusedKeepsWhy() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let expired = "기기 권한이 철회되었거나 만료되었습니다. 다시 연결한 뒤 확인하세요."
+        let refused = "보기 전용 연결 또는 권한 부족으로 변경이 거절되었습니다."
+        let cases: [(DomainError, String, Int)] = [
+            (.unauthorized, expired, 1),
+            (.serverRefused(code: "forbidden", message: "Forbidden"), refused, 0),
+            (.serverRefused(code: "mobile_readonly", message: "Read-only"), refused, 0)
+        ]
+        for (failure, reason, expectedLoginChecks) in cases {
+            let (vm, client) = await decisionScreen([shown])
+            await client.refuseDecisions(decisionsConflict, then: .failure(failure))
+            var loginChecks = 0
+
+            let saved = await vm.updateDecisionStatus(
+                item: shown, to: .resolved, client: client, onUnauthorized: { loginChecks += 1 }
+            )
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, reason)
+            XCTAssertEqual(loginChecks, expectedLoginChecks)
+            XCTAssertEqual(vm.dashboard?.decisionItems, [shown])
+        }
+    }
+
+    @MainActor
+    func testAConflictWhoseNewListIsLostOnTheWayAsksToRefresh() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부")
+        let failures: [DomainError] = [
+            .transportFailure(.timedOut, "timeout"),
+            .networkFailure("HTTP 502"),
+            .serverRefused(code: "database_error", message: "database is locked"),
+            .serverRefused(code: "internal_error", message: "internal"),
+            .serverRefused(code: "http_503", message: "unavailable")
+        ]
+        for failure in failures {
+            let (vm, client) = await decisionScreen([shown])
+            await client.refuseDecisions(decisionsConflict, then: .failure(failure))
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, BotDecisionConflict.notReadAgain, "\(failure)")
+        }
+    }
+
+    @MainActor
     func testDecidingKeepsItemsAddedWhileTheScreenWasOpen() async {
         let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인")
         let added = BotDashboardDecisionItem(itemId: "d2", title: "그 사이 더해진 항목")
