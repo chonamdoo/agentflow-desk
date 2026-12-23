@@ -11,11 +11,13 @@ import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageBundle
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.domain.repository.BotParityRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.UUID
@@ -27,9 +29,11 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -64,11 +68,21 @@ data class BotParityUiState(
 )
 
 @HiltViewModel
-class BotParityViewModel @Inject constructor(
+class BotParityViewModel private constructor(
     private val repository: BotParityRepository,
+    pageEvents: () -> Flow<DeskRealtimeEvent>,
 ) : ViewModel() {
+    @Inject
+    constructor(
+        repository: BotParityRepository,
+        realtime: DeskRealtimeRepository,
+    ) : this(repository, realtime::observePersonalEvents)
+
+    constructor(repository: BotParityRepository) : this(repository, { emptyFlow() })
+
     private val _state = MutableStateFlow(BotParityUiState())
     val state: StateFlow<BotParityUiState> = _state.asStateFlow()
+    private val pageWatch = OpenBotPageWatch(viewModelScope, repository, pageEvents, _state)
 
     private var boundHost: HostProfile? = null
     private var boundBotId: String? = null
@@ -96,6 +110,7 @@ class BotParityViewModel @Inject constructor(
         checklistLoadGeneration++
         loadJob?.cancel()
         checklistLoadJob?.cancel()
+        pageWatch.stop()
         pendingConfirmPreviewSha = null
         pendingConfirmRequestId = null
         boundHost = host
@@ -118,6 +133,7 @@ class BotParityViewModel @Inject constructor(
         checklistLoadGeneration++
         loadJob?.cancel()
         checklistLoadJob?.cancel()
+        pageWatch.stop()
         pendingConfirmPreviewSha = null
         pendingConfirmRequestId = null
         boundHost = null
@@ -260,9 +276,12 @@ class BotParityViewModel @Inject constructor(
         _state.update { it.copy(busyPageIds = (it.busyPageIds + pageId).toImmutableSet(), pagesError = null) }
         viewModelScope.launch {
             try {
+                val asked = askedNow()
                 repository.loadPageBundle(host, botId, pageId).onSuccess { bundle ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
-                        _state.update { it.copy(selectedPageBundle = bundle, pagesError = null) }
+                        val marked = bundle.markedFrom(asked)
+                        _state.update { it.copy(selectedPageBundle = marked, pagesError = null) }
+                        pageWatch.watch(host, botId, pageId)
                     }
                 }.onFailure { err ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
@@ -288,8 +307,15 @@ class BotParityViewModel @Inject constructor(
     }
 
     fun closePageBundle() {
+        pageWatch.stop()
         _state.update { it.copy(selectedPageBundle = null) }
     }
+
+    fun recheckOpenPage() = pageWatch.recheck()
+
+    fun pageVisible(shown: Boolean) = pageWatch.visible(shown)
+
+    fun expireOpenPage(pageId: String) = pageWatch.expire(pageId)
 
     fun revokePage(pageId: String) {
         val host = boundHost ?: return
@@ -314,6 +340,7 @@ class BotParityViewModel @Inject constructor(
                                 noticeMessage = "자료를 철회했습니다.",
                             )
                         }
+                        if (_state.value.selectedPageBundle == null) pageWatch.stop()
                     }
                 }.onFailure { err ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
