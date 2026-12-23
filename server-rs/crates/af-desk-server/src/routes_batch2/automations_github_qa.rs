@@ -667,11 +667,14 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         if scope.is_restricted() {
-            if body.get("budgets").is_none_or(Value::is_null) {
-                body["budgets"] = json!([]);
+            let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
+            if body["budgets"].is_null() {
+                body["budgets"] = stored["budgets"].take();
+            } else {
+                crate::mobile_project_scope::keep_hidden_budgets(
+                    &aliases, &scope, &stored, &mut body,
+                );
             }
-            let stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
-            crate::mobile_project_scope::keep_hidden_budgets(&aliases, &scope, &stored, &mut body);
         }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(

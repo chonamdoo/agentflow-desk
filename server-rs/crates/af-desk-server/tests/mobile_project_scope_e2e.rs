@@ -6667,12 +6667,32 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         serde_json::from_slice::<Value>(&file).expect("parse budgets")["budgets"].take()
     };
     for token in STANDARD_PHONES {
-        for body in [json!({}), json!({"budgets": null}), json!({"budgets": []})] {
+        for (body, own_budgets) in [
+            (json!({}), vec![&own]),
+            (json!({"budgets": null}), vec![&own]),
+            (json!({"budgets": []}), vec![]),
+        ] {
             fx.owner("PUT", path, both.clone()).await;
+            let (status, reply, raw) = send_json(fx.port, token, "PUT", path, Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "{token} {body}: {raw}");
+            fx.assert_no_foreign_data(&format!("{token} {body}"), &raw);
+            let shown = &reply["settings"]["budgets"];
+            assert_eq!(shown, &json!(own_budgets), "{token} {body}: {raw}");
+            let kept: Vec<&Value> = own_budgets.into_iter().chain([&hidden]).collect();
+            assert_eq!(stored(), json!(kept), "{token} {body}");
+        }
+        let empty = json!({"usage": {"budgets": []}});
+        for body in [json!({}), json!({"budgets": null})] {
+            fx.owner("PUT", path, json!({"budgets": []})).await;
+            fx.owner("PATCH", "/api/settings", json!({"usage": both}))
+                .await;
             let (status, _, raw) = send_json(fx.port, token, "PUT", path, Some(&body)).await;
             assert_eq!(status, StatusCode::OK, "{token} {body}: {raw}");
             fx.assert_no_foreign_data(&format!("{token} {body}"), &raw);
-            assert_eq!(stored(), json!([hidden]), "{token} {body}");
+            let (_, kept, _) = fx.get(TEST_TOKEN, path).await;
+            let kept = &kept["settings"]["budgets"];
+            assert_eq!(kept, &both["budgets"], "{token} {body}: saved by Android");
+            fx.owner("PATCH", "/api/settings", empty.clone()).await;
         }
 
         fx.owner("PUT", path, both.clone()).await;
@@ -6737,7 +6757,6 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
                 assert_eq!(row, hidden, "{context}");
             }
         }
-        let empty = json!({"usage": {"budgets": []}});
         fx.owner("PATCH", "/api/settings", empty).await;
         fx.owner("PUT", path, both.clone()).await;
 
