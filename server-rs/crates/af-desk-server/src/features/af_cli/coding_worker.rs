@@ -157,9 +157,9 @@ mod tests {
 
     #[test]
     fn unseen_provider_is_refused_by_name_and_never_replaced() {
+        let registered = settings(json!(SupportedProvider::ALL[0].id()), json!([]));
         let refusal =
-            select_coding_worker(None, Some(UNSEEN), &settings(json!("claude"), json!([])))
-                .expect_err("unseen provider");
+            select_coding_worker(None, Some(UNSEEN), &registered).expect_err("unseen provider");
         assert_eq!(refusal.provider.as_deref(), Some(UNSEEN));
         assert_eq!(refusal.code, "unknown_provider");
         assert_eq!(refusal.missing, None);
@@ -184,16 +184,21 @@ mod tests {
 
     #[test]
     fn request_then_project_then_global_default_decides() {
-        let global = settings(json!("codex"), json!([]));
+        let project = SupportedProvider::ALL[0].id();
+        let fallback = SupportedProvider::ALL[1].id();
+        let global = settings(json!(fallback), json!([]));
         assert_eq!(
-            configured_provider(Some(UNSEEN), Some("claude"), &global),
+            configured_provider(Some(UNSEEN), Some(project), &global),
             Some(UNSEEN)
         );
         assert_eq!(
-            configured_provider(None, Some("claude"), &global),
-            Some("claude")
+            configured_provider(None, Some(project), &global),
+            Some(project)
         );
-        assert_eq!(configured_provider(None, Some(" "), &global), Some("codex"));
+        assert_eq!(
+            configured_provider(None, Some(" "), &global),
+            Some(fallback)
+        );
         let refusal = select_coding_worker(None, None, &settings(json!("auto"), json!([])))
             .expect_err("nothing selected");
         assert_eq!(refusal.code, "provider_not_selected");
