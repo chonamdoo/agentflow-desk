@@ -15,7 +15,7 @@ Based on Anthropic's ["How the Claude Code team does code review"](https://claud
 - Persist and sign each execution reservation before starting its process. A restart, interruption or target change never restores spent attempts.
 - Retry only a reviewer whose current response is missing or invalid. Preserve valid requests for changes and findings from the other reviewer.
 - A change to HEAD, merge base or manifest invalidates partial approvals. Keep the existing round and execution counts.
-- Any accepted `request_changes` before a target change remains unresolved for that round. Even if both reviewers approve the new target, the round resolves as `changes_requested` (or `human_review_required` in round 3).
+- Any accepted `request_changes` before a target change remains unresolved for that round. Even if both reviewers approve the new target, the round resolves as `changes_requested` (or `human_review_required` in round 3). Exception: a `BLOCKING` or `MAJOR` finding that only Neon raised blocks the merge only after the merge coordinator, never the author, confirms it in the code with the cited `file:line` and either a failing input or the repository rule it breaks. If the coordinator cannot decide, it blocks. Record each cleared finding as `MINOR` with the reason; when every such finding is cleared, Neon's `request_changes` counts as an approval for that round.
 - Exhausted execution capacity requires `infra_human_review_required`. Three completed rounds without convergence require `human_review_required`. Stop automatic progress in either case.
 - These limits govern local verification. The `af` core contracts in §15.2 and §16.3.1 remain unchanged.
 
