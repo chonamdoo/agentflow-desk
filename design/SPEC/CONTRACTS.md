@@ -2072,6 +2072,10 @@ gates:
 
 §0의 종료·재부팅·시계 변화가 권한을 연장하지 못하게 한다. 같은 기동 안에서는 단조 시계를 사용한다. 기한의 유효성을 증명하지 못하면 잠근다. 외부 사이트 변경과 공급자 장애 중에도 서버가 지킬 책임은 무단 실행 방지와 미확인 상태 표시다. 실제 공급자의 처리 완료와 복구 시각은 보장하지 않는다.
 
+### 26.11 봇 권한의 동시 변경 (#2662)
+
+`PATCH /api/bots/:id`는 선택 칸 `expectedCapabilities`를 받는다. 값은 `GET /api/bots/:id`가 준 `capabilities` 목록 그대로다. 서버는 저장과 같은 트랜잭션에서 지금 목록과 비교한다. 순서와 `scopeJson`의 글자 모양은 무시하고 권한 이름과 범위의 값만 비교한다. 다르면 `409 bot_capabilities_changed`로 거절하고, 같은 요청의 다른 칸도 저장하지 않는다. 화면은 봇을 다시 읽어 보여 주고, 사람의 변경을 자동으로 다시 보내지 않는다. 이 칸이 없거나 `null`이면 비교하지 않는다(옛 앱). 모양이 틀리거나, 같은 권한을 두 번 적거나, `capabilities` 없이 보내면 `400 invalid_capability`다.
+
 ## 27. 모바일 QA (#135)
 
 모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261126203756_qa_persistence`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
@@ -4229,6 +4233,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #2662 봇 권한의 동시 변경
+
+§26.11을 추가했다. 한 화면에서 끈 봇 권한이 옛 화면의 요청으로 다시 켜지지 않게, 화면이 본 목록을 함께 보내고 다르면 거절한다. 값을 보내지 않는 옛 앱의 동작은 바뀌지 않는다. 영향 범위는 `af-desk-db`와 봇 권한을 바꾸는 화면이다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
