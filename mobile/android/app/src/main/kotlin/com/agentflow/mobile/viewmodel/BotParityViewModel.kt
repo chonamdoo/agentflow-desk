@@ -17,7 +17,6 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.domain.repository.BotParityRepository
 import com.agentflow.mobile.domain.repository.ParityFailureException
-import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.UUID
 import javax.inject.Inject
@@ -494,8 +493,7 @@ class BotParityViewModel @Inject constructor(
     private suspend fun showDecisionsAgain(expectedBinding: Long, host: HostProfile, botId: String) {
         val latest = repository.loadDashboard(host, botId).getOrElse { err ->
             showDashboardFailure(expectedBinding, host, botId, err)
-            val saysWhy = err is UnauthorizedSessionException || _state.value.dashboardRevoked
-            if (isCurrentBinding(expectedBinding, host, botId) && !saysWhy) {
+            if (isCurrentBinding(expectedBinding, host, botId) && BotDecisionConflict.leftUnread(err)) {
                 _state.update { it.copy(dashboardError = BotDecisionConflict.NOT_READ_AGAIN) }
             }
             return

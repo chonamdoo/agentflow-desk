@@ -9,4 +9,9 @@ internal object BotDecisionConflict {
 
     fun matches(error: Throwable): Boolean =
         (error as? ParityFailureException)?.code == "dashboard_decisions_conflict"
+
+    fun leftUnread(error: Throwable): Boolean {
+        val failure = error as? ParityFailureException ?: return false
+        return failure.code == "network_error" || failure.httpStatus in 500..599
+    }
 }
