@@ -1107,12 +1107,13 @@ fn a_gate_stop_or_an_unwritable_gate_closes_the_waiting_retry() {
 }
 
 #[test]
-fn a_retry_turn_that_changes_nothing_or_cannot_be_measured_ends_the_chain() {
+fn a_retry_turn_that_changes_nothing_breaks_off_or_cannot_be_measured_ends_the_chain() {
     let root = TempDirGuard::new("turn-end");
     let (_, db) = open_db(root.path());
     for (end, reason) in [
         (AutoTurnEnd::Unchanged, REASON_NO_PROGRESS),
         (AutoTurnEnd::FingerprintUnavailable, REASON_CHECK_ERROR),
+        (AutoTurnEnd::NotCompleted, REASON_INTERRUPTED),
     ] {
         let seed = seed_chain(&db, root.path());
         start_check(&db, &seed.chain);

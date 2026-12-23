@@ -2374,6 +2374,7 @@ where
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
     }
+    state.batch3_state.completion_checks.shutdown().await;
     if let Some(factory) = &state.factory_supervisor {
         factory.shutdown().await;
     }

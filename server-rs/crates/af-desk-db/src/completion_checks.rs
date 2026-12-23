@@ -283,6 +283,7 @@ pub enum AutoTurnEnd<'a> {
     Changed { code_fingerprint: &'a str },
     Unchanged,
     FingerprintUnavailable,
+    NotCompleted,
 }
 
 impl<'a> AutoTurnEnd<'a> {
@@ -291,6 +292,7 @@ impl<'a> AutoTurnEnd<'a> {
             Self::Changed { .. } => None,
             Self::Unchanged => Some(REASON_NO_PROGRESS),
             Self::FingerprintUnavailable => Some(REASON_CHECK_ERROR),
+            Self::NotCompleted => Some(REASON_INTERRUPTED),
         }
     }
 
@@ -1926,6 +1928,21 @@ impl DeskDb {
                     prompt,
                 })
             })
+        })
+    }
+
+    pub fn is_auto_turn_completed(
+        &self,
+        session_id: &str,
+        auto_turn_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns \
+                 WHERE session_id = ?1 AND id = ?2 AND kind = ?3 AND status = 'completed')",
+                params![session_id, auto_turn_id, COMPLETION_CHECK_TURN_KIND],
+                |r| r.get(0),
+            )?)
         })
     }
 
