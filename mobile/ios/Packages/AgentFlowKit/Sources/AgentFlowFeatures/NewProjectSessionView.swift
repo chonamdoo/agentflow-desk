@@ -852,6 +852,9 @@ public struct NewProjectSessionView: View {
 
                 let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let canOpenRecallSearch = projectsStore != nil && activeRecallClient != nil
+                if let newTaskStartLabel {
+                    NewChatStartLine(text: newTaskStartLabel)
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { viewModel.draftText },
@@ -1175,6 +1178,12 @@ public struct NewProjectSessionView: View {
                 .accessibilityIdentifier("starter-usage-\(preset.id)")
             }
         }
+    }
+
+    private var newTaskStartLabel: String? {
+        guard connection.state.canEditWorkspace,
+              let project = projectsStore?.state.projects.first(where: { $0.id == projectId }) else { return nil }
+        return newChatSelection.startLabel(defaultProvider: project.defaultProvider)
     }
 
     private func defaultProvider(of projectId: String) -> String? {
