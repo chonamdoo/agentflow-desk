@@ -737,6 +737,7 @@ pub struct ProviderDescriptor {
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
+    pub unrecorded_worker: bool,
     pub cli_update: CliUpdateSpec,
 }
 
@@ -2425,6 +2426,12 @@ impl SupportedProvider {
             .ok_or_else(|| ProviderError::Unsupported {
                 raw: key.to_owned(),
             })
+    }
+
+    pub fn unrecorded_worker() -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.descriptor().unrecorded_worker)
     }
 
     /// Finds a provider and its config root specification by root identifier (`"claude"`, `"codex"`).

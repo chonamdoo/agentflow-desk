@@ -26,6 +26,7 @@ import { ScorecardCard } from "./scorecard-card";
 import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
 import { SpotChecksCard } from "./spot-checks-card";
 import { SPEND_UNVERIFIED, StartThrottleNotice } from "./start-throttle-notice";
+import { WorkerRefusalNotice } from "./worker-refusal-notice";
 import { WipChip } from "./wip-chip";
 
 function Meter(props: {
@@ -119,7 +120,13 @@ export function FactoryPanel({ project }: { project: Project }) {
   });
 
   if (statusError instanceof FactoryNotConnectedError)
-    return <FactoryNotConnectedNotice startThrottle={statusError.startThrottle} />;
+    return (
+      <FactoryNotConnectedNotice
+        projectId={projectId}
+        startThrottle={statusError.startThrottle}
+        workerRefusal={statusError.workerRefusal}
+      />
+    );
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
@@ -213,6 +220,13 @@ export function FactoryPanel({ project }: { project: Project }) {
         )}
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-start-throttle" />
+        )}
+        {f.workerRefusal && (
+          <WorkerRefusalNotice
+            refusal={f.workerRefusal}
+            projectId={projectId}
+            testId="factory-worker-refusal"
+          />
         )}
         <div>
           <div className="mb-1 flex items-center gap-2">

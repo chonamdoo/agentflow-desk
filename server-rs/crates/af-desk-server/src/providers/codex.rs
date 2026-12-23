@@ -253,6 +253,7 @@ impl ProviderAdapter for CodexAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: true,
             latest_version_check: true,

@@ -164,6 +164,7 @@ impl ProviderAdapter for AgyAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: true,
             latest_version_check: false,

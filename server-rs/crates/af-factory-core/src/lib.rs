@@ -18,7 +18,7 @@ pub use checks::{
 };
 pub use events::{
     BoardRunCheck, BoardRunObs, CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome,
-    SpecDecision, WaitingKind, admit_issue, next,
+    SpecDecision, WORKER_REFUSED_CODE, WaitingKind, admit_issue, next,
 };
 pub use limits::{
     AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,

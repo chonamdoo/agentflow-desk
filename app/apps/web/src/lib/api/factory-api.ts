@@ -20,6 +20,7 @@ import {
   type FactorySpotCheckRequestInit,
   FactorySpotCheckResponse,
   FactoryStartThrottle,
+  FactoryWorkerRefusal,
   FactoryStatus,
   FactoryTuning,
   FactoryWorkItem,
@@ -166,6 +167,7 @@ export class FactoryNotConnectedError extends Error {
   constructor(
     reason: string,
     readonly startThrottle: FactoryStartThrottle | null = null,
+    readonly workerRefusal: FactoryWorkerRefusal | null = null,
   ) {
     super(`Factory worker not attached: ${reason}`);
     this.name = "FactoryNotConnectedError";
@@ -359,6 +361,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   if (!spendParsed.success) return null;
   const spendToday = spendParsed.data;
   const startThrottle = FactoryStartThrottle.nullable().parse(v.startThrottle ?? null);
+  const workerRefusal = FactoryWorkerRefusal.nullable().parse(v.workerRefusal ?? null);
   const consecutiveFailures =
     typeof innerLoop?.consecutiveFailures === "number" &&
     Number.isInteger(innerLoop.consecutiveFailures) &&
@@ -412,6 +415,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     spotChecks,
     spendToday,
     startThrottle,
+    workerRefusal,
     mergesToday,
     consecutiveFailures,
     activeSessions: inProgress.filter((w) => w.stage === "building").length,
@@ -436,6 +440,7 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
     throw new FactoryNotConnectedError(
       reason,
       FactoryStartThrottle.nullable().parse(v.startThrottle ?? null),
+      FactoryWorkerRefusal.nullable().parse(v.workerRefusal ?? null),
     );
   }
   const adapted = adaptAttachedFactoryProjectState(v);

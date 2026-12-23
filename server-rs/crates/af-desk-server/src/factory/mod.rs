@@ -223,12 +223,16 @@ pub async fn handle_with_headers(
                             public_id(aliases, digest, "/digest/projectId");
                         }
                     }
-                    let start_throttle = v
-                        .pointer("/loop/loop/startThrottle")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let loop_field = |field: &str| {
+                        v.pointer(&format!("/loop/loop/{field}"))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    let start_throttle = loop_field("startThrottle");
+                    let worker_refusal = loop_field("workerRefusal");
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert("startThrottle".to_string(), start_throttle);
+                        obj.insert("workerRefusal".to_string(), worker_refusal);
                         match ctx.state.factory_supervisor() {
                             Some(sup) => {
                                 if let Some(live) = sup.live_worker_status_for_project(&project_id)
@@ -557,6 +561,9 @@ async fn handle_project_autonomy_put(
                     sup.notify_project(&pid_notify);
                 } else {
                     sup.stop_project_task(&pid_notify);
+                    if let Err(err) = sup.close_worker_notices(&pid_notify).await {
+                        eprintln!("factory worker notices stay open for {pid_notify}: {err}");
+                    }
                 }
             }
             project_response(aliases, ctx, StatusCode::OK, v)

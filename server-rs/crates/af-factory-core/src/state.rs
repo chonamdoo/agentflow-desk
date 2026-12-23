@@ -255,6 +255,8 @@ pub struct ItemState {
         skip_serializing_if = "Option::is_none"
     )]
     pub spec_approval: Option<SpecApprovalRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub data: StageData,
 }
 
@@ -269,6 +271,7 @@ impl ItemState {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             data: StageData::Candidate,
         }
     }

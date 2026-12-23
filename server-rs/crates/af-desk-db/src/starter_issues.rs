@@ -2093,6 +2093,7 @@ mod tests {
             last_request_id: None,
             protected_touched: false,
             retry_count: 0,
+            provider: None,
             spec_approval: Some(SpecApprovalRecord {
                 state: SpecApprovalState::Pending,
                 requested_at: None,
@@ -2131,6 +2132,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             data: StageData::Queued {
                 request_id: "req-21".to_string(),
                 resume_required: false,
@@ -2181,6 +2183,7 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             data: StageData::Queued {
                 request_id: "req-23".to_string(),
                 resume_required: false,
