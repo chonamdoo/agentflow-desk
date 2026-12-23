@@ -37,7 +37,6 @@ const APPROVAL_ENDED = new Set([
 ]);
 
 const NEVER_LEFT = new Set([
-  "delivery_failed",
   "egress_check_failed",
   "egress_exec_failed",
   "invalid_header_value",
@@ -80,8 +79,12 @@ function refused(refusal: Refusal, problem: OutboundSendProblem): OutboundSendRe
   return { ok: false, error: refusal.message, problem };
 }
 
-function sendProblem({ status, code }: Refusal): OutboundSendProblem {
+const messengerRefused = (message: string): boolean =>
+  /HTTP [34]\d\d\b|API rejected credentials/.test(message);
+
+function sendProblem({ status, code, message }: Refusal): OutboundSendProblem {
   if (code === "approval_already_consumed") return "closed";
+  if (code === "delivery_failed") return messengerRefused(message) ? "rejected" : "unconfirmed";
   if (code && (APPROVAL_ENDED.has(code) || NEVER_LEFT.has(code))) return "rejected";
   return status >= 500 ? "unconfirmed" : "retry";
 }
