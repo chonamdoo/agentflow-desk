@@ -1756,6 +1756,27 @@ mod tests {
     }
 
     #[test]
+    fn clean_summary_rejects_every_count_that_differs_from_the_requested_tests() {
+        let summary = |counts: &str| format!("test result: ok. {counts}; 0 filtered out");
+        let clean = summary("2 passed; 0 failed; 0 ignored; 0 measured");
+        assert_eq!(super::verify_clean_summary(&[&clean], 2), Ok(()));
+        for counts in [
+            "1 passed; 0 failed; 0 ignored; 0 measured",
+            "3 passed; 0 failed; 0 ignored; 0 measured",
+            "2 passed; 1 failed; 0 ignored; 0 measured",
+            "2 passed; 0 failed; 1 ignored; 0 measured",
+            "2 passed; 0 failed; 0 ignored; 1 measured",
+        ] {
+            let line = summary(counts);
+            assert_eq!(
+                super::verify_clean_summary(&[&line], 2),
+                Err(format!("unexpected counts in `{line}`")),
+                "{counts}"
+            );
+        }
+    }
+
+    #[test]
     fn merged_test_list_names_only_the_top_level_test_files() {
         let source = "#[path = \"../common/codemode.rs\"]\nmod support;\n\n#[path = \"../foo_bar.rs\"]\nmod foo_bar;\n";
         assert_eq!(

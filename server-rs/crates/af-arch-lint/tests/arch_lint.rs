@@ -1249,6 +1249,45 @@ fn token_rules_sharing_files_report_the_same_hits_as_separate_scans() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn token_rules_read_same_named_files_in_different_folders_separately() {
+    let dir = temp_dir("same-name-token-scan");
+    fs::create_dir_all(dir.join("one")).expect("first folder");
+    fs::create_dir_all(dir.join("two")).expect("second folder");
+    fs::write(dir.join("one/mod.rs"), "fn run() { FIRST_CALL(); }\n").expect("write first");
+    fs::write(
+        dir.join("two/mod.rs"),
+        "fn idle() {}\nfn run() { SECOND_CALL(); }\n",
+    )
+    .expect("write second");
+
+    let rules =
+        [("first-call", "FIRST_CALL"), ("second-call", "SECOND_CALL")].map(|(id, token)| {
+            let mut rule = RuleConfig::new_base(id, RuleKind::DiffTokenRatchet, RuleMode::Blocking);
+            rule.tokens = vec![token.to_string()];
+            rule
+        });
+    let config = ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: rules.to_vec(),
+    };
+
+    let found = collect_active_full_violations(&dir, &config).expect("full scan");
+    let hits: Vec<_> = found
+        .iter()
+        .map(|v| (v.rule_id.as_str(), v.path.as_str(), v.line))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("first-call", "one/mod.rs", 1),
+            ("second-call", "two/mod.rs", 2),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn adapter_config(dir: &Path, kind: RuleKind, rules: &[(&str, &str)]) -> ArchRulesConfig {
     let rules = rules
         .iter()
@@ -1413,5 +1452,30 @@ fn graph_rules_sharing_a_command_start_the_adapter_once() {
     collect_active_full_violations(&dir, &config).expect("shared graph adapter runs");
     let runs = fs::read_to_string(dir.join("runs")).expect("read runs");
     assert_eq!(runs, "run\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graph_rules_sharing_a_command_each_report_their_own_violation() {
+    let dir = temp_dir("graph-shared-command-hits");
+    write_adapter(
+        &dir,
+        "graph",
+        concat!(
+            "printf '%s' '{\"schemaVersion\":\"af-arch-graph/1\",\"nodes\":[\"a\",\"b\"],\"edges\":[",
+            "{\"from\":\"a\",\"to\":\"b\",\"file\":\"a.rs\",\"line\":1},",
+            "{\"from\":\"b\",\"to\":\"a\",\"file\":\"b.rs\",\"line\":1}]}'\n",
+        ),
+    );
+    let config = adapter_config(
+        &dir,
+        RuleKind::GraphAdapter,
+        &[("first-graph", "graph"), ("second-graph", "graph")],
+    );
+
+    let found = collect_active_full_violations(&dir, &config).expect("shared graph adapter runs");
+    let mut ids: Vec<&str> = found.iter().map(|v| v.rule_id.as_str()).collect();
+    ids.dedup();
+    assert_eq!(ids, ["first-graph", "second-graph"]);
     let _ = fs::remove_dir_all(&dir);
 }

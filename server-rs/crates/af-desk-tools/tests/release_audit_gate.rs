@@ -370,6 +370,45 @@ fn disable_to_fail_journey_ignored_cfg_any_failing_and_mismatch_rejected() {
 }
 
 #[test]
+fn disable_to_fail_journey_entries_that_cannot_run_stay_errors() {
+    let dir = TempDir::new("g5-journey-entry");
+    for (from, to, expected) in [
+        (
+            "\"testId\": \"smoke_journey\"",
+            "\"testId\": \"--list\"",
+            "invalid journey test coordinates",
+        ),
+        (
+            "\"testPath\": \"server-rs/crates/af-journey-runner/tests/",
+            "\"testPath\": \"server-rs/crates/af-journey-runner/absent/",
+            "journey testPath:",
+        ),
+        (
+            "\"targetName\": \"journey_",
+            "\"targetName\": \"other_",
+            "does not match target",
+        ),
+    ] {
+        setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
+        let manifest = fs::read_to_string(dir.path.join("tools/g5-release-audit.json"))
+            .expect("read audit json");
+        let broken = manifest.replace(from, to);
+        assert_ne!(broken, manifest, "{expected}");
+        write_file(&dir.path, "tools/g5-release-audit.json", &broken);
+
+        let report = check_repo(&dir.path, None, false);
+        assert!(!report.ok, "{expected}");
+        assert!(!report.g4_ok, "{expected}");
+        assert_eq!(report.executed_journey_tests, 0, "{expected}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {:?}",
+            report.errors
+        );
+    }
+}
+
+#[test]
 fn disable_to_fail_shrink_only_numeric_collision_and_symlink_rejected() {
     let dir = TempDir::new("g5-shrink-symlink");
     setup_minimal_audit_repo(&dir.path, "", "assert_eq!(1, 1);", true);
