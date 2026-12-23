@@ -110,6 +110,6 @@ struct ReadFinishedAnswers: ViewModifier {
         ), visible, scenePhase != .background, DevicePreferences.readAloud(defaults),
               !DevicePreferences.quietHours(defaults).contains(Date())
         else { return }
-        reader.speak(ReadAloudText.spoken(finished.markdown))
+        reader.speak(ReadAloudScope.saved(in: defaults).shortened(ReadAloudText.spoken(finished.markdown)))
     }
 }

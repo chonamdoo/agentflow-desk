@@ -81,6 +81,13 @@ final class ReadAloudRealServerTests: XCTestCase {
     esac
     """#
 
+    private static var longProviderScript: String {
+        providerScript.replacingOccurrences(
+            of: "을 고쳤어요.",
+            with: "을 고쳤어요. 둘째 문장이에요. " + String(repeating: "이어지는 설명이에요. ", count: 40)
+        )
+    }
+
     private func repoRootFromTestFile() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -92,7 +99,7 @@ final class ReadAloudRealServerTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    private func startServer() throws -> RealAfDeskServerHandle {
+    private func startServer(script: String) throws -> RealAfDeskServerHandle {
         guard let binary = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               FileManager.default.isExecutableFile(atPath: binary) else {
@@ -103,7 +110,7 @@ final class ReadAloudRealServerTests: XCTestCase {
             serverBinPath: binary,
             migrationsDir: repoRootFromTestFile()
                 .appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true),
-            providerScriptOverride: Self.providerScript
+            providerScriptOverride: script
         )
     }
 
@@ -197,7 +204,15 @@ final class ReadAloudRealServerTests: XCTestCase {
     }
 
     func testAProjectAnswerFromTheServerIsReadOnce() async throws {
-        let server = try startServer()
+        try await readOneProjectAnswer(script: Self.providerScript, expected: Self.spoken)
+    }
+
+    func testALongProjectAnswerFromTheServerIsReadAsItsFirstTwoSentences() async throws {
+        try await readOneProjectAnswer(script: Self.longProviderScript, expected: Self.spoken + " 둘째 문장이에요.")
+    }
+
+    private func readOneProjectAnswer(script: String, expected: String) async throws {
+        let server = try startServer(script: script)
         do {
             let (_, repository) = try await signedIn(server)
             let projectDir = server.rootDir.appendingPathComponent("read-project", isDirectory: true)
@@ -246,7 +261,7 @@ final class ReadAloudRealServerTests: XCTestCase {
                 return store.state.messages.filter { $0.role == .assistant }.count > answersBefore
                     && driver.spoken.count > spokenBeforeSending
             }
-            XCTAssertEqual(Array(driver.spoken.dropFirst(spokenBeforeSending)), [Self.spoken])
+            XCTAssertEqual(Array(driver.spoken.dropFirst(spokenBeforeSending)), [expected])
             store.send(.forceRefresh)
             try await Task.sleep(for: .seconds(1))
             screen.settle()
@@ -269,7 +284,7 @@ final class ReadAloudRealServerTests: XCTestCase {
     }
 
     func testABotAnswerAndItsDoneNoticeFromTheServerAreReadOnce() async throws {
-        let server = try startServer()
+        let server = try startServer(script: Self.providerScript)
         do {
             let (profiles, repository) = try await signedIn(server)
             let (botStatus, botBody) = try await Self.requestJSON(
