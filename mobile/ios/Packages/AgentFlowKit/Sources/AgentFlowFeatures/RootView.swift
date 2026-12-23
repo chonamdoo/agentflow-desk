@@ -413,6 +413,7 @@ public struct RootView: View {
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
+            notifications: stores.notifications.state.items,
             onOpen: open,
             onOpenSession: { session, project in
                 router.push(
