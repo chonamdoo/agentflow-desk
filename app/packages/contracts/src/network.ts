@@ -401,6 +401,7 @@ export const TailscalePairResponse = z.object({
   scope: MobileScope,
   host: z.string(),
   expiresAt: Timestamp,
+  nodeId: z.string().min(1).optional(),
 });
 export type TailscalePairResponse = z.infer<typeof TailscalePairResponse>;
 

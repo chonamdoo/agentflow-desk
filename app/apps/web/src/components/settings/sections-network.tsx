@@ -41,7 +41,7 @@ import { cn } from "@/lib/utils";
 import { DeviceQuerySupport } from "./device-query-support";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
-import { QaNodes, useConnectedQaNodes } from "./qa-nodes";
+import { QA_NODES_KEY, QaNodes, qaNodeCommand, useConnectedQaNodes } from "./qa-nodes";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export const TAILSCALE_KEY = ["network", "tailscale"] as const;
@@ -130,6 +130,7 @@ const TAILSCALE_STATE_KEY: Record<TailscaleServeState, MessageKey> = {
 const TAILSCALE_SCOPE_KEY: Partial<Record<MobileScope, MessageKey>> = {
   "mobile:standard": "settings.network.tsScopeStandard",
   "mobile:readonly": "settings.network.tsScopeReadonly",
+  "qa:node": "settings.qaNodes.title",
 };
 
 const KIND_KEY: Record<NetworkAddress["kind"], MessageKey> = {
@@ -269,12 +270,14 @@ function DeviceRow({
 function PairingCard({
   pairing,
   deeplink,
+  command,
   renewing,
   onRenew,
   onHide,
 }: {
   pairing: TailscalePairResponse;
   deeplink: string | null;
+  command: string | null;
   renewing: boolean;
   onRenew: () => void;
   onHide: () => void;
@@ -288,7 +291,9 @@ function PairingCard({
         className="flex flex-wrap items-center gap-2 rounded-[var(--r-lg)] border border-border bg-card p-4"
         data-testid="tailscale-pairing-expired"
       >
-        <span className="t-ui min-w-0 flex-1">{t("settings.network.tsExpired")}</span>
+        <span className="t-ui min-w-0 flex-1">
+          {t(command ? "settings.qaNodes.commandExpired" : "settings.network.tsExpired")}
+        </span>
         <Button size="sm" disabled={renewing} onClick={onRenew}>
           <QrCodeIcon /> {t("settings.network.tsRenew")}
         </Button>
@@ -303,14 +308,18 @@ function PairingCard({
       className="flex flex-col gap-4 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] p-4 shadow-[var(--lift-2)] sm:flex-row sm:items-center"
       data-testid="tailscale-pairing-card"
     >
-      <QrCode
-        value={pairing.qrUri}
-        label="Tailscale mobile pairing QR code"
-        className="size-36 shrink-0 p-1.5"
-      />
+      {!command && (
+        <QrCode
+          value={pairing.qrUri}
+          label="Tailscale mobile pairing QR code"
+          className="size-36 shrink-0 p-1.5"
+        />
+      )}
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="t-ui font-semibold">{t("settings.network.tsScanHeading")}</span>
+          <span className="t-ui font-semibold">
+            {t(command ? "settings.qaNodes.commandHeading" : "settings.network.tsScanHeading")}
+          </span>
           <span className="chip t-3xs px-2 py-[var(--s0_5u)]">
             {(() => {
               const scopeKey = TAILSCALE_SCOPE_KEY[pairing.scope];
@@ -326,7 +335,7 @@ function PairingCard({
           <dd>{pairing.host}</dd>
         </dl>
         <code className="cmd block select-all" data-testid="tailscale-pair-uri">
-          {pairing.qrUri}
+          {command ?? pairing.qrUri}
         </code>
         {deeplink && (
           <code
@@ -342,10 +351,13 @@ function PairingCard({
             variant="outline"
             data-testid="tailscale-copy-uri"
             onClick={() =>
-              void copyWithFeedback(pairing.qrUri, t("settings.network.tsCopyUriToast"))
+              void copyWithFeedback(
+                command ?? pairing.qrUri,
+                t(command ? "settings.qaNodes.commandCopied" : "settings.network.tsCopyUriToast"),
+              )
             }
           >
-            <Copy /> {t("settings.network.tsCopyUri")}
+            <Copy /> {t(command ? "settings.qaNodes.copyCommand" : "settings.network.tsCopyUri")}
           </Button>
           {deeplink && (
             <Button
@@ -436,9 +448,17 @@ function TailscaleMobileSection({
     onSuccess: (res) => {
       setPairing(res);
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
-      toast.success(t("settings.network.tsQrToast"));
+      toast.success(t(res.nodeId ? "settings.qaNodes.commandToast" : "settings.network.tsQrToast"));
     },
-    onError: (e) => toast.error(t("settings.network.tsQrError"), { description: e.message }),
+    onError: (e, selectedScope) =>
+      toast.error(
+        t(
+          selectedScope === "qa:node"
+            ? "settings.qaNodes.commandError"
+            : "settings.network.tsQrError",
+        ),
+        { description: e.message },
+      ),
   });
 
   const pairedDevicesList = (
@@ -525,9 +545,11 @@ function TailscaleMobileSection({
 
   const badgeMeta = tailscaleStateStyle(tsStatus.state);
   const BadgeIcon = badgeMeta.icon;
-  const mobilePairUri = pairing
-    ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
-    : null;
+  const nodeCommand = pairing && qaNodeCommand(pairing, tsStatus.baseUrl);
+  const mobilePairUri =
+    pairing && !nodeCommand
+      ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
+      : null;
 
   return (
     <div data-testid="tailscale-mobile-section">
@@ -638,7 +660,11 @@ function TailscaleMobileSection({
           <SettingRow
             label={t("settings.network.tsPairDevice")}
             stacked
-            help={t("settings.network.tsPairDeviceHelp")}
+            help={t(
+              scope === "qa:node"
+                ? "settings.qaNodes.commandHelp"
+                : "settings.network.tsPairDeviceHelp",
+            )}
           >
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -659,6 +685,7 @@ function TailscaleMobileSection({
                       TAILSCALE_SCOPE_KEY["mobile:readonly"] ?? "settings.network.tsScopeReadonly",
                     )}
                   </option>
+                  <option value="qa:node">{t("settings.qaNodes.title")}</option>
                 </select>
                 <Button
                   size="sm"
@@ -666,7 +693,12 @@ function TailscaleMobileSection({
                   disabled={createPairing.isPending}
                   onClick={() => createPairing.mutate(scope)}
                 >
-                  <QrCodeIcon /> {t("settings.network.tsGenerateQr")}
+                  {scope === "qa:node" ? <Monitor /> : <QrCodeIcon />}
+                  {t(
+                    scope === "qa:node"
+                      ? "settings.qaNodes.makeCommand"
+                      : "settings.network.tsGenerateQr",
+                  )}
                 </Button>
               </div>
 
@@ -674,6 +706,7 @@ function TailscaleMobileSection({
                 <PairingCard
                   pairing={pairing}
                   deeplink={mobilePairUri}
+                  command={nodeCommand}
                   renewing={createPairing.isPending}
                   onRenew={() => createPairing.mutate(scope)}
                   onHide={() => setPairing(null)}
@@ -702,7 +735,7 @@ export function NetworkSettings() {
     queryFn: () => client.network.status(),
     refetchInterval: 15_000,
   });
-  const qaNodes = useConnectedQaNodes(status?.remote === false);
+  const qaNodes = useConnectedQaNodes(status);
   const apply = (next: NetworkStatus) => {
     queryClient.setQueryData(NETWORK_KEY, next);
     void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
@@ -740,6 +773,7 @@ export function NetworkSettings() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+      void queryClient.invalidateQueries({ queryKey: QA_NODES_KEY });
     },
     onError: (e) => toast.error(t("settings.network.signOutError"), { description: e.message }),
   });
@@ -755,11 +789,10 @@ export function NetworkSettings() {
   const remote = status.remote;
   const addresses = status.enabled ? status.addresses : status.candidates;
   const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
-  const mobileDevices = status.devices.filter(
-    (d) => classifyRemoteDevice(d) === "mobile" && !qaNodeSessions.has(d.id),
-  );
-  const sshAttachDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
-  const lanDevices = status.devices.filter((d) => classifyRemoteDevice(d) === "lan");
+  const devices = status.devices.filter((d) => !qaNodeSessions.has(d.id));
+  const mobileDevices = devices.filter((d) => classifyRemoteDevice(d) === "mobile");
+  const sshAttachDevices = devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
+  const lanDevices = devices.filter((d) => classifyRemoteDevice(d) === "lan");
   const nonMobileDevices = [...sshAttachDevices, ...lanDevices];
 
   return (

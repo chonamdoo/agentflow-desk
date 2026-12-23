@@ -1,7 +1,8 @@
-import type { QaNodeListResponse } from "@codeden/contracts";
+import type { NetworkStatus, QaNodeListResponse, TailscalePairResponse } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LogOut, Monitor } from "lucide-react";
 import { toast } from "sonner";
+import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { agoLocalized } from "@/lib/format";
@@ -9,7 +10,7 @@ import { useI18n } from "@/lib/i18n";
 import { NETWORK_KEY } from "./network-password";
 import { SettingsSection } from "./settings-ui";
 
-const QA_NODES_KEY = ["qa", "nodes"] as const;
+export const QA_NODES_KEY = ["qa", "nodes"] as const;
 const PLATFORM_NAMES = { android: "Android", ios: "iOS" } as const;
 
 type QaNode = QaNodeListResponse["nodes"][number];
@@ -19,8 +20,21 @@ function isConnected(node: QaNode): node is ConnectedQaNode {
   return Boolean(node.sessionId) && node.state === "active";
 }
 
-export function useConnectedQaNodes(enabled: boolean): ConnectedQaNode[] {
+export function qaNodeCommand(pairing: TailscalePairResponse, baseUrl: string | null) {
+  if (!pairing.nodeId) return null;
+  return [
+    "qa-node pair",
+    `--url ${baseUrl ?? `https://${pairing.host}`}`,
+    `--code ${pairing.code}`,
+    `--node-id ${pairing.nodeId}`,
+    '--device-name "$(hostname -s)"',
+  ].join(" ");
+}
+
+export function useConnectedQaNodes(status: NetworkStatus | undefined): ConnectedQaNode[] {
   const client = useClient();
+  const now = useNow(60_000);
+  const enabled = status?.remote === false;
   const { data } = useQuery({
     queryKey: QA_NODES_KEY,
     queryFn: ({ signal }) => client.qa.listNodes({ signal }),
@@ -28,7 +42,11 @@ export function useConnectedQaNodes(enabled: boolean): ConnectedQaNode[] {
     refetchInterval: 15_000,
     retry: false,
   });
-  return enabled ? (data?.nodes ?? []).filter(isConnected) : [];
+  if (!enabled) return [];
+  const signedIn = new Set(
+    status.devices.filter((d) => Date.parse(d.expiresAt) > now).map((d) => d.id),
+  );
+  return (data?.nodes ?? []).filter(isConnected).filter((node) => signedIn.has(node.sessionId));
 }
 
 export function QaNodes({ nodes }: { nodes: readonly ConnectedQaNode[] }) {
