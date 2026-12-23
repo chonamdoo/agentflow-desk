@@ -837,6 +837,7 @@ impl AutomationsPane {
 
     pub(crate) fn press_refresh(&mut self, cx: &mut Context<Self>) {
         self.closed_failures.clear();
+        cx.notify();
         self.reload(cx);
     }
 
@@ -1246,10 +1247,9 @@ impl AutomationsPane {
                 "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {err}"
             )),
         };
-        if let Some(failure) = failure
-            && !self.closed_failures.contains(&failure)
-        {
+        if let Some(failure) = failure {
             self.closed_failures.push(failure);
+            self.status_message = None;
         }
         self.refresh(cx);
     }
