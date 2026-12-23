@@ -1563,7 +1563,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert_eq!(
             dto["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );
@@ -1609,7 +1609,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert_eq!(
             check["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );
