@@ -36,7 +36,7 @@ class ThinkMemoViewModel @Inject constructor(
                 if (!editor.store(sent)) return@launch
                 when (val result = repository.start(slot.host, prompt)) {
                     is ThinkStart.Started -> {
-                        if (editor.state.value.text == sent) editor.erase()
+                        editor.eraseSent(sent)
                         changed()
                         opened(result.sessionId)
                     }

@@ -52,25 +52,39 @@ internal class ProjectNoteEditor(
         return mutable.value.let { it.failure == null && it.original == text }
     }
 
-    fun erase() {
-        val previous = mutable.value
-        val original = previous.original
-        if (previous.busy || previous.failure != null || original == null) return
-        if (original.isEmpty()) {
-            mutable.value = previous.copy(text = "", saved = false)
-        } else {
-            submit(ProjectQuery.Note("", original), previous, announce = false)
+    fun erase() = afterPending { empty("") }
+
+    fun eraseSent(sent: String) = afterPending {
+        val current = mutable.value
+        if (current.original == sent) empty(if (current.text == sent) "" else current.text)
+    }
+
+    private fun afterPending(step: () -> Unit) {
+        scope.launch {
+            while (mutable.value.busy) pending?.join()
+            step()
         }
     }
 
-    private fun submit(change: ProjectQuery.Note, previous: NoteState, announce: Boolean = true) {
+    private fun empty(remaining: String) {
+        val previous = mutable.value
+        val original = previous.original
+        if (previous.failure != null || original == null) return
+        if (original.isEmpty()) {
+            mutable.value = previous.copy(text = remaining, saved = false)
+        } else {
+            submit(ProjectQuery.Note("", original), previous, remaining)
+        }
+    }
+
+    private fun submit(change: ProjectQuery.Note, previous: NoteState, remaining: String? = null) {
         mutable.value = previous.copy(busy = true, failure = null, saved = false)
         pending = scope.launch {
             val response = access(change)
             val stored = response.getOrNull() as? ProjectRecord.Note
             mutable.value = when {
                 stored == null -> previous.copy(failure = response.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "메모를 확인할 수 없습니다.")
-                change.text != null -> NoteState(stored.text, stored.text, saved = announce)
+                change.text != null -> NoteState(stored.text, remaining ?: stored.text, saved = remaining == null)
                 previous.original != null -> NoteState(stored.text, previous.text)
                 else -> NoteState(stored.text, stored.text)
             }
