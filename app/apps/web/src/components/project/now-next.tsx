@@ -29,7 +29,7 @@ function nowState(status: string) {
 }
 
 function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const starter = t("now.startedBy", { who: t(`details.startedBy.${work.startedBy.kind}`) });
   const Icon = starterIcon[work.startedBy.kind];
   const waiting = work.status === "waiting";
@@ -57,7 +57,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
           )}
           title={`Started ${new Date(work.startedAt).toLocaleString()}`}
         >
-          {waiting || queued ? badgeLabel : ageShort(work.startedAt)}
+          {waiting || queued ? badgeLabel : ageShort(work.startedAt, lang)}
         </span>
       </div>
       <p className="mt-1.5 line-clamp-2 text-2xs leading-relaxed text-[var(--fg3)]">
@@ -96,7 +96,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
 }
 
 function NextRow({ run }: { run: ScheduledRun }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const skip = useMutation({
@@ -133,7 +133,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
           </span>
         )}
         <span className="block font-mono text-3xs text-[var(--fg4)] tabular-nums">
-          {until(run.at)}
+          {until(run.at, lang)}
         </span>
       </div>
       {run.skipped ? (
