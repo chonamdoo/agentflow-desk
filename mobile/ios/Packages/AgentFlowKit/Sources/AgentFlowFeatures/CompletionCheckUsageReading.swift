@@ -12,6 +12,8 @@ struct CompletionCheckUsageRequest: Equatable, Sendable {
         returned = checks.filter { !$0.autoTurnIds.isEmpty }
     }
 
+    var asks: Bool { scope != nil && returned.count == 1 }
+
     func isSameConversation(as other: Self) -> Bool {
         scope == other.scope && generation == other.generation
     }
@@ -27,8 +29,12 @@ final class CompletionCheckUsageReading {
         request?.isSameConversation(as: next) == true ? usage : nil
     }
 
+    func isReading(_ next: CompletionCheckUsageRequest) -> Bool {
+        next.asks && request != next
+    }
+
     func read(_ next: CompletionCheckUsageRequest, from source: ComposerUsageSource?) async {
-        guard let source, let scope = next.scope, next.returned.count == 1 else { return }
+        guard let source, let scope = next.scope, next.asks else { return }
         let read = try? await source.repository.fetchCompletionCheckUsage(for: scope)
         guard !Task.isCancelled else { return }
         request = next

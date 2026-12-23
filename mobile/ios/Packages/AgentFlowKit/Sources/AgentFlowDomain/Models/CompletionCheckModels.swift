@@ -39,6 +39,7 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
     public let autoTurnIds: [String]
     public let afterMessageId: String?
     package var usage: CompletionCheckUsage?
+    package var isUsageLoading = false
 
     public init(
         id: String,
@@ -68,12 +69,14 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
 }
 
 extension [CompletionCheck] {
-    package func withUsage(_ usage: CompletionCheckUsage?) -> [CompletionCheck] {
+    package func withUsage(_ usage: CompletionCheckUsage?, isLoading: Bool = false) -> [CompletionCheck] {
         let owners = indices.filter { !self[$0].autoTurnIds.isEmpty }
-        guard owners.count == 1, let owner = owners.first, let usage,
-              usage.turns == Set(self[owner].autoTurnIds).count else { return self }
+        guard owners.count == 1, let owner = owners.first else { return self }
+        let turns = Set(self[owner].autoTurnIds).count
+        let own = usage.flatMap { $0.turns == turns ? $0 : nil }
         var next = self
-        next[owner].usage = usage
+        next[owner].usage = own
+        next[owner].isUsageLoading = isLoading && own?.totalTokens == nil
         return next
     }
 }

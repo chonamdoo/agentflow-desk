@@ -26,6 +26,7 @@ public struct CompletionCheckPresentation: Sendable, Equatable {
 
     private static let notRunTitle = "실행하지 못함"
     private static let unknown = "모름"
+    private static let loading = "불러오는 중…"
 
     private init(
         title: String,
@@ -153,6 +154,7 @@ public struct CompletionCheckPresentation: Sendable, Equatable {
     private static func usageRow(_ check: CompletionCheck) -> CompletionCheckRow {
         let title = "그동안 쓴 양"
         guard check.returnedCount != 0 else { return CompletionCheckRow(title, value: "없음") }
+        guard !check.isUsageLoading else { return CompletionCheckRow(title, value: loading) }
         guard let usage = check.usage else {
             return CompletionCheckRow(title, note: "이 대화의 합계만 알 수 있어요.", value: unknown)
         }

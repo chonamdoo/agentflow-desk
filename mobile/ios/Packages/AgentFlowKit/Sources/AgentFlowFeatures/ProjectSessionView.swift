@@ -193,8 +193,12 @@ public struct ProjectSessionView: View {
                 let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+                let usageRequest = checkUsageRequest
                 let completionChecks = CompletionCheckPlacement(
-                    checks: state.completionChecks.withUsage(checkUsage.current(for: checkUsageRequest)),
+                    checks: state.completionChecks.withUsage(
+                        checkUsage.current(for: usageRequest),
+                        isLoading: checkUsage.isReading(usageRequest)
+                    ),
                     returns: state.automaticReturns,
                     messageIds: state.messages.map(\.id),
                     isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
