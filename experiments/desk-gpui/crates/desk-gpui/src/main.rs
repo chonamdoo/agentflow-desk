@@ -6902,6 +6902,11 @@ impl DeskApp {
         if active_questions.is_empty() && notice.is_none() {
             return None;
         }
+        let notice = if active_questions.is_empty() {
+            notice
+        } else {
+            self.inbox_pane.read(cx).connection.notice()
+        };
         let (expected_session_id, gate_blocked) = {
             let pane = self.thread_pane.read(cx);
             (
@@ -6939,9 +6944,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S2U));
-        if let Some(notice) = notice
-            && active_questions.is_empty()
-        {
+        if let Some(notice) = notice {
             inner = inner.child(
                 div()
                     .id("session-question-status-thread")
@@ -6957,8 +6960,10 @@ impl DeskApp {
                     .child(notice.to_string()),
             );
         }
+        let notice_height_px = notice.map_or(0.0, |_| type_scale::legacy::LH_20 + 3.0 * space::S2U);
         let body_max_height_px =
-            thread_question_body_max_height_px(viewport_height, active_questions.len());
+            thread_question_body_max_height_px(viewport_height, active_questions.len())
+                - notice_height_px / active_questions.len().max(1) as f32;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -7058,9 +7063,7 @@ impl DeskApp {
     fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
         let connected = self.surface_state.connection.connected;
         let generation = self.backend.connection_generation();
-        let server = connected
-            .then(|| self.backend.draft_connection_scope(generation))
-            .flatten();
+        let server = connected.then(|| self.backend.inbox_server()).flatten();
         let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
             let before = pane.connection.notice();
             pane.connection.see_server(server);
@@ -11029,9 +11032,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::InboxRechecked { round, result } => {
-                let server = self
-                    .backend
-                    .draft_connection_scope(self.backend.connection_generation());
+                let server = self.backend.inbox_server();
                 let changed = self.inbox_pane.update(cx, |pane, cx| {
                     cx.notify();
                     pane.connection.see_server(server);
@@ -11039,6 +11040,7 @@ impl DeskApp {
                 });
                 if changed {
                     self.recalculate_confirm_counts(cx);
+                    cx.notify();
                 }
             }
             BackendMsg::OpenWebUi(path_suffix) => {

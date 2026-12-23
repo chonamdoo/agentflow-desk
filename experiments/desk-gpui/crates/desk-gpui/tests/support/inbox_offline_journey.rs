@@ -4,6 +4,7 @@ use super::tool_approval_journey::{Screen, blocked_with, ensure, ready};
 use super::*;
 use crate::bots_pane::LayoutProbe;
 use crate::inbox_pane::InboxPane;
+use crate::inbox_pane::inbox_connection::InboxRecheck;
 use crate::scenarios::state_journey_real_server::read_only_send::Relay;
 
 const CARD: &str = "inbox-row-0-card";
@@ -184,6 +185,13 @@ async fn questions_that_ended_meanwhile_are_told(
         })
     })
     .await?;
+    let before = screen
+        .app
+        .read_with(screen.cx, |app, cx| {
+            let pane = app.inbox_pane.read(cx);
+            (pane.open_items.clone(), pane.question_metas.clone())
+        })
+        .map_err(|e| e.to_string())?;
     screen
         .select(stopped["sessionId"].as_str().unwrap_or_default())
         .await?;
@@ -225,7 +233,44 @@ async fn questions_that_ended_meanwhile_are_told(
             &format!("{wanted} was not told: {told}"),
         )?;
     }
-    Ok(())
+    a_late_list_does_not_bring_back_an_ended_question(screen, before)
+}
+
+fn a_late_list_does_not_bring_back_an_ended_question(
+    screen: &mut Screen<'_>,
+    (items, metas): (
+        Vec<crate::inbox_pane::InboxItemView>,
+        std::collections::HashMap<String, crate::session_question_card::SessionQuestionMeta>,
+    ),
+) -> Result<(), String> {
+    ensure(metas.len() == 2, "both questions had a card")?;
+    let records = records(screen)?
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let left = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let generation = app.backend.connection_generation();
+            app.inbox_pane.update(cx, |pane, _| {
+                pane.sync_connection(false, generation);
+                pane.open_items = items;
+                pane.set_question_metas(metas);
+                let round = pane.sync_connection(true, generation)?;
+                let read = InboxRecheck::Read {
+                    records,
+                    bots: Some(Vec::new()),
+                };
+                pane.finish_recheck(round, read)
+                    .then(|| pane.open_items.len() + pane.question_metas.len())
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    ensure(
+        left == Some(0),
+        &format!("an ended question is still open: {left:?}"),
+    )
 }
 
 async fn question_in_conversation(screen: &mut Screen<'_>, open: bool) -> Result<(), String> {
@@ -263,7 +308,15 @@ async fn reconnecting_by_hand_reads_again(
     probe: &LayoutProbe,
 ) -> Result<(), String> {
     let id = "by-hand";
-    only(screen, &[(id, "직접 다시 연결할 요청")]).await?;
+    let ended = "by-hand-ended";
+    only(
+        screen,
+        &[
+            (id, "직접 다시 연결할 요청"),
+            (ended, "끊긴 뒤 승인된 요청"),
+        ],
+    )
+    .await?;
     select(screen, id)?;
     relay.set_cut(true);
     pane(screen, "the recheck button is offered", |pane| {
@@ -276,12 +329,24 @@ async fn reconnecting_by_hand_reads_again(
         pane.actions_blocked() && pane.connection.can_recheck()
     })
     .await?;
+    post(
+        screen,
+        &format!("/api/inbox/{ended}/resolve"),
+        &json!({ "approved": true }),
+    )?;
     relay.set_cut(false);
     select(screen, id)?;
     if offers_recheck(screen)? {
         press_recheck(screen, probe)?;
     }
     live(screen).await?;
+    pane(screen, "the request approved meanwhile is told", |pane| {
+        pane.status_notice
+            .as_deref()
+            .is_some_and(|told| told.contains("‘끊긴 뒤 승인된 요청’ 승인됨"))
+    })
+    .await?;
+    ensure(sent(relay, ended) == 0, "an ended request was answered")?;
     ensure(
         sent(relay, id) == 0 && record(screen, id)?["status"] == "open",
         "reconnecting answered the request by itself",

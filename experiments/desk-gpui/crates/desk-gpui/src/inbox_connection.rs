@@ -188,6 +188,13 @@ impl InboxPane {
                 .any(|record| record.id == id && record.status != InboxItemStatus::Open)
         };
         self.open_items.retain(|item| !settled(&item.id));
+        self.malformed_question_ids.retain(|id| !settled(id));
+        self.attach_retry.retain_open(&self.open_items);
+        if self.question_metas.keys().any(|id| settled(id)) {
+            let mut metas = std::mem::take(&mut self.question_metas);
+            metas.retain(|id, _| !settled(id));
+            self.set_question_metas(metas);
+        }
         if self.selected_item_id.as_deref().is_some_and(settled) {
             self.selected_item_id = None;
         }
