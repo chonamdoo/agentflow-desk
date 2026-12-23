@@ -46,6 +46,8 @@ struct WebhookIngress {
     limits: String,
 }
 
+const NEEDS_BOTH: &str = "이 Mac의 주소예요. 요청에 서명과 Desk 토큰이 모두 있어야 받아요.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WebhookState {
     Loading,
@@ -231,8 +233,12 @@ impl ChannelsOpsView {
                 )
             }
             WebhookState::Ready(webhook) => {
-                let mut card = card;
-                for (ix, address) in self.webhook_addresses().into_iter().enumerate() {
+                let addresses = self.webhook_addresses();
+                let receiving = addresses
+                    .iter()
+                    .any(|address| address.receives == Receives::Yes);
+                let mut card = card.when(receiving, |card| card.child(note(palette, NEEDS_BOTH)));
+                for (ix, address) in addresses.into_iter().enumerate() {
                     let label = format!("주소 · {}", address.provider);
                     let shown = match address.receives {
                         Receives::Yes => address.url.clone().unwrap_or(address.path),
