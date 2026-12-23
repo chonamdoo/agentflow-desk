@@ -662,6 +662,24 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
     assert!(sess["totals"]["resolvedCostUsd"].is_null());
     assert_eq!(sess["totals"]["costStatus"], "partial");
 
+    for (id, provider) in [("acc-claude-rec", "claude"), ("acc-codex-zero", "codex")] {
+        let (st, created) = fx
+            .req_json(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "label": id,
+                    "providerKind": provider,
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": format!("profiles/{id}")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
     let past_reset =
         (Utc::now() - Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let next_reset =
