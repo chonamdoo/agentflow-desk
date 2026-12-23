@@ -955,7 +955,7 @@ fun AgentFlowAppShell(
                     LaunchedEffect(homeState.activeHost, key.sessionId) {
                         sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
                     }
-                    val sideChatParent = key.sessionId.takeIf { snapshot?.sideChatAvailable == true && !homeState.authExpired }
+                    val sideChatParent = key.sessionId.takeIf { !homeState.authExpired }
                     LaunchedEffect(homeState.activeHost, sideChatParent) {
                         sideChatViewModel.bind(homeState.activeHost, sideChatParent)
                     }
@@ -985,12 +985,14 @@ fun AgentFlowAppShell(
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
                     ReadFinishedAnswers(
+                        screen = key.sessionId,
                         conversation = key.sessionId,
-                        loaded = sessionSynced && !projectSessionState.isLoading && projectSessionState.errorMessage == null,
-                        active = projectSessionState.session?.isActiveTurn == true || projectSessionState.turnStartedAtEpochMs != null,
-                        answer = latestAnswer(projectSessionState.messages, { it.role }) { message ->
-                            SpokenAnswer(message.messageId, message.displayContent).takeIf { !message.isError }
-                        },
+                        loaded = sessionSynced && !projectSessionState.isLoading,
+                        loadEpoch = projectSessionState.historyEpoch,
+                        active = projectSessionState.session?.isActiveTurn == true ||
+                            projectSessionState.turnStartedAtEpochMs != null,
+                        stopped = projectSessionState.isInterrupting,
+                        answer = projectAnswer(projectSessionState.messages),
                         prefs = prefs,
                         speaker = speaker,
                     )
@@ -999,10 +1001,7 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    Column(modifier = Modifier.fillMaxSize()) {
-                    if (chatRoot) updateNotice()
                     ProjectSessionScreen(
-                        modifier = Modifier.weight(1f),
                         onOpenDrawer = if (chatRoot) ({ drawer = ProjectDrawer.MENU }) else null,
                         onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                         headerStatus = chatStatus,
@@ -1012,8 +1011,12 @@ fun AgentFlowAppShell(
                                 state = sideChatState,
                                 past = pastSideChats,
                                 entry = AskAside(
-                                    blockedReason = "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요.".takeIf {
-                                        projectSessionState.session?.provider?.trim()?.lowercase() in snapshot?.providersWithoutReadOnly.orEmpty()
+                                    blockedReason = when {
+                                        snapshot?.sideChatAvailable == false ->
+                                            "이 컴퓨터의 AgentFlow는 따로 물어보기를 지원하지 않아요."
+                                        projectSessionState.session?.provider?.trim()?.lowercase() in snapshot?.providersWithoutReadOnly.orEmpty() ->
+                                            "이 대화의 AI는 읽기만 하게 할 수 없어서 따로 물어볼 수 없어요."
+                                        else -> null
                                     },
                                     onOpen = sideChatViewModel::open,
                                 ),
@@ -1094,7 +1097,6 @@ fun AgentFlowAppShell(
                             null
                         },
                     )
-                    }
                 }
                 entry<AppDestination.Bots> {
                     LaunchedEffect(connected) {
@@ -1429,11 +1431,13 @@ fun AgentFlowAppShell(
                         }
                     }
                     ReadFinishedAnswers(
-                        conversation = "${key.botId}/${botLiveState.conversationId}",
-                        loaded = botLiveState.bot?.botId == key.botId && botLiveState.conversationId != null &&
-                            !botLiveState.isLoadingHistory && botLiveState.historyError == null,
+                        screen = key.botId,
+                        conversation = botLiveState.conversationId,
+                        loaded = botLiveState.bot?.botId == key.botId && !botLiveState.isLoadingHistory,
+                        loadEpoch = botLiveState.historyEpoch,
                         active = botLiveState.hasPendingReply,
-                        answer = latestAnswer(botLiveState.chatMessages, { it.role }) { SpokenAnswer(it.messageId, it.content) },
+                        stopped = botLiveState.conversationStop?.phase?.isInProgress == true,
+                        answer = botAnswer(botLiveState.chatMessages),
                         prefs = prefs,
                         speaker = speaker,
                     )
