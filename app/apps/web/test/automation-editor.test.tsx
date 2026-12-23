@@ -84,7 +84,7 @@ describe("the automation editor", () => {
 
     useLocaleStore.getState().setLanguage("ko");
     renderWithClient(<TriggerEditor trigger={trigger} onChange={() => {}} projectTimezone="UTC" />);
-    expect(screen.getByRole("combobox", { name: "Event" }).textContent).toBe(
+    expect(screen.getByRole("combobox", { name: "이벤트" }).textContent).toBe(
       "세션의 PR에 수정이 필요할 때",
     );
     const koGroup = placeholdersFor(trigger, "ko").find((g) => g.group === "PR 피드백");
