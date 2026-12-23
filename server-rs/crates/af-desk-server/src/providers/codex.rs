@@ -19,6 +19,7 @@ use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
@@ -230,6 +231,7 @@ impl ProviderAdapter for CodexAdapter {
             blocked_files: &["auth.json"],
         }),
         login_store: None,
+        login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[
@@ -806,6 +808,11 @@ impl TurnLauncher for CodexAdapter {
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Codex,
+                    request.isolation,
+                    request.permission.policy() != TurnPermissionPolicy::FullBypass,
+                ),
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -1771,6 +1778,7 @@ pub(crate) async fn unarchive_codex_thread(
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -1784,6 +1792,7 @@ pub(crate) async fn unarchive_codex_thread(
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -1812,6 +1821,7 @@ pub(crate) async fn archive_codex_thread(
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
+        login_guard: LoginDirGuard::Unguarded,
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {
