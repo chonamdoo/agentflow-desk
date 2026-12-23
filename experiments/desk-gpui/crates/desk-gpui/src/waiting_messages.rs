@@ -6,6 +6,7 @@ use desk_protocol::{Item, ItemRecord, ItemStatus, Turn, TurnStatus};
 
 use super::chat_send::SendIntent;
 use super::{ThreadItemView, ThreadRoleKind};
+use crate::backend::sanitize_user_prompt;
 use crate::composer::ComposerAttachment;
 
 pub const SENT_BADGE: &str = "나";
@@ -62,6 +63,17 @@ pub fn next_prompt_began(
     }
 }
 
+pub fn same_prompt(typed: &str, shown: &str) -> bool {
+    sanitize_user_prompt(typed) == shown.trim()
+}
+
+fn shows(item: &ThreadItemView, intent: &SendIntent) -> bool {
+    let text = sanitize_user_prompt(&intent.content.text);
+    item.body
+        .strip_prefix(text.as_str())
+        .is_some_and(|files| files.is_empty() == intent.content.files.is_empty())
+}
+
 #[derive(Default)]
 pub struct WaitingSends(VecDeque<Arc<SendIntent>>);
 
@@ -85,15 +97,38 @@ impl WaitingSends {
         let place = self
             .0
             .iter()
-            .position(|intent| intent.content.text.trim() == prompt.trim());
+            .position(|intent| same_prompt(&intent.content.text, prompt));
         files(self.0.drain(..place.unwrap_or(0)))
     }
 
     pub fn start(&mut self, prompt: &str) -> Vec<ComposerAttachment> {
         let started = self
             .0
-            .pop_front_if(|intent| intent.content.text.trim() == prompt.trim());
+            .pop_front_if(|intent| same_prompt(&intent.content.text, prompt));
         files(started.into_iter())
+    }
+
+    pub fn drop_cancelled(
+        &mut self,
+        before: &[ThreadItemView],
+        after: &[ThreadItemView],
+    ) -> Vec<ComposerAttachment> {
+        let cancelled = |item: &&ThreadItemView| item.badge == NOT_SENT_BADGE;
+        let known: Vec<&str> = before
+            .iter()
+            .filter(cancelled)
+            .map(|item| item.id.as_str())
+            .collect();
+        let mut dropped = Vec::new();
+        for item in after.iter().filter(cancelled) {
+            if known.contains(&item.id.as_str()) {
+                continue;
+            }
+            if let Some(place) = self.0.iter().position(|intent| shows(item, intent)) {
+                dropped.extend(self.0.remove(place));
+            }
+        }
+        files(dropped.into_iter())
     }
 
     pub fn clear(&mut self) -> Vec<ComposerAttachment> {

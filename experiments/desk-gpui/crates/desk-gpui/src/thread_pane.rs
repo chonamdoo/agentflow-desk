@@ -4484,13 +4484,12 @@ impl ThreadPane {
         }
         let trimmed = raw_text.trim();
         let echoes_local = self.working_last_user_item_id.is_none()
-            && self
-                .working_last_prompt
-                .as_ref()
-                .map(|s| s.as_ref())
-                .unwrap_or("")
-                .trim()
-                == trimmed;
+            && waiting_messages::same_prompt(
+                self.working_last_prompt
+                    .as_ref()
+                    .map_or("", |text| text.as_ref()),
+                trimmed,
+            );
         self.working_last_user_item_id = Some(item_id);
         if !echoes_local {
             self.working_last_prompt =
@@ -4797,6 +4796,10 @@ impl ThreadPane {
                 &items,
                 self.working_last_user_item_id.is_none(),
             );
+        if was_same_session {
+            let cancelled = self.waiting_sends.drop_cancelled(&self.items, &items);
+            self.release_attachments(&cancelled);
+        }
         self.displayed_session_id = Some(sid);
         self.items = items;
         if self.working_last_prompt.is_none()
