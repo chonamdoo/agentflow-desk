@@ -107,7 +107,7 @@ export function formatAttachBlockedReason(blocked: AfAttachBlocked, now?: number
       if (blocked.count !== null) parts.push(`${blocked.count}회`);
       if (blocked.until) {
         const formattedUntil = Number.isFinite(Date.parse(blocked.until))
-          ? until(blocked.until, now)
+          ? until(blocked.until, "ko", now)
           : blocked.until;
         parts.push(`재시도 예정: ${formattedUntil}`);
       }

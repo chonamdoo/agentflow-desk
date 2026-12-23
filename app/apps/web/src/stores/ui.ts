@@ -25,6 +25,7 @@ interface UiState {
   worktreeRemovalSessionId: string | null;
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
+  stopAllOpen: boolean;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   /** A native browser view is on screen (toasts move away from it). */
@@ -39,6 +40,7 @@ interface UiState {
   setWorktreeRemovalSessionId: (sessionId: string | null) => void;
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
+  setStopAllOpen: (open: boolean) => void;
   setNavOpen: (open: boolean) => void;
   setNativeBrowserShown: (shown: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
@@ -79,6 +81,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   worktreeRemovalSessionId: null,
   addProjectOpen: false,
   shortcutsOpen: false,
+  stopAllOpen: false,
   navOpen: false,
   nativeBrowserShown: false,
   composerBounds: null,
@@ -102,6 +105,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setWorktreeRemovalSessionId: (worktreeRemovalSessionId) => set({ worktreeRemovalSessionId }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  setStopAllOpen: (stopAllOpen) => set({ stopAllOpen }),
   setNavOpen: (navOpen) => set({ navOpen }),
   setNativeBrowserShown: (nativeBrowserShown) => set({ nativeBrowserShown }),
   setComposerBounds: (composerBounds) => {

@@ -298,8 +298,8 @@ function QueuedMessagesTray({
     .join(" · ");
   const waitText = next
     ? lang === "ko"
-      ? `다음 대기 ${ageShort(next, now)}`
-      : `next waiting ${ageShort(next, now)}`
+      ? `다음 대기 ${ageShort(next, lang, now)}`
+      : `next waiting ${ageShort(next, lang, now)}`
     : "";
   const waitTitle = next
     ? lang === "ko"
