@@ -618,6 +618,90 @@ else
   fail "cloud-host.sh up --dry-run"
 fi
 
+DRY_DEPLOY=$(bash "$GCP_DIR/cloud-host.sh" deploy --project test-proj --dry-run)
+if printf '%s\n' "$DRY_DEPLOY" | grep -q 'afdesk-hostctl deploy --release' && \
+   printf '%s\n' "$DRY_DEPLOY" | grep -q '35.235.240.0/20' && \
+   printf '%s\n' "$DRY_DEPLOY" | grep -q 'firewall-zero-ingress.sh --check --project test-proj'; then
+  pass "cloud-host.sh deploy --dry-run prints the IAP window and the hostctl command"
+else
+  fail "cloud-host.sh deploy --dry-run"
+fi
+
+DEPLOY_REPO="$TMP_DIR/deploy-repo"
+DEPLOY_CONFIG="server-rs/crates/af-desk-server/src/config.rs"
+mkdir -p "$DEPLOY_REPO/deploy" "$DEPLOY_REPO/skills" "$DEPLOY_REPO/$(dirname "$DEPLOY_CONFIG")"
+cp -R "$SCRIPT_DIR" "$DEPLOY_REPO/deploy/vm"
+cp "$SCRIPT_DIR/../../$DEPLOY_CONFIG" "$DEPLOY_REPO/$DEPLOY_CONFIG"
+printf 'x\n' > "$DEPLOY_REPO/skills/x"
+deploy_git() {
+  git -C "$DEPLOY_REPO" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+deploy_git init -q
+deploy_git add -A
+deploy_git commit -q -m one
+deploy_git commit -q --allow-empty -m two
+deploy_git update-ref refs/remotes/origin/main HEAD
+DEPLOY_SHA=$(deploy_git rev-parse HEAD)
+
+MOCK_BIN_DEPLOY="$TMP_DIR/bin-deploy"
+mkdir -p "$MOCK_BIN_DEPLOY"
+cat > "$MOCK_BIN_DEPLOY/gcloud" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "$MOCK_LOG"
+case "\$*" in
+  *"compute firewall-rules list "*) cat "$TMP_DIR/fw-good-v6.json" ;;
+  *"compute scp "*) tar -tzf "\$3" > "$TMP_DIR/deploy-files.txt" ;;
+  *"compute ssh "*"sudo -n true"*) ;;
+  *"compute ssh "*) cat > "$TMP_DIR/deploy-remote.sh"; exit "\${FAKE_DEPLOY_CODE:-0}" ;;
+esac
+EOF
+chmod +x "$MOCK_BIN_DEPLOY/gcloud"
+
+run_cloud_deploy() {
+  : > "$MOCK_LOG"
+  env PATH="$MOCK_BIN_DEPLOY:$PATH" FAKE_DEPLOY_CODE="$1" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
+    deploy --project test-proj --desk-home "$TMP_DIR/desk-home-deploy"
+}
+
+for code in 0 1 3 4; do
+  rc=0
+  run_cloud_deploy "$code" >/dev/null 2>&1 || rc=$?
+  opened=$(grep -n 'firewall-rules create afdesk-bootstrap-iap-ssh .*--source-ranges=35.235.240.0/20' "$MOCK_LOG" | cut -d: -f1)
+  handed=$(grep -n 'compute ssh .*BUILD_NUMBER=2 ' "$MOCK_LOG" | cut -d: -f1)
+  closed=$(grep -n 'firewall-rules delete afdesk-bootstrap-iap-ssh' "$MOCK_LOG" | cut -d: -f1)
+  audited=$(grep -n 'firewall-rules list ' "$MOCK_LOG" | cut -d: -f1)
+  if [ "$rc" -eq "$code" ] && [ "${opened:-0}" -gt 0 ] && [ "${opened:-0}" -lt "${handed:-0}" ] && \
+     [ "${handed:-0}" -lt "${closed:-0}" ] && [ "${closed:-0}" -lt "${audited:-0}" ]; then
+    pass "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule"
+  else
+    fail "mocked gcloud: cloud-host.sh deploy returns $code and closes the IAP rule (rc=$rc open=$opened ssh=$handed delete=$closed audit=$audited)"
+  fi
+done
+if bash -n "$TMP_DIR/deploy-remote.sh" && \
+   grep -q "^/usr/local/sbin/afdesk-hostctl deploy --release " "$TMP_DIR/deploy-remote.sh" && \
+   grep -q "RELEASE_SHA='$DEPLOY_SHA'" "$MOCK_LOG" && \
+   grep -q '^./vm/afdesk-release.py$' "$TMP_DIR/deploy-files.txt" && \
+   ! grep -q 'install .*/usr/local/bin' "$TMP_DIR/deploy-remote.sh"; then
+  pass "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
+else
+  fail "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
+fi
+
+deploy_git commit -q --allow-empty -m not-main
+if ! run_cloud_deploy 0 >/dev/null 2>&1 && [ ! -s "$MOCK_LOG" ]; then
+  pass "cloud-host.sh deploy refuses a commit that is not on main before opening the firewall"
+else
+  fail "cloud-host.sh deploy refuses a commit that is not on main before opening the firewall"
+fi
+
+if ! grep -Eq 'release/\{?af,?.*af-desk-(server|host).*/usr/local/bin' "$GCP_DIR/cloud-host.sh" && \
+   grep -Fq -- '--first-release "$WORK/release"' "$GCP_DIR/cloud-host.sh"; then
+  pass "cloud-host.sh up installs the server through the release layout"
+else
+  fail "cloud-host.sh up installs the server through the release layout"
+fi
+
 REG_HOME="$TMP_DIR/desk-home-reg"
 if bash "$GCP_DIR/cloud-host.sh" register \
   --desk-home "$REG_HOME" \
