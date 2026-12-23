@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.ThinkMemoViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -89,6 +90,7 @@ internal fun WorkspaceScreen(
     onRequest: (String) -> Unit,
     onSession: (String, String) -> Unit,
     onEvidence: (String) -> Unit,
+    think: ThinkMemoViewModel? = null,
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
     start: ProjectStart = ProjectStart.LIST,
@@ -223,7 +225,11 @@ internal fun WorkspaceScreen(
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    else -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
+                                    think == null -> WorkspaceNote(workspace.noteEditor(host, project.projectId))
+                                    else -> ThinkMemo(workspace.noteEditor(host, project.projectId), think, host, project.projectId, snapshot.thinkSessions, onRefresh) {
+                                        showNote = false
+                                        onSession(it, "생각 정리")
+                                    }
                                 }
                             }
                         }

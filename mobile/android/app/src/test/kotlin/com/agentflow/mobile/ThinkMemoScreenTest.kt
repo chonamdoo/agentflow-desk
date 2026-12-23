@@ -1,0 +1,271 @@
+package com.agentflow.mobile
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.ThinkSessionRow
+import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.ThinkRepository
+import com.agentflow.mobile.domain.repository.ThinkStart
+import com.agentflow.mobile.domain.repository.TranscriptHit
+import com.agentflow.mobile.domain.repository.Workspace
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.ThinkMemoViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
+class ThinkMemoScreenTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private class Notes : Workspace {
+        var stored = ""
+
+        private fun <T> unused(): Result<T> = Result.failure(IllegalStateException("unused"))
+        override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> {
+            val change = query as ProjectQuery.Note
+            change.text?.let { stored = it }
+            return Result.success(ProjectRecord.Note(stored))
+        }
+        override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = unused<String>()
+        override suspend fun catalog(host: HostProfile) = unused<List<com.agentflow.mobile.domain.repository.CatalogTool>>()
+        override suspend fun installs(host: HostProfile) = unused<List<com.agentflow.mobile.domain.repository.InstalledTool>>()
+        override suspend fun connectors(host: HostProfile) = unused<List<com.agentflow.mobile.core.model.ConnectorHealthSummary>>()
+        override suspend fun tickets(host: HostProfile) = unused<List<com.agentflow.mobile.domain.repository.ChannelTicket>>()
+        override suspend fun flowRuns(host: HostProfile) = unused<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>()
+        override suspend fun flows(host: HostProfile, bot: String) = unused<List<com.agentflow.mobile.domain.repository.BotFlow>>()
+        override suspend fun imageEngines(host: HostProfile) = unused<List<com.agentflow.mobile.domain.repository.ImageEngine>>()
+        override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) = unused<WorkspacePage<TranscriptHit>>()
+        override suspend fun archive(host: HostProfile, project: String, cursor: String?) = unused<WorkspacePage<com.agentflow.mobile.core.model.ProjectSessionSummary>>()
+        override suspend fun vision(host: HostProfile, project: String) = unused<String>()
+    }
+
+    private class Starts : ThinkRepository {
+        val sent = mutableListOf<String>()
+        var answer = CompletableDeferred<ThinkStart>()
+
+        override suspend fun start(host: HostProfile, text: String): ThinkStart {
+            sent += text
+            return answer.await()
+        }
+    }
+
+    private val notes = Notes()
+    private val starts = Starts()
+    private val opened = mutableListOf<String>()
+    private var refreshed = 0
+    private var recent by mutableStateOf(emptyList<ThinkSessionRow>())
+
+    private fun show(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
+        val host = HostProfile(
+            id = "h",
+            displayName = "컴퓨터",
+            baseUrl = "http://127.0.0.1:1",
+            scope = scope.wire,
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+        )
+        val workspace = WorkspaceViewModel(notes, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val think = ThinkMemoViewModel(starts)
+        compose.setContent {
+            AgentFlowTheme {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = DeskSnapshot(
+                        serverVersion = "1", generatedAt = "", estop = EstopState(false),
+                        bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
+                        notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
+                        projects = listOf(RegisteredProject("p", "책방")),
+                        thinkSessions = recent,
+                    ),
+                    splitProjects = false, selected = "p", onSelectProject = {},
+                    online = true, scope = host.scope, workspace = workspace,
+                    onRefresh = { refreshed++ },
+                    onSearch = {}, onRequest = {}, onSession = { id, _ -> opened += id }, onEvidence = {},
+                    onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
+                    think = think,
+                )
+            }
+        }
+        compose.onNodeWithText("프로젝트 관리").performClick()
+        openMemo()
+    }
+
+    private fun openMemo() {
+        compose.onNodeWithText("생각 정리").performScrollTo().performClick()
+        compose.waitForIdle()
+    }
+
+    private fun write(text: String) = compose.onNodeWithTag("project-note").performTextInput(text)
+
+    private fun startButton() = compose.onNodeWithTag("project-note-think")
+
+    private fun press() {
+        startButton().performScrollTo().performClick()
+        compose.waitForIdle()
+    }
+
+    private fun answer(result: ThinkStart) {
+        starts.answer.complete(result)
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun aBlankMemoCannotBeSentAndSavingSendsNothing() {
+        show()
+
+        startButton().assertIsNotEnabled()
+        write("   ")
+        startButton().assertIsNotEnabled()
+        write("할 일")
+        startButton().assertIsEnabled()
+        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithTag("project-note-close").performClick()
+        compose.waitForIdle()
+
+        assertEquals("   할 일", notes.stored)
+        assertEquals(emptyList<String>(), starts.sent)
+    }
+
+    @Test
+    fun pressingTwiceOrReopeningStartsOneConversationThenClearsTheMemoAndOpensIt() {
+        show()
+        write("할 일")
+
+        press()
+        startButton().assertIsNotEnabled()
+        compose.onNodeWithTag("project-note-close").performClick()
+        openMemo()
+        startButton().assertIsNotEnabled()
+        compose.onNodeWithTag("project-note-erase").assertIsNotEnabled()
+        answer(ThinkStart.Started("s1"))
+
+        assertEquals(listOf("할 일"), starts.sent)
+        assertEquals(listOf("s1"), opened)
+        assertEquals("", notes.stored)
+        assertEquals(1, refreshed)
+    }
+
+    @Test
+    fun aRefusedStartKeepsTheMemoAndSaysWhy() {
+        show()
+        write("할 일")
+
+        press()
+        answer(ThinkStart.Refused("계정을 먼저 고르세요."))
+
+        assertEquals("할 일", notes.stored)
+        compose.onNodeWithText("계정을 먼저 고르세요.", substring = true).performScrollTo().assertIsDisplayed()
+        assertEquals(emptyList<String>(), opened)
+        startButton().assertIsEnabled()
+    }
+
+    @Test
+    fun aLostAnswerSaysItMayHaveStartedAndDoesNotSendAgain() {
+        show()
+        write("할 일")
+
+        press()
+        answer(ThinkStart.NoAnswer)
+
+        compose.onNodeWithText("대화가 시작됐을 수 있으니", substring = true).performScrollTo().assertIsDisplayed()
+        assertEquals("할 일", notes.stored)
+        assertEquals(listOf("할 일"), starts.sent)
+        assertEquals(1, refreshed)
+    }
+
+    @Test
+    fun aViewOnlyPhoneKeepsWritingAndErasingButCannotStart() {
+        show(MobileScope.MOBILE_READONLY)
+
+        write("읽기 전용 메모")
+        compose.onNodeWithText("저장").performClick()
+        compose.waitForIdle()
+
+        assertEquals("읽기 전용 메모", notes.stored)
+        startButton().assertIsNotEnabled()
+        compose.onNodeWithText("보기 전용 기기에서는 생각 정리를 시작할 수 없어요.").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithTag("project-note-erase-confirm").performClick()
+        compose.waitForIdle()
+        assertEquals("", notes.stored)
+    }
+
+    @Test
+    fun erasingAsksOnceAndCancelKeepsTheMemo() {
+        notes.stored = "남길 글"
+        show()
+
+        compose.onNodeWithText("이 휴대폰에만 남아요. 누르기 전에는 보내지 않아요.").assertIsDisplayed()
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        assertEquals("남길 글", notes.stored)
+
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithTag("project-note-erase-confirm").performClick()
+        compose.waitForIdle()
+
+        assertEquals("", notes.stored)
+        compose.onNodeWithTag("project-note-erase").assertIsNotEnabled()
+        assertEquals(emptyList<String>(), starts.sent)
+    }
+
+    @Test
+    fun anUnsavedDraftCanBeErasedToo() {
+        show()
+        write("저장 전 글")
+
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithTag("project-note-erase-confirm").performClick()
+        compose.waitForIdle()
+
+        startButton().assertIsNotEnabled()
+        compose.onNodeWithTag("project-note-erase").assertIsNotEnabled()
+        assertEquals("", notes.stored)
+    }
+
+    @Test
+    fun earlierConversationsAreListedUnderTheMemoAndOpenOnTap() {
+        show()
+
+        compose.onNodeWithText("지난 생각 정리").assertDoesNotExist()
+        compose.runOnIdle { recent = listOf(ThinkSessionRow("s2", "다음 분기 생각", System.currentTimeMillis() - 7_200_000L)) }
+
+        compose.onNodeWithText("지난 생각 정리").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("2시간 전").assertIsDisplayed()
+        compose.onNodeWithText("다음 분기 생각").performClick()
+        compose.waitForIdle()
+
+        assertEquals(listOf("s2"), opened)
+        compose.onNodeWithTag("project-note").assertDoesNotExist()
+    }
+}

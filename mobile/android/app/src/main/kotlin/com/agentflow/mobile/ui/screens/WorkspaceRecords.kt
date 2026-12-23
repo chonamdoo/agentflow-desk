@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import com.agentflow.mobile.viewmodel.NoteState
 import com.agentflow.mobile.viewmodel.ProjectNoteEditor
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
@@ -56,12 +57,12 @@ internal fun <T> WorkspaceChoices(
 }
 
 @Composable
-internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
+internal fun WorkspaceNote(editor: ProjectNoteEditor, locked: Boolean = false, actions: @Composable (NoteState) -> Unit = {}) {
     val state by editor.state.collectAsStateWithLifecycle()
     LaunchedEffect(editor) { editor.load() }
     DsCard {
         SectionLabel("생각 정리")
-        Text("이 기기에만 암호화해 저장합니다.")
+        Text("이 휴대폰에만 남아요. 누르기 전에는 보내지 않아요.")
         state.failure?.let {
             NoticeBox("메모를 확인하세요", it)
             TextButton(editor::load) { Text("다시 시도") }
@@ -72,15 +73,17 @@ internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
                 onValueChange = editor::edit,
                 label = { Text("프로젝트 메모") },
                 modifier = Modifier.fillMaxWidth().testTag("project-note"),
-                readOnly = !writable || state.busy,
+                readOnly = locked || state.busy,
                 minLines = 4,
                 maxLines = 8,
             )
             if (state.saved) Text("저장했습니다")
-            if (writable) TextButton(
-                enabled = !state.busy && state.text != state.original && state.failure == null,
+            TextButton(
+                enabled = !locked && !state.busy && state.text != state.original && state.failure == null,
                 onClick = editor::save,
             ) { Text(if (state.busy) "저장 중" else "저장") }
+            EraseMemoButton(editor, state, locked)
+            actions(state)
         } else if (state.failure == null) {
             Text("메모를 불러오는 중")
         }

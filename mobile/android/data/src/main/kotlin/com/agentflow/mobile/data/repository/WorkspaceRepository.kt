@@ -82,7 +82,7 @@ class WorkspaceRepository @Inject constructor(
     }
 
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
-        request(host, write = query is ProjectQuery.Note && query.text != null) { binding ->
+        request(host) { binding ->
             fun checkConnection() {
                 val endpoint = registry.snapshot()
                 if (endpoint == null || endpoint.binding !== binding || endpoint.isRevoked ||

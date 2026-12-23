@@ -82,7 +82,7 @@ class WorkspaceRecordsTest {
             assertFalse(commands.toString().contains("private"))
             val viewer = current.copy(scope = "mobile:readonly")
             hosts.activeProfile.value = viewer
-            assertTrue(workspace.record(viewer, "p", ProjectQuery.Note("x", "")).isFailure)
+            assertEquals(ProjectRecord.Note("x"), workspace.record(viewer, "p", ProjectQuery.Note("x", "")).getOrThrow())
             registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs + 1)
             assertTrue(workspace.record(viewer, "p", git).isFailure)
             assertEquals(4, server.requestCount)
