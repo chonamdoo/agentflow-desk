@@ -267,7 +267,13 @@ describe("bot helpers", () => {
   };
 
   it("warns about no provider while the server's provider list is empty", async () => {
-    serveBot({ ...SAVED, subAgents: [{ harness: "unrunnable", accountId: "u1" }] });
+    serveBot({
+      ...SAVED,
+      subAgents: [
+        { harness: "unrunnable", accountId: "u1" },
+        { harness: "claude", accountId: "removed" },
+      ],
+    });
     await openPanel([true, true], false, {
       extra: [keyed("u1", { providerKind: "unrunnable", defaultModel: "u-1" })],
       providers: [],

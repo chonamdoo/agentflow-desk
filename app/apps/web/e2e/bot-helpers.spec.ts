@@ -81,6 +81,31 @@ function fakeProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     `exec '${provider}' "$@"`,
     "",
   ].join("\n");
+  const events = [
+    { type: "thread.started", thread_id: "thread-helpers" },
+    { type: "item.completed", item: { type: "agent_message", id: "i-0", text: "HELPER FINDING" } },
+    { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
+  ];
+  writeFileSync(join(base, "codex-events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n"));
+  const codex = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "codex-cli 1.0.0"; exit 0; fi',
+    'all="$* $(/bin/cat)"',
+    'case "$all" in',
+    `  *"Execution boundary"*) echo 'codex-helper ' >> '${callLog}';`,
+    `    /bin/cat '${join(base, "codex-events.jsonl")}' ;;`,
+    "  *) exit 1 ;;",
+    "esac",
+    "",
+  ].join("\n");
+  writeFileSync(join(binDir, "codex"), codex, { mode: 0o755 });
+  const cursor = [
+    "#!/bin/sh",
+    `echo 'cursor-helper ' >> '${callLog}'`,
+    `/bin/cat '${part}'`,
+    "",
+  ].join("\n");
+  writeFileSync(join(binDir, "cursor"), cursor, { mode: 0o755 });
   writeFileSync(`${discovery}.json`, `${response}\n`);
   for (const bin of [discovery, join(binDir, "claude")])
     writeFileSync(bin, claude, { mode: 0o755 });
@@ -322,11 +347,43 @@ test("every helper the menu offers is saved and gets work", async ({ page }) => 
     await ask(page, botId, `Split this ${index}`);
     await expect
       .poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 })
-      .toContain("helper ");
+      .toContain(helper.harness === "codex" ? "codex-helper " : `helper ${helper.model}`);
     await expect
       .poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 })
       .toContain("joined ");
   }
+});
+
+test("a saved helper the menu cannot list still gets work and is not called gone", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  const botId = await createBot(page, "saved-bot", "Saved Bot");
+  const saved = { harness: "cursor", accountId: null, model: "composer-e2e", effort: null };
+  await call(page, "PATCH", `/bots/${botId}`, {
+    subagentConfig: { mode: "manual", maxConcurrency: 2, subAgents: [saved] },
+  });
+
+  const panel = await openHelpers(page, botId);
+  await expect(panel.getByText(/이 화면에서 확인할 수 없는 프로바이더예요/)).toBeVisible();
+  await expect(panel.getByText(/일을 맡기지 않아요/)).toHaveCount(0);
+  await panel.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: test.info().outputPath("helpers-saved.png") });
+  await panel.getByTestId("bot-helpers-max").getByRole("button", { name: "3개" }).click();
+  await expect.poll(async () => (await savedHelpers(page, botId)).maxConcurrency).toBe(3);
+  expect((await savedHelpers(page, botId)).subAgents).toMatchObject([
+    { harness: "cursor", model: "composer-e2e" },
+  ]);
+
+  takeCalls();
+  await ask(page, botId, "Split with the saved helper");
+  await expect
+    .poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 })
+    .toContain("cursor-helper ");
+  await expect.poll(() => readFileSync(callLog, "utf8"), { timeout: 30_000 }).toContain("joined ");
 });
 
 test("settings that cannot be read are reset from the same place the warning points to", async ({

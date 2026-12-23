@@ -189,7 +189,10 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
   const registered = accounts.data.accounts;
   const stateNote = { live: null, gone: "accountGone", unverified: "providerUnverified" } as const;
   const noteOf = (spec: HelperSpec) => {
-    const note = stateNote[accountState(spec, registered, descriptors, disabled)];
+    const note =
+      descriptors.length === 0
+        ? null
+        : stateNote[accountState(spec, registered, descriptors, disabled)];
     return [
       registered.find(({ account }) => account.id === spec.accountId)?.account.label,
       spec.role,
