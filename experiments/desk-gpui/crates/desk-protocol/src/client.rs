@@ -1812,7 +1812,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+    pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),

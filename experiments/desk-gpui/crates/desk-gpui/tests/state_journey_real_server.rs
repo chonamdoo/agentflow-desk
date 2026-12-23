@@ -44,7 +44,7 @@ pub(crate) mod live_approval;
 #[path = "scenarios/mac_wiring.rs"]
 mod mac_wiring;
 #[path = "scenarios/read_only_send.rs"]
-mod read_only_send;
+pub(crate) mod read_only_send;
 
 const APPROVAL_BOT_ID: &str = "gpui-891-approval-bot";
 
@@ -647,7 +647,7 @@ fn http_json_request(
     Ok((status, decoded))
 }
 
-fn provision_mobile_token_named(
+pub(crate) fn provision_mobile_token_named(
     base_url: &str,
     owner_token: &str,
     scope: &str,

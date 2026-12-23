@@ -250,6 +250,7 @@ use crate::theme::{
     badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
     space, status_badge, status_pill, target_switcher, transparent, type_scale,
 };
+use crate::thread_pane::session_tool_approvals::{ToolApprovalGate, ToolApprovalLoad};
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
     ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
@@ -3719,6 +3720,7 @@ impl DeskApp {
         let pending_model_patches_for_change = pending_session_model_patches.clone();
         let model_patch_gen_for_change = session_model_patch_gen.clone();
         let backend_for_thread_decide = backend.clone();
+        let backend_for_tool_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
         let thread_active_project_for_new_task = thread_active_project_slot.clone();
@@ -4052,6 +4054,9 @@ impl DeskApp {
                         .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                 }
                 backend_for_thread_decide.decide_inbox(item, approve);
+            }));
+            pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
+                backend_for_tool_decide.decide_tool_approval(approval, approve);
             }));
             let backend_for_thread_refresh_models = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
@@ -5877,6 +5882,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_tool_approvals(cx);
                     app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
                     app.sync_bot_computer_stream(cx);
@@ -7194,6 +7200,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_tool_approvals(cx);
         let mut app_changed = self.set_thread_pending_questions(matching_questions);
         if self.thread_question_notice_session_id.as_deref() != self.active_session_id.as_deref() {
             self.thread_question_notice_session_id = None;
@@ -7202,6 +7209,31 @@ impl DeskApp {
         }
         if app_changed {
             cx.notify();
+        }
+    }
+
+    fn sync_tool_approvals(&mut self, cx: &mut Context<Self>) {
+        let generation = self.backend.connection_generation();
+        let gate = ToolApprovalGate {
+            connected: self.surface_state.connection.connected,
+            signed_out: self.backend.is_session_revoked(),
+            archived: false,
+            af_bound: false,
+            read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
+            full_stop: self.bots_estop,
+            host_hold: self.surface_state.host_mode.mode != HostMode::Normal,
+        };
+        let session_id = self.active_session_id.clone();
+        let load = self.thread_pane.update(cx, |pane, cx| {
+            pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
+        });
+        self.load_tool_approvals(load);
+    }
+
+    fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
+        if let Some(load) = load {
+            self.backend
+                .load_tool_approvals(self.backend.connection_generation(), load);
         }
     }
 
@@ -9444,6 +9476,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HeartbeatAck => {
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.retry_tool_approvals());
+                self.load_tool_approvals(load);
                 if !self.surface_state.connection.connected {
                     self.host_came_back();
                     self.sync_factory_stop(cx);
@@ -9834,6 +9870,12 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    let load = self
+                        .thread_pane
+                        .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
+                    self.load_tool_approvals(load);
+                }
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
@@ -11273,6 +11315,8 @@ impl DeskApp {
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
+                                pane.af_bound_session =
+                                    payload.af_bound.then(|| session_id.clone());
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }
@@ -11337,6 +11381,22 @@ impl DeskApp {
                         });
                     }
                 }
+            }
+            BackendMsg::ToolApprovalsChanged(session_id) => {
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.reload_tool_approvals(&session_id));
+                self.load_tool_approvals(load);
+            }
+            BackendMsg::ToolApprovalsLoaded { load, result } => {
+                self.thread_pane
+                    .update(cx, |pane, cx| pane.tool_approvals_loaded(&load, result, cx));
+            }
+            BackendMsg::ToolApprovalDecided { approval, result } => {
+                let load = self.thread_pane.update(cx, |pane, cx| {
+                    pane.tool_approval_decided(&approval, result.map(|saved| *saved), cx)
+                });
+                self.load_tool_approvals(load);
             }
             BackendMsg::WorkItemsUpdated {
                 session_id,

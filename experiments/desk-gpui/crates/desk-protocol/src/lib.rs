@@ -64,6 +64,7 @@ pub mod setup;
 pub mod starter_issues;
 pub mod state;
 pub mod subagents;
+pub mod tool_approvals;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
@@ -406,6 +407,7 @@ pub use subagents::{
     SubagentReturnBreadcrumb, SubagentStopContext, SubagentStopDenial, SubagentStopPlan,
     clamp_child_autonomy,
 };
+pub use tool_approvals::{SessionToolApproval, ToolApprovalStatus};
 pub use tool_search::{
     MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,

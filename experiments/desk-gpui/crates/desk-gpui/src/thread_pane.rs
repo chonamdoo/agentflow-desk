@@ -4,6 +4,8 @@ pub mod chat_send;
 pub(crate) mod dictation;
 #[path = "send_recovery.rs"]
 mod send_recovery;
+#[path = "session_tool_approvals.rs"]
+pub mod session_tool_approvals;
 #[path = "slash_commands.rs"]
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
@@ -14,6 +16,10 @@ use crate::ui_components::{
     render_wrap_row_between_fit, render_wrap_row_between_tight_clamped,
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
+use session_tool_approvals::{
+    ToolApprovalCard, ToolApprovalFailure, ToolApprovalGate, ToolApprovalLoad, ToolApprovals,
+    is_tool_approval_item,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -26,9 +32,10 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
     McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionContextUsageSummary,
-    SessionTranscriptExport, SessionWorkItem, SlashCommand, StartSessionRequest,
-    SubagentControlCoordinator, SubagentParentProjection, SubagentStopContext, SubagentStopDenial,
-    UpdateSessionRequest, is_fence_close, is_target_fence_info, parse_fence_open,
+    SessionToolApproval, SessionTranscriptExport, SessionWorkItem, SlashCommand,
+    StartSessionRequest, SubagentControlCoordinator, SubagentParentProjection, SubagentStopContext,
+    SubagentStopDenial, UpdateSessionRequest, is_fence_close, is_target_fence_info,
+    parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -1293,6 +1300,7 @@ pub fn can_stop_session(status: &str) -> bool {
 }
 
 pub type SendMessageHandler = Arc<dyn Fn(Arc<SendIntent>) + Send + Sync>;
+pub type ToolApprovalHandler = Arc<dyn Fn(SessionToolApproval, bool) + Send + Sync>;
 pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
@@ -1916,6 +1924,7 @@ pub struct ThreadPane {
     pub session_status: String,
     pub session_archived: bool,
     pub(crate) own_archive: bool,
+    pub(crate) af_bound_session: Option<String>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -1932,6 +1941,7 @@ pub struct ThreadPane {
     pub loading: bool,
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
+    tool_approvals: ToolApprovals,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
     cursor_blink: CursorBlink,
     list_state: ListState,
@@ -1963,6 +1973,7 @@ pub struct ThreadPane {
     search_list_state: Option<ListState>,
     context_menu: Option<ContextMenuTarget>,
     on_decide_approval: Option<ApproveHandler>,
+    on_decide_tool_approval: Option<ToolApprovalHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
     resolve_message_model_selection: Box<MessageModelResolver>,
@@ -2121,6 +2132,7 @@ impl ThreadPane {
             session_status: "idle".to_string(),
             session_archived: false,
             own_archive: false,
+            af_bound_session: None,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -2137,6 +2149,7 @@ impl ThreadPane {
             loading: false,
             error_message: None,
             pending_approvals: Vec::new(),
+            tool_approvals: ToolApprovals::default(),
             folded_approvals: Vec::new(),
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
@@ -2173,6 +2186,7 @@ impl ThreadPane {
             search_list_state: None,
             context_menu: None,
             on_decide_approval: None,
+            on_decide_tool_approval: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
             resolve_message_model_selection: Box::new(|_, _, _, _| None),
@@ -3133,6 +3147,10 @@ impl ThreadPane {
         self.recovery.tick_timer(now_ms)
     }
 
+    pub fn set_on_decide_tool_approval(&mut self, handler: ToolApprovalHandler) {
+        self.on_decide_tool_approval = Some(handler);
+    }
+
     pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
         self.on_decide_approval = Some(handler);
     }
@@ -3975,6 +3993,105 @@ impl ThreadPane {
             approved,
         );
         self.upsert_folded_approval(record);
+    }
+
+    pub fn sync_tool_approvals(
+        &mut self,
+        session_id: Option<&str>,
+        generation: u64,
+        gate: ToolApprovalGate,
+        cx: &mut Context<Self>,
+    ) -> Option<ToolApprovalLoad> {
+        let before = self.approval_cards();
+        let gate = ToolApprovalGate {
+            archived: self.is_session_archived(),
+            af_bound: session_id.is_some() && self.af_bound_session.as_deref() == session_id,
+            ..gate
+        };
+        let load = self.tool_approvals.sync(session_id, generation, gate);
+        if before != self.approval_cards() {
+            cx.notify();
+        }
+        load
+    }
+
+    pub fn reload_tool_approvals(&mut self, session_id: &str) -> Option<ToolApprovalLoad> {
+        self.tool_approvals.reload_for(session_id)
+    }
+
+    pub fn retry_tool_approvals(&mut self) -> Option<ToolApprovalLoad> {
+        self.tool_approvals.retry_failed_load()
+    }
+
+    pub fn tool_approvals_loaded(
+        &mut self,
+        load: &ToolApprovalLoad,
+        result: Result<Vec<SessionToolApproval>, ToolApprovalFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        for record in self.tool_approvals.loaded(load, result) {
+            self.upsert_folded_approval(record);
+        }
+        cx.notify();
+    }
+
+    pub fn tool_approval_decided(
+        &mut self,
+        approval: &SessionToolApproval,
+        result: Result<SessionToolApproval, ToolApprovalFailure>,
+        cx: &mut Context<Self>,
+    ) -> Option<ToolApprovalLoad> {
+        let (record, load) = self.tool_approvals.decided(approval, result);
+        if let Some(record) = record {
+            self.upsert_folded_approval(record);
+        }
+        cx.notify();
+        load
+    }
+
+    pub fn approval_cards(&self) -> Vec<ToolApprovalCard> {
+        let mut cards: Vec<ToolApprovalCard> = self
+            .pending_approvals
+            .iter()
+            .cloned()
+            .map(ToolApprovalCard::from_inbox)
+            .collect();
+        if self.tool_approvals.shows(self.session_id.as_deref()) {
+            cards.extend(self.tool_approvals.cards());
+        }
+        cards
+    }
+
+    fn tool_approval_load_notice(&self) -> Option<&'static str> {
+        self.tool_approvals
+            .shows(self.session_id.as_deref())
+            .then(|| self.tool_approvals.load_notice())
+            .flatten()
+    }
+
+    fn has_pending_approvals(&self) -> bool {
+        !self.pending_approvals.is_empty() || self.tool_approvals.shows(self.session_id.as_deref())
+    }
+
+    fn decide_approval_card(
+        &mut self,
+        item: &InboxItemView,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_tool_approval_item(&item.id) {
+            if let Some(send) = self.on_decide_tool_approval.clone()
+                && let Some(approval) = self.tool_approvals.begin(&item.id, approve)
+            {
+                send(approval, approve);
+            }
+        } else {
+            self.record_inline_approval_decision(item, approve);
+            if let Some(send) = &self.on_decide_approval {
+                send(item.clone(), approve);
+            }
+        }
+        cx.notify();
     }
 
     pub fn mark_last_approval_outcome(&mut self, outcome: ApprovalOutcome) {
@@ -7705,7 +7822,7 @@ impl Render for ThreadPane {
         } else {
             let pane_entity = cx.entity().clone();
             let (top, bottom) =
-                if self.visible_subagents().is_some() && !self.pending_approvals.is_empty() {
+                if self.visible_subagents().is_some() && self.has_pending_approvals() {
                     (space::S1U, space::S1U)
                 } else {
                     (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
@@ -8492,7 +8609,12 @@ impl Render for ThreadPane {
                     )
             });
 
-        if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
+        let approval_cards = self.approval_cards();
+        let approval_load_notice = self.tool_approval_load_notice();
+        if !self.folded_approvals.is_empty()
+            || !approval_cards.is_empty()
+            || approval_load_notice.is_some()
+        {
             let mut approvals_col = div()
                 .w_full()
                 .flex_shrink()
@@ -8504,11 +8626,30 @@ impl Render for ThreadPane {
                 approvals_col =
                     approvals_col.child(render_folded_approval_row(ix, record, palette));
             }
-            if !self.pending_approvals.is_empty() {
-                let (approve_bg, approve_fg) = primary_action_style(palette, true);
-                let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+            if let Some(notice) = approval_load_notice {
+                approvals_col = approvals_col.child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::legacy::T12))
+                        .text_color(rgb(palette.fg3))
+                        .child(notice),
+                );
+            }
+            if !approval_cards.is_empty() {
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
-                for (ix, item) in self.pending_approvals.iter().enumerate() {
+                for (ix, approval) in approval_cards.iter().enumerate() {
+                    let item = &approval.item;
+                    let (can_approve, can_reject) = (approval.can_approve, approval.can_reject);
+                    let (approve_bg, approve_fg) = primary_action_style(palette, can_approve);
+                    let (reject_fg, reject_bg, reject_border) = if can_reject {
+                        danger_pill_colors(palette)
+                    } else {
+                        (
+                            rgb(palette.fg4),
+                            rgb(palette.s2),
+                            rgba(palette.border_subtle),
+                        )
+                    };
                     let approve_item = item.clone();
                     let reject_item = item.clone();
                     let mut card = amber_rimmed_card(palette)
@@ -8575,6 +8716,17 @@ impl Render for ThreadPane {
                                 .child(humanize_approval_reason_ko(&item.body)),
                         );
                     }
+                    if let Some(notice) = approval.notice {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::legacy::T12))
+                                .line_height(px(type_scale::LH_UI))
+                                .text_color(rgb(palette.fg2))
+                                .child(notice),
+                        );
+                    }
+                    let button_probe = self.layout_probe.clone().filter(|_| ix == 0);
                     card = card.child(
                         div()
                             .w_full()
@@ -8583,6 +8735,16 @@ impl Render for ThreadPane {
                             .items_center()
                             .justify_end()
                             .gap(px(space::S2U))
+                            .when_some(button_probe, |row, probe| {
+                                row.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && let [reject, approve] = children.as_slice()
+                                    {
+                                        map.insert("thread-inline-reject", *reject);
+                                        map.insert("thread-inline-approve", *approve);
+                                    }
+                                })
+                            })
                             .child(
                                 div()
                                     .id(("thread-inline-reject", ix))
@@ -8591,8 +8753,6 @@ impl Render for ThreadPane {
                                     .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
                                     .bg(reject_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
                                     .border_1()
                                     .border_color(reject_border)
                                     .flex()
@@ -8602,14 +8762,15 @@ impl Render for ThreadPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(reject_fg)
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&reject_item, false);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(reject_item.clone(), false);
-                                        }
-                                        cx.notify();
-                                    }))
+                                    .when(can_reject, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(|s| s.shadow(palette.lift_2()))
+                                            .active(|s| s.shadow(palette.lift_1()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.decide_approval_card(&reject_item, false, cx);
+                                            }))
+                                    })
                                     .child("거절"),
                             )
                             .child(
@@ -8620,9 +8781,6 @@ impl Render for ThreadPane {
                                     .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
                                     .bg(approve_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
-                                    .shadow(palette.lift_1())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8630,14 +8788,16 @@ impl Render for ThreadPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(approve_fg)
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.record_inline_approval_decision(&approve_item, true);
-                                        if let Some(cb) = &this.on_decide_approval {
-                                            cb(approve_item.clone(), true);
-                                        }
-                                        cx.notify();
-                                    }))
+                                    .when(can_approve, |button| {
+                                        button
+                                            .shadow(palette.lift_1())
+                                            .cursor_pointer()
+                                            .hover(|s| s.shadow(palette.lift_2()))
+                                            .active(|s| s.shadow(palette.lift_1()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.decide_approval_card(&approve_item, true, cx);
+                                            }))
+                                    })
                                     .child("승인"),
                             ),
                     );

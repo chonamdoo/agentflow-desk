@@ -28,6 +28,9 @@ use crate::session_question_card::{
 };
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/tool_approval_journey.rs"]
+mod tool_approval_journey;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const HOST_TOKEN: &str = "session-question-journey-token-0123456789abcdef";
@@ -69,7 +72,7 @@ fn write_fake_claude_question_script(bin_dir: &Path, logs_dir: &Path) -> PathBuf
     fs::create_dir_all(logs_dir).expect("mkdir logs_dir");
     let claude_path = bin_dir.join("claude");
     let script = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 
 argv = sys.argv[1:]
 if len(argv) >= 2 and argv[0] == "auth" and argv[1] == "status":
@@ -218,6 +221,23 @@ scenarios = {
     ),
 }
 
+tool_case = re.search(r"SCENARIO:TOOL:(\w+)", init_line)
+if tool_case:
+    case = tool_case.group(1)
+    scenarios = {
+        "SCENARIO:TOOL:": (
+            "reply_tool_" + case + ".json",
+            [
+                {
+                    "request_id": "req-tool-" + case,
+                    "tool_name": "Bash",
+                    "input": {"command": "touch done-" + case},
+                    "marker": os.path.join(logs_dir, "ran-" + case),
+                }
+            ],
+        ),
+    }
+
 log_name = "reply_unknown.json"
 steps = []
 for marker, pair in scenarios.items():
@@ -245,6 +265,9 @@ for step in steps:
         continue
     resp = json.loads(resp_line)
     inner = resp.get("response", {}).get("response", {})
+    if step.get("marker") and inner.get("behavior") == "allow":
+        with open(step["marker"], "a", encoding="utf-8") as f:
+            f.write("ran\n")
     recorded.append({
         "request_id": step["request_id"],
         "behavior": inner.get("behavior"),
@@ -281,15 +304,28 @@ sys.stdout.flush()
     claude_path
 }
 
-fn seed_settings(data_dir: &Path, claude_bin: &Path) {
+fn write_fake_agy(bin_dir: &Path, logs_dir: &Path) -> PathBuf {
+    let path = bin_dir.join("agy");
+    let script = include_str!("support/fake_agy_tool_approval.py").replace(
+        "__LOGS_DIR__",
+        &serde_json::to_string(&logs_dir.display().to_string()).expect("encode logs_dir"),
+    );
+    fs::write(&path, script).expect("write fake agy");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod agy");
+    path
+}
+
+fn seed_settings(data_dir: &Path, claude_bin: &Path, agy_bin: &Path) {
     fs::create_dir_all(data_dir).expect("mkdir data_dir");
     let settings = json!({
         "setupCompleted": true,
         "setup": { "completed": true },
         "providers": {
             "claude": { "path": claude_bin.display().to_string() },
+            "agy": { "path": agy_bin.display().to_string() },
             "allowlist": [
-                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                { "provider": "agy", "model": "gemini-4-neon", "account": "default" }
             ]
         }
     });
@@ -300,7 +336,7 @@ fn seed_settings(data_dir: &Path, claude_bin: &Path) {
     .expect("write settings.json");
 }
 
-fn start_isolated_server(journey: &Journey, token: &str) -> String {
+fn start_isolated_server(journey: &Journey, token: &str, port: u16) -> String {
     let root = &journey.root;
     let data_dir = root.join("data");
     let lock_home = root.join("lock-home");
@@ -313,7 +349,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
     cmd.arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg("0")
+        .arg(port.to_string())
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("--lock-home")
@@ -328,7 +364,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_bin)
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
-        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("bin/agy"))
         .env("AGENT_FLOW_STATE_ROOT", &state_root)
         .env("PATH", format!("{}:{base_path}", root.join("bin").display()))
         .env_remove("AGY_HOME")
@@ -422,6 +458,17 @@ fn create_supervised_session(
     workspace_dir: &Path,
     title: &str,
 ) -> Result<String, String> {
+    let claude = ("claude", "claude-sonnet-4-6");
+    create_provider_session(base_url, project_id, workspace_dir, title, claude)
+}
+
+fn create_provider_session(
+    base_url: &str,
+    project_id: &str,
+    workspace_dir: &Path,
+    title: &str,
+    (provider, model): (&str, &str),
+) -> Result<String, String> {
     let (st, created) = http_json(
         base_url,
         "POST",
@@ -429,8 +476,8 @@ fn create_supervised_session(
         HOST_TOKEN,
         Some(&json!({
             "projectId": project_id,
-            "provider": "claude",
-            "model": "claude-sonnet-4-6",
+            "provider": provider,
+            "model": model,
             "role": "worker",
             "autonomy": "supervised",
             "title": title,
@@ -2530,9 +2577,10 @@ pub fn run() {
     let workspace_dir = root.join("workspace");
     fs::create_dir_all(&workspace_dir).expect("mkdir workspace");
     let claude_bin = write_fake_claude_question_script(&bin_dir, &logs_dir);
-    seed_settings(&data_dir, &claude_bin);
+    let agy_bin = write_fake_agy(&bin_dir, &logs_dir);
+    seed_settings(&data_dir, &claude_bin, &agy_bin);
 
-    let base_url = start_isolated_server(&journey, HOST_TOKEN);
+    let base_url = start_isolated_server(&journey, HOST_TOKEN, 0);
 
     let (st_proj, proj_json) = http_json(
         &base_url,
@@ -2640,6 +2688,23 @@ pub fn run() {
                     &logs_dir,
                 )
                 .await;
+                let outcome = match outcome {
+                    Ok(()) => {
+                        tool_approval_journey::verify(tool_approval_journey::Screen {
+                            cx,
+                            window,
+                            app: &app_entity,
+                            backend: &backend_task,
+                            base_url: &base_url,
+                            project_id: &project_id,
+                            workspace_dir: &workspace_dir,
+                            logs_dir: &logs_dir,
+                            journey: &journey_app,
+                        })
+                        .await
+                    }
+                    failed => failed,
+                };
                 if let Err(err) = outcome {
                     eprintln!("session_question_answer_real_server_journey failed: {err}");
                     journey_app.cleanup();
