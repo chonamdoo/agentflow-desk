@@ -8441,6 +8441,12 @@ pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
     mut provenance: crate::policy_shadow::TurnProvenance,
 ) {
+    crate::policy_shadow::remember_turn_sender_db(
+        &params.db,
+        &params.session.id,
+        &params.turn_id,
+        provenance,
+    );
     let (estop_active, authorized_estop_epoch) = match params.db.get_estop_state() {
         Ok((active, _, epoch)) => (active, epoch),
         Err(_) => (true, -1),

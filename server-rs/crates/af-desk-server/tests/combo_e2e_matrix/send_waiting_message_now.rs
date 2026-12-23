@@ -17,7 +17,7 @@ use crate::common::waiting_messages::{
     answer, answers_when_idle, calls, install, send, snapshot, start_held,
 };
 
-async fn call_as(
+pub(super) async fn call_as(
     harness: &SandboxHarness,
     token: &str,
     method: Method,
@@ -53,7 +53,7 @@ async fn call_as(
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
-async fn phone(harness: &SandboxHarness, scope: &str, projects: &[&str]) -> String {
+pub(super) async fn phone(harness: &SandboxHarness, scope: &str, projects: &[&str]) -> String {
     let (status, pair) = call_as(
         harness,
         SANDBOX_TOKEN,
@@ -102,7 +102,7 @@ async fn waiting(harness: &SandboxHarness, sid: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn waiting_path(harness: &SandboxHarness, sid: &str, text: &str) -> String {
+pub(super) async fn waiting_path(harness: &SandboxHarness, sid: &str, text: &str) -> String {
     waiting(harness, sid)
         .await
         .into_iter()
@@ -111,7 +111,7 @@ async fn waiting_path(harness: &SandboxHarness, sid: &str, text: &str) -> String
         .1
 }
 
-fn open_db(harness: &SandboxHarness) -> DeskDb {
+pub(super) fn open_db(harness: &SandboxHarness) -> DeskDb {
     DeskDb::open(
         &harness.data_dir.join("agentflow.db"),
         Some(&af_desk_db::test_support::migrations_dir()),
@@ -155,25 +155,33 @@ async fn every_provider_sends_the_chosen_message_now_and_the_rest_in_order() {
 const FULL_ACCESS: &str = "--dangerously-skip-permissions";
 const RUN_MARK: &str = "@@run ";
 
-fn install_recording(harness: &SandboxHarness, provider: SupportedProvider) -> PathBuf {
+pub(super) fn install_recording(harness: &SandboxHarness, provider: SupportedProvider) -> PathBuf {
     install(harness, provider);
     let binary = harness.bin_dir.join(provider.descriptor().binary_name);
     let recorded = harness.root.join("arguments");
-    let script = std::fs::read_to_string(&binary).expect("fake CLI");
-    let recording = format!(
-        "set -eu\nprintf '{RUN_MARK}%s\\n' \"$*\" >> \"{}\"\n",
-        recorded.display()
-    );
-    assert!(script.contains("set -eu\n"));
-    write_executable(&binary, &script.replacen("set -eu\n", &recording, 1));
+    let mut script = std::fs::read_to_string(&binary).expect("fake CLI");
+    for (line, added) in [
+        ("set -eu\n", "arguments=\"$*\"\n".to_string()),
+        (
+            "take() {\n",
+            format!(
+                "  printf '{RUN_MARK}%s\\n' \"$arguments\" >> \"{}\"\n",
+                recorded.display()
+            ),
+        ),
+    ] {
+        assert!(script.contains(line));
+        script = script.replacen(line, &format!("{line}{added}"), 1);
+    }
+    write_executable(&binary, &script);
     recorded
 }
 
-fn recorded_runs(recorded: &Path) -> Vec<String> {
+pub(super) fn recorded_runs(recorded: &Path) -> Vec<String> {
     std::fs::read_to_string(recorded)
         .expect("arguments")
         .split(RUN_MARK)
-        .filter(|run| run.contains("-p "))
+        .skip(1)
         .map(ToString::to_string)
         .collect()
 }
