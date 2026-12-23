@@ -89,6 +89,11 @@ final class ReadAloudPolicyTests: XCTestCase {
         XCTAssertEqual(ReadAloudText.spoken("앞이에요.\n~~~\nrm -rf x\n~~~\n뒤예요."), "앞이에요. 뒤예요.")
     }
 
+    func testAThinkingBlockFromALocalModelIsNotSpoken() {
+        XCTAssertEqual(ReadAloudText.spoken("<think>몰래 따져 봄. 더 따져 봄.</think>답이에요."), "답이에요.")
+        XCTAssertEqual(ReadAloudText.spoken("앞이에요.\n<thinking>끝나지 않은 생각"), "앞이에요.")
+    }
+
     func testALongAnswerIsReadToTheEnd() {
         let long = String(repeating: "이어지는 설명이에요. ", count: 600) + "마지막 문장이에요."
         XCTAssertGreaterThan(long.count, 5_000)
