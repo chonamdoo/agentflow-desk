@@ -34,6 +34,28 @@ function descriptorOf(descriptors: readonly SnapshotProviderDescriptor[], provid
   return descriptors.find((d) => d.id === provider || d.aliases?.includes(provider));
 }
 
+function canonicalId(descriptors: readonly SnapshotProviderDescriptor[], provider: string) {
+  return descriptorOf(descriptors, provider)?.id ?? provider;
+}
+
+function isLive(account: ProviderAccount) {
+  return account.enabled && account.archivedAt === null;
+}
+
+function hasLiveAccount(
+  spec: HelperSpec,
+  accounts: readonly ProviderAccount[],
+  descriptors: readonly SnapshotProviderDescriptor[],
+) {
+  const provider = canonicalId(descriptors, spec.harness);
+  const own = accounts.filter(
+    (account) => canonicalId(descriptors, account.providerKind) === provider,
+  );
+  return spec.accountId
+    ? own.some((account) => account.id === spec.accountId && isLive(account))
+    : own.length === 0 || own.some(isLive);
+}
+
 export interface BotHelpersPanelProps {
   readonly botId: string;
   readonly readOnly: boolean;
@@ -107,13 +129,17 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
 
   const { config, corrupt } = helpers.data;
   const slots = config.subAgents.map((spec, at) => ({ id: `helper-${at}`, at, spec }));
+  const registered = accounts.data.accounts.map(({ account }) => account);
   const noteOf = (spec: HelperSpec) =>
-    [registered.find((account) => account.id === spec.accountId)?.label, spec.role]
+    [
+      registered.find((account) => account.id === spec.accountId)?.label,
+      spec.role,
+      hasLiveAccount(spec, registered, descriptors) ? null : t("bots.helpers.accountGone"),
+    ]
       .filter(Boolean)
       .join(" · ");
-  const registered = accounts.data.accounts.map(({ account }) => account);
   const isRegistered = (accountId: string) => registered.some(({ id }) => id === accountId);
-  const providerId = (provider: string) => descriptorOf(descriptors, provider)?.id ?? provider;
+  const providerId = (provider: string) => canonicalId(descriptors, provider);
   const accepts = ({ provider, accountId }: BotModelSelection) =>
     isRegistered(accountId) ||
     !registered.some((account) => providerId(account.providerKind) === providerId(provider));
@@ -277,9 +303,11 @@ function AutoNote({
     return descriptor?.capabilities?.autoFallback === true && !disabled.includes(descriptor.id);
   };
   const ready = accounts.filter(
-    (account) => account.enabled && account.archivedAt === null && splits(account.providerKind),
+    (account) => isLive(account) && splits(account.providerKind),
   ).length;
-  const chosen = config.subAgents.filter((spec) => splits(spec.harness)).length;
+  const chosen = config.subAgents.filter(
+    (spec) => splits(spec.harness) && hasLiveAccount(spec, accounts, descriptors),
+  ).length;
   return (
     <p data-testid="bot-helpers-auto-note" className="text-muted-foreground">
       {chosen > 0

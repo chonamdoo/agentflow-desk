@@ -21,6 +21,7 @@ const MODELS = {
     { provider: "alpha", accountId: "acct-1", model: "model-a", label: "Home · model-a" },
     { provider: "beta", accountId: "host:beta", model: "model-b", label: "Hidden · model-b" },
     { provider: "delta", accountId: "host:delta", model: "model-d", label: "This computer" },
+    { provider: "acme", accountId: "host:acme", model: "acme-1", label: "Local model" },
   ],
 };
 
@@ -159,11 +160,35 @@ describe("bot helpers", () => {
     press("bot-helpers-mode", "Auto");
     const note = await screen.findByTestId("bot-helpers-auto-note");
     expect(note.textContent).toBe(
-      "Splitting work needs at least 2 active accounts registered in Settings. You have 1.",
+      "Auto needs at least 2 active accounts in Settings that support automatic splitting. You have 1. Choose works with fewer.",
     );
     expect(saved).toEqual([
       { mode: "auto", maxConcurrency: 2, failoverOnLimit: false, subAgents: [] },
     ]);
+  });
+
+  it("says a saved helper whose account is off gets no work", async () => {
+    serveBot({ ...SAVED, subAgents: [PICKED, { harness: "beta", accountId: "acct-2" }] });
+    await openPanel([true, false]);
+    const list = await screen.findByTestId("bot-helpers-list");
+    expect(within(list).getAllByText(/off or removed/)).toHaveLength(1);
+    press("bot-helpers-mode", "Auto");
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toBe("Work goes to the 1 helpers listed under Choose.");
+  });
+
+  it("treats a provider it has never seen like any other", async () => {
+    const saved = serveBot({ ...SAVED, subAgents: [] });
+    await openPanel();
+    const add = await screen.findByTestId("bot-helpers-add");
+    fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Local model" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toEqual({
+      ...SAVED,
+      subAgents: [{ harness: "acme", accountId: null, model: "acme-1" }],
+    });
+    expect(screen.queryByText(/off or removed/)).toBeNull();
   });
 
   it("counts only accounts whose provider can take split work", async () => {
