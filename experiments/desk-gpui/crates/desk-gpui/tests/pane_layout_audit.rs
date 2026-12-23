@@ -3434,6 +3434,66 @@ fn check_sidebar_mode_switch(
     }
 }
 
+fn check_sidebar_shows_a_restored_session(
+    probe: &ProbeMap,
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let case = format!("sidebar_scroll restored {SIDEBAR_W:.0}x900 ({theme:?})");
+    let task_pane = new_sidebar_scroll_pane(cx, theme, probe, sidebar_scroll_fixture);
+    task_pane.update(cx, |pane, _| {
+        let project = &mut pane.projects[7];
+        for t in 5..8 {
+            let mut task = project.tasks[0].clone();
+            task.id = format!("p7-t{t}");
+            task.session_id = Some(format!("s-7-{t}"));
+            project.tasks.push(task);
+        }
+        pane.collapsed_projects.insert("p7".to_string());
+        pane.active_selection = SidebarSelection::Project("p0".to_string());
+        pane.active_session_id = Some("s-0-0".to_string());
+    });
+    let before = sidebar_draw(&task_pane, probe, 900.0, 3, window, cx);
+    let missing = task_pane.update(cx, |pane, cx| pane.show_session("s-none", cx));
+    let listed = task_pane.update(cx, |pane, cx| pane.show_session("s-7-7", cx));
+    let after = sidebar_draw(&task_pane, probe, 900.0, 3, window, cx);
+    let (row, region) = (
+        after.get("sidebar-shown-task"),
+        after.get("sidebar-scroll-region"),
+    );
+    println!(
+        "[sidebar_scroll] {case}: offset {:.1} -> {:.1}, row=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        before.offset_y,
+        after.offset_y,
+        px_f(row.origin.y),
+        bottom_of(row),
+        px_f(region.origin.y),
+        bottom_of(region)
+    );
+    if missing || !listed {
+        failures.push(format!("{case}: listed={listed}, unknown listed={missing}"));
+    }
+    if row.size.height == Pixels::ZERO || !within_vertically(row, region) {
+        failures.push(format!("{case}: the restored row is not on screen"));
+    }
+    let pane = task_pane.read(cx);
+    if pane.active_session_id.as_deref() != Some("s-0-0")
+        || pane.active_selection != SidebarSelection::Project("p0".to_string())
+    {
+        failures.push(format!("{case}: the open conversation changed"));
+    }
+    sidebar_set_offset(&task_pane, cx, 0.0);
+    let manual = sidebar_draw(&task_pane, probe, 900.0, 3, window, cx);
+    if manual.offset_y.abs() > EPS {
+        failures.push(format!(
+            "{case}: scrolled again after a manual scroll (offset {:.1})",
+            manual.offset_y
+        ));
+    }
+}
+
 fn check_sidebar_reveal(
     task_pane: &Entity<TaskListPane>,
     probe: &ProbeMap,
@@ -3638,6 +3698,7 @@ fn measure_sidebar_scroll_regions(
     check_sidebar_threshold(&task_pane, &probe, theme, window, cx, failures);
     check_sidebar_mode_switch(&task_pane, &probe, theme, window, cx, failures);
     check_sidebar_reveal(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_shows_a_restored_session(&probe, theme, window, cx, failures);
     check_sidebar_no_overflow(theme, window, cx, failures);
     check_sidebar_stale_frame_clip(theme, window, cx, failures);
 }

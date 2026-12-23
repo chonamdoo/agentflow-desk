@@ -561,6 +561,10 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<(), String>,
     },
+    SessionUnarchived {
+        session_id: String,
+        result: Result<(), &'static str>,
+    },
     RequestRemoveProject(String),
     ProjectRemoved {
         project_id: String,
@@ -12270,7 +12274,7 @@ async fn patch_session_model(
         .map_err(|err| err.to_string())
 }
 
-async fn refresh_snapshot_and_emit(
+pub(crate) async fn refresh_snapshot_and_emit(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,

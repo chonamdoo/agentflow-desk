@@ -183,7 +183,7 @@ use crate::features::workflows::workflow_modal::{
 use crate::features::workflows::workflow_progress;
 use crate::global_search_modal::{
     DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste,
-    SearchProjectOption, SearchSessionMeta,
+    SearchProjectOption, SearchSessionMeta, archived_entry,
 };
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
@@ -525,25 +525,7 @@ async fn project_archive_entries(
         if backend.connection_generation() != generation {
             return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
         }
-        entries.extend(sessions.into_iter().map(|session| {
-            let title = session
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(session.purpose);
-            DirectoryEntry {
-                id: session.id,
-                title: if title.trim().is_empty() {
-                    "대화 세션".into()
-                } else {
-                    normalize_session_title(&title)
-                },
-                detail: format!(
-                    "{} · {}",
-                    session.provider,
-                    session.archived_at.unwrap_or_default()
-                ),
-            }
-        }));
+        entries.extend(sessions.into_iter().map(archived_entry));
         let Some(next) = next else {
             return Ok(entries);
         };
@@ -15201,6 +15183,9 @@ impl DeskApp {
                     }
                 }
             }
+            BackendMsg::SessionUnarchived { session_id, result } => {
+                self.finish_archive_restore(&session_id, result, cx);
+            }
             BackendMsg::RequestRemoveProject(project_id) => {
                 self.open_project_delete_confirm(&project_id, cx);
             }
@@ -19701,11 +19686,12 @@ impl DeskApp {
             self.backend.connection_generation(),
         );
         if self.open_directory(
-            "보관함 · 읽기 전용 대화",
+            "보관함",
             Vec::new(),
             move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
         ) {
+            self.allow_archive_restore(cx);
             self.global_search_modal
                 .update(cx, |modal, cx| modal.load_directory(load, cx));
         }

@@ -1,19 +1,25 @@
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use desk_protocol::{
     ProviderDescriptorDto, ProviderRegistry, ServerTranscriptSearchHit, SnippetPart,
 };
-use gpui::{IntoElement, ScrollHandle};
+use gpui::{AppContext, Context, IntoElement, ParentElement, ScrollHandle, Styled, div};
 
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::global_search_modal::{
-    GlobalSearchRenderSnapshot, SearchProjectOption, SearchSessionMeta,
-    render_global_search_surface,
+    DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchRenderSnapshot,
+    SearchProjectOption, SearchSessionMeta, render_global_search_surface,
 };
 use crate::theme::ThemePalette;
 
-const SOURCES: &[&str] = &["global_search_modal.rs", "global_search_modal/recall.rs"];
+const SOURCES: &[&str] = &[
+    "global_search_modal.rs",
+    "global_search_modal/recall.rs",
+    "global_search_modal/restore.rs",
+];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(GlobalSearchModal, SOURCES;
     "typical", Typical, typical, || sv(&["지우기", "명령", "답변", "워크스페이스 테스트 검증"]), None;
@@ -22,6 +28,10 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(GlobalSearchModal, SOURCES
     "loading", Busy, loading, || sv(&["지우기", "검색 중…"]), None;
     "error", Blocked, error, || sv(&["지우기", "검색 오류: 검색 인덱스 조회에 실패했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["지우기", "매우긴세션제목-원격배포검증및대규모트랜스크립트검색테스트-01"]), None;
+    "archive", Typical, archive, || sv(&["보관함 · 3개", "열기", "보관 해제", "12월 18일에 보관 · codex · 작업 폴더는 정리됨"]), None;
+    "archive-restored", Typical, archive_restored, || sv(&["보관함 · 2개", "봄 모집 포스터 대화를 되돌렸어요. 대화 목록에서 열 수 있어요.", "되돌리는 중…"]), None;
+    "archive-refused", Blocked, archive_refused, || sv(&["보관함 · 3개", "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."]), None;
+    "archive-empty", Empty, archive_empty, || sv(&["보관함 · 0개", "보관한 대화가 없어요."]), Some(8);
 );
 
 struct SearchCase<'a> {
@@ -211,6 +221,87 @@ fn surface_view(fx: &mut FixtureCx, case: SearchCase<'_>) -> GalleryView {
             error: error.as_deref(),
         };
         render_global_search_surface(&snap, &scroll, None, palette).into_any_element()
+    })
+}
+
+fn archive(fx: &mut FixtureCx) -> GalleryView {
+    archive_view(fx, &kept_conversations(), |_, _| {})
+}
+
+fn archive_restored(fx: &mut FixtureCx) -> GalleryView {
+    archive_view(fx, &kept_conversations(), |modal, cx| {
+        modal.restore_entry("s-1", cx);
+        modal.restore_entry("s-2", cx);
+        modal.finish_restore("s-1", Ok(true), cx);
+    })
+}
+
+fn archive_refused(fx: &mut FixtureCx) -> GalleryView {
+    archive_view(fx, &kept_conversations(), |modal, cx| {
+        modal.restore_entry("s-2", cx);
+        modal.finish_restore(
+            "s-2",
+            Err("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."),
+            cx,
+        );
+    })
+}
+
+fn archive_empty(fx: &mut FixtureCx) -> GalleryView {
+    archive_view(fx, &[], |_, _| {})
+}
+
+fn kept_conversations() -> [(&'static str, &'static str, &'static str); 3] {
+    [
+        ("s-1", "봄 모집 포스터", "12월 20일에 보관 · claude"),
+        (
+            "s-2",
+            "로그인 문구 정리",
+            "12월 18일에 보관 · codex · 작업 폴더는 정리됨",
+        ),
+        (
+            "s-3",
+            "여러 부서가 함께 보는 봄 모집 안내 글과 포스터 최종 정리 01",
+            "12월 15일에 보관 · claude",
+        ),
+    ]
+}
+
+fn archive_view(
+    fx: &mut FixtureCx,
+    kept: &[(&str, &str, &str)],
+    then: impl FnOnce(&mut GlobalSearchModal, &mut Context<GlobalSearchModal>),
+) -> GalleryView {
+    let theme = fx.theme;
+    let entries = kept
+        .iter()
+        .map(|(id, title, detail)| DirectoryEntry {
+            id: (*id).into(),
+            title: (*title).into(),
+            detail: (*detail).into(),
+        })
+        .collect();
+    let modal = fx.app.new(|cx| {
+        let mut modal = GlobalSearchModal::new(
+            cx,
+            GlobalSearchCallbacks {
+                on_search: Arc::new(|_, _, _| {}),
+                on_jump: Arc::new(|_, _, _| {}),
+                on_close: Arc::new(|| {}),
+            },
+        );
+        modal.set_theme_mode(theme, cx);
+        modal.open_directory("보관함", entries, Some(Rc::new(|_, _, _| {})), cx);
+        modal.allow_restore(Rc::new(|_, _| {}), cx);
+        then(&mut modal, cx);
+        modal
+    });
+    Box::new(move || {
+        div()
+            .size_full()
+            .flex()
+            .child(modal.clone())
+            .into_any_element()
     })
 }
 
