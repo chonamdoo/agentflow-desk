@@ -288,9 +288,9 @@ fun BotBrowserActivityCard(
 
         // CAPTCHA / Sign-in / 2FA Wall Banner (--ember left accent + 확인 필요, ZERO bypass button)
         if (activeWall != null) {
-            var postponed by rememberSaveable(wallKey(activeWall)) { mutableStateOf(false) }
-            if (postponed) {
-                PostponedWallRow(activeWall.wallKind.labelKo) { postponed = false }
+            var postponedWall by rememberSaveable { mutableStateOf<String?>(null) }
+            if (postponedWall == wallKey(activeWall)) {
+                PostponedWallRow(activeWall.wallKind.labelKo) { postponedWall = null }
             } else {
                 BotBrowserWallCard(
                     wall = activeWall,
@@ -300,7 +300,7 @@ fun BotBrowserActivityCard(
                     estopActive = estopActive,
                     onFinish = { onResolveWall("finish", activeWall.runId, wallKey(activeWall)) },
                     onAbort = { onResolveWall("abort", activeWall.runId, wallKey(activeWall)) },
-                    onLater = { postponed = true },
+                    onLater = { postponedWall = wallKey(activeWall) },
                 )
             }
         }

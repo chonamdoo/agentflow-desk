@@ -1,5 +1,10 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -44,21 +49,38 @@ class BotBrowserWallCardTest {
     )
     private val screenshots = MutableStateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>(persistentMapOf())
 
-    private fun show(scope: MobileScope) = compose.setContent {
-        AgentFlowTheme {
-            BotBrowserActivityCard(
-                botId = "bot-1",
-                activity = BotBrowserActivityState(botId = "bot-1", activeWall = wall),
-                dismissedWallKeys = persistentSetOf(),
-                screenshotsFlow = screenshots,
-                scope = scope.wire,
-                estopActive = false,
-                hostMode = HostMode.NORMAL,
-                isResolvingWall = false,
-                onLoadScreenshot = { _, _ -> },
-                onResolveWall = { action, runId, _ -> sent += action to runId },
-            )
-        }
+    @Composable
+    private fun Card(scope: MobileScope, shown: BotBrowserWallAlert) = AgentFlowTheme {
+        BotBrowserActivityCard(
+            botId = "bot-1",
+            activity = BotBrowserActivityState(botId = "bot-1", activeWall = shown),
+            dismissedWallKeys = persistentSetOf(),
+            screenshotsFlow = screenshots,
+            scope = scope.wire,
+            estopActive = false,
+            hostMode = HostMode.NORMAL,
+            isResolvingWall = false,
+            onLoadScreenshot = { _, _ -> },
+            onResolveWall = { action, runId, _ -> sent += action to runId },
+        )
+    }
+
+    private fun show(scope: MobileScope) = compose.setContent { Card(scope, wall) }
+
+    @Test
+    fun aNewWallThatArrivedOffScreenIsNotShownAsPostponed() {
+        var shown by mutableStateOf(wall)
+        val screen = StateRestorationTester(compose)
+        screen.setContent { Card(MobileScope.MOBILE_STANDARD, shown) }
+        compose.onNodeWithText("나중에").performClick()
+        screen.emulateSavedInstanceStateRestore()
+        compose.onNodeWithTag("bot-browser-wall-postponed").assertExists()
+
+        shown = wall.copy(runId = "run-2")
+        screen.emulateSavedInstanceStateRestore()
+        compose.onNodeWithTag("bot-browser-wall-postponed").assertDoesNotExist()
+        compose.onNodeWithText("작업 끝내기").performClick()
+        assertEquals(listOf<Pair<String, String?>>("finish" to "run-2"), sent)
     }
 
     @Test
