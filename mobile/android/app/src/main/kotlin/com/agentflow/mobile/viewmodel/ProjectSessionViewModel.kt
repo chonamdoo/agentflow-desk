@@ -172,6 +172,8 @@ data class ProjectSessionUiState(
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
     val submittedChoiceMessageId: String? = null,
+    val followSessionId: String? = null,
+    val continuedSessionId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
@@ -355,11 +357,16 @@ class ProjectSessionViewModel internal constructor(
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
+    private var screenSessionId: String? = null
+    private var followedSessionId: String? = null
+    private val movedSessions = MovedSessions()
     private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
 
     fun resetConnection() {
         visibleSessionId = null
         activeSendId = null
+        screenSessionId = null
+        followedSessionId = null
         loadGeneration += 1L
         expectActivePollsRemaining = 0
         lastProgressTurnId = null
@@ -440,6 +447,7 @@ class ProjectSessionViewModel internal constructor(
         val sameSession = current.sessionId == sessionId
         val wasVisible = visibleSessionId == sessionId
         visibleSessionId = sessionId
+        screenSessionId = sessionId
         mutableState.value = if (sameSession) {
             val nextSubagents = if (!wasVisible) {
                 cancelSubagentStopJobs()
@@ -501,10 +509,18 @@ class ProjectSessionViewModel internal constructor(
                 subagents = resetSubagents,
             )
         }
+        mutableState.value = mutableState.value.copy(
+            continuedSessionId = movedSessions.target(hostRepository?.activeProfile?.value, sessionId),
+        )
         ensureRealtime(sessionId)
         if (!sameSession || !wasVisible || loadJob?.isActive != true) {
             freshEpoch += 1
-            loadInternal(sessionId, suppressFailureUi = false)
+            val followed = followedSessionId == sessionId
+            if (followed) {
+                followedSessionId = null
+                expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
+            }
+            loadInternal(sessionId, forcePoll = followed, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
         }
     }
@@ -512,6 +528,10 @@ class ProjectSessionViewModel internal constructor(
     fun closeSession(sessionId: String? = null) {
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
+        screenSessionId = null
+        if (mutableState.value.followSessionId != null) {
+            mutableState.value = mutableState.value.copy(followSessionId = null)
+        }
         loadGeneration += 1L
         expectActivePollsRemaining = 0
         loadJob?.cancel()
@@ -2799,25 +2819,25 @@ class ProjectSessionViewModel internal constructor(
             scrollToLatestSignal = current.scrollToLatestSignal + 1,
             errorMessage = null,
         )
-        val usesRecallPayload = quoteRefs.isNotEmpty() || excludeMemoryIds.isNotEmpty() || clientMessageId != null
         val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
-            val sendResult = if (usesRecallPayload) {
-                repository.sendMessage(
-                    sessionId = sentSessionId,
-                    text = sentText,
-                    selection = current.selectedModel,
-                    attachments = sentAttachments,
-                    quoteRefs = quoteRefs,
-                    excludeMemoryIds = excludeMemoryIds,
-                    clientMessageId = clientMessageId,
-                )
-            } else {
-                repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
-            }
-            sendResult
-                .onSuccess {
+            repository.deliverMessage(
+                sessionId = sentSessionId,
+                text = sentText,
+                selection = current.selectedModel,
+                attachments = sentAttachments,
+                quoteRefs = quoteRefs,
+                excludeMemoryIds = excludeMemoryIds,
+                clientMessageId = clientMessageId,
+            )
+                .onSuccess { sent ->
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
+                    val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
+                    movedSessions.record(originatingHost, pending.sessionId, next, sendId)
+                    val shown = movedSessions.target(hostRepository?.activeProfile?.value, pending.sessionId)
+                    if (mutableState.value.sessionId == pending.sessionId) {
+                        mutableState.value = mutableState.value.copy(continuedSessionId = shown)
+                    }
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
@@ -2859,7 +2879,10 @@ class ProjectSessionViewModel internal constructor(
                             },
                         )
                         saveCurrentSessionDraft()
-                        if (visibleSessionId == pending.sessionId) {
+                        if (next != null && next == shown && screenSessionId == pending.sessionId) {
+                            followedSessionId = next
+                            mutableState.value = mutableState.value.copy(followSessionId = next)
+                        } else if (visibleSessionId == pending.sessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
                             loadInternal(
                                 sessionId = pending.sessionId,
