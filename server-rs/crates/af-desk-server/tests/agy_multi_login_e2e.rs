@@ -23,6 +23,7 @@ use af_desk_server::agy_acp::{
     classify_acp_error_code, extract_acp_non_secret_identity,
     run_agy_pm_turn_with_default_sandbox_and_host,
 };
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::agy::{AgyUsageProvenanceRequest, probe_agy_usage_with_provenance};
 use af_desk_server::providers::agy_sandbox_profile::{
     AgyPmSandboxHostContext, AgyPmSandboxSupport,
@@ -96,6 +97,7 @@ fn minimal_acp_plan(
     profile: ToolProfile,
 ) -> AcpTurnPlan {
     AcpTurnPlan {
+        provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),
         fallback_prompt: None,
         resume_session_id: None,
@@ -1057,6 +1059,100 @@ for line in sys.stdin:
         methods_after_logout,
         vec!["NEW".to_string(), "NEW".to_string()]
     );
+}
+
+#[tokio::test]
+async fn login_failure_of_one_acp_provider_leaves_the_other_providers_resumable() {
+    let root = unique_temp_dir("provider-keys");
+    let ws_dir = root.0.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let signed_out = root.0.join("signed-out");
+    let opened = root.0.join("opened");
+    let fake_acp = root.0.join("bin/acp-cli");
+    write_executable(
+        &fake_acp,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"sessionCapabilities":{{"resume":{{}}}}}}}}}}
+    elif method in ("session/new", "session/resume") and os.path.exists("{signed_out}"):
+        resp = {{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"Authentication required"}}}}
+    elif method in ("session/new", "session/resume"):
+        sid = (msg.get("params") or {{}}).get("sessionId", "fresh-1")
+        with open("{opened}", "w") as f:
+            f.write(method)
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid}}}}
+    elif method == "session/prompt":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+        notif = {{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn-ok"}}}}}}}}
+        sys.stdout.write(json.dumps(notif) + "\n")
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            signed_out = signed_out.display(),
+            opened = opened.display(),
+        ),
+    );
+    let turn = async |provider: SupportedProvider, resume: Option<&str>| {
+        let mut plan = minimal_acp_plan(
+            "hello",
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            ToolProfile::WriteWorker,
+        );
+        plan.provider = provider;
+        plan.resume_session_id = resume.map(ToString::to_string);
+        let mut command = TokioCommand::new(&fake_acp);
+        command
+            .args(AGY_ACP_ARGS)
+            .env("AGY_HOME", root.0.join("home"));
+        run_agy_pm_turn_with_default_sandbox_and_host(
+            command,
+            &plan,
+            &ws_dir,
+            None,
+            false,
+            AgyPmSandboxSupport::Supported,
+        )
+        .await
+        .map(|output| output.text)
+        .map_err(|err| err.code)
+    };
+    let failing = SupportedProvider::Codex;
+    let others: Vec<SupportedProvider> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| ![failing, SupportedProvider::Agy].contains(provider))
+        .collect();
+    assert!(!others.is_empty());
+
+    fs::write(&signed_out, "").unwrap();
+    assert_eq!(turn(failing, None).await, Err("auth_required".to_string()));
+    fs::remove_file(&signed_out).unwrap();
+
+    for provider in others {
+        let resume = format!("old-{}", provider.id());
+        assert_eq!(
+            turn(provider, Some(&resume)).await,
+            Ok("turn-ok".to_string())
+        );
+        assert_eq!(
+            fs::read_to_string(&opened).unwrap(),
+            "session/resume",
+            "{}",
+            provider.id()
+        );
+    }
+    assert_eq!(
+        turn(failing, Some("old-failing")).await,
+        Ok("turn-ok".to_string())
+    );
+    assert_eq!(fs::read_to_string(&opened).unwrap(), "session/new");
 }
 
 #[tokio::test]
