@@ -5,6 +5,7 @@ import {
   InboxItemKind,
   InboxNotify,
   inboxWaitsOnYou,
+  ProjectStatus,
   ServerToClientMessage,
   Settings,
   Snapshot,
@@ -44,6 +45,25 @@ describe("inbox values from a newer server", () => {
       const event = { seq: 2, sessionId: null, ts, type, payload: { item } };
       expect(EventEnvelope.safeParse(event).success).toBe(true);
     }
+  });
+
+  it("reads a project status that lists an item of an unknown kind", () => {
+    const inbox = {
+      open: 1,
+      items: [{ id: "x2", kind: "future_kind", title: "New", sessionId: null }],
+    };
+    const status = {
+      project: { id: "p1", name: "Shop", kind: "github", mode: "assisted" },
+      running: [],
+      queued: [],
+      scheduled: [],
+      inbox,
+      recent: [],
+      factory: null,
+    };
+    expect(ProjectStatus.safeParse(status).data?.inbox).toEqual(inbox);
+    const broken = { ...status, inbox: { ...inbox, items: [{ ...inbox.items[0], kind: 5 }] } };
+    expect(ProjectStatus.safeParse(broken).success).toBe(false);
   });
 
   it("keeps every known kind and notify as it was", () => {

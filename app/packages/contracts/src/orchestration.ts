@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { GitHubIssueRef, GitHubPrRef, Id, JsonValue, ProviderId, Timestamp } from "./common";
-import { InboxItemKind, InboxItemStatus } from "./entities/inbox";
+import { InboxItemKind, InboxItemStatus, ReceivedInboxItemKind } from "./entities/inbox";
 import { AutonomyMode, FactoryLoopState } from "./factory";
 import {
   ConflictDecision,
@@ -314,7 +314,12 @@ export const ProjectStatus = z.object({
   inbox: z.object({
     open: z.int().nonnegative(),
     items: z.array(
-      z.object({ id: Id, kind: InboxItemKind, title: z.string(), sessionId: Id.nullable() }),
+      z.object({
+        id: Id,
+        kind: ReceivedInboxItemKind,
+        title: z.string(),
+        sessionId: Id.nullable(),
+      }),
     ),
   }),
   /** Finishes and failures of the last 24 hours, newest first. */
