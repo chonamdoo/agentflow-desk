@@ -18638,6 +18638,69 @@ Idle: 2
     }
 
     #[test]
+    fn a_todo_list_shows_the_same_for_every_provider() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let todo = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "todo_list",
+                    "id": "todo-1",
+                    "status": "in_progress",
+                    "todos": [
+                        { "text": "읽기", "status": "completed" },
+                        { "text": "고치기", "status": "in_progress" }
+                    ]
+                }))
+                .expect("todo list"),
+            )
+        };
+        let lists_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::TodoList(list) => Some((view.badge, list)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = lists_for(provider, vec![reply(), todo()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "할 일 1/2", "{provider}");
+            assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
+            assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
     fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
         let mut days = HashSet::new();
         let mk_record = |item: Item| ItemRecord {
