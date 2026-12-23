@@ -58,14 +58,18 @@ package struct WorkspaceClient: Sendable {
     package func setArchivedOutcome(_ archived: Bool, session: ProjectSessionSummary) async throws -> SessionArchiveOutcome {
         try await execute(write: true) { context in
             let action = archived ? "archive" : "unarchive"
-            let receipt: ArchiveReceiptDTO = try await api.post(
-                baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/\(action)",
-                body: EmptyBody(), bearerToken: context.token
-            )
-            let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
-            guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
-                  outcome.session.isArchived == archived else { throw Self.mismatch }
-            return outcome
+            do {
+                let receipt: ArchiveReceiptDTO = try await api.post(
+                    baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/\(action)",
+                    body: EmptyBody(), bearerToken: context.token
+                )
+                let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
+                guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
+                      outcome.session.isArchived == archived else { throw Self.mismatch }
+                return outcome
+            } catch DomainError.serverRefused(let code, _) where !archived && code == "worktree_identity_mismatch" {
+                throw DomainError.invalidInput("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
+            }
         }
     }
 
