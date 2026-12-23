@@ -21,8 +21,15 @@ struct RunActionsSection: View {
                 if let question = action.question {
                     Text(question).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 }
-                if action.takesText {
+                if !action.isSendable {
+                    ResultButton(title: action.label, phase: .idle) {}
+                        .disabled(true)
+                    Text("이 앱이 모르는 조치라 보낼 수 없어요. 앱과 컴퓨터를 최신 버전으로 맞춰 주세요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                } else if action.takesText {
                     RunTextAnswer(action: action, ready: ready) { onAct(action, RunActionAnswer(text: $0)) }
+                        .id(action.actionKey)
                 } else if action.isDecision {
                     ForEach(action.choices, id: \.choiceKey) { choice in
                         Button { onAct(action, RunActionAnswer(choice: choice)) } label: {
