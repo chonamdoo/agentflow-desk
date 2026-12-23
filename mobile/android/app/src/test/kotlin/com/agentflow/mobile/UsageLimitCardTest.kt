@@ -6,6 +6,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -211,6 +212,9 @@ class UsageLimitCardTest {
         compose.setContent { AgentFlowTheme { LimitNoticeDialog(notice, now, { opened += 1 }, {}) } }
         compose.onNodeWithText("Codex 사용 한도가 찼어요").assertIsDisplayed()
         compose.onNodeWithText("에 다시 쓸 수 있어요.", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("limit-modal-do-not-ask").assertCountEquals(0)
+        compose.onAllNodesWithText("자동 전환 켜기").assertCountEquals(0)
+        compose.onAllNodesWithText("다음에 묻지 않기", substring = true).assertCountEquals(0)
         compose.onNodeWithText("한도 설정").performClick()
         assertEquals(1, opened)
     }
