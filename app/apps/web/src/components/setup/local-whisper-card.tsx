@@ -1,6 +1,7 @@
 import { Cpu } from "lucide-react";
 import {
-  localSttNeedsSetup,
+  localSttCanRun,
+  localSttProblem,
   useLocalStt,
   useLocalSttActions,
   WhisperModelSelect,
@@ -24,7 +25,7 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
   const dictation = settings.voice.dictation;
   const using = dictation.engine === "local";
   const model = local.data?.models.find((m) => m.id === dictation.local.model);
-  const supported = local.data?.supported ?? true;
+  const problem = localSttProblem(local.data);
   return (
     <div
       className="shadow-[inset_0_-1px_0_var(--line)] last:shadow-none"
@@ -35,9 +36,9 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
         <div className="min-w-0">
           <div className="t-ui font-medium text-foreground">Use local Whisper for dictation</div>
           <div className="t-2xs ink3 mt-0.5">
-            {localSttNeedsSetup(local.data)
-              ? t("settings.voice.localSetup")
-              : recommended
+            {problem
+              ? `${t("settings.voice.localSetup")} (${problem})`
+              : recommended && localSttCanRun(local.data)
                 ? "Recommended here: this browser has no speech recognition. Runs offline on this machine."
                 : "Optional. Private and offline: transcribes on this machine and works in any browser."}
           </div>
@@ -45,7 +46,7 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
         <Switch
           aria-label="Use local Whisper for dictation"
           checked={using}
-          disabled={!supported}
+          disabled={problem !== null && !using}
           onCheckedChange={(on) => {
             update({ voice: { dictation: { engine: on ? "local" : "browser" } } });
             if (on && (model?.state === "missing" || model?.state === "failed")) {
@@ -62,7 +63,10 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
             onChange={(id) => update({ voice: { dictation: { local: { model: id } } } })}
           />
           <WhisperModelStatus status={local.data} modelId={dictation.local.model} />
-          <WhisperTest disabled={model?.state !== "installed"} language={dictation.language} />
+          <WhisperTest
+            disabled={model?.state !== "installed" || problem !== null}
+            language={dictation.language}
+          />
         </div>
       )}
     </div>

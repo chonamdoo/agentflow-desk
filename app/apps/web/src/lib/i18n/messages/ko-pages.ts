@@ -649,7 +649,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.archivedProjectReadonly":
     "보관된 프로젝트의 세션은 읽기 전용입니다. 복구하려면 폴더를 다시 추가하세요.",
   "composer.voice.unsupported":
-    "이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다. 설정 › 음성에서 로컬(Whisper)을 선택하세요.",
+    "이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다. 설정 › 음성에서 클라우드 엔진을 고르거나 로컬(Whisper)을 준비하세요.",
   "composer.voice.cancel": "받아쓰기 취소",
   "composer.voice.listening": "음성 받아쓰기 중",
   "composer.voice.error": "받아쓰기에 실패했습니다",

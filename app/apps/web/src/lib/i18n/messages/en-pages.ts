@@ -649,7 +649,7 @@ export const enPages = {
   "composer.archivedProjectReadonly":
     "This project is archived, so its sessions are read-only. Add its folder again to restore it.",
   "composer.voice.unsupported":
-    "Dictation isn't available in this browser. Choose Local (Whisper) in Settings > Voice.",
+    "Dictation isn't available in this browser. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.",
   "composer.voice.cancel": "Cancel dictation",
   "composer.voice.listening": "Listening…",
   "composer.voice.error": "Dictation failed",

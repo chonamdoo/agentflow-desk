@@ -17,7 +17,7 @@ import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
 import { speak, speechQueue } from "@/lib/voice/speak";
-import { localSttNeedsSetup, useLocalStt } from "./local-whisper";
+import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
 import { SecretField, useSecrets } from "./secret-field";
 import { LocalWhisperRows } from "./sections-voice-local";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -74,7 +74,6 @@ export function VoiceSettings() {
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
   const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
-  const localNeedsSetup = localSttNeedsSetup(local.data);
 
   return (
     <>
@@ -93,7 +92,7 @@ export function VoiceSettings() {
               ) : (
                 <span data-testid="browser-stt-unavailable">
                   {t("settings.voice.browserUnavailableBefore")}{" "}
-                  {localNeedsSetup ? (
+                  {!localSttCanRun(local.data) ? (
                     t("settings.voice.browserUnavailableSetup")
                   ) : (
                     <>
@@ -110,7 +109,11 @@ export function VoiceSettings() {
                 </span>
               )
             ) : v.dictation.engine === "local" ? (
-              t(localNeedsSetup ? "settings.voice.localSetup" : "settings.voice.localHelp")
+              t(
+                localSttNeedsSetup(local.data)
+                  ? "settings.voice.localSetup"
+                  : "settings.voice.localHelp",
+              )
             ) : has(dictationKey) ? (
               t("settings.voice.cloudHelp")
             ) : (

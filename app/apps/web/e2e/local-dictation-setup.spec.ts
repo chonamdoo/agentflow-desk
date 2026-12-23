@@ -73,6 +73,9 @@ for (const { name, ready, vars } of CASES) {
       await page.reload();
       await expect(ready ? normal : guide).toBeVisible();
       await expect(ready ? guide : normal).toHaveCount(0);
+      await expect(
+        page.getByTestId("whisper-model-status").getByRole("button", { name: "Download" }),
+      ).toHaveCount(ready ? 1 : 0);
       if (process.env.SHOTS)
         await page.screenshot({ path: `${process.env.SHOTS}/${name.replaceAll(" ", "-")}.png` });
     } finally {
