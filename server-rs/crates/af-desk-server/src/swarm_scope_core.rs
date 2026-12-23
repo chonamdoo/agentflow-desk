@@ -1159,11 +1159,9 @@ fn optional_git_lines(
 
 fn created_oid_of_first_log_line(line: &str) -> Option<String> {
     let mut fields = line.split(' ');
-    let previous = fields.next().filter(|oid| !oid.is_empty())?;
-    let created = fields.next()?;
-    previous
-        .bytes()
-        .all(|byte| byte == b'0')
+    let previous = fields.next()?;
+    let created = fields.next().filter(|oid| validate_base_oid(oid).is_ok())?;
+    (previous.len() == created.len() && previous.bytes().all(|byte| byte == b'0'))
         .then(|| created.to_string())
 }
 

@@ -719,6 +719,14 @@ mod tests {
             inbox.refresh(&fx.board());
             assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")], "{step:?}");
         }
+
+        let log = fx.repo().join(".git/logs/refs/heads/int-run-b");
+        for broken in [format!("{} \n", "0".repeat(40)), "0 not-hex\n".to_string()] {
+            fs::write(&log, &broken).expect("break log");
+            let inbox = ConflictInbox::new(watch::channel(0).0);
+            inbox.refresh(&fx.board());
+            assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")], "{broken:?}");
+        }
     }
 
     #[test]
