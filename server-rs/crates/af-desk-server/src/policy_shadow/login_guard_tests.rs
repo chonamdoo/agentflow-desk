@@ -1071,7 +1071,102 @@ async fn probe_home_sessions(root: &Path) {
         [("claude", json!("claude_isolation_path_rejected"))]
     );
     probe_spelled_folders(port, &home, root).await;
+    probe_pm_history(port, root).await;
     server.shutdown().await;
+}
+
+async fn settled_turns(port: u16, session_id: &str, count: usize) -> Vec<Value> {
+    let path = format!("/api/sessions/{session_id}/snapshot");
+    for _ in 0..400 {
+        let (status, snapshot) = call(port, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let snapshot: Value = serde_json::from_str(&snapshot).expect("snapshot json");
+        if let Some(turns) = snapshot["turns"].as_array()
+            && turns.len() >= count
+            && turns
+                .iter()
+                .all(|turn| matches!(turn["status"].as_str(), Some("completed" | "failed")))
+        {
+            return turns.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("turn {count} stayed open in {session_id}");
+}
+
+async fn say(port: u16, session_id: &str, seen: usize) -> Vec<Value> {
+    let (status, sent) = call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/messages"),
+        Some(json!({ "text": "again" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    settled_turns(port, session_id, seen + 1).await
+}
+
+async fn probe_pm_history(port: u16, root: &Path) {
+    for supported in SupportedProvider::ALL {
+        let provider = supported.id();
+        let folder = root.join(format!("pm-folder-{provider}"));
+        let link = root.join(format!("pm-link-{provider}"));
+        fs::create_dir_all(&folder).expect("mkdir pm folder");
+        std::os::unix::fs::symlink(&folder, &link).expect("symlink");
+        let id = format!("pm-history-{provider}");
+        let (status, project) = call(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "id": id, "name": id, "path": link })),
+        )
+        .await;
+        assert!(status.is_success(), "{project}");
+        let (status, created) = call(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": id, "provider": provider, "role": "pm", "text": "plan" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
+        let created: Value = serde_json::from_str(&created).expect("session json");
+        let session_id = created["session"]["id"].as_str().expect("session id");
+        let mut turns = settled_turns(port, session_id, 1).await;
+        fs::remove_dir_all(&folder).expect("remove the link target");
+        turns = say(port, session_id, turns.len()).await;
+        fs::remove_file(&link).expect("remove the link");
+        turns = say(port, session_id, turns.len()).await;
+        assert!(
+            turns
+                .iter()
+                .all(|turn| turn["error"]["code"] != "invalid_session_cwd"),
+            "{provider}: {turns:?}"
+        );
+        std::os::unix::fs::symlink(&link, &link).expect("self link");
+        let after = say(port, session_id, turns.len()).await;
+        let refused = &after[after.len() - 1]["error"];
+        assert_eq!(
+            refused["code"], "invalid_session_cwd",
+            "{provider}: {after:?}"
+        );
+        assert!(
+            refused["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("다시 추가")),
+            "{provider}: {refused}"
+        );
+        let history = |list: &[Value]| {
+            list.iter()
+                .map(|turn| (turn["id"].clone(), turn["status"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            history(&after[..turns.len()]),
+            history(&turns),
+            "{provider}"
+        );
+    }
 }
 
 #[test]

@@ -3664,13 +3664,14 @@ pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool
         || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
-fn located_session_folder(folder: String) -> Result<String, (&'static str, String)> {
+fn located_session_folder(role: &str, folder: String) -> Result<String, (&'static str, String)> {
     if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
-        return Err((
-            "invalid_session_cwd",
+        let message = if role.trim().eq_ignore_ascii_case("pm") {
+            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+        } else {
             "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
-                .to_string(),
-        ));
+        };
+        return Err(("invalid_session_cwd", message.to_string()));
     }
     Ok(folder)
 }
@@ -3733,7 +3734,7 @@ pub(crate) async fn resolve_effective_session_cwd(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
-        located_session_folder(project.path)?;
+        located_session_folder(&session.role, project.path)?;
         let leader_dir =
             crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, &pid)
                 .map_err(|err| {
@@ -3753,11 +3754,10 @@ pub(crate) async fn resolve_effective_session_cwd(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return located_session_folder(resolve_session_cwd_from_project(
-                Some(wt),
-                &session.cwd,
-                None,
-            ));
+            return located_session_folder(
+                &session.role,
+                resolve_session_cwd_from_project(Some(wt), &session.cwd, None),
+            );
         }
         return Err((
             "worktree_missing",
@@ -3774,7 +3774,7 @@ pub(crate) async fn resolve_effective_session_cwd(
             worktree_path_covers_cwd(wt, &session.cwd) || !Path::new(session.cwd.trim()).is_dir()
         });
     if !cwd_points_to_removed_worktree && !is_placeholder_session_cwd(&session.cwd) {
-        located_session_folder(session.cwd.clone())?;
+        located_session_folder(&session.role, session.cwd.clone())?;
     }
     if !cwd_points_to_removed_worktree
         && ((has_project && !is_placeholder_session_cwd(&session.cwd))
@@ -3817,11 +3817,10 @@ pub(crate) async fn resolve_effective_session_cwd(
             format!("Project {pid} has no active workspace directory"),
         ));
     }
-    located_session_folder(resolve_session_cwd_from_project(
-        None,
-        "",
-        Some(&project.path),
-    ))
+    located_session_folder(
+        &session.role,
+        resolve_session_cwd_from_project(None, "", Some(&project.path)),
+    )
 }
 
 pub(crate) async fn resolve_session_read_workspace_dir(
@@ -3838,7 +3837,7 @@ pub(crate) async fn resolve_session_read_workspace_dir(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return located_session_folder(wt.to_string());
+            return located_session_folder(&session.role, wt.to_string());
         }
         return Err((
             "worktree_missing",
@@ -3868,11 +3867,10 @@ pub(crate) async fn resolve_session_read_workspace_dir(
                 format!("Project {pid} has no active workspace directory"),
             ));
         }
-        return located_session_folder(resolve_session_cwd_from_project(
-            None,
-            "",
-            Some(&project.path),
-        ));
+        return located_session_folder(
+            &session.role,
+            resolve_session_cwd_from_project(None, "", Some(&project.path)),
+        );
     }
     resolve_effective_session_cwd(db, data_dir, session).await
 }
@@ -19312,6 +19310,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 )
                 .unwrap();
             let mut folders = Vec::new();
+            let mut pm_folders = Vec::new();
             for saved in [folder.to_string_lossy().to_string(), ".".to_string()] {
                 session.cwd = saved;
                 folders.push(super::resolve_effective_session_cwd(&db, &data_dir, &session).await);
@@ -19329,7 +19328,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
             session.role = "pm".to_string();
             let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session).await;
-            folders.push(super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await);
+            pm_folders
+                .push(super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await);
             let metadata = super::resolve_session_project_metadata(
                 &db,
                 &data_dir,
@@ -19341,6 +19341,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             if folder == &plain {
                 let expected: Result<String, (&'static str, String)> =
                     Ok(plain.to_string_lossy().to_string());
+                folders.append(&mut pm_folders);
                 assert!(
                     folders.iter().all(|found| *found == expected),
                     "{folders:?}"
@@ -19348,14 +19349,67 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 assert!(leader.is_ok(), "{leader:?}");
                 assert_eq!(metadata.project_path.as_ref(), Some(&plain));
             } else {
-                folders.push(leader);
-                for found in folders {
-                    let (code, message) = found.expect_err("an unknown location must be refused");
-                    assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
-                    assert!(message.contains("다시 골라"), "{message}");
+                pm_folders.push(leader);
+                for (results, advice) in [(folders, "다시 골라"), (pm_folders, "다시 추가")]
+                {
+                    for found in results {
+                        let (code, message) =
+                            found.expect_err("an unknown location must be refused");
+                        assert_eq!(code, "invalid_session_cwd", "{}", folder.display());
+                        assert!(message.contains(advice), "{message}");
+                    }
                 }
                 assert_eq!(metadata.project_path, None, "{}", folder.display());
             }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pm_sessions_start_as_before_when_the_project_folder_is_missing() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-missing-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("dangling")).unwrap();
+        for folder in [base.join("missing"), base.join("dangling")] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let (project, _) = db
+                .create_project(&json!({ "name": "gone", "path": folder }))
+                .unwrap();
+            let (session, _) = db
+                .create_session(
+                    &json!({ "projectId": project.id, "provider": "codex", "role": "pm" }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let leader = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .expect("a missing project folder must not stop the PM");
+            assert!(std::path::Path::new(&leader).is_dir(), "{leader}");
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &session).await,
+                Ok(folder.to_string_lossy().to_string())
+            );
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                None,
+                &leader,
+            )
+            .await;
+            assert_eq!(metadata.project_path, Some(folder));
         }
         let _ = std::fs::remove_dir_all(&base);
     }
