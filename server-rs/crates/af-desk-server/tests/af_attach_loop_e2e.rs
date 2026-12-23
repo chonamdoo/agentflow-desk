@@ -5824,6 +5824,15 @@ impl AttachFixture {
         fs::read_dir(self.af.state.join("queue")).map_or(0, |entries| entries.flatten().count())
     }
 
+    fn queued_request(&self, origin: &str) -> PathBuf {
+        fs::read_dir(self.af.state.join("queue"))
+            .expect("queue")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| fs::read_to_string(path.join("origin")).is_ok_and(|found| found == origin))
+            .expect("queued request of the origin")
+    }
+
     fn runs_by_origin(&self) -> Vec<(String, String)> {
         let mut runs: Vec<String> = fs::read_dir(self.af.state.join("runs"))
             .expect("runs")
@@ -5977,53 +5986,93 @@ async fn queued_start_survives_a_restart_and_a_wiped_server_db() {
 }
 
 #[tokio::test]
-async fn queued_start_leaves_cancelled_refused_held_and_foreign_requests_alone() {
+async fn queued_start_leaves_cancelled_refused_and_foreign_requests_alone_until_that_changes() {
     let mut fx = full_fixture("queue-skip").await;
     for card in ["cancelled", "refused", "elsewhere", "factory", "waiting"] {
         fx.start_card(card, "claude").await;
     }
-    for entry in fs::read_dir(fx.af.state.join("queue"))
-        .expect("queue")
-        .flatten()
-    {
-        let write = |name: &str, value: &str| {
-            fs::write(entry.path().join(name), value).expect("change the request");
-        };
-        match fs::read_to_string(entry.path().join("origin"))
-            .expect("origin")
-            .as_str()
-        {
-            "card:cancelled" => write("state", "cancelled"),
-            "card:refused" => write("refused", "dirty_leader"),
-            "card:elsewhere" => write("host", "0190a1b2-c3d4-7e5f-8a9b-00000000beef"),
-            "card:factory" => write("origin", "issue:7"),
-            _ => {}
-        }
-    }
     assert_eq!(fx.queued(), 5);
+    let blocked = [
+        ("card:cancelled", "state", "cancelled", Some("queued")),
+        ("card:refused", "refused", "dirty_leader", None),
+        (
+            "card:elsewhere",
+            "host",
+            "0190a1b2-c3d4-7e5f-8a9b-00000000beef",
+            Some(FAKE_HOST_ID),
+        ),
+    ]
+    .map(|(origin, field, value, lifted)| {
+        let file = fx.queued_request(origin).join(field);
+        fs::write(&file, value).expect("block the request");
+        (origin, file, lifted)
+    });
+    fs::write(fx.queued_request("card:factory").join("origin"), "issue:7")
+        .expect("hand the request to the factory");
     let before = fx.af.calls_of(("start", "")).len();
     fx.end_run("card:first");
     fx.end_run("card:second");
 
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    let mut expected = vec!["card:first", "card:second", "card:waiting"];
+    assert_eq!(fx.origins(), expected);
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+
+    for (started, (origin, file, lifted)) in (2..).zip(blocked) {
+        match lifted {
+            Some(value) => fs::write(file, value),
+            None => fs::remove_file(file),
+        }
+        .expect("lift the block");
+        fx.tick_until_origin_runs(origin).await;
+        fx.end_run(origin);
+        fx.tick_and_settle().await;
+        expected.push(origin);
+        assert_eq!(fx.origins(), expected);
+        assert_eq!(fx.af.calls_of(("start", "")).len(), before + started);
+    }
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_waits_while_the_project_is_held_and_starts_when_the_hold_ends() {
+    let mut fx = full_fixture("queue-hold").await;
+    fx.start_card("waiting", "claude").await;
+    let before = fx.af.calls_of(("start", "")).len();
     fx.af.knob("hold", "1");
+    fx.end_run("card:first");
     fx.tick_and_settle().await;
     assert_eq!(fx.af.calls_of(("start", "")).len(), before);
-    fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
 
+    fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_waits_during_an_emergency_stop_and_starts_when_it_ends() {
+    let mut fx = full_fixture("queue-estop").await;
+    fx.start_card("waiting", "claude").await;
+    let before = fx.af.calls_of(("start", "")).len();
+    fx.af.knob("hold", "1");
+    fx.end_run("card:first");
+    fx.end_run("card:second");
     for active in [true, false] {
         let (st, estop) = fx
             .request(Method::POST, "/api/bots/estop", json!({ "active": active }))
             .await;
         assert_eq!(st, StatusCode::OK, "{estop}");
         if active {
+            fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
             fx.tick_and_settle().await;
             assert_eq!(fx.af.calls_of(("start", "")).len(), before);
         }
     }
-
     fx.tick_until_origin_runs("card:waiting").await;
     fx.tick_and_settle().await;
-    assert_eq!(fx.origins(), ["card:first", "card:second", "card:waiting"]);
     assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
     fx.shutdown_server().await;
 }
