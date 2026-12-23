@@ -1,6 +1,7 @@
 import { expect, type Page, test } from "@playwright/test";
 import { enSettings } from "../src/lib/i18n/messages/en-settings";
 import { koSettings } from "../src/lib/i18n/messages/ko-settings";
+import { startProxiedServer } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const DRAFT_PATH = "/api/personal-assist/drafts";
@@ -106,7 +107,7 @@ test("disabled reply style exposes no draft editor across settings, reconnect an
   page,
 }) => {
   test.setTimeout(180_000);
-  const server = await startE2eServer();
+  const server = await startProxiedServer();
   try {
     const personalRequests: string[] = [];
     page.on("request", (request) => {
@@ -116,21 +117,12 @@ test("disabled reply style exposes no draft editor across settings, reconnect an
       }
     });
     let hellos = 0;
-    let dropSocket: (() => Promise<void>) | undefined;
-    await page.routeWebSocket(
-      (url) => url.pathname === "/ws",
-      (socket) => {
-        const upstream = socket.connectToServer();
-        upstream.onMessage((message) => {
-          if (JSON.parse(String(message)).type === "hello") hellos += 1;
-          socket.send(message);
-        });
-        dropSocket = async () => {
-          await upstream.close();
-          await socket.close();
-        };
-      },
-    );
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        if (JSON.parse(String(payload)).type === "hello") hellos += 1;
+      });
+    });
 
     const headers = { authorization: `Bearer ${server.token}` };
     const setup = await page.request.post(`${server.url}/api/setup/complete`, {
@@ -152,8 +144,7 @@ test("disabled reply style exposes no draft editor across settings, reconnect an
     await page.context().setOffline(true);
     try {
       await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
-      expect(dropSocket).toBeDefined();
-      await dropSocket?.();
+      expect(server.proxy.closeWebSockets()).toBeGreaterThan(0);
       await expectNoDraftControls(page);
     } finally {
       await page.context().setOffline(false);

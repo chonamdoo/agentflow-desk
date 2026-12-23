@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { proxyPageTraffic } from "./support/proxied-server";
 import { openSidebarActions } from "./support/sidebar-actions";
 
 type Box = { x: number; y: number; width: number; height: number };
@@ -665,26 +666,31 @@ koQA(
     const hold = Promise.withResolvers<void>();
     const palette = page.getByRole("dialog", { name: "명령 팔레트" });
     const waiting = page.getByTestId("initial-connection");
-    await page.route("**/api/snapshot*", async (route) => {
-      await hold.promise;
-      await route.continue();
-    });
+    const { proxy, onPageRequest } = await proxyPageTraffic(env("CODEDEN_E2E_URL"));
     try {
-      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+      await page.goto(proxy.rewriteUrl(env("CODEDEN_E2E_LAUNCH_URL")));
+      await expect(page.getByTestId("app-sidebar")).toBeVisible();
+      onPageRequest("/api/snapshot", async () => {
+        await hold.promise;
+        return undefined;
+      });
+      await page.goto(`${proxy.url}/`);
       await expect(waiting).toBeVisible();
       await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
       await page.keyboard.press(`${await paletteModifier(page)}+k`);
       await expect(palette).toHaveCount(0);
+      hold.resolve();
+      await expectPaletteReady(page);
+      await expect(waiting).toHaveCount(0);
+      await expect(palette).toHaveCount(0);
+      await page.keyboard.press(`${await paletteModifier(page)}+k`);
+      await expect(palette).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(palette).toBeHidden();
     } finally {
       hold.resolve();
+      await proxy.close();
     }
-    await expectPaletteReady(page);
-    await expect(waiting).toHaveCount(0);
-    await expect(palette).toHaveCount(0);
-    await page.keyboard.press(`${await paletteModifier(page)}+k`);
-    await expect(palette).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(palette).toBeHidden();
   },
 );
 
