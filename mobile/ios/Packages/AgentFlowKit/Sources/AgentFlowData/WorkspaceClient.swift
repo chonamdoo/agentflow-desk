@@ -142,15 +142,6 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    package func models(_ sessionId: String) async throws -> [ComposerModel] {
-        try await execute { context in
-            let catalog: ComposerCatalogDTO = try await api.get(
-                baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(sessionId))/chat-models", bearerToken: context.token
-            )
-            return catalog.models
-        }
-    }
-
     private struct VisionDocument: Decodable {
         let projectId: String
         let vision: String
