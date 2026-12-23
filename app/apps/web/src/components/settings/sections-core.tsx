@@ -22,6 +22,7 @@ import {
 } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
+import { useUiStore } from "@/stores/ui";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
 import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
@@ -55,6 +56,18 @@ function GlobalStopSettingRow() {
         revision={state?.killSwitchRevision}
         size="xs"
       />
+    </SettingRow>
+  );
+}
+
+function StopAllSettingRow() {
+  const { t } = useI18n();
+  const open = useUiStore((s) => s.setStopAllOpen);
+  return (
+    <SettingRow label={t("stopAll.title")} help={t("stopAll.help")}>
+      <Button type="button" variant="outline" size="xs" onClick={() => open(true)}>
+        {t("stopAll.open")}
+      </Button>
     </SettingRow>
   );
 }
@@ -242,6 +255,7 @@ export function GeneralSettings() {
           />
         </SettingRow>
         <GlobalStopSettingRow />
+        <StopAllSettingRow />
         <UpdateModeSetting />
       </SettingsSection>
       <SettingsSection
