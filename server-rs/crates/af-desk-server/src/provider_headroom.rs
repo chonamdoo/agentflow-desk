@@ -553,12 +553,7 @@ fn verify_account_identity(
 }
 
 fn is_model_scoped_window_id(window_id: &str) -> bool {
-    let lower = window_id.trim().to_ascii_lowercase();
-    lower.starts_with("model:")
-        || matches!(
-            lower.as_str(),
-            "weekly-opus" | "weekly-sonnet" | "seven_day_opus" | "seven_day_sonnet"
-        )
+    af_protocol::providers::window_model_scope(window_id).is_some()
 }
 
 fn is_official_observation_source(source: RateLimitObservationSource) -> bool {

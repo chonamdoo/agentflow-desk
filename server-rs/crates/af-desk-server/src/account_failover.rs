@@ -7,6 +7,7 @@ use af_desk_db::{
     DbError, DeskDb, RateLimitWindowRecord, RateLimitWriteScope, RecordRateLimitWindowInput,
     SessionRecord,
 };
+use af_protocol::providers::{window_covers_model, window_model_scope};
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -140,12 +141,10 @@ pub fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) 
     {
         return dt.timestamp_millis() > now_ms;
     }
-    matches!(
-        window.window_id.as_str(),
-        "account" | "weekly-opus" | "weekly-sonnet"
-    ) && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
-        now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
-    })
+    (window.window_id == "account" || window_model_scope(&window.window_id).is_some())
+        && DateTime::parse_from_rfc3339(window.observed_at.trim()).is_ok_and(|obs| {
+            now_ms.saturating_sub(obs.timestamp_millis()) <= ACCOUNT_LIMIT_FALLBACK_TTL_MS
+        })
 }
 
 pub fn is_account_rate_limited(
@@ -237,24 +236,8 @@ pub fn clear_account_rate_limit(
     set_account_rate_limit(db, provider, account_id, auth_generation, None, false, None);
 }
 
-pub fn model_window_id_for(provider: &str, model: &str) -> Option<&'static str> {
-    if crate::providers::SupportedProvider::from_id(provider)
-        != Ok(crate::providers::SupportedProvider::Claude)
-    {
-        return None;
-    }
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("opus") {
-        Some("weekly-opus")
-    } else if lower.contains("sonnet") {
-        Some("weekly-sonnet")
-    } else {
-        None
-    }
-}
-
 pub fn is_account_wide_window_id(window_id: &str) -> bool {
-    !matches!(window_id.trim(), "weekly-opus" | "weekly-sonnet")
+    window_model_scope(window_id).is_none()
 }
 
 fn is_limited_window_status(status: &str) -> bool {
@@ -270,29 +253,22 @@ pub fn classify_usage_limit_scope(
     model_observed: Option<&str>,
     rate_limits: &[(&str, &str)],
 ) -> RateLimitScope {
-    if crate::providers::SupportedProvider::from_id(provider)
-        != Ok(crate::providers::SupportedProvider::Claude)
-    {
-        return RateLimitScope::AccountWide;
-    }
     if rate_limits.iter().any(|(win_id, status)| {
         is_account_wide_window_id(win_id) && is_limited_window_status(status)
     }) {
         return RateLimitScope::AccountWide;
     }
     let effective_model = non_empty(model_requested).or_else(|| non_empty(model_observed));
-    let Some(expected_win) = effective_model.and_then(|m| model_window_id_for(provider, m)) else {
-        return RateLimitScope::AccountWide;
-    };
-    if rate_limits
-        .iter()
-        .any(|(win_id, status)| win_id.trim() == expected_win && is_limited_window_status(status))
-    {
-        RateLimitScope::PerModel {
-            window_id: expected_win.to_string(),
-        }
-    } else {
-        RateLimitScope::AccountWide
+    let covering = effective_model.and_then(|model| {
+        rate_limits.iter().find(|(win_id, status)| {
+            window_covers_model(provider, win_id, model) && is_limited_window_status(status)
+        })
+    });
+    match covering {
+        Some((win_id, _)) => RateLimitScope::PerModel {
+            window_id: win_id.trim().to_string(),
+        },
+        None => RateLimitScope::AccountWide,
     }
 }
 
@@ -433,10 +409,8 @@ pub fn is_model_rate_limited(
     now_ms: i64,
 ) -> bool {
     is_account_wide_rate_limited(windows, provider, account_id, now_ms)
-        || model_window_id_for(provider, model).is_some_and(|scoped_win| {
-            has_matching_limited_window(windows, provider, account_id, now_ms, |w| {
-                w.window_id == scoped_win
-            })
+        || has_matching_limited_window(windows, provider, account_id, now_ms, |w| {
+            window_covers_model(provider, &w.window_id, model)
         })
 }
 
@@ -444,11 +418,11 @@ fn active_model_limit_resets_at(
     windows: &[RateLimitWindowRecord],
     provider: &str,
     account_id: Option<&str>,
-    scoped_window: Option<&str>,
+    blocks: impl Fn(&str) -> bool,
     now_ms: i64,
 ) -> Option<String> {
     active_limit_resets_at_filtered(windows, provider, account_id, now_ms, |w| {
-        is_account_wide_window_id(&w.window_id) || scoped_window.is_some_and(|sw| w.window_id == sw)
+        is_account_wide_window_id(&w.window_id) || blocks(&w.window_id)
     })
 }
 
@@ -499,14 +473,30 @@ pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowng
             saw_limited = true;
             continue;
         }
-        let cand_w = model_window_id_for(&norm, cand);
-        if cand_w == Some(failed_window_id.as_str())
+        let shares_failed_window = window_covers_model(&norm, failed_window_id, cand);
+        if shares_failed_window
             || is_model_rate_limited(req.windows, &norm, req.account_id, cand, req.now_ms)
         {
             saw_limited = true;
             attempted.push(cand.to_string());
-            let w = cand_w.or(Some(failed_window_id.as_str()));
-            let r = active_model_limit_resets_at(req.windows, &norm, req.account_id, w, req.now_ms);
+            let own_window = !shares_failed_window
+                && req
+                    .windows
+                    .iter()
+                    .any(|w| window_covers_model(&norm, &w.window_id, cand));
+            let r = active_model_limit_resets_at(
+                req.windows,
+                &norm,
+                req.account_id,
+                |window_id| {
+                    if own_window {
+                        window_covers_model(&norm, window_id, cand)
+                    } else {
+                        window_id == failed_window_id.as_str()
+                    }
+                },
+                req.now_ms,
+            );
             merge_earliest_reset(r, &mut earliest, &mut fallback_text);
             continue;
         }
@@ -519,7 +509,7 @@ pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowng
         req.windows,
         &norm,
         req.account_id,
-        Some(failed_window_id.as_str()),
+        |window_id| window_id == failed_window_id.as_str(),
         req.now_ms,
     );
     merge_earliest_reset(r, &mut earliest, &mut fallback_text);
@@ -2273,5 +2263,63 @@ mod tests {
                 .iter()
                 .any(|w| w.account_id == "default:codex" && w.status == "limited")
         );
+    }
+
+    #[test]
+    fn a_model_limit_blocks_only_that_model_on_every_provider_and_a_new_one() {
+        let per_model = |window_id: &str| RateLimitScope::PerModel {
+            window_id: window_id.to_string(),
+        };
+        let classify = |provider: &str, model: &str, limited: &[&str]| {
+            let windows: Vec<(&str, &str)> = limited.iter().map(|id| (*id, "limited")).collect();
+            classify_usage_limit_scope(provider, Some(model), None, &windows)
+        };
+        let ids = af_protocol::providers::ProviderId::ALL
+            .iter()
+            .map(|p| p.id());
+        for provider in ids.chain(["newcli"]) {
+            assert_eq!(
+                classify(provider, "alpha-large", &["model:alpha"]),
+                per_model("model:alpha"),
+                "{provider}"
+            );
+            assert_eq!(
+                classify(provider, "beta-large", &["model:alpha"]),
+                RateLimitScope::AccountWide,
+                "{provider}"
+            );
+            assert_eq!(
+                classify(provider, "alpha-large", &["model:alpha", "weekly"]),
+                RateLimitScope::AccountWide,
+                "{provider}"
+            );
+        }
+        for provider in af_protocol::providers::ProviderId::ALL {
+            let registration = provider.registration();
+            let af_protocol::providers::LimitScope::AccountAndModel(windows) =
+                registration.limit_scope
+            else {
+                continue;
+            };
+            for window in windows {
+                for id in window.window_ids {
+                    assert!(!is_account_wide_window_id(id), "{id}");
+                    assert_eq!(
+                        classify(registration.id, window.model_scope, &[id]),
+                        per_model(id),
+                        "{id}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            classify("claude", "claude-haiku-5-5", &["seven_day_haiku"]),
+            per_model("seven_day_haiku")
+        );
+        assert_eq!(
+            classify("claude", "claude-opus-5-5", &["seven_day_haiku"]),
+            RateLimitScope::AccountWide
+        );
+        assert!(is_account_wide_window_id("seven_day_oauth_apps"));
     }
 }

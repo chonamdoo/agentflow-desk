@@ -78,15 +78,14 @@ server-rs/crates/af-arch-lint/src/agy_terms/checks.rs 9
 server-rs/crates/af-desk-db/src/bot_approvals.rs 1
 server-rs/crates/af-desk-db/src/pm_swarm.rs 2
 server-rs/crates/af-desk-db/src/project_config.rs 1
-server-rs/crates/af-desk-db/src/read.rs 60
+server-rs/crates/af-desk-db/src/read.rs 4
 server-rs/crates/af-desk-db/src/read_bots.rs 2
 server-rs/crates/af-desk-db/src/session_lifecycle.rs 1
 server-rs/crates/af-desk-db/src/settings.rs 10
 server-rs/crates/af-desk-db/src/settings_contract.rs 10
 server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
-server-rs/crates/af-desk-db/src/write_usage.rs 8
-server-rs/crates/af-desk-server/src/account_failover.rs 2
+server-rs/crates/af-desk-db/src/write_usage.rs 6
 server-rs/crates/af-desk-server/src/agent_instructions.rs 27
 server-rs/crates/af-desk-server/src/bin/desk-doctor.rs 3
 server-rs/crates/af-desk-server/src/bot_chat_runner.rs 4
@@ -129,6 +128,6 @@ server-rs/crates/af-journey-runner/src/state_model.rs 18
 server-rs/crates/af-policy/src/review_policy.rs 3
 server-rs/crates/af-protocol/src/policy.rs 3
 server-rs/crates/af-protocol/src/usage.rs 1
-server-rs/crates/af-review-gate/src/submission.rs 11
+server-rs/crates/af-review-gate/src/submission.rs 5
 server-rs/crates/af-skill-bundle/src/materialize.rs 21
 server-rs/crates/af-skills-mcp/src/publish.rs 9

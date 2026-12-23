@@ -1,6 +1,37 @@
 #[cfg(all(feature = "synthetic-provider", not(debug_assertions)))]
 compile_error!("synthetic-provider is test-only and must never be enabled in release builds");
 
+pub use crate::prices::ModelPrice;
+
+/// Bundled list prices one vendor publishes; `key` is the provider id a price override names.
+#[derive(Debug, PartialEq)]
+pub struct PriceCatalog {
+    pub key: &'static str,
+    pub vendor: &'static str,
+    pub models: &'static [ModelPrice],
+}
+
+const ANTHROPIC_PRICES: PriceCatalog = PriceCatalog {
+    key: "claude",
+    vendor: "anthropic",
+    models: crate::prices::anthropic::MODELS,
+};
+
+const OPENAI_PRICES: PriceCatalog = PriceCatalog {
+    key: "codex",
+    vendor: "openai",
+    models: crate::prices::openai::MODELS,
+};
+
+const GOOGLE_PRICES: PriceCatalog = PriceCatalog {
+    key: "gemini",
+    vendor: "google",
+    models: crate::prices::google::MODELS,
+};
+
+/// Every bundled price catalog, in the order the price list shows them.
+pub const PRICE_CATALOGS: &[&PriceCatalog] = &[&ANTHROPIC_PRICES, &OPENAI_PRICES, &GOOGLE_PRICES];
+
 /// How a turn's usage report relates to the turns before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageMode {
@@ -24,6 +55,13 @@ impl UsageMode {
 pub struct UsageTokenOverlap {
     pub input_includes_cache_writes: bool,
     pub reasoning_outside_output: bool,
+}
+
+impl UsageTokenOverlap {
+    pub const NONE: Self = Self {
+        input_includes_cache_writes: false,
+        reasoning_outside_output: false,
+    };
 }
 
 /// A limit window that covers only some models of an account.
@@ -88,6 +126,9 @@ pub struct ProviderRegistration {
     pub usage_mode: UsageMode,
     pub usage_tokens: UsageTokenOverlap,
     pub limit_scope: LimitScope,
+    pub price_catalogs: &'static [&'static PriceCatalog],
+    pub effort_suffixes: &'static [&'static str],
+    pub unsplit_cache_writes_are_5m: bool,
 }
 
 impl ProviderRegistration {
@@ -142,10 +183,29 @@ provider_registry! {
                 model_scope: "opus",
             },
             ModelLimitWindow {
+                window_ids: &["5h-opus", "five_hour_opus"],
+                model_scope: "opus",
+            },
+            ModelLimitWindow {
                 window_ids: &["weekly-sonnet", "seven_day_sonnet"],
                 model_scope: "sonnet",
             },
+            ModelLimitWindow {
+                window_ids: &["5h-sonnet", "five_hour_sonnet"],
+                model_scope: "sonnet",
+            },
+            ModelLimitWindow {
+                window_ids: &["weekly-haiku", "seven_day_haiku"],
+                model_scope: "haiku",
+            },
+            ModelLimitWindow {
+                window_ids: &["5h-haiku", "five_hour_haiku"],
+                model_scope: "haiku",
+            },
         ]),
+        price_catalogs: &[&ANTHROPIC_PRICES],
+        effort_suffixes: &[],
+        unsplit_cache_writes_are_5m: true,
     },
     Codex => ProviderRegistration {
         id: "codex",
@@ -161,6 +221,9 @@ provider_registry! {
             reasoning_outside_output: false,
         },
         limit_scope: LimitScope::Account,
+        price_catalogs: &[&OPENAI_PRICES],
+        effort_suffixes: &[],
+        unsplit_cache_writes_are_5m: false,
     },
     Agy => ProviderRegistration {
         id: "agy",
@@ -176,6 +239,9 @@ provider_registry! {
             reasoning_outside_output: true,
         },
         limit_scope: LimitScope::Account,
+        price_catalogs: &[&GOOGLE_PRICES, &ANTHROPIC_PRICES],
+        effort_suffixes: &["low", "medium", "high", "xhigh"],
+        unsplit_cache_writes_are_5m: false,
     },
     #[cfg(feature = "synthetic-provider")]
     Synthetic => ProviderRegistration {
@@ -192,6 +258,9 @@ provider_registry! {
             reasoning_outside_output: false,
         },
         limit_scope: LimitScope::Account,
+        price_catalogs: &[],
+        effort_suffixes: &[],
+        unsplit_cache_writes_are_5m: false,
     },
     #[cfg(feature = "synthetic-provider")]
     SyntheticLocal => ProviderRegistration {
@@ -208,6 +277,9 @@ provider_registry! {
             reasoning_outside_output: false,
         },
         limit_scope: LimitScope::Account,
+        price_catalogs: &[],
+        effort_suffixes: &[],
+        unsplit_cache_writes_are_5m: false,
     },
 }
 
@@ -235,19 +307,92 @@ pub fn canonical_provider_id(raw: &str) -> &str {
         .map_or(key, |registration| registration.id)
 }
 
+/// Returns how a ledger provider's token counters overlap; an unknown provider reports no overlap.
+pub fn usage_token_overlap(raw: &str) -> UsageTokenOverlap {
+    if let Some(provider) = ProviderId::resolve(raw) {
+        return provider.registration().usage_tokens;
+    }
+    let key = raw.trim();
+    RETIRED_PROVIDERS
+        .iter()
+        .find(|retired| retired.id.eq_ignore_ascii_case(key))
+        .map_or(UsageTokenOverlap::NONE, |retired| retired.usage_tokens)
+}
+
+const EXPLICIT_MODEL_WINDOW_PREFIXES: &[&str] =
+    &["model:", "weekly-model:", "5h-model:", "seven_day_model:"];
+
+fn explicit_model_window(window_id: &str) -> Option<&str> {
+    let id = window_id.trim();
+    EXPLICIT_MODEL_WINDOW_PREFIXES.iter().find_map(|prefix| {
+        let head = id.get(..prefix.len())?;
+        let scope = id.get(prefix.len()..)?.trim();
+        (head.eq_ignore_ascii_case(prefix) && !scope.is_empty()).then_some(scope)
+    })
+}
+
+/// Returns the model a reported window id is limited to, or `None` for an account-wide window.
+pub fn window_model_scope(window_id: &str) -> Option<&str> {
+    explicit_model_window(window_id).or_else(|| {
+        ProviderId::ALL
+            .iter()
+            .find_map(|provider| provider.registration().limit_scope.model_scope(window_id))
+    })
+}
+
+/// Returns `true` when a limit on `window_id` blocks `model` on this provider.
+pub fn window_covers_model(provider: &str, window_id: &str, model: &str) -> bool {
+    let scope = explicit_model_window(window_id).or_else(|| {
+        ProviderId::resolve(provider)?
+            .registration()
+            .limit_scope
+            .model_scope(window_id)
+    });
+    scope.is_some_and(|scope| {
+        model
+            .to_ascii_lowercase()
+            .contains(&scope.to_ascii_lowercase())
+    })
+}
+
+/// Returns the registered spelling of a model window, so two spellings of one window count once.
+pub fn canonical_window_id(window_id: &str) -> Option<&'static str> {
+    let id = window_id.trim();
+    ProviderId::ALL.iter().find_map(|provider| {
+        let LimitScope::AccountAndModel(windows) = provider.registration().limit_scope else {
+            return None;
+        };
+        windows
+            .iter()
+            .filter(|window| {
+                window
+                    .window_ids
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(id))
+            })
+            .find_map(|window| window.window_ids.first().copied())
+    })
+}
+
 struct RetiredProvider {
     id: &'static str,
     transit: bool,
+    usage_tokens: UsageTokenOverlap,
 }
 
 const RETIRED_PROVIDERS: &[RetiredProvider] = &[
     RetiredProvider {
         id: "cursor",
         transit: true,
+        usage_tokens: UsageTokenOverlap::NONE,
     },
     RetiredProvider {
         id: "gemini",
         transit: false,
+        usage_tokens: UsageTokenOverlap {
+            input_includes_cache_writes: false,
+            reasoning_outside_output: true,
+        },
     },
 ];
 
@@ -388,16 +533,69 @@ const MODEL_CONTEXT_WINDOWS: &[(ModelPattern, i64)] = &[
     (ModelPattern::Prefix("o4"), 128_000),
 ];
 
-const MODEL_FAMILIES: &[(&str, &str)] = &[
-    ("claude", "claude"),
-    ("fable", "claude"),
-    ("opus", "claude"),
-    ("sonnet", "claude"),
-    ("haiku", "claude"),
-    ("gpt", "gpt"),
-    ("codex", "codex"),
-    ("gemini", "gemini"),
+const MODEL_FAMILIES: &[(&str, &str, bool)] = &[
+    ("claude", "claude", true),
+    ("fable", "claude", true),
+    ("opus", "claude", true),
+    ("sonnet", "claude", true),
+    ("haiku", "claude", true),
+    ("gpt", "gpt", false),
+    ("codex", "codex", false),
+    ("gemini", "gemini", true),
+    ("llama", "llama", true),
+    ("qwen", "qwen", true),
+    ("deepseek", "deepseek", true),
+    ("grok", "grok", true),
+    ("glm", "glm", true),
+    ("mistral", "mistral", false),
+    ("codestral", "mistral", false),
+    ("mixtral", "mistral", false),
+    ("kimi", "kimi", false),
+    ("moonshot", "kimi", false),
+    ("minimax", "minimax", false),
+    ("nova", "nova", false),
+    ("sonar", "perplexity", false),
 ];
+
+fn has_digit_suffix(token: &str, prefix: &str) -> bool {
+    token
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn token_family(token: &str) -> Option<&'static str> {
+    if let Some((_, family, _)) = MODEL_FAMILIES
+        .iter()
+        .find(|(keyword, _, _)| *keyword == token)
+    {
+        return Some(*family);
+    }
+    if token
+        .strip_prefix('o')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some("openai-o");
+    }
+    if token.strip_prefix("gpt").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'o')
+    }) {
+        return Some("gpt");
+    }
+    MODEL_FAMILIES
+        .iter()
+        .find(|(keyword, _, numbered)| *numbered && has_digit_suffix(token, keyword))
+        .map(|(_, family, _)| *family)
+}
+
+/// Returns the family a model name belongs to, looking only past any vendor path.
+pub fn model_family(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    lower
+        .rsplit('/')
+        .find(|segment| !segment.trim().is_empty())?
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(token_family)
+}
 
 const VISUAL_DECISION_MODELS: &[&str] = &["gemini-4-neon"];
 
@@ -409,14 +607,7 @@ pub fn model_traits(model: &str) -> ModelTraits {
             .iter()
             .find(|(pattern, _)| pattern.matches(&lower))
             .map(|(_, tokens)| *tokens),
-        family: lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find_map(|token| {
-                MODEL_FAMILIES
-                    .iter()
-                    .find(|(keyword, _)| *keyword == token)
-                    .map(|(_, family)| *family)
-            }),
+        family: model_family(&lower),
         visual_decision: VISUAL_DECISION_MODELS.contains(&lower.as_str()),
     }
 }
@@ -520,5 +711,51 @@ mod tests {
             assert!(!CLI_AUTO_UPDATE_PROVIDERS.contains(&id), "{id}");
             assert!(!ACCOUNT_FAILOVER_PROVIDERS.contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn model_windows_and_token_overlap_come_from_the_registry() {
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            assert_eq!(
+                usage_token_overlap(registration.id),
+                registration.usage_tokens
+            );
+            if let LimitScope::AccountAndModel(windows) = registration.limit_scope {
+                for window in windows {
+                    for id in window.window_ids {
+                        assert_eq!(window_model_scope(id), Some(window.model_scope));
+                        assert_eq!(canonical_window_id(id), window.window_ids.first().copied());
+                        assert!(window_covers_model(registration.id, id, window.model_scope));
+                        assert!(!window_covers_model(registration.id, id, "never-seen"));
+                        assert!(!window_covers_model("newcli", id, window.model_scope));
+                    }
+                }
+            }
+        }
+        assert_eq!(window_model_scope("Model: alpha "), Some("alpha"));
+        assert_eq!(window_model_scope("model:"), None);
+        assert_eq!(window_model_scope("seven_day_oauth_apps"), None);
+        assert_eq!(window_model_scope("한도"), None);
+        assert!(window_covers_model("newcli", "model:Alpha", "alpha-large"));
+        assert_eq!(usage_token_overlap("newcli"), UsageTokenOverlap::NONE);
+        assert!(usage_token_overlap("gemini").reasoning_outside_output);
+    }
+
+    #[test]
+    fn model_family_reads_aliases_and_numbered_names_without_the_vendor_path() {
+        for claude in [
+            "fable",
+            "fable5",
+            "claude-fable-5-2",
+            "opus",
+            "anthropic/sonnet",
+        ] {
+            assert_eq!(model_family(claude), Some("claude"), "{claude}");
+        }
+        assert_eq!(model_family("o3-mini"), Some("openai-o"));
+        assert_eq!(model_family("gpt4o"), Some("gpt"));
+        assert_eq!(model_family("meta/llama3-70b"), Some("llama"));
+        assert_eq!(model_family("never-seen-model"), None);
     }
 }
