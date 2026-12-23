@@ -48,6 +48,7 @@ fn seed_bot_with_binding(db: &DeskDb, bot_id: &str) {
         "kind": "specialist",
         "role": "research",
         "autonomyLevel": 1,
+        "agentHarness": "claude",
         "bindingId": "bind-a"
     }))
     .expect("create bot");
