@@ -87,17 +87,23 @@ impl DeskApp {
 
     pub(crate) fn index_work_sessions(&mut self, snapshot: &Snapshot) {
         self.work.todo.index_sessions(snapshot);
-        let sessions = || {
-            snapshot
-                .sessions
-                .iter()
-                .filter(|session| session.archived_at.is_none())
-        };
-        self.work.owners = sessions()
-            .filter_map(|session| Some((session.id.clone(), board_owner(session)?)))
+        let viewed = self
+            .active_session_id
+            .as_ref()
+            .and_then(|session| self.work.owners.remove_entry(session));
+        self.work.owners = viewed
+            .into_iter()
+            .chain(
+                snapshot
+                    .sessions
+                    .iter()
+                    .filter_map(|session| Some((session.id.clone(), board_owner(session)?))),
+            )
             .collect();
-        self.work.worktree_branches = sessions()
-            .filter(|session| session.worktree_path.is_some())
+        self.work.worktree_branches = snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.archived_at.is_none() && session.worktree_path.is_some())
             .filter_map(|session| Some((session.id.clone(), session.branch.clone()?)))
             .collect();
         self.work.run_prs = snapshot
@@ -107,6 +113,18 @@ impl DeskApp {
             .flat_map(|project| project.pr_rows())
             .filter_map(|row| Some((row.run?, i64::try_from(row.number?).ok()?)))
             .collect();
+    }
+
+    pub(crate) fn note_work_owner(
+        &mut self,
+        session: &str,
+        owner: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(owner) = owner {
+            self.work.owners.insert(session.to_string(), owner);
+        }
+        self.sync_work_board(cx);
     }
 
     pub(crate) fn sync_work_board(&mut self, cx: &mut Context<Self>) {

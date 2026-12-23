@@ -135,6 +135,7 @@ pub struct ThreadLoadedPayload {
     pub archived: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
+    pub work_owner: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
@@ -3142,6 +3143,7 @@ impl BackendController {
                         .is_some_and(|v| !v.trim().is_empty());
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
+                    let work_owner = crate::work_board::board_owner(&snap.session);
                     Ok(ThreadLoadedPayload {
                         title,
                         status,
@@ -3154,6 +3156,7 @@ impl BackendController {
                         archived,
                         project_archived,
                         project_id,
+                        work_owner,
                         last_user_prompt,
                         subagents,
                         user_questions,

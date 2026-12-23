@@ -4354,7 +4354,7 @@ impl ThreadPane {
             || can_interrupt_session(&self.session_status)
     }
 
-    fn can_stop_composer_turn(&self) -> bool {
+    pub(crate) fn can_stop_composer_turn(&self) -> bool {
         is_composer_turn_stoppable(
             self.controls_ready(),
             &self.session_status,
@@ -4466,7 +4466,7 @@ impl ThreadPane {
         }
     }
 
-    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {

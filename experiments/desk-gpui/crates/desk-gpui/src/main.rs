@@ -11139,7 +11139,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
-                        self.push_work_view(cx);
+                        self.note_work_owner(&session_id, payload.work_owner, cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,

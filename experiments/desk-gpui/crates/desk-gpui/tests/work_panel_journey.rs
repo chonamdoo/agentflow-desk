@@ -1295,6 +1295,31 @@ async fn deleting_the_conversation_leaves_its_work_going(
     )
 }
 
+async fn an_archived_conversation_still_shows_its_work(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let post = world.server.task(&world.pm, "post")?;
+    stage.open(&world.pm).await?;
+    stage
+        .until("the work of the archived conversation", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            pane.displayed_session_id.as_deref() == Some(world.pm.as_str())
+                && pane.is_session_archived()
+                && app.right_panel_visible(cx)
+                && app.work_board().is_some_and(|board| {
+                    board.session_id == world.pm
+                        && board
+                            .tasks
+                            .iter()
+                            .any(|task| post["id"] == task.id.as_str())
+                })
+        })
+        .await?;
+    stage.shows(&[POST], &["thread-send-btn", "todo-add"])?;
+    stage.capture("16-archived-conversation-keeps-its-work")
+}
+
 async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), String> {
     stage.resize(SIDE_PANEL_MIN_WINDOW - 1.0).await?;
     check(
@@ -1364,6 +1389,8 @@ async fn run_journey(
     println!("work_panel_journey: narrow window PASSED");
     deleting_the_conversation_leaves_its_work_going(stage, world).await?;
     println!("work_panel_journey: delete with unfinished work PASSED");
+    an_archived_conversation_still_shows_its_work(stage, world).await?;
+    println!("work_panel_journey: work of an archived conversation PASSED");
     Ok(())
 }
 
