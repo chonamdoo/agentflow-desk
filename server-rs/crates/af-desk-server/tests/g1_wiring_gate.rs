@@ -49,6 +49,23 @@ printf '%s\n' '{"type":"assistant","message":{"id":"g1-m1","content":[{"type":"t
 printf '%s\n' '{"type":"result","subtype":"success","session_id":"g1-fake-1","result":"g1 ok"}'
 "#;
 
+const FAKE_AF_SH: &str = r#"#!/bin/sh
+case "$1" in
+  state-root) printf '{"resolved":"%s"}\n' "$(dirname "$0")/af-state" ;;
+  host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
+  *) printf '%s\n' '{"ok":true}' ;;
+esac
+"#;
+
+const FAKE_TAILSCALE_SH: &str = r#"#!/bin/sh
+printf '%s\n' '{"BackendState":"Stopped"}'
+"#;
+
+fn write_stub(path: &Path, body: &str) {
+    fs::write(path, body).expect("write stub");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+}
+
 struct TempRootGuard(PathBuf);
 
 impl Drop for TempRootGuard {
@@ -81,6 +98,16 @@ impl GateHarness {
         fs::create_dir_all(&data_dir).expect("data dir");
         fs::create_dir_all(&discovery_home).expect("discovery home");
         fs::create_dir_all(&discovery_bin).expect("discovery bin");
+        let fake_af = root.join("af");
+        write_stub(&fake_af, FAKE_AF_SH);
+        fs::create_dir_all(root.join("af-state")).expect("af state root");
+        fs::write(
+            data_dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+        )
+        .expect("write tools.lock.json");
+        let fake_tailscale = root.join("tailscale");
+        write_stub(&fake_tailscale, FAKE_TAILSCALE_SH);
 
         let config = Config {
             port: 0,
@@ -120,6 +147,7 @@ impl GateHarness {
             ),
             None,
         );
+        server.set_test_tailscale_bin(Some(fake_tailscale));
         server.computer_use().set_dry_run_os_commands(true);
         server
             .computer_use()
@@ -140,9 +168,7 @@ impl GateHarness {
 
     fn enable_offline_fake_provider(&self) {
         let script_path = self.guard.0.join("fake-provider.sh");
-        fs::write(&script_path, FAKE_PROVIDER_SH).expect("write fake provider");
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake provider");
+        write_stub(&script_path, FAKE_PROVIDER_SH);
         self.server.set_test_provider_bin(Some(script_path));
     }
 
@@ -191,6 +217,8 @@ enum HomeProjectRequestResponseWire {
         candidates: Vec<HomeProjectCandidateWire>,
         #[serde(default)]
         wakes: u32,
+        #[serde(default)]
+        a2ui: Option<Value>,
     },
 }
 
@@ -1407,11 +1435,16 @@ async fn verify_home_project_request_wiring(
             reason,
             candidates,
             wakes,
+            a2ui,
         } => {
             assert!(!binding_id.trim().is_empty());
             assert!(!home_message_id.trim().is_empty());
             assert_eq!(reason, "multiple_matches");
             assert_eq!(wakes, 0);
+            assert!(
+                a2ui.is_some_and(|surface| surface["components"].is_array()),
+                "ambiguous response must carry the choice surface the web decoder reads"
+            );
             assert_eq!(candidates.len(), 2);
             let chosen = candidates
                 .iter()

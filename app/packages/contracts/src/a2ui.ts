@@ -222,6 +222,7 @@ export interface A2UiNormalizedField {
   readonly value: string;
   readonly placeholder: string;
   readonly required: boolean;
+  readonly control?: "checkbox";
   readonly bindingPath?: string;
   readonly checks?: readonly A2UiCheckRule[];
   readonly labelExpr?: unknown;
@@ -1622,6 +1623,7 @@ function tryClassifyForm(
         value: checked ? "true" : "false",
         placeholder: "",
         required: false,
+        control: "checkbox",
         ...(bindingPath !== undefined ? { bindingPath } : {}),
         ...(checks !== undefined ? { checks } : {}),
         ...(labelExpr !== undefined ? { labelExpr } : {}),
