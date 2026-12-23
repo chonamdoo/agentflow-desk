@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::git_env::command_std_without_git_env;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -634,6 +635,214 @@ async fn restricted_phones_cannot_leave_their_project() {
 }
 
 #[tokio::test]
+async fn a_dash_leading_task_reaches_af_as_text() {
+    let h = Harness::start("dash-task").await;
+    for caller in [
+        owner(),
+        h.ssh_owner().await,
+        h.phone("mobile:standard", None).await,
+        h.phone("mobile:standard", Some(json!(["proj-a"]))).await,
+    ] {
+        for op in ["start", "pm-start"] {
+            for (task, sent) in [
+                ("fix login", "fix login"),
+                ("- fix login", "할 일:\n- fix login"),
+                (
+                    "--exec-arg=--dangerously-skip-permissions",
+                    "할 일:\n--exec-arg=--dangerously-skip-permissions",
+                ),
+            ] {
+                let _ = fs::remove_file(&h.log);
+                let body = json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+                let (status, response) = h.af(&caller, op, body).await;
+                assert_eq!(status, StatusCode::OK, "{op} {task}: {response}");
+                let log = fs::read_to_string(&h.log).expect("af log");
+                assert!(log.contains(&format!("[{sent}]\n")), "{op} {task}: {log}");
+                assert!(!log.contains(&format!("[{task}]")) || task == sent, "{log}");
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
+    let h = Harness::start("dash-task-provider").await;
+    let phone = h.phone("mobile:standard", None).await;
+    let registered = SupportedProvider::ALL.map(|provider| {
+        let refusal = (!provider.descriptor().capabilities.af_coding_delegation)
+            .then_some("unsupported_af_coding_provider");
+        (Some(provider.id()), refusal)
+    });
+    let unseen = [(None, None), (Some("local-llm"), Some("invalid_provider"))];
+    for (provider, refusal) in registered.into_iter().chain(unseen) {
+        for caller in [owner(), phone.clone()] {
+            let _ = fs::remove_file(&h.log);
+            let mut body =
+                json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": "- fix login" });
+            if let Some(provider) = provider {
+                body["provider"] = json!(provider);
+            }
+            let (status, response) = h.af(&caller, "start", body).await;
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            if let Some(code) = refusal {
+                assert!(status.is_client_error(), "{provider:?}: {response}");
+                assert_eq!(response["error"]["code"], code, "{provider:?}: {response}");
+                assert!(!log.contains(REQUEST_ID), "{provider:?}: {log}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{provider:?}: {response}");
+                assert!(
+                    log.contains("[할 일:\n- fix login]\n"),
+                    "{provider:?}: {log}"
+                );
+            }
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_run_not_on_the_board_yet_only_runs_inside_the_allowed_project() {
+    let h = Harness::start("new-run").await;
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    for op in ["pause", "resume", "publish", "decide", "retro"] {
+        let body = json!({ "project": "proj-a", "run": UNKNOWN_RUN_ID });
+        let (status, response) = h.af(&restricted, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {response}");
+        assert_eq!(
+            h.calls().last(),
+            Some(&h.call(true, &h.repo_a, &[op, "--run", UNKNOWN_RUN_ID]))
+        );
+        let before = h.calls();
+        for body in [
+            json!({ "run": UNKNOWN_RUN_ID }),
+            json!({ "project": "proj-b", "run": UNKNOWN_RUN_ID }),
+        ] {
+            let response = h.af(&restricted, op, body).await;
+            assert_refused(op, &response, StatusCode::FORBIDDEN, "project_forbidden");
+        }
+        assert_eq!(h.calls(), before);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn class_b_off_refuses_a_dash_leading_task_and_starts_the_rest() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let rerun = command_std_without_git_env(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "class_b_off_refuses_a_dash_leading_task_and_starts_the_rest",
+                "--nocapture",
+            ])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("run with class B off");
+        let text = String::from_utf8_lossy(&rerun.stdout);
+        assert!(
+            rerun.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&rerun.stderr)
+        );
+        return;
+    }
+    let h = Harness::start("class-b-off").await;
+    let phone = h.phone("mobile:standard", None).await;
+    for caller in [owner(), phone] {
+        for op in ["start", "pm-start"] {
+            let request =
+                |task: &str| json!({ "project": "proj-a", "request_id": REQUEST_ID, "task": task });
+            let _ = fs::remove_file(&h.log);
+            let response = h.af(&caller, op, request("- fix login")).await;
+            assert_refused(op, &response, StatusCode::BAD_REQUEST, "invalid_request");
+            let log = fs::read_to_string(&h.log).unwrap_or_default();
+            assert!(!log.contains(REQUEST_ID), "{op}: {log}");
+
+            let (status, response) = h.af(&caller, op, request("fix login")).await;
+            assert_eq!(status, StatusCode::OK, "{op}: {response}");
+            let log = fs::read_to_string(&h.log).expect("af log");
+            assert!(log.contains("[fix login]\n"), "{op}: {log}");
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_restricted_phones_keep_start_files_inside_the_project() {
+    let h = Harness::start("start-files").await;
+    for repo in [&h.repo_a.join("nested"), &h.repo_b] {
+        fs::write(repo.join("plan.md"), "plan").expect("start file");
+    }
+    symlink(h.repo_b.join("plan.md"), h.repo_a.join("linked.md")).expect("link to repo b file");
+    symlink(h.repo_b.join("missing.md"), h.repo_a.join("dangling.md")).expect("dangling link");
+    let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
+    let phone = h.phone("mobile:standard", None).await;
+    let inside = [
+        "nested/plan.md".to_string(),
+        "nested/../nested/plan.md".to_string(),
+        "missing.md".to_string(),
+        "nested/new/missing.md".to_string(),
+        h.repo_a.join("nested/plan.md").display().to_string(),
+    ];
+    let outside = [
+        h.repo_b.join("plan.md").display().to_string(),
+        h.repo_b.join("missing.md").display().to_string(),
+        "../proj-b/plan.md".to_string(),
+        "../proj-b/missing.md".to_string(),
+        "link-to-b/plan.md".to_string(),
+        "link-to-b/missing.md".to_string(),
+        "link-to-b/new/missing.md".to_string(),
+        "dangling.md".to_string(),
+        "dangling.md/".to_string(),
+        "dangling.md/.".to_string(),
+        "linked.md/".to_string(),
+        "linked.md/.".to_string(),
+        "linked.md/missing.md".to_string(),
+        "linked.md".to_string(),
+    ];
+    let mut wrong = Vec::new();
+    for (name, caller, limited) in [
+        ("owner", owner(), false),
+        ("phone", phone, false),
+        ("restricted phone", restricted, true),
+    ] {
+        for (files, refused) in [(&inside[..], false), (&outside[..], limited)] {
+            for file in files {
+                for field in ["spec", "route"] {
+                    for op in ["start", "pm-start"] {
+                        let mut body = json!({
+                            "project": "proj-a",
+                            "request_id": REQUEST_ID,
+                            "task": "t",
+                        });
+                        body[field] = json!(file);
+                        let before = h.calls().len();
+                        let (status, response) = h.af(&caller, op, body).await;
+                        let calls = h.calls().split_off(before);
+                        let passed = format!("[--{field}][{file}]");
+                        let fine = if refused {
+                            status == StatusCode::FORBIDDEN
+                                && response["error"]["code"] == "project_forbidden"
+                                && calls.is_empty()
+                        } else {
+                            status == StatusCode::OK
+                                && calls.iter().any(|call| call.contains(&passed))
+                        };
+                        if !fine {
+                            wrong.push(format!(
+                                "{name} {op} {field}={file}: {status} {response} calls={calls:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn run_only_requests_use_the_project_of_the_run() {
     let h = Harness::start("run-only").await;
     let restricted = h.phone("mobile:standard", Some(json!(["proj-a"]))).await;
@@ -856,6 +1065,20 @@ async fn owner_project_targets_use_fixed_fields() {
             vec!["doctor", "--project", "proj-a"],
         ),
         ("doctor", json!({}), false, &h.data_dir, vec!["doctor"]),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": null }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
+        (
+            "doctor",
+            json!({ "project": "proj-a", "argv": [] }),
+            false,
+            &h.data_dir,
+            vec!["doctor", "--project", "proj-a"],
+        ),
         (
             "reconcile",
             json!({ "project": h.repo_a, "all": true }),
