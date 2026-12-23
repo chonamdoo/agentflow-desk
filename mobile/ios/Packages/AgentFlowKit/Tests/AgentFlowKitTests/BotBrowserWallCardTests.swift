@@ -37,18 +37,20 @@ final class BotBrowserWallCardTests: XCTestCase {
         XCTAssertEqual(requests.sent, [])
     }
 
-    func testGivingUpCancelsTheRunInsteadOfMarkingItDone() {
+    func testEndingAndGivingUpSendDifferentAnswers() {
         let requests = Requests()
         let screen = screen(requests)
         defer { screen.close() }
+        XCTAssertTrue(screen.press("bot-browser-wall-finish"))
         XCTAssertTrue(screen.press("bot-browser-wall-abort"))
-        XCTAssertEqual(requests.sent, [["abort", "run-1"]])
+        XCTAssertEqual(requests.sent, [["finish", "run-1"], ["abort", "run-1"]])
     }
 
     func testAPhoneThatCannotCancelCanStillFoldTheCard() {
         let requests = Requests()
         let screen = screen(canResolve: false, requests)
         defer { screen.close() }
+        XCTAssertFalse(screen.press("bot-browser-wall-finish"))
         XCTAssertFalse(screen.press("bot-browser-wall-abort"))
         XCTAssertTrue(screen.press("bot-browser-wall-later"))
         XCTAssertNotNil(screen.element("bot-browser-wall-postponed"))

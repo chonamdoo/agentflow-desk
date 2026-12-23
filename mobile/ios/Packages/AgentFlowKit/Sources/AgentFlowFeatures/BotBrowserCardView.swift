@@ -294,6 +294,15 @@ public struct BotBrowserCardView: View {
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
 
+                Button {
+                    onResolveWall?("finish", wall.runId)
+                } label: {
+                    Text("작업 끝내기").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .disabled(!canResolveWall || onResolveWall == nil)
+                .accessibilityIdentifier("bot-browser-wall-finish")
+
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
                         onResolveWall?("abort", wall.runId)
