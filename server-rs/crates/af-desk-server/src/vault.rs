@@ -6,8 +6,8 @@ pub use af_vault::keystore::{
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
-    PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
-    VaultLoadReport, VaultWarning, VaultWarningCode,
+    PersistenceMode, SecretStorageState, SecretUndo, SecretVault, SecretWriteOutcome,
+    VaultEntryMeta, VaultLoadReport, VaultWarning, VaultWarningCode,
 };
 pub use af_vault::{
     AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
@@ -59,11 +59,11 @@ impl ServerVault {
     }
 
     pub(crate) fn personal_cleanup_available(&self) -> bool {
-        self.retry_unread_file()
+        self.check_vault_file().is_ok()
     }
 
-    pub(crate) fn retry_unread_file(&self) -> bool {
-        self.inner.retry_unread_file()
+    pub(crate) fn check_vault_file(&self) -> Result<(), VaultError> {
+        self.inner.check_vault_file()
     }
 
     /// Stores a secret in memory and persists encrypted only when `mode == PersistenceMode::Remember`.
@@ -74,6 +74,19 @@ impl ServerVault {
         mode: PersistenceMode,
     ) -> Result<SecretWriteOutcome, VaultError> {
         self.inner.set_secret(key, value, mode)
+    }
+
+    pub(crate) fn set_secret_with_undo(
+        &self,
+        key: &str,
+        value: &str,
+        mode: PersistenceMode,
+    ) -> Result<(SecretWriteOutcome, SecretUndo), VaultError> {
+        self.inner.set_secret_with_undo(key, value, mode)
+    }
+
+    pub(crate) fn undo_write(&self, undo: SecretUndo) {
+        self.inner.undo_write(undo);
     }
 
     pub(crate) fn store_personal_grant(
@@ -97,10 +110,6 @@ impl ServerVault {
     /// Deletes a secret from memory and encrypted disk storage if persisted.
     pub fn delete_secret(&self, key: &str) -> Result<bool, VaultError> {
         self.inner.delete_secret(key)
-    }
-
-    pub(crate) fn discard_rejected_secret(&self, key: &str) {
-        self.inner.discard_rejected_secret(key);
     }
 
     /// Lists configured secret keys and persistence flags without exposing secret values.

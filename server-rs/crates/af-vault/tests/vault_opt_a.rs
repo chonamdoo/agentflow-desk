@@ -461,8 +461,8 @@ fn a_save_while_locked_is_refused_and_every_earlier_secret_survives_the_next_sav
         keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
         let vault = open();
         assert!(vault.load_persisted().is_err());
-        assert!(!vault.retry_unread_file());
-        assert!(!open().retry_unread_file());
+        assert!(vault.check_vault_file().is_err());
+        assert!(open().check_vault_file().is_err());
         let refused = vault
             .set_secret(new_key, "new-value", PersistenceMode::Remember)
             .expect_err("a locked vault file must not be replaced");
@@ -574,14 +574,14 @@ fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
     vault
         .set_secret(replaced, "this-run", PersistenceMode::MemoryOnly)
         .expect("memory only");
-    vault
-        .set_secret(rejected, "not-saved", PersistenceMode::MemoryOnly)
+    let (_, undo) = vault
+        .set_secret_with_undo(rejected, "not-saved", PersistenceMode::MemoryOnly)
         .expect("memory only");
-    vault.discard_rejected_secret(rejected);
+    vault.undo_write(undo);
     assert_eq!(read_value(&vault, rejected), None);
 
     keystore.set_read_failure(None);
-    assert!(vault.retry_unread_file());
+    vault.check_vault_file().expect("unlocked");
     assert_eq!(read_value(&vault, deleted), None);
     assert_eq!(read_value(&vault, replaced).as_deref(), Some("this-run"));
     let reopened = open();
@@ -593,6 +593,78 @@ fn a_secret_deleted_while_locked_stays_deleted_and_a_newer_memory_value_wins() {
     for key in [rejected, kept] {
         assert_eq!(read_value(&vault, key), Some(format!("saved-{key}")));
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undoing_a_rejected_write_restores_memory_and_disk_as_they_were() {
+    let dir = temp_dir("undo-write");
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let open = || {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    let on_disk = |key: &str| {
+        let reopened = open();
+        reopened.load_persisted().expect("load");
+        read_value(&reopened, key)
+    };
+    let lock = |locked: bool| {
+        keystore
+            .set_read_failure(locked.then(|| KeyStoreError::AccessFailed("locked".to_string())));
+    };
+    save_known_secrets(&open());
+    let [first, second, third, fourth] = SAVED_KEYS;
+    let vault = open();
+    let write = |key: &str, value: &str, mode: PersistenceMode| {
+        vault
+            .set_secret_with_undo(key, value, mode)
+            .expect("write")
+            .1
+    };
+
+    for mode in [PersistenceMode::MemoryOnly, PersistenceMode::Remember] {
+        let undo = write(first, "rejected", mode);
+        vault.undo_write(undo);
+        assert_eq!(read_value(&vault, first), Some(format!("saved-{first}")));
+        assert_eq!(on_disk(first), Some(format!("saved-{first}")));
+
+        let undo = write("mcp.brand.new", "rejected", mode);
+        vault.undo_write(undo);
+        assert_eq!(read_value(&vault, "mcp.brand.new"), None);
+        assert_eq!(on_disk("mcp.brand.new"), None);
+    }
+
+    write("mcp.run.token", "this-run", PersistenceMode::MemoryOnly);
+    let undo = write("mcp.run.token", "rejected", PersistenceMode::Remember);
+    vault.undo_write(undo);
+    assert_eq!(
+        read_value(&vault, "mcp.run.token").as_deref(),
+        Some("this-run")
+    );
+    assert_eq!(on_disk("mcp.run.token"), None);
+
+    let earlier = write(second, "rejected", PersistenceMode::MemoryOnly);
+    write(second, "accepted", PersistenceMode::Remember);
+    vault.undo_write(earlier);
+    assert_eq!(read_value(&vault, second).as_deref(), Some("accepted"));
+    assert_eq!(on_disk(second).as_deref(), Some("accepted"));
+
+    lock(true);
+    let vault = open();
+    assert!(vault.load_persisted().is_err());
+    let (_, undo) = vault
+        .set_secret_with_undo(third, "rejected", PersistenceMode::MemoryOnly)
+        .expect("memory only");
+    lock(false);
+    vault.check_vault_file().expect("unlocked while undoing");
+    vault.undo_write(undo);
+    assert_eq!(read_value(&vault, third), Some(format!("saved-{third}")));
+    assert_eq!(on_disk(third), Some(format!("saved-{third}")));
+    assert_eq!(on_disk(fourth), Some(format!("saved-{fourth}")));
     let _ = fs::remove_dir_all(&dir);
 }
 

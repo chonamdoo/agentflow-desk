@@ -97,6 +97,21 @@ struct VaultState {
     persisted: BTreeMap<String, Zeroizing<String>>,
     file: VaultFile,
     deleted_while_unread: BTreeSet<String>,
+    revisions: BTreeMap<String, u64>,
+    last_revision: u64,
+}
+
+pub struct SecretUndo {
+    key: String,
+    revision: u64,
+    previous_revision: Option<u64>,
+    previous_memory: Option<Zeroizing<String>>,
+    disk: DiskBefore,
+}
+
+enum DiskBefore {
+    Untouched,
+    Held(Option<Zeroizing<String>>),
 }
 
 /// Thread-safe secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
@@ -150,9 +165,9 @@ impl SecretVault {
         self.read_vault_file(&mut guard)
     }
 
-    pub fn retry_unread_file(&self) -> bool {
+    pub fn check_vault_file(&self) -> Result<(), VaultError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.require_vault_file_read(&mut guard).is_ok()
+        self.require_vault_file_read(&mut guard)
     }
 
     fn require_vault_file_read(&self, state: &mut VaultState) -> Result<(), VaultError> {
@@ -222,6 +237,16 @@ impl SecretVault {
         value: &str,
         mode: PersistenceMode,
     ) -> Result<SecretWriteOutcome, VaultError> {
+        self.set_secret_with_undo(key, value, mode)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub fn set_secret_with_undo(
+        &self,
+        key: &str,
+        value: &str,
+        mode: PersistenceMode,
+    ) -> Result<(SecretWriteOutcome, SecretUndo), VaultError> {
         if !is_valid_secret_key(key) {
             return Err(VaultError::InvalidSecretKey);
         }
@@ -237,6 +262,60 @@ impl SecretVault {
         {
             return Err(error);
         }
+        let previous_memory = guard.memory.get(key).cloned();
+        let previous_disk = guard.persisted.get(key).cloned();
+        let outcome = self.write_secret(&mut guard, key, secret_val, mode)?;
+        let disk = if guard.persisted.get(key) == previous_disk.as_ref() {
+            DiskBefore::Untouched
+        } else {
+            DiskBefore::Held(previous_disk)
+        };
+        guard.last_revision += 1;
+        let revision = guard.last_revision;
+        let undo = SecretUndo {
+            key: key.to_string(),
+            revision,
+            previous_revision: guard.revisions.insert(key.to_string(), revision),
+            previous_memory,
+            disk,
+        };
+        Ok((outcome, undo))
+    }
+
+    pub fn undo_write(&self, undo: SecretUndo) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.revisions.get(&undo.key) != Some(&undo.revision) {
+            return;
+        }
+        if let DiskBefore::Held(previous) = undo.disk {
+            match previous {
+                Some(value) => guard.persisted.insert(undo.key.clone(), value),
+                None => guard.persisted.remove(&undo.key),
+            };
+            if let Some(ref path) = self.vault_path {
+                let _ = self.flush_persisted_map(path, &guard.persisted);
+            }
+        }
+        match undo
+            .previous_memory
+            .or_else(|| guard.persisted.get(&undo.key).cloned())
+        {
+            Some(value) => guard.memory.insert(undo.key.clone(), value),
+            None => guard.memory.remove(&undo.key),
+        };
+        match undo.previous_revision {
+            Some(revision) => guard.revisions.insert(undo.key, revision),
+            None => guard.revisions.remove(&undo.key),
+        };
+    }
+
+    fn write_secret(
+        &self,
+        guard: &mut VaultState,
+        key: &str,
+        secret_val: Zeroizing<String>,
+        mode: PersistenceMode,
+    ) -> Result<SecretWriteOutcome, VaultError> {
         guard.memory.insert(key.to_string(), secret_val.clone());
 
         match mode {
@@ -382,6 +461,7 @@ impl SecretVault {
         if self.require_vault_file_read(&mut guard).is_err() {
             guard.deleted_while_unread.insert(key.to_string());
         }
+        guard.revisions.remove(key);
         let removed_mem = guard.memory.remove(key).is_some();
         let Some(value) = guard.persisted.remove(key) else {
             return Ok(removed_mem);
@@ -393,16 +473,6 @@ impl SecretVault {
             return Err(error);
         }
         Ok(true)
-    }
-
-    pub fn discard_rejected_secret(&self, key: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.file == VaultFile::Unread {
-            guard.memory.remove(key);
-            return;
-        }
-        drop(guard);
-        let _ = self.delete_secret(key);
     }
 
     /// Lists configured secret keys and whether each is persisted in encrypted storage.

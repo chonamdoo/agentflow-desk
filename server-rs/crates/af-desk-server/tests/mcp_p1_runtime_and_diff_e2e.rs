@@ -204,8 +204,48 @@ async fn an_unread_vault_file_refuses_remembered_connectors_and_mcp_secrets_unti
         !installs.to_string().contains("unread-vault-probe"),
         "{installs}"
     );
+    let (status, preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "slack",
+                "installId": "unread-vault-intent",
+                "configValues": { "teamId": "T12345" },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let confirmed = json!({
+        "intentId": preview["intentId"],
+        "expectedIntentHash": preview["intentHash"],
+        "confirmedByOwner": true,
+        "secrets": { "SLACK_BOT_TOKEN": "synthetic-intent-secret-7" },
+        "rememberSecrets": true
+    });
+    for _ in 0..2 {
+        let (status, refused) = srv
+            .send(
+                Method::POST,
+                "/api/mcp-marketplace/install",
+                Some(confirmed.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    }
 
     fs::rename(&vault_file, root.join("moved-vault")).expect("move damaged vault");
+    let (status, saved) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(confirmed),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
     for (path, body) in requests {
         let (status, saved) = srv.send(Method::POST, path, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{saved}");
@@ -248,7 +288,11 @@ async fn a_rejected_connector_save_never_removes_the_secret_remembered_on_disk()
     let (status, saved) = post(request("remember", "socket", "synthetic-first-token")).await;
     assert_eq!(status, StatusCode::CREATED, "{saved}");
 
-    for (mode, unlock_first) in [("memory_only", false), ("remember", true)] {
+    for (mode, unlock_first) in [
+        ("memory_only", false),
+        ("memory_only", true),
+        ("remember", true),
+    ] {
         keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
         assert!(!remembered(&reopen()));
         if unlock_first {
@@ -258,6 +302,13 @@ async fn a_rejected_connector_save_never_removes_the_secret_remembered_on_disk()
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         assert_eq!(refused["error"]["code"], "invalid_transport_mode");
         keystore.set_read_failure(None);
+        assert!(remembered(&reopen()), "{mode}");
+    }
+    for mode in ["memory_only", "remember"] {
+        let vault = reopen();
+        let (status, refused) = post(request(mode, "bogus", "synthetic-second-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(remembered(&vault), "{mode}");
         assert!(remembered(&reopen()), "{mode}");
     }
     srv.shutdown();
