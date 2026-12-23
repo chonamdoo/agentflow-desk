@@ -109,8 +109,12 @@ class ThinkMemoScreenTest {
         notes.record(computer(), "p", change)
     }.apply { load() }
 
-    private fun send(editor: ProjectNoteEditor) =
-        ThinkMemoViewModel(starts).start(ThinkSlot(computer(), "p"), editor, { refreshed++ }, { opened += it })
+    private fun send(editor: ProjectNoteEditor) {
+        val slot = ThinkSlot(computer(), "p")
+        val think = ThinkMemoViewModel(starts)
+        think.memoShown(slot) { opened += it }
+        think.start(slot, editor) { refreshed++ }
+    }
 
     private fun show(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
         val host = computer(scope)
@@ -193,6 +197,23 @@ class ThinkMemoScreenTest {
         assertEquals(listOf("s1"), opened)
         assertEquals("", notes.stored)
         assertEquals(1, refreshed)
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterClosingTheMemoOpensNothing() {
+        show()
+        write("할 일")
+
+        press()
+        compose.onNodeWithTag("project-note-close").performClick()
+        compose.waitForIdle()
+        answer(ThinkStart.Started("s1"))
+
+        assertEquals(emptyList<String>(), opened)
+        assertEquals("", notes.stored)
+        assertEquals(1, refreshed)
+        openMemo()
+        assertEquals(emptyList<String>(), opened)
     }
 
     @Test

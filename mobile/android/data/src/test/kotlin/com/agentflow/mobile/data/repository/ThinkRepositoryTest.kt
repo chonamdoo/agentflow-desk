@@ -7,8 +7,10 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.ThinkStart
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -18,6 +20,7 @@ import org.junit.Test
 class ThinkRepositoryTest {
     private val server = MockWebServer()
     private val hosts = FakeHostRepository()
+    private val registry = ActiveHostRegistry()
     private lateinit var repository: ThinkRepositoryImpl
 
     @Before
@@ -29,7 +32,7 @@ class ThinkRepositoryTest {
             pairedAtEpochMs = 10L,
         )
         hosts.activeProfile.value = current
-        val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+        registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs)
         val json = NetworkModule.provideJson()
         val retrofit = NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json)
         repository = ThinkRepositoryImpl(hosts, registry, ThinkNetworkModule.provideThinkApi(retrofit), SessionExpiry(), json)
@@ -64,6 +67,21 @@ class ThinkRepositoryTest {
         assertEquals(ThinkStart.Refused("이 기기에는 권한이 없습니다."), start())
         assertEquals(ThinkStart.NoAnswer, start())
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterTheComputerChangedIsNotOpened() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val other = requireNotNull(hosts.activeProfile.value).copy(id = "pair-other", pairedAtEpochMs = 20L)
+                registry.update(other.baseUrl, null, other.id, other.pairedAtEpochMs)
+                hosts.activeProfile.value = other
+                return MockResponse().setResponseCode(201).setBody("""{"status":"started","sessionId":"s1","session":{"id":"s1"}}""")
+            }
+        }
+
+        assertEquals(ThinkStart.NoAnswer, start())
+        assertEquals(1, server.requestCount)
     }
 
     @Test

@@ -25,8 +25,17 @@ class ThinkMemoViewModel @Inject constructor(
 ) : ViewModel() {
     private val mutable = MutableStateFlow(ThinkMemoState())
     internal val state = mutable.asStateFlow()
+    private val screens = mutableMapOf<ThinkSlot, (String) -> Unit>()
 
-    internal fun start(slot: ThinkSlot, editor: ProjectNoteEditor, changed: () -> Unit, opened: (String) -> Unit) {
+    internal fun memoShown(slot: ThinkSlot, open: (String) -> Unit) {
+        screens[slot] = open
+    }
+
+    internal fun memoHidden(slot: ThinkSlot, open: (String) -> Unit) {
+        if (screens[slot] === open) screens.remove(slot)
+    }
+
+    internal fun start(slot: ThinkSlot, editor: ProjectNoteEditor, changed: () -> Unit) {
         val sent = editor.state.value.text
         val prompt = sent.trim()
         if (prompt.isEmpty() || slot in mutable.value.sending) return
@@ -38,7 +47,7 @@ class ThinkMemoViewModel @Inject constructor(
                     is ThinkStart.Started -> {
                         editor.eraseSent(sent)
                         changed()
-                        opened(result.sessionId)
+                        screens[slot]?.invoke(result.sessionId)
                     }
                     is ThinkStart.Refused -> fail(slot, "생각 정리를 시작하지 못했습니다. ${result.reason}")
                     ThinkStart.NoAnswer -> {

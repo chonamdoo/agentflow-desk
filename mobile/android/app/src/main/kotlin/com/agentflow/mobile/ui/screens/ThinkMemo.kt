@@ -5,9 +5,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -37,12 +39,18 @@ internal fun ThinkMemo(
 ) {
     val state by think.state.collectAsStateWithLifecycle()
     val slot = ThinkSlot(host, projectId)
+    val currentOpen by rememberUpdatedState(open)
+    DisposableEffect(think, slot) {
+        val opener: (String) -> Unit = { currentOpen(it) }
+        think.memoShown(slot, opener)
+        onDispose { think.memoHidden(slot, opener) }
+    }
     val sending = slot in state.sending
     val blocked = if (MobileScope.isMobileOwner(host.scope)) null else "보기 전용 기기에서는 생각 정리를 시작할 수 없어요."
     WorkspaceNote(editor, locked = sending) { note ->
         PrimaryActionButton(
             label = if (sending) "시작하는 중" else "생각 정리 시작",
-            onClick = { think.start(slot, editor, changed, open) },
+            onClick = { think.start(slot, editor, changed) },
             modifier = Modifier.fillMaxWidth().testTag("project-note-think"),
             enabled = !sending && blocked == null && !note.busy && note.failure == null && note.text.isNotBlank(),
         )
