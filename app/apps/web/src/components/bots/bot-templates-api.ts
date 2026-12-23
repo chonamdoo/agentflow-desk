@@ -435,6 +435,19 @@ export async function runBotRoutineSafeDryRun(
   }
 }
 
+export async function runBotRoutineNow(botId: string, routineId: string): Promise<void> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    },
+  );
+  await readJsonPayload<unknown>(res);
+}
+
 export async function parseScheduleText(
   text: string,
   tzOffsetMinutes: number,

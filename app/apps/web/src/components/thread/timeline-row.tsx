@@ -6,6 +6,7 @@ import { useI18n } from "@/lib/i18n";
 import { checkRunOf } from "@/lib/transcript/checks";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
+import { useTurnHeardAt } from "@/lib/turn-progress";
 import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
@@ -19,10 +20,12 @@ import { WorkGroup } from "./work/work-group";
 import { deriveWorkingTurn, WorkingCard } from "./working-card";
 
 function Working({
+  sessionId,
   turn,
   transcript,
   threadId,
 }: {
+  sessionId: string;
   turn: TurnState;
   transcript?: TranscriptState;
   threadId?: string;
@@ -31,11 +34,12 @@ function Working({
     () => deriveWorkingTurn(transcript, threadId, turn),
     [transcript, threadId, turn],
   );
+  const heardAt = useTurnHeardAt(sessionId, turn.id);
   return (
     <WorkingCard
       stage={derived.stage}
       startedAt={turn.startedAt}
-      lastActivityAt={derived.lastActivityAt}
+      lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
       steps={derived.steps}
       details={derived.details}
       testId={`working-turn-${turn.id}`}
@@ -130,7 +134,14 @@ export function TimelineRowView({
     case "hook":
       return null;
     case "working":
-      return <Working turn={row.turn} transcript={transcript} threadId={threadId} />;
+      return (
+        <Working
+          sessionId={sessionId}
+          turn={row.turn}
+          transcript={transcript}
+          threadId={threadId}
+        />
+      );
     case "turn-end":
       return <TurnFooter row={row} sessionId={sessionId} />;
     case "card": {
