@@ -89,10 +89,6 @@ function LoopState({ state, stopped }: { state: keyof typeof LOOP_LABEL; stopped
   );
 }
 
-/**
- * The software / dark factory panel (§10.1, experimental): the live pipeline diagram, the
- * agent pool and budget, merge checks, recent results and the issues ignored for their author.
- */
 function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): string {
   const parts = [
     maxReviewableLines === NO_SIZE_LIMIT
@@ -103,6 +99,10 @@ function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): st
   return parts.length > 0 ? `up to ${parts.join(" and ")}` : "no size limit";
 }
 
+/**
+ * The software / dark factory panel (§10.1, experimental): the live pipeline diagram, the
+ * agent pool and budget, merge checks, recent results and the issues ignored for their author.
+ */
 export function FactoryPanel({ project }: { project: Project }) {
   const { t } = useI18n();
   const projectId = project.id;
@@ -347,7 +347,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           {f.tuning.requireCi ? "required" : "optional"} · {sizeText(f.limits)}
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
-          {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}
+          {f.lastTickAt && ` · last check ${ago(f.lastTickAt, "en")}`}
         </p>
       </div>
       <AutonomyDialog project={project} open={limitsOpen} onOpenChange={setLimitsOpen} />
