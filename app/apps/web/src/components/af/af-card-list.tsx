@@ -602,7 +602,11 @@ export function AfCardList({
         const reason = err instanceof Error ? err.message : String(err);
         const startReason =
           op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
-        const description = startReason ?? reason;
+        const description =
+          startReason ??
+          (op === "gc" && err instanceof ApiRequestError && err.code === "capability_unavailable"
+            ? t("project.gcUnsupported")
+            : reason);
         if (err instanceof ApiRequestError && err.status === 403) {
           setReadOnlyDenied(true);
         }

@@ -644,6 +644,38 @@ impl GhCli {
         listed.iter().map(PullRequestHead::parse).collect()
     }
 
+    pub async fn open_pr_from_branch(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<Option<u64>, PortError> {
+        let slug = repo.slug();
+        let args = [
+            "pr", "list", "--repo", &slug, "--state", "open", "--head", branch, "--limit", "1",
+            "--json", "number",
+        ];
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let unreadable = || PortError::ParseError("gh pr list output was not readable".into());
+        match raw.as_array().ok_or_else(unreadable)?.first() {
+            None => Ok(None),
+            Some(row) => row["number"].as_u64().map(Some).ok_or_else(unreadable),
+        }
+    }
+
+    pub async fn commit_is_branch_head(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> Result<bool, PortError> {
+        let unreadable = || PortError::ParseError("gh api output was not readable".into());
+        if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(unreadable());
+        }
+        let path = format!("repos/{}/commits/{sha}/branches-where-head", repo.slug());
+        let raw = self.run_gh_json(&["api", &path], "gh api").await?;
+        Ok(!raw.as_array().ok_or_else(unreadable)?.is_empty())
+    }
+
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
         let (num_s, slug) = (number.to_string(), repo.slug());
         let f = "number,title,state,isDraft,url,author,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,reviewDecision,reviews,mergeable,mergeStateStatus,commits,body,additions,deletions,changedFiles,files,createdAt,updatedAt,mergedAt,closedAt";
