@@ -1214,7 +1214,79 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
     Ok(())
 }
 
+fn queued_owner_item_on_tx(
+    tx: &Connection,
+    sid: &str,
+    turn_id: &str,
+) -> Result<(String, Value), DbError> {
+    let session = ensure_session_mutable(tx, sid)?;
+    if session.archived_at.is_some() || session.status == "archived" {
+        return Err(DbError::Conflict {
+            code: "session_archived",
+            message: format!("Session {sid} is archived"),
+        });
+    }
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT t.status, i.id, i.data FROM turns t JOIN items i
+             ON i.session_id = t.session_id AND i.turn_id = t.id
+             WHERE t.session_id = ?1 AND t.id = ?2 AND t.kind = 'messages'
+             AND i.kind = 'user_message' ORDER BY i.position, i.rowid LIMIT 1",
+            params![sid, turn_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let missing = || DbError::NotFound {
+        code: "queue_item_not_found",
+        message: "Queued message not found".to_string(),
+    };
+    let (status, item_id, data) = row.ok_or_else(missing)?;
+    let item: Value = serde_json::from_str(&data)?;
+    if item.pointer("/input/origin").and_then(Value::as_str) != Some("owner") {
+        return Err(missing());
+    }
+    if status != "queued" {
+        return Err(DbError::Conflict {
+            code: "already_sent",
+            message: "Message is no longer queued".to_string(),
+        });
+    }
+    Ok((item_id, item))
+}
+
 impl DeskDb {
+    pub fn queued_owner_input(&self, sid: &str, turn_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let (_, mut item) = queued_owner_item_on_tx(conn, sid, turn_id)?;
+            Ok(item["input"].take())
+        })
+    }
+
+    pub fn put_queued_owner_turn_first(
+        &self,
+        sid: &str,
+        turn_id: &str,
+    ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
+        self.with_write_tx(|tx| {
+            queued_owner_item_on_tx(tx, sid, turn_id)?;
+            let now = now_iso();
+            let stopped = tx.execute(
+                "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2)
+                 WHERE session_id = ?1 AND status IN ('running', 'starting')",
+                params![sid, now],
+            )?;
+            if stopped > 0 {
+                finalize_aborted_subagents_on_conn(tx, Some(sid), &now)?;
+            }
+            Ok(())
+        })?;
+        self.queued_session_turn_with_attachments(sid, Some(turn_id))?
+            .ok_or_else(|| DbError::Conflict {
+                code: "already_sent",
+                message: "Message is no longer queued".to_string(),
+            })
+    }
+
     pub fn change_queued_owner_turn(
         &self,
         sid: &str,
@@ -1222,36 +1294,7 @@ impl DeskDb {
         replacement: Option<&str>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         self.with_write_tx(|tx| {
-            let session = ensure_session_mutable(tx, sid)?;
-            if session.archived_at.is_some() || session.status == "archived" {
-                return Err(DbError::Conflict {
-                    code: "session_archived",
-                    message: format!("Session {sid} is archived"),
-                });
-            }
-            let row: Option<(String, String, String)> = tx.query_row(
-                "SELECT t.status, i.id, i.data FROM turns t JOIN items i
-                 ON i.session_id = t.session_id AND i.turn_id = t.id
-                 WHERE t.session_id = ?1 AND t.id = ?2 AND t.kind = 'messages'
-                 AND i.kind = 'user_message' ORDER BY i.position, i.rowid LIMIT 1",
-                params![sid, turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).optional()?;
-            let missing = || DbError::NotFound {
-                code: "queue_item_not_found",
-                message: "Queued message not found".to_string(),
-            };
-            let (status, item_id, data) = row.ok_or_else(missing)?;
-            let mut item: Value = serde_json::from_str(&data)?;
-            if item.pointer("/input/origin").and_then(Value::as_str) != Some("owner") {
-                return Err(missing());
-            }
-            if status != "queued" {
-                return Err(DbError::Conflict {
-                    code: "already_sent",
-                    message: "Message is no longer queued".to_string(),
-                });
-            }
+            let (item_id, mut item) = queued_owner_item_on_tx(tx, sid, turn_id)?;
             let now = now_iso();
             if let Some(text) = replacement {
                 let bound: Option<i64> = tx
@@ -3886,6 +3929,14 @@ impl DeskDb {
         &self,
         session_id: &str,
     ) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
+        self.queued_session_turn_with_attachments(session_id, None)
+    }
+
+    fn queued_session_turn_with_attachments(
+        &self,
+        session_id: &str,
+        only: Option<&str>,
+    ) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
         fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
             let item: Value = serde_json::from_str(raw).ok()?;
             let attachments = item
@@ -3942,9 +3993,10 @@ impl DeskDb {
                       ORDER BY i.position ASC, i.rowid ASC LIMIT 1) \
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
+                     AND (?2 IS NULL OR t.id = ?2) \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
-                    [session_id],
+                    params![session_id, only],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;

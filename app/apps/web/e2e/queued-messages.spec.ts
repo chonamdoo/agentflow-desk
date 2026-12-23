@@ -243,6 +243,7 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
     const claudeProvider = snapshot.runner?.providers?.find((p) => p.id === model.provider);
     expect(claudeProvider?.capabilities?.steer).toBe(false);
 
+    let firstId = "";
     await test.step("send three messages while the turn waits", async () => {
       for (const text of [
         "Then run the tests AFX-TESTS",
@@ -261,37 +262,14 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
       await expect(rows.nth(1)).toContainText("Then update the docs AFX-DOCS");
       await expect(rows.nth(2)).toContainText("3rd");
       await expect(rows.nth(2)).toContainText("Then open a PR AFX-PR");
-      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(0);
+      await expect(tray(page).getByRole("button", { name: "Send now" })).toHaveCount(3);
       const listed = await api<{ messages: { id: string }[] }>(
         `/sessions/${started.sessionId}/queue`,
       );
       expect(listed.messages).toHaveLength(3);
-      const firstId = listed.messages[0]?.id;
-      expect(firstId).toEqual(expect.stringMatching(/\S/));
-      const sendNowRes = await page.request.fetch(
-        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
-        {
-          method: "POST",
-          data: {},
-          headers: { authorization: `Bearer ${token}` },
-        },
-      );
-      expect(sendNowRes.status()).toBe(409);
-      expect(await sendNowRes.json()).toEqual(
-        expect.objectContaining({
-          error: expect.objectContaining({
-            code: expect.stringMatching(/\S/),
-            message: expect.stringMatching(/\S/),
-          }),
-        }),
-      );
-      await expect(rows).toHaveCount(3);
-      await expect(allow(page)).toBeEnabled();
+      firstId = listed.messages[0]?.id ?? "";
+      expect(firstId).toMatch(/\S/);
       expect(hits()).toEqual(["APPROVE"]);
-      const afterSendNow = await api<{ messages: { id: string }[] }>(
-        `/sessions/${started.sessionId}/queue`,
-      );
-      expect(afterSendNow.messages.map((m) => m.id)).toEqual(listed.messages.map((m) => m.id));
     });
 
     await test.step("edit the first and delete the second", async () => {
@@ -325,6 +303,12 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
         `/sessions/${started.sessionId}/queue`,
       );
       expect(after.messages).toEqual([]);
+      const sentAlready = await page.request.fetch(
+        `${url}/api/sessions/${started.sessionId}/queue/${firstId}/send-now`,
+        { method: "POST", data: {}, headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(sentAlready.status()).toBe(409);
+      expect(await sentAlready.json()).toMatchObject({ error: { code: "already_sent" } });
     });
   } finally {
     await close();

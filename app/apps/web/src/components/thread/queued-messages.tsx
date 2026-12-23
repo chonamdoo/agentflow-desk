@@ -16,7 +16,6 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -63,12 +62,12 @@ function QueuedRow({
   session,
   message,
   index,
-  canSteer,
+  canSendNow,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
-  canSteer: boolean;
+  canSendNow: boolean;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -122,7 +121,7 @@ function QueuedRow({
       return client.queue.sendNow(session.id, message.id);
     },
     onSuccess: () => {
-      toast("Sent to the running turn");
+      toast("Sent now");
       void refresh();
     },
     onError,
@@ -238,12 +237,12 @@ function QueuedRow({
       </div>
       {draft === null && (
         <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          {canSteer && (
+          {canSendNow && (
             <Button
               size="icon-xs"
               variant="ghost"
               aria-label="Send now"
-              title="Send now, into the running turn"
+              title="Send now: stops the current answer"
               disabled={busy}
               onClick={handleSendNow}
             >
@@ -281,11 +280,11 @@ function QueuedRow({
 function QueuedMessagesTray({
   session,
   messages,
-  canSteer,
+  canSendNow,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
-  canSteer: boolean;
+  canSendNow: boolean;
 }) {
   const { lang } = useI18n();
   const now = useNow();
@@ -335,7 +334,7 @@ function QueuedMessagesTray({
         </div>
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
-            <QueuedRow key={m.id} session={session} message={m} index={i} canSteer={canSteer} />
+            <QueuedRow key={m.id} session={session} message={m} index={i} canSendNow={canSendNow} />
           ))}
         </ul>
       </div>
@@ -345,11 +344,6 @@ function QueuedMessagesTray({
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
-  const providerCanSteer = useSnapshotData(
-    (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
-    false,
-  );
-  const canSteer = running && providerCanSteer;
   if (messages.length === 0) return null;
-  return <QueuedMessagesTray session={session} messages={messages} canSteer={canSteer} />;
+  return <QueuedMessagesTray session={session} messages={messages} canSendNow={running} />;
 }

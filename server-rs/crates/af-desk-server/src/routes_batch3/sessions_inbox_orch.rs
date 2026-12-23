@@ -524,7 +524,7 @@ fn session_turn_error_response(
     }
 }
 
-fn agy_ro_conflict_err() -> DbError {
+pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
         message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
@@ -4567,91 +4567,6 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     )
 }
 
-async fn change_queued_owner_turn(
-    ctx: &Batch3Context<'_>,
-    sid: String,
-    message_id: &str,
-    turn_id: &str,
-    method: &Method,
-) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the owner can change queued turns",
-        );
-    }
-    let text = if *method == Method::PATCH {
-        let body = match ctx.parse_json() {
-            Ok(value) => value,
-            Err(response) => return *response,
-        };
-        let Some(text) = body
-            .as_object()
-            .filter(|obj| obj.len() == 1)
-            .and_then(|obj| obj.get("text"))
-            .and_then(Value::as_str)
-        else {
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_message",
-                "Only text can be edited",
-            );
-        };
-        Some(text.to_owned())
-    } else {
-        None
-    };
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
-    if ctx
-        .state
-        .active_turns
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&sid)
-        .is_some_and(|active| active.turn_id == turn_id)
-    {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "already_sent",
-            "Delivery has taken this message",
-        );
-    }
-    let sid_db = sid.clone();
-    let tid_db = turn_id.to_owned();
-    let messages = match run_db(ctx.db, move |db| {
-        let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
-        if text.is_none() {
-            crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
-        }
-        Ok(messages)
-    })
-    .await
-    {
-        Ok(messages) => messages,
-        Err(err) => return db_error_response(err, &ctx.as_batch1()),
-    };
-    let mut result = if *method == Method::DELETE {
-        ctx.state.take_queued_turn_wake(&sid, turn_id);
-        json!({"ok":true})
-    } else {
-        let Some(edited) = messages.iter().find(|m| m.id == message_id) else {
-            return ctx.err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Edited message missing from queue",
-            );
-        };
-        let mut edited = json!(edited);
-        edited["from"] = json!("user");
-        edited
-    };
-    result["messages"] = json!(messages);
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-    json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
-}
-
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -4746,6 +4661,9 @@ async fn handle_queue(
     if let Some(mid) = msg_part.strip_suffix("/send-now")
         && *method == Method::POST
     {
+        if let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(mid) {
+            return Some(super::queued_turns::send_now(ctx, sid, mid, turn_id).await);
+        }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
         let mid_peek = mid.to_string();
@@ -4757,50 +4675,18 @@ async fn handle_queue(
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
-            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
-                queued.input.get("parentSessionId").and_then(Value::as_str),
-                current.parent_session_id.as_deref(),
-            );
-            let settings = af_desk_db::read_settings_json(&data_dir_peek);
-            let raw =
-                crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
-            let autonomy = crate::policy_shadow::build_session_autonomy_input(
+            super::queued_turns::check_send_now(
                 db,
-                &settings,
+                &data_dir_peek,
+                host_mode_peek,
+                &provider_update_peek,
                 &current,
-                &raw,
-                current.model.as_deref(),
-                Some(send_now_provenance),
-            );
-            let write_targets =
-                crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db,
-                    data_dir: &data_dir_peek,
-                    host_mode: host_mode_peek,
-                    scope_paused: false,
-                    project_paused: false,
-                    requested_provider: &current.provider,
-                    requested_model: current.model.as_deref(),
-                    requested_account: current.account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    write_targets,
-                    autonomy,
+                &queued.input,
+                &super::queued_turns::SendNowAs {
+                    provider: None,
+                    provenance: send_now_provenance,
                 },
-                cross_parent_control,
-            ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
-            }
-            if !current.is_af_bound()
-                && provider_update_peek.is_provider_id_updating(&current.provider)
-            {
-                return Err(crate::provider_update::provider_update_in_progress_db_error());
-            }
-            if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
-                return Err(agy_ro_conflict_err());
-            }
+            )?;
             Ok(queued)
         })
         .await
@@ -4899,7 +4785,7 @@ async fn handle_queue(
         if (*method == Method::PATCH || *method == Method::DELETE)
             && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
         {
-            return Some(change_queued_owner_turn(ctx, sid, msg_part, turn_id, method).await);
+            return Some(super::queued_turns::change(ctx, sid, msg_part, turn_id, method).await);
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
