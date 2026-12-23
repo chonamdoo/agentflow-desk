@@ -133,6 +133,8 @@ import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
+import com.agentflow.mobile.navigation.waitsForSend
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ConversationHeader
@@ -338,6 +340,7 @@ fun BriefingScreen(
         }
     }
 
+    val waits = { id: String? -> waitsForSend(id, state.isSending, state.selectedProjectId, projects) }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -354,7 +357,7 @@ fun BriefingScreen(
             projects = projects,
             selectedProjectId = state.selectedProjectId,
             canSwitchProject = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null),
-            switchEnabled = !state.isSending,
+            waits = waits,
             onSelectProject = onSelectProjectTarget,
             statusPill = topStatusPill.takeUnless { showConnectionGuide },
             onOpenDrawer = { showQuickMenu = true },
@@ -633,7 +636,7 @@ fun BriefingScreen(
                 onSelect = { id ->
                     restoreStarterPickerFocus = false
                     showStarterProjectPicker = false
-                    if (!state.isSending) {
+                    if (!waits(id)) {
                         onSelectProjectTarget(id)
                         focusComposerAfterPicker = true
                     }
@@ -641,6 +644,7 @@ fun BriefingScreen(
                 onDismiss = { showStarterProjectPicker = false },
                 allProjectsLabel = ALL_PROJECTS_CHAT,
                 allProjectsDetail = ALL_PROJECTS_CHAT_DETAIL,
+                waits = waits,
             )
         }
     }
@@ -657,7 +661,7 @@ fun BriefingScreen(
             onOpenApprovals = { showQuickMenu = false; onOpenApprovals() },
             onOpenBots = { showQuickMenu = false; onOpenBots() },
             onSelect = { id -> showQuickMenu = false; onSelectProjectTarget(id) },
-            disabled = state.isSending,
+            waits = waits,
             unreadCount = unreadCount,
             pendingQaCount = pendingQaCount,
             estopActive = estopActive,
@@ -731,7 +735,7 @@ private fun HomeTopChrome(
     projects: List<RegisteredProject>,
     selectedProjectId: String?,
     canSwitchProject: Boolean,
-    switchEnabled: Boolean,
+    waits: (String?) -> Boolean,
     onSelectProject: (String?) -> Unit,
     statusPill: HomeStatusPill?,
     onOpenDrawer: () -> Unit,
@@ -741,8 +745,8 @@ private fun HomeTopChrome(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val opener = remember { FocusRequester() }
     var restoreFocus by remember { mutableStateOf(false) }
-    LaunchedEffect(expanded, switchEnabled) {
-        if (!expanded && restoreFocus && switchEnabled) {
+    LaunchedEffect(expanded) {
+        if (!expanded && restoreFocus) {
             runCatching { opener.requestFocus() }
             restoreFocus = false
         }
@@ -767,7 +771,6 @@ private fun HomeTopChrome(
         } else {
             Modifier
         },
-        enabled = switchEnabled,
         onSwitchProject = if (canSwitchProject) {
             {
                 expanded = true
@@ -794,9 +797,10 @@ private fun HomeTopChrome(
             selectedId = selectedProjectId,
             onSelect = { id ->
                 expanded = false
-                if (switchEnabled) onSelectProject(id)
+                if (!waits(id)) onSelectProject(id)
             },
             onDismiss = { expanded = false },
+            waits = waits,
         )
     }
 }
@@ -1925,7 +1929,7 @@ internal fun MobileQuickMenuSheet(
     onSession: (RegisteredProject, ProjectSessionSummary) -> Unit,
     onOpenBots: () -> Unit,
     onSelect: (String) -> Unit,
-    disabled: Boolean,
+    waits: (String?) -> Boolean,
     unreadCount: Int,
     pendingQaCount: Int,
     estopActive: Boolean,
@@ -2018,8 +2022,19 @@ internal fun MobileQuickMenuSheet(
         MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
         if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
-        projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
-            MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
+        val listed = projects.filter { it.name.contains(query.trim(), ignoreCase = true) }
+        if (listed.any { waits(it.projectId) }) {
+            Text(
+                WAITS_FOR_SEND,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+        }
+        listed.forEach { project ->
+            MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !waits(project.projectId)) {
+                onSelect(project.projectId)
+            }
         }
     }
 }

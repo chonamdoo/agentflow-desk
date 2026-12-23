@@ -1,6 +1,8 @@
 package com.agentflow.mobile
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -21,6 +23,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.update.AppReleaseAvailability
@@ -209,8 +212,7 @@ class ChatStartShellTest {
         composeRule.waitUntil(10_000) { prefs.lastChat("desk") == LastChat("p-alpha", "s-new") }
     }
 
-    @Test
-    fun askingAPmWhileAMessageIsStillSendingKeepsThePickedProject() {
+    private fun sendFromANewConversationAndHoldTheAnswer() {
         holdProjectRequest = true
         launch(LastChat("p-beta", "s-beta"))
         awaitChat("Beta", "Beta 최신 대화")
@@ -219,12 +221,34 @@ class ChatStartShellTest {
         composeRule.onNode(hasSetTextAction()).performTextInput("정리해 줘")
         composeRule.onNodeWithTag("composer-primary-action").performClick()
         composeRule.waitUntil(10_000) { "POST /api/orchestration/home/project-request" in requests }
+    }
+
+    @Test
+    fun askingAnotherPmWaitsUntilTheMessageIsSent() {
+        sendFromANewConversationAndHoldTheAnswer()
         tab("프로젝트")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("project-p-alpha").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().performClick()
-        awaitChat("Alpha", "새 대화")
+        composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText(WAITS_FOR_SEND).performScrollTo().assertIsDisplayed()
+        heldRequest.countDown()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodes(hasText(WAITS_FOR_SEND)).fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("담당 PM에게 요청").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun theTitleOpensAnotherConversationButNotAnotherNewOneWhileSending() {
+        sendFromANewConversationAndHoldTheAnswer()
+        composeRule.onNodeWithTag("home-project-target-picker").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(WAITS_FOR_SEND).assertIsDisplayed()
+        composeRule.onNodeWithTag("project-target-all").assertIsNotEnabled()
+        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).performClick()
+        awaitChat("Alpha", "Alpha 최근 대화")
     }
 
     @Test

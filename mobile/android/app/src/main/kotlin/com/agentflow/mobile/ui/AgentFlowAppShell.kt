@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
@@ -61,6 +62,7 @@ import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.resolveChatStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.navigation.showChat
+import com.agentflow.mobile.navigation.waitsForSend
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -546,7 +548,10 @@ fun AgentFlowAppShell(
         snackbarHostState.dismissTransientSuccessSnackbar()
         backStack.showChat(AppDestination.ProjectSession(sessionId, projectName))
     }
+    fun waits(projectId: String?, opens: List<RegisteredProject> = emptyList()): Boolean =
+        briefingViewModel.state.value.let { waitsForSend(projectId, it.isSending, it.selectedProjectId, opens) }
     fun startNewChat(projectId: String) {
+        if (waits(projectId)) return
         newChat = true
         overallChat = false
         if (!briefingViewModel.state.value.isSending) briefingViewModel.dismissProjectRequestCard()
@@ -555,6 +560,7 @@ fun AgentFlowAppShell(
         selectTab(TopLevelTab.CHAT)
     }
     fun openOverallChat() {
+        if (waits(null)) return
         newChat = false
         overallChat = true
         if (!briefingViewModel.state.value.isSending) briefingViewModel.dismissProjectRequestCard()
@@ -565,7 +571,7 @@ fun AgentFlowAppShell(
         val session = start?.session
         when {
             start == null -> return false
-            session == null -> startNewChat(start.project.projectId)
+            session == null -> if (waits(start.project.projectId)) return false else startNewChat(start.project.projectId)
             else -> showChat(session.sessionId, start.project.name)
         }
         return true
@@ -603,6 +609,7 @@ fun AgentFlowAppShell(
             },
             onDismiss = { switchingProject = false },
             allSelected = false,
+            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId, chatProjects) },
         )
     }
     val chatStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
@@ -651,7 +658,7 @@ fun AgentFlowAppShell(
             onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
             onOpenBots = { dismiss(); push(AppDestination.Bots) },
             onSelect = { id -> dismiss(); startNewChat(id) },
-            disabled = briefingState.isSending,
+            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
             unreadCount = unread,
             pendingQaCount = qaState.pendingApprovalCount,
             estopActive = snapshot?.estop?.active == true,
@@ -926,6 +933,7 @@ fun AgentFlowAppShell(
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                             selectedNewChatAccounts = newChatAccounts,
                             holdNewChatAccounts = settingsViewModel::holdNewChatAccounts,
+                            waits = { waitsForSend(it, briefingState.isSending, briefingState.selectedProjectId) },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                         )
                     }

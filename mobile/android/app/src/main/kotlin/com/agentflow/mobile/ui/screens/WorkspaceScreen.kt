@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -55,6 +56,7 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.WAITS_FOR_SEND
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
@@ -98,6 +100,7 @@ internal fun WorkspaceScreen(
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    waits: (String) -> Boolean = { false },
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -301,8 +304,19 @@ internal fun WorkspaceScreen(
                         when (tab) {
                             ProjectTab.OVERVIEW -> item {
                                 FlowRow {
-                                    TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
+                                    TextButton(
+                                        { onRequest(project.projectId) },
+                                        enabled = writable && !busy && !waits(project.projectId),
+                                    ) { Text("담당 PM에게 요청") }
                                     TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
+                                    if (waits(project.projectId)) {
+                                        Text(
+                                            WAITS_FOR_SEND,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = AgentFlowTokens.colors.fg2,
+                                        )
+                                    }
                                 }
                                 SettingsRow("활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
                             }

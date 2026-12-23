@@ -6,6 +6,16 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.prefs.LastChat
 import com.agentflow.mobile.ui.screens.activeProjectSessions
 
+internal const val WAITS_FOR_SEND = "보내는 중이에요. 다 보내면 고를 수 있어요."
+
+internal fun waitsForSend(
+    projectId: String?,
+    isSending: Boolean,
+    sendingFrom: String?,
+    opensConversationIn: List<RegisteredProject> = emptyList(),
+): Boolean = isSending && projectId != sendingFrom &&
+    resolveChatStart(opensConversationIn.filter { it.projectId == projectId }, null)?.session == null
+
 @Immutable
 internal data class ChatStart(val project: RegisteredProject, val session: ProjectSessionSummary?)
 
