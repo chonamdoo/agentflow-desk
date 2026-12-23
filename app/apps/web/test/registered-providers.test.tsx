@@ -7,6 +7,7 @@ import type {
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
 import { SkillsView } from "@/components/agents/memory-editor";
 import { describeWriteScope } from "@/components/bots/bot-write-scope";
 import { ConnectorCatalog } from "@/components/channels/connector-catalog";
@@ -16,6 +17,7 @@ import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-p
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import { useProviderChoices } from "@/lib/provider-choices";
 import { parseSetupStatus } from "@/lib/setup-compat";
 import { StudiosPage } from "@/routes/studios";
 import { useLocaleStore } from "@/stores/locale";
@@ -95,6 +97,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useLocaleStore.getState().setLanguage("en");
 });
+
+function FirstChoice() {
+  return <p>first: {useProviderChoices({}).first}</p>;
+}
 
 describe("screens follow the server's provider list", () => {
   it("lists every registered provider in setup, in the server's order", async () => {
@@ -221,16 +227,15 @@ describe("screens follow the server's provider list", () => {
     );
   });
 
-  it("picks the server's first provider when the list arrives after the drawer opens", async () => {
+  async function lateRegistry() {
     const client = await registryClient();
     const snapshot = await client.getSnapshot();
     let arrive = () => {};
     const arrived = new Promise<void>((resolve) => {
       arrive = resolve;
     });
-    renderWithClient(
-      <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />,
-      {
+    return {
+      client: {
         ...client,
         getSnapshot: async () => {
           await arrived;
@@ -240,12 +245,82 @@ describe("screens follow the server's provider list", () => {
           };
         },
       },
+      arrive: async () => {
+        arrive();
+        expect(await screen.findByText("first: brand-new-cli")).toBeTruthy();
+      },
+    };
+  }
+
+  it("picks the server's first provider when the list arrives after the drawer opens", async () => {
+    const { client, arrive } = await lateRegistry();
+    renderWithClient(
+      <>
+        <FirstChoice />
+        <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />
+      </>,
+      client,
     );
     expect(await screen.findByTestId("mcp-provider-toggle-claude")).toBeTruthy();
-    arrive();
+    await arrive();
     const first = await screen.findByTestId("mcp-provider-toggle-brand-new-cli");
     expect(first.getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByTestId("mcp-provider-toggle-claude")).toBeNull();
+  });
+
+  it("installs for the provider the owner reviewed when the list arrives later", async () => {
+    const { client, arrive } = await lateRegistry();
+    const install = vi.fn(client.mcpMarketplace.install);
+    const preview = vi.fn(client.mcpMarketplace.preview);
+    renderWithClient(
+      <>
+        <FirstChoice />
+        <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />
+      </>,
+      { ...client, mcpMarketplace: { ...client.mcpMarketplace, preview, install } },
+    );
+    fireEvent.click(await screen.findByTestId("mcp-install-preview-btn"));
+    fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
+    await arrive();
+    fireEvent.click(screen.getByTestId("mcp-install-confirm-btn"));
+    await waitFor(() => expect(install).toHaveBeenCalled());
+    expect(preview.mock.calls[0]?.[0].targetProviders).toEqual(["claude"]);
+    expect(install.mock.calls[0]?.[0].targetProviders).toEqual(["claude"]);
+  });
+
+  it("saves to the provider whose diff was reviewed when the list arrives later", async () => {
+    const { client, arrive } = await lateRegistry();
+    const diffMcp = vi.fn(async () => ({
+      absolutePath: "agent-config-mcp.json",
+      exists: true,
+      patch: "@@ -1 +1 @@\n-old\n+new\n",
+      additions: 1,
+      deletions: 1,
+      changed: true,
+    }));
+    const upsertMcp = vi.fn(client.agentConfig.upsertMcp);
+    renderWithClient(
+      <>
+        <FirstChoice />
+        <McpServerDialog
+          open
+          onOpenChange={() => {}}
+          projectId={null}
+          editing={null}
+          onSaved={() => {}}
+        />
+      </>,
+      { ...client, agentConfig: { ...client.agentConfig, diffMcp, upsertMcp } },
+    );
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "docs" } });
+    fireEvent.change(screen.getByLabelText("Command"), { target: { value: "node" } });
+    fireEvent.click(screen.getByRole("button", { name: "Review & save" }));
+    await waitFor(() => expect(diffMcp).toHaveBeenCalled());
+    await arrive();
+    fireEvent.click(await screen.findByRole("button", { name: "Save to file" }));
+    await waitFor(() => expect(upsertMcp).toHaveBeenCalled());
+    expect(diffMcp).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
+    expect(upsertMcp).toHaveBeenCalledWith(expect.objectContaining({ provider: "claude" }));
   });
 
   it.each(IDS)("saves a catalog MCP server for %s", async (id) => {

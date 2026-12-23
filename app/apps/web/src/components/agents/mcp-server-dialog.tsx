@@ -129,9 +129,13 @@ export function McpServerDialog({
   const valid = nameValid && mcpFormValid(form) && !needsProject && duplicateEntry === null;
   const testable = mcpFormValid(form) && !needsProject;
 
-  const runTest = () => void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  const runTest = () => {
+    setPicked(provider);
+    void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
+  };
 
   const preview = async () => {
+    setPicked(provider);
     setDiff(undefined);
     setDiffError(null);
     setReview(true);

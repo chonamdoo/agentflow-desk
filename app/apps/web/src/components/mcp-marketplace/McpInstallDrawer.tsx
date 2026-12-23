@@ -169,6 +169,7 @@ export function McpInstallDrawer({
       return;
     }
     const gen = sessionGenRef.current;
+    setPickedProviders(targetProviders);
     setBusyPreview(true);
     setError(null);
     try {
