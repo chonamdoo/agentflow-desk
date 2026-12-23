@@ -5890,8 +5890,10 @@ async fn worker_refusal_inbox_deduped() {
     assert_eq!(open.len(), 1, "{open:?}");
     let first_id = open[0]["id"].as_str().expect("id").to_string();
 
-    env.post_ok(&format!("/api/inbox/{first_id}/dismiss"), json!({}))
+    let dismissed = env
+        .post_ok("/api/inbox/dismiss", json!({ "ids": [first_id.clone()] }))
         .await;
+    assert_eq!(dismissed["updated"], 1, "{dismissed}");
     env.pass().await;
     assert!(get_inbox(&env, "open").await.is_empty());
 
