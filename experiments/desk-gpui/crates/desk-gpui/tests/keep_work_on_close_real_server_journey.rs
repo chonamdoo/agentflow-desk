@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gpui::{Action, App, AsyncApp};
 use serde_json::{Value, json};
 
-use crate::{CloseWindow, QuitApp};
+use crate::{CloseWindow, DeskApp, QuitApp};
 
 const COMMAND_FILE: &str = "AFDESK_KEEP_WORK_COMMAND_FILE";
 const ONLY_CASE: &str = "KEEP_WORK_CASE";
@@ -33,7 +33,7 @@ const CONVERSATIONS: [(&str, &str); 3] = [
     ("agy", "gemini-4-neon"),
 ];
 
-static CASES: [(&str, fn()); 9] = [
+static CASES: [(&str, fn()); 10] = [
     (
         "closing_the_last_window_keeps_running_conversations",
         closing_the_last_window_keeps_running_conversations,
@@ -49,6 +49,10 @@ static CASES: [(&str, fn()); 9] = [
     (
         "a_reopened_app_takes_over_the_server_left_behind",
         a_reopened_app_takes_over_the_server_left_behind,
+    ),
+    (
+        "reconnecting_keeps_the_server_and_its_work",
+        reconnecting_keeps_the_server_and_its_work,
     ),
     (
         "a_force_quit_app_leaves_work_for_the_next_app",
@@ -144,6 +148,23 @@ pub(crate) fn follow_commands(cx: &mut App) {
             let action: Box<dyn Action> = match fs::read_to_string(&path).as_deref() {
                 Ok("close") => Box::new(CloseWindow),
                 Ok("quit") => Box::new(QuitApp),
+                Ok("reconnect") => {
+                    fs::remove_file(&path).expect("take reconnect command");
+                    let _ = cx.update(|cx| {
+                        with_app(cx, |app| app.backend.retry_discovery(app.args.clone()));
+                    });
+                    while !cx
+                        .update(|cx| with_app(cx, |app| app.backend.current_base_url().is_some()))
+                        .unwrap_or(false)
+                    {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                    fs::write(path.with_extension("reconnected"), "ready")
+                        .expect("announce reconnection");
+                    continue;
+                }
                 _ => continue,
             };
             let _ = cx.update(|cx| {
@@ -155,6 +176,14 @@ pub(crate) fn follow_commands(cx: &mut App) {
         }
     })
     .detach();
+}
+
+fn with_app<R: Default>(cx: &mut App, read: impl FnOnce(&DeskApp) -> R) -> R {
+    cx.windows()
+        .first()
+        .and_then(|window| window.downcast::<DeskApp>())
+        .and_then(|window| window.update(cx, |app, _, _| read(app)).ok())
+        .unwrap_or_default()
 }
 
 struct World {
@@ -330,10 +359,10 @@ impl World {
     }
 
     fn open_app(&mut self) {
-        self.open_app_with(&crate::test_server_bin::af_desk_server_bin(), &[]);
+        self.open_app_with(&[]);
     }
 
-    fn open_app_with(&mut self, server_bin: &Path, extra: &[String]) {
+    fn open_app_with(&mut self, extra: &[String]) {
         assert!(self.app.is_none(), "the previous app is still tracked");
         self.apps_started += 1;
         let command_file = self.command_file();
@@ -343,7 +372,10 @@ impl World {
             .args(["--home", &self.home().display().to_string(), "--port", "0"])
             .args(extra)
             .env(COMMAND_FILE, &command_file)
-            .env("AFDESK_SERVER_BIN", server_bin)
+            .env(
+                "AFDESK_SERVER_BIN",
+                crate::test_server_bin::af_desk_server_bin(),
+            )
             .stdout(log.try_clone().expect("clone app log"))
             .stderr(log);
         self.app = Some(command.spawn().expect("start app"));
@@ -393,6 +425,35 @@ impl World {
     fn quit_app(&mut self) {
         let status = self.end_app("quit");
         assert!(status.success(), "quitting ended with {status}");
+    }
+
+    fn reconnect(&mut self) {
+        let done = self.command_file().with_extension("reconnected");
+        let _ = fs::remove_file(&done);
+        fs::write(self.command_file(), "reconnect").expect("send app command");
+        wait_until("the app to reconnect", START_LIMIT, || {
+            let app = self.app.as_mut().expect("tracked app");
+            if let Some(status) = app.try_wait().expect("inspect app") {
+                panic!("the app ended early with {status}: {}", self.app_log());
+            }
+            done.exists()
+        });
+    }
+
+    fn change_one_row(&self, statement: &str) {
+        let answer = Command::new("sqlite3")
+            .args(["-bail", "-cmd", ".timeout 5000"])
+            .arg(self.home().join("agentflow.db"))
+            .arg(format!("{statement}; SELECT changes();"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sqlite3");
+        assert_eq!(
+            String::from_utf8_lossy(&answer.stdout).trim(),
+            "1",
+            "{statement}: {}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
     }
 
     fn force_quit_app(&mut self) {
@@ -697,19 +758,90 @@ fn closing_the_last_window_keeps_bot_and_agent_flow_work() {
 
 fn an_unknown_local_model_keeps_running_like_the_others() {
     let mut world = World::new("close-local");
-    let phase = world.path("phase");
-    fs::write(&phase, "conversation").expect("local conversation");
-    let server_bin = world.script("af-desk-server", LOCAL_MODEL_SERVER);
-    world.open_app_with(&server_bin, &[]);
+    world.release_work();
+    world.open_app();
     let server = world.server();
+    let project_id = world.add_project(&server);
+    let session_id = world.start_conversation(&server, &project_id, CONVERSATIONS[1]);
+    let bot_id = world.start_bot_turn(&server);
+    wait_until("the first answers", TURN_LIMIT, || {
+        server.turn_statuses(&session_id) == ["completed"]
+            && server.conversation_status(&session_id) == "idle"
+            && server.last_bot_phase(&bot_id) == "done"
+    });
+    world.change_one_row(&format!(
+        "UPDATE sessions SET provider = 'some-local-model', status = 'running' \
+         WHERE id = '{session_id}'"
+    ));
+    assert_eq!(server.conversation_status(&session_id), "running");
 
     world.close_last_window();
 
     server.assert_stays("an unknown local model answers a conversation");
-    fs::write(&phase, "bot").expect("local bot");
-    server.assert_stays("an unknown local model answers a bot chat");
-    fs::write(&phase, "idle").expect("local idle");
+    world.change_one_row(&format!(
+        "INSERT INTO bot_chat_messages \
+         (message_id, conversation_id, bot_id, seq, role, content, created_at, phase) \
+         SELECT 'local-answer', conversation_id, bot_id, MAX(seq) + 1, 'assistant', 'local', \
+         MAX(created_at) + 1, 'pass1' FROM bot_chat_messages \
+         WHERE bot_id = '{bot_id}' GROUP BY conversation_id"
+    ));
+    world.change_one_row(&format!(
+        "UPDATE sessions SET status = 'idle' WHERE id = '{session_id}'"
+    ));
+    assert_eq!(server.conversation_status(&session_id), "idle");
+    assert_eq!(server.last_bot_phase(&bot_id), "pass1");
+    server.assert_stays("a bot answer without a process of its own is in progress");
+    world.change_one_row(
+        "UPDATE bot_chat_messages SET phase = 'done' WHERE message_id = 'local-answer'",
+    );
     server.assert_stops_by_itself();
+}
+
+fn reconnecting_keeps_the_server_and_its_work() {
+    let mut world = World::new("reconnect");
+    world.allow_conversations();
+    world.open_app();
+    let server = world.server();
+    let project_id = world.add_project(&server);
+    let sessions = CONVERSATIONS.map(|conversation| {
+        (
+            conversation.0,
+            world.start_conversation(&server, &project_id, conversation),
+        )
+    });
+    let workers = CONVERSATIONS.map(|(provider, _)| world.wait_for_worker(provider));
+    let assert_untouched = |world: &World, moment: &str| {
+        assert!(is_alive(server.pid), "{moment}: the server ended");
+        assert_eq!(world.server().pid, server.pid, "{moment}: another server");
+        world.assert_single_server(server.pid);
+        for ((provider, session_id), worker) in sessions.iter().zip(workers) {
+            assert!(is_alive(worker), "{moment}: {provider} stopped");
+            assert_eq!(
+                server.conversation_status(session_id),
+                "running",
+                "{moment}: {provider}"
+            );
+        }
+    };
+
+    world.reconnect();
+    assert_untouched(&world, "reconnecting to the server this app started");
+    world.close_last_window();
+    world.open_app();
+    world.reconnect();
+    world.reconnect();
+    assert_untouched(&world, "reconnecting to the server taken over");
+
+    world.release_work();
+    for (provider, session_id) in &sessions {
+        wait_until(&format!("{provider} to finish"), TURN_LIMIT, || {
+            server.turn_statuses(session_id) == ["completed"]
+        });
+        assert_eq!(world.worker_pids(provider).len(), 1, "{provider} ran twice");
+    }
+    server.assert_stays("the reconnected app is using it");
+    world.quit_app();
+    assert!(!is_alive(server.pid), "the server outlived the app");
 }
 
 fn a_reopened_app_takes_over_the_server_left_behind() {
@@ -905,11 +1037,10 @@ fn closing_or_quitting_leaves_a_remote_server_running() {
         &ssh.display().to_string(),
     ]
     .map(ToString::to_string);
-    let server_bin = crate::test_server_bin::af_desk_server_bin();
 
     for ending in ["close", "quit"] {
         let _ = fs::remove_file(world.path("tunnel.pids"));
-        world.open_app_with(&server_bin, &remote_args);
+        world.open_app_with(&remote_args);
         let tunnel = world.wait_for_worker("tunnel");
         assert!(is_alive(tunnel), "{ending}: the tunnel is up");
         assert!(world.end_app(ending).success(), "{ending}");
@@ -1110,58 +1241,4 @@ while True:
     far = socket.create_connection(("127.0.0.1", @ATTACH_PORT@))
     threading.Thread(target=pipe, args=(near, far), daemon=True).start()
     threading.Thread(target=pipe, args=(far, near), daemon=True).start()
-"#;
-
-const LOCAL_MODEL_SERVER: &str = r#"#!/usr/bin/env python3
-import datetime, json, os, sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-home = sys.argv[sys.argv.index("--home") + 1]
-
-def phase():
-    with open("@ROOT@/phase") as current:
-        return current.read()
-
-def answer(path):
-    if path == "/api/health":
-        return {"ok": True, "name": "desk", "version": "0.0.0-local", "uptimeSec": 1}
-    if path == "/api/snapshot":
-        status = "running" if phase() == "conversation" else "idle"
-        return {
-            "seq": 1,
-            "runner": {"state": "connected"},
-            "sessions": [{"id": "s1", "provider": "some-local-model", "status": status}],
-        }
-    if path == "/api/bots":
-        return {"bots": [{"botId": "b1", "displayName": "Local"}]}
-    if path == "/api/bots/b1/messages":
-        state = "pending" if phase() == "bot" else "done"
-        return {"messages": [{"messageId": "m1", "role": "assistant", "phase": state}]}
-    return None
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = answer(self.path.split("?")[0])
-        raw = json.dumps(body if body is not None else {"error": "not_found"}).encode()
-        self.send_response(200 if body is not None else 404)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
-    do_POST = do_GET
-
-    def log_message(self, *args):
-        pass
-
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-with open(os.path.join(home, "install-token"), "w") as token:
-    os.chmod(token.name, 0o600)
-    token.write("keep-work-local-token-0123456789abcdef")
-started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-lock = {"pid": os.getpid(), "port": server.server_port, "version": "0", "startedAt": started}
-with open(os.path.join(home, "server.json.new"), "w") as target:
-    json.dump(lock, target)
-os.replace(os.path.join(home, "server.json.new"), os.path.join(home, "server.json"))
-server.serve_forever()
 "#;

@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use desk_protocol::{
-    BotMessagePhase, DeskClient, DeskError, DiscoveredDesk, SessionStatus, Snapshot,
+    BotChatMessage, DeskClient, DeskError, DiscoveredDesk, SessionStatus, Snapshot,
     discover_local_desk,
 };
 
+#[cfg(unix)]
+use super::send_signal_to_child;
 use super::{
     DesktopBackendRecord, ManagedDeskServer, RECOVERY_POLL_INTERVAL, SHUTDOWN_GRACE_PERIOD,
     SIGKILL_REAP_TIMEOUT, cleanup_recovered_locks, inspect_process, read_desktop_backend_record,
-    send_signal_to_child, verify_backend_identity,
+    verify_backend_identity,
 };
 
 const WATCH_FLAG: &str = "--watch-leftover-server";
@@ -80,6 +82,22 @@ pub(super) fn adopt(home: &Path, discovered: &DiscoveredDesk) -> Option<ManagedD
         }),
         owner_lock: Some(owner_lock),
     })
+}
+
+pub(crate) fn keep_or_replace(
+    held: &mut Option<ManagedDeskServer>,
+    found: Option<ManagedDeskServer>,
+    found_pid: Option<u32>,
+) -> Option<ManagedDeskServer> {
+    let held_pid = held.as_ref().map(ManagedDeskServer::pid);
+    if held_pid.is_none() || held_pid != found_pid {
+        return std::mem::replace(held, found);
+    }
+    if let (Some(current), Some(mut again)) = (held.as_mut(), found) {
+        current.owner_lock = current.owner_lock.take().or(again.owner_lock.take());
+        again.adopted = None;
+    }
+    None
 }
 
 pub(super) fn recorded_server(home: &Path) -> Option<DesktopBackendRecord> {
@@ -174,7 +192,12 @@ fn is_running(record: &DesktopBackendRecord) -> bool {
 fn stop_server(record: &DesktopBackendRecord, grace_period: Duration) {
     for (signal, limit) in [("-TERM", grace_period), ("-KILL", SIGKILL_REAP_TIMEOUT)] {
         if is_running(record) {
+            #[cfg(unix)]
             send_signal_to_child(record.pid, signal, true);
+            #[cfg(not(unix))]
+            {
+                let _ = signal;
+            }
         }
         if wait_until_gone(record, limit) {
             cleanup_recovered_locks(&record.home, record.pid);
@@ -263,16 +286,15 @@ async fn bots_have_work(client: &DeskClient) -> Result<bool, DeskError> {
         let recent = client
             .list_bot_messages_page(&bot.bot_id, None, None, RECENT_BOT_MESSAGES)
             .await?;
-        if recent.messages.iter().any(|message| {
-            matches!(
-                message.phase,
-                BotMessagePhase::Pending | BotMessagePhase::Pass1 | BotMessagePhase::Pass2
-            )
-        }) {
+        if has_unfinished_message(&recent.messages) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn has_unfinished_message(messages: &[BotChatMessage]) -> bool {
+    messages.iter().any(|message| !message.phase.is_final())
 }
 
 #[cfg(test)]
@@ -322,6 +344,82 @@ mod tests {
         let waiting = json!({ "attach": { "running": true, "active_runs": [] } });
         assert!(snapshot_has_work(&snapshot(json!([]), attached)));
         assert!(!snapshot_has_work(&snapshot(json!([]), waiting)));
+    }
+
+    #[test]
+    fn a_bot_message_counts_as_work_until_it_is_done_or_failed() {
+        for (phase, working) in [
+            ("pending", true),
+            ("pass1", true),
+            ("pass2", true),
+            ("a_newer_phase", true),
+            ("done", false),
+            ("failed", false),
+        ] {
+            let messages: Vec<BotChatMessage> = serde_json::from_value(json!([
+                { "messageId": "m1", "role": "user", "phase": "done" },
+                { "messageId": "m2", "role": "assistant", "phase": phase },
+            ]))
+            .expect("bot messages");
+            assert_eq!(has_unfinished_message(&messages), working, "{phase}");
+        }
+        assert!(!has_unfinished_message(&[]));
+    }
+
+    #[cfg(unix)]
+    fn live_server() -> ManagedDeskServer {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start a stand-in process");
+        ManagedDeskServer::from_child_for_test(child)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finding_the_held_server_again_keeps_it_running() {
+        let home = std::env::temp_dir().join(format!("af-leftover-keep-{}", std::process::id()));
+        let mut held = Some(live_server());
+        let pid = held.as_ref().map(ManagedDeskServer::pid);
+
+        assert!(keep_or_replace(&mut held, None, pid).is_none());
+        let again = ManagedDeskServer {
+            child: None,
+            pid: pid.expect("held pid"),
+            grace_period: SHUTDOWN_GRACE_PERIOD,
+            owns_process_group: true,
+            home_dir: None,
+            adopted: None,
+            owner_lock: claim_ownership(&home),
+        };
+        assert!(keep_or_replace(&mut held, Some(again), pid).is_none());
+
+        let current = held.as_mut().expect("the held server");
+        assert_eq!(Some(current.pid()), pid);
+        assert!(current.has_child());
+        assert!(matches!(current.try_wait_exit(), Ok(None)));
+        assert!(claim_ownership(&home).is_none(), "ownership was dropped");
+        drop(held);
+        assert!(claim_ownership(&home).is_some(), "ownership was kept");
+        fs::remove_dir_all(&home).expect("remove test home");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_server_replaces_the_held_one() {
+        let mut held = Some(live_server());
+        let first = held.as_ref().map(ManagedDeskServer::pid);
+        let next = live_server();
+        let second = Some(next.pid());
+
+        let replaced = keep_or_replace(&mut held, Some(next), second);
+        assert_eq!(replaced.as_ref().map(ManagedDeskServer::pid), first);
+        assert_eq!(held.as_ref().map(ManagedDeskServer::pid), second);
+
+        let replaced = keep_or_replace(&mut held, None, None);
+        assert_eq!(replaced.as_ref().map(ManagedDeskServer::pid), second);
+        assert!(held.is_none());
     }
 
     #[test]
