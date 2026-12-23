@@ -1157,7 +1157,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
         .claim_qa_job(&json!({
             "nodeId": "node-rd799",
             "platforms": ["android"],
-            "leaseTtlMs": 15
+            "leaseTtlMs": 30_000
         }))
         .expect("claim 2");
     let lease_2 = claimed_2["job"]["leaseId"]
@@ -1168,11 +1168,25 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
         Some("req-rd799"),
         Some("android"),
         Some(2),
-        &json!({ "leaseId": lease_2, "nodeId": "node-rd799", "deviceId": "device-a", "leaseTtlMs": 15 }),
+        &json!({ "leaseId": lease_2, "nodeId": "node-rd799", "deviceId": "device-a", "leaseTtlMs": 30_000 }),
     )
     .expect("start 2");
 
-    std::thread::sleep(std::time::Duration::from_millis(35));
+    let expired_rows = db
+        .with_conn(|conn| {
+            let attempts = conn.execute(
+                "UPDATE qa_attempts SET lease_expires_mono_ms = 0 \
+                 WHERE request_id = 'req-rd799' AND platform = 'android' AND attempt = 2",
+                [],
+            )?;
+            let leases = conn.execute(
+                "UPDATE qa_job_leases SET expires_mono_ms = 0 WHERE lease_id = ?1",
+                [&lease_2],
+            )?;
+            Ok((attempts, leases))
+        })
+        .expect("expire lease 2");
+    assert_eq!(expired_rows, (1, 1));
     let expired_res = db.report_qa_attempt_with_evidence_files(
         Some("req-rd799"),
         Some("android"),

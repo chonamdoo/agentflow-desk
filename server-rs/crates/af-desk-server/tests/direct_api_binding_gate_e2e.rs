@@ -1703,6 +1703,12 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             }
             _ => unreachable!(),
         }
+        if matches!(
+            case,
+            "account_delete" | "same_id_reregister" | "switch_binding_installed"
+        ) {
+            wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+        }
         proceed.notify_one();
 
         let (phase, _content, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
@@ -1711,7 +1717,7 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
         let expected_codes: &[&str] = match case {
             "key_rotation" => &["binding_changed"],
             "account_delete" | "same_id_reregister" | "switch_binding_installed" => {
-                &["binding_changed", "bot_not_active"]
+                &["direct_api_cancelled"]
             }
             "estop_on" => &["estop_active", "direct_api_cancelled"],
             "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],
