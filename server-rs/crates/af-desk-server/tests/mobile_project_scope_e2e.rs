@@ -2757,6 +2757,18 @@ async fn scoped_phone_usage_adds_every_allowed_project_and_id_form() {
             Some(1),
             "{projects:?}: {raw}"
         );
+        let (status, breakdown, raw) = fx
+            .get(
+                token,
+                &format!("/api/usage/breakdown?groupBy=project&{range}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
+        assert_eq!(
+            breakdown["totals"]["inputTokens"], expected,
+            "{projects:?}: {raw}"
+        );
+        fx.assert_no_foreign_data(&format!("{projects:?} breakdown"), &raw);
     }
     let (_, report, _) = fx
         .get(UNRESTRICTED_PHONE, &format!("/api/usage/report?{range}"))
@@ -6785,22 +6797,23 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         fx.assert_no_foreign_data(&format!("{token} taken budget id"), &raw);
         let saved = reply["settings"]["budgets"].as_array().expect("budgets");
         let saved_ids: Vec<&str> = saved.iter().filter_map(|row| row["id"].as_str()).collect();
-        assert_eq!(
-            saved_ids,
-            ["budget-alpha", guesses[0], guesses[1]],
-            "{token}: a taken id must look like a free one"
-        );
+        assert_eq!(saved_ids.len(), 3, "{token}: {raw}");
+        assert_eq!(saved_ids[0], "budget-alpha", "{token}: {raw}");
+        for id in &saved_ids[1..] {
+            assert!(
+                !guesses.contains(id),
+                "{token}: a taken id must look like a free one: {raw}"
+            );
+        }
         let kept = stored();
         let rows = kept.as_array().expect("stored budgets");
         let ids: BTreeSet<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
         assert_eq!((rows.len(), ids.len()), (4, 4), "{token}: {kept}");
-        let mut other = rows[3].clone();
-        other["id"] = hidden["id"].clone();
-        assert_eq!(other, hidden, "{token}: {kept}");
+        assert_eq!(rows[3], hidden, "{token}: {kept}");
         fx.owner("PUT", path, json!({"budgets": kept})).await;
 
-        let alert = |id: &str, limit: f64| json!({"id": id, "projectId": null, "period": "daily", "limitUsd": limit, "warnAtPercent": 80, "enabled": true});
         let alert_id = "mobile-daily-alert";
+        let alert = json!({"id": alert_id, "projectId": null, "period": "daily", "limitUsd": 3.0, "warnAtPercent": 80, "enabled": true});
         fx.owner("PUT", path, json!({"budgets": []})).await;
         for taken in [false, true] {
             let mut other = hidden.clone();
@@ -6809,31 +6822,21 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
             }
             let start = json!({"usage": {"budgets": [own, other]}});
             fx.owner("PATCH", "/api/settings", start).await;
-            for limit in [3.0, 4.0] {
-                let (_, seen, raw) = fx.get(token, path).await;
-                fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
-                let budgets = seen["settings"]["budgets"].as_array().expect("budgets");
-                let mut budgets = budgets.clone();
-                budgets.retain(|row| row["id"] != alert_id);
-                budgets.push(alert(alert_id, limit));
-                let change = json!({"usage": {"budgets": budgets}});
-                let (status, _, raw) =
-                    send_json(fx.port, token, "PATCH", "/api/settings", Some(&change)).await;
-                assert_eq!(status, StatusCode::OK, "{token} {limit}: {raw}");
-                fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
-                let (_, kept, _) = fx.get(TEST_TOKEN, "/api/settings").await;
-                let context = format!("{token} {limit} {taken}: {}", kept["usage"]);
-                let rows = kept["usage"]["budgets"].as_array().expect("budgets");
-                assert_eq!(rows.len(), 3, "{context}");
-                assert_eq!(rows[0]["id"], own["id"], "{context}");
-                assert_eq!(rows[1], alert(alert_id, limit), "{context}");
-                assert_ne!(rows[2]["id"], alert_id, "{context}");
-                let mut row = rows[2].clone();
-                if taken {
-                    row["id"] = hidden["id"].clone();
-                }
-                assert_eq!(row, hidden, "{context}");
-            }
+            let (_, before, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+            let (_, seen, raw) = fx.get(token, path).await;
+            fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
+            let budgets = seen["settings"]["budgets"].as_array().expect("budgets");
+            let mut budgets = budgets.clone();
+            budgets.retain(|row| row["id"] != alert_id);
+            budgets.push(alert.clone());
+            let change = json!({"usage": {"budgets": budgets}});
+            let (status, reply, raw) =
+                send_json(fx.port, token, "PATCH", "/api/settings", Some(&change)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token} {taken}: {raw}");
+            assert_eq!(reply["error"]["code"], "project_forbidden", "{raw}");
+            fx.assert_no_foreign_data(&format!("{token} daily alert"), &raw);
+            let (_, after, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+            assert_eq!(after, before, "{token} {taken}");
         }
         fx.owner("PATCH", "/api/settings", empty).await;
         fx.owner("PUT", path, both.clone()).await;
@@ -6877,6 +6880,283 @@ async fn scoped_phone_budget_and_settings_writes_keep_what_the_phone_cannot_see(
         body["budgets"],
         "an unlimited phone replaces the list"
     );
+    fx.stop().await;
+}
+
+fn listed_budget_ids(value: &Value, ids: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields {
+                if key == "budgets"
+                    && let Value::Array(rows) = child
+                {
+                    ids.extend(rows.iter().filter_map(|row| {
+                        let id = row["id"].as_str().or_else(|| row["budget"]["id"].as_str());
+                        id.map(str::to_string)
+                    }));
+                }
+                listed_budget_ids(child, ids);
+            }
+        }
+        Value::Array(rows) => rows.iter().for_each(|row| listed_budget_ids(row, ids)),
+        _ => {}
+    }
+}
+
+fn budgets_by_id(rows: &Value) -> BTreeMap<String, Value> {
+    rows.as_array()
+        .expect("budgets")
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().expect("budget id").to_string(),
+                row.clone(),
+            )
+        })
+        .collect()
+}
+
+async fn save_budgets(fx: &ScopeFixture, budgets: &Value) {
+    let seed = json!({"budgets": budgets});
+    fx.owner("PUT", "/api/usage/settings", seed.clone()).await;
+    fx.owner("PATCH", "/api/settings", json!({"usage": seed}))
+        .await;
+}
+
+#[tokio::test]
+async fn scoped_phone_neither_sees_nor_changes_a_budget_that_covers_every_project() {
+    let fx = start_scope_fixture("all-projects-budget").await;
+    let path = "/api/usage/settings";
+    let budget = |id: &str, project: Value, limit: f64| json!({"id": id, "projectId": project, "period": "daily", "limitUsd": limit, "warnAtPercent": 80, "enabled": true});
+    let own = budget("budget-alpha", json!("proj-alpha"), 5.0);
+    let every = budget("budget-every", Value::Null, 9000.0);
+    let hidden = budget("budget-bravosecret", json!("proj-bravosecret"), 6.0);
+    let all = json!([own, every, hidden]);
+    save_budgets(&fx, &all).await;
+
+    let every_id = ["budget-alpha", "budget-bravosecret", "budget-every"];
+    let every_id = BTreeSet::from(every_id.map(str::to_string));
+    let own_id = BTreeSet::from(["budget-alpha".to_string()]);
+    let readers = STANDARD_PHONES
+        .map(|token| (token, &own_id))
+        .into_iter()
+        .chain([(UNRESTRICTED_PHONE, &every_id), (TEST_TOKEN, &every_id)]);
+    for (token, expected) in readers {
+        for read in ["/api/usage/budgets", path, "/api/settings", "/api/snapshot"] {
+            let (status, body, raw) = fx.get(token, read).await;
+            assert_eq!(status, StatusCode::OK, "{token} {read}: {raw}");
+            let mut ids = BTreeSet::new();
+            listed_budget_ids(&body, &mut ids);
+            assert_eq!(&ids, expected, "{token} {read}");
+        }
+    }
+
+    let writes = |budgets: &Value| {
+        [
+            ("PUT", path, json!({"budgets": budgets, "timezone": "UTC"})),
+            (
+                "PATCH",
+                "/api/settings",
+                json!({"usage": {"budgets": budgets}, "locale": "en"}),
+            ),
+        ]
+    };
+    let saved_in = |method: &str, body: &Value| {
+        let pointer = if method == "PUT" {
+            "/settings/budgets"
+        } else {
+            "/usage/budgets"
+        };
+        body.pointer(pointer).expect("budgets").clone()
+    };
+    let changed = budget("budget-every", Value::Null, 1.0);
+    let added = budget("budget-new", Value::Null, 1.0);
+    let raised = budget("budget-alpha", json!("proj-alpha"), 8.0);
+    let foreign = budget("budget-new", json!("proj-bravosecret"), 1.0);
+    let all_projects_message =
+        "모든 프로젝트의 예산은 이 휴대폰에서 바꿀 수 없어요. 컴퓨터에서 바꿔 주세요.";
+    for token in STANDARD_PHONES {
+        save_budgets(&fx, &all).await;
+        let (_, settings_before, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+        let (_, usage_before, _) = fx.get(TEST_TOKEN, path).await;
+        for (refused, expected) in [
+            (json!([own, changed]), StatusCode::FORBIDDEN),
+            (json!([raised, every]), StatusCode::FORBIDDEN),
+            (json!([own, every, added]), StatusCode::FORBIDDEN),
+            (json!([every]), StatusCode::FORBIDDEN),
+            (json!([added]), StatusCode::FORBIDDEN),
+            (json!([raised, foreign]), StatusCode::NOT_FOUND),
+        ] {
+            for (method, route, change) in writes(&refused) {
+                let (status, _, raw) =
+                    send_json(fx.port, token, method, route, Some(&change)).await;
+                let context = format!("{token} {method} {refused}: {raw}");
+                assert_eq!(status, expected, "{context}");
+                let (_, settings_after, _) = fx.get(TEST_TOKEN, "/api/settings").await;
+                assert_eq!(settings_after, settings_before, "{context}");
+                let (_, usage_after, _) = fx.get(TEST_TOKEN, path).await;
+                assert_eq!(usage_after, usage_before, "{context}");
+            }
+        }
+
+        for (refused, expected) in [
+            (json!([own, every]), StatusCode::FORBIDDEN),
+            (json!([own, foreign]), StatusCode::NOT_FOUND),
+        ] {
+            for (method, route, change) in writes(&refused) {
+                let mut answers = Vec::new();
+                for stored in [
+                    json!([own, every, hidden]),
+                    json!([own, changed, hidden]),
+                    json!([own]),
+                ] {
+                    save_budgets(&fx, &stored).await;
+                    let (status, reply, raw) =
+                        send_json(fx.port, token, method, route, Some(&change)).await;
+                    let context = format!("{token} {method} {refused} on {stored}: {raw}");
+                    assert_eq!(status, expected, "{context}");
+                    if expected == StatusCode::FORBIDDEN {
+                        assert_eq!(reply["error"]["code"], "project_forbidden", "{context}");
+                        assert_eq!(reply["error"]["message"], all_projects_message, "{context}");
+                    }
+                    answers.push(raw);
+                }
+                assert_eq!(answers[0], answers[1], "{token} {method} {refused}");
+                assert_eq!(answers[0], answers[2], "{token} {method} {refused}");
+            }
+        }
+
+        let taken = [
+            raised.clone(),
+            budget("budget-every", json!("proj-alpha"), 1.0),
+            budget("budget-bravosecret", json!("proj-alpha"), 2.0),
+        ];
+        for (method, route, change) in writes(&json!(taken)) {
+            for stored in [&all, &json!([own])] {
+                save_budgets(&fx, stored).await;
+                let (status, reply, raw) =
+                    send_json(fx.port, token, method, route, Some(&change)).await;
+                let context = format!("{token} {method} taken ids on {stored}: {raw}");
+                assert_eq!(status, StatusCode::OK, "{context}");
+                fx.assert_no_foreign_data(&context, &raw);
+                let answered = saved_in(method, &reply);
+                assert_eq!(answered.as_array().map(Vec::len), Some(3), "{context}");
+                assert_eq!(answered[0], raised, "{context}");
+                for at in [1, 2] {
+                    assert_ne!(answered[at]["id"], taken[at]["id"], "{context}");
+                }
+                let (_, kept, _) = fx.get(TEST_TOKEN, route).await;
+                let kept = budgets_by_id(&saved_in(method, &kept));
+                let hidden_count = stored.as_array().expect("budgets").len() - 1;
+                assert_eq!(kept.len(), 3 + hidden_count, "{context}");
+                if hidden_count > 0 {
+                    assert_eq!(kept["budget-every"], every, "{context}");
+                    assert_eq!(kept["budget-bravosecret"], hidden, "{context}");
+                }
+            }
+        }
+
+        save_budgets(&fx, &all).await;
+        let (_, seen, _) = fx.get(token, path).await;
+        for (sent, kept) in [
+            (seen["settings"]["budgets"].clone(), &all),
+            (json!([]), &json!([every, hidden])),
+        ] {
+            for (method, route, change) in [
+                ("PUT", path, json!({"budgets": sent})),
+                (
+                    "PATCH",
+                    "/api/settings",
+                    json!({"usage": {"budgets": sent}}),
+                ),
+            ] {
+                let (status, _, raw) =
+                    send_json(fx.port, token, method, route, Some(&change)).await;
+                let context = format!("{token} {method} {sent}: {raw}");
+                assert_eq!(status, StatusCode::OK, "{context}");
+                fx.assert_no_foreign_data(&context, &raw);
+                let (_, stored, _) = fx.get(TEST_TOKEN, route).await;
+                let stored = saved_in(method, &stored);
+                assert_eq!(budgets_by_id(&stored), budgets_by_id(kept), "{context}");
+            }
+        }
+    }
+
+    save_budgets(&fx, &all).await;
+    let body = json!({"budgets": [changed]});
+    let (status, reply, raw) =
+        send_json(fx.port, UNRESTRICTED_PHONE, "PUT", path, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(reply["settings"]["budgets"], body["budgets"], "{raw}");
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_usage_totals_follow_the_project_of_the_conversation() {
+    let fx = start_scope_fixture("usage-home").await;
+    let range = "from=2026-12-01&to=2026-12-31";
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.with_conn(|conn| {
+        for (session, tokens) in [
+            (fx.bravo_session.as_str(), 700_i64),
+            (fx.alpha_session.as_str(), 11),
+            ("ses-home-2616", 2),
+        ] {
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, model, role, source, input_tokens, ts, updated_at) \
+                 VALUES (?1, 'turn-home', 'thread-home', '', 'claude', 'sample-model', 'coding', 'chat', ?2, ?3, ?3)",
+                af_desk_db::rusqlite::params![session, tokens, "2026-12-22T00:00:00Z"],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed usage without a project");
+    let home = |buckets: &Value| {
+        let buckets = buckets.as_array().expect("buckets");
+        let home = buckets.iter().find(|bucket| bucket["label"] == "홈 · 봇");
+        home.expect("home bucket")["totals"]["inputTokens"].clone()
+    };
+    let unlimited = [(UNRESTRICTED_PHONE, 5836, 713)];
+    let limited = restricted_phones().into_iter().map(|(token, _, projects)| {
+        let total = if projects.len() == 2 { 136 } else { 133 };
+        (token, total, 13)
+    });
+    for (token, total, at_home) in limited.chain(unlimited) {
+        let (status, report, raw) = fx.get(token, &format!("/api/usage/report?{range}")).await;
+        assert_eq!(status, StatusCode::OK, "{token}: {raw}");
+        assert_eq!(report["totals"]["inputTokens"], total, "{token}: {raw}");
+        assert_eq!(home(&report["byProject"]), at_home, "{token}: {raw}");
+        let (status, breakdown, breakdown_raw) = fx
+            .get(
+                token,
+                &format!("/api/usage/breakdown?groupBy=project&{range}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{token}: {breakdown_raw}");
+        assert_eq!(
+            breakdown["totals"]["inputTokens"], total,
+            "{token}: {breakdown_raw}"
+        );
+        assert_eq!(
+            home(&breakdown["buckets"]),
+            at_home,
+            "{token}: {breakdown_raw}"
+        );
+        let (status, _, csv) = fx
+            .get(token, &format!("/api/usage/export.csv?{range}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{token}: {csv}");
+        assert!(csv.contains("ses-home-2616"), "{token}: {csv}");
+        assert_eq!(
+            csv.contains(&fx.bravo_session),
+            token == UNRESTRICTED_PHONE,
+            "{token}: {csv}"
+        );
+        if token != UNRESTRICTED_PHONE {
+            fx.assert_no_foreign_data(&format!("{token} report"), &raw);
+            fx.assert_no_foreign_data(&format!("{token} breakdown"), &breakdown_raw);
+        }
+    }
     fx.stop().await;
 }
 
