@@ -173,6 +173,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub(crate) clear_inherited_env: bool,
     pub(crate) auth_records: &'a AgyProvenanceUsageCache,
+    pub(crate) chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4198,6 +4199,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             sandbox_host: host_ctx.as_ref(),
             clear_inherited_env: false,
             auth_records: &AgyProvenanceUsageCache::default(),
+            chat_id: None,
         },
         None,
         support,
@@ -4235,6 +4237,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             sandbox_host: None,
             clear_inherited_env: false,
             auth_records: crate::providers::agy::process_agy_auth_records(),
+            chat_id: None,
         },
         Some(config),
         support,
@@ -4272,6 +4275,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             sandbox_host: host,
             clear_inherited_env,
             auth_records: crate::providers::agy::process_agy_auth_records(),
+            chat_id: None,
         },
         None,
         support,
@@ -4691,9 +4695,16 @@ where
             }
         }
     }
+    let chat_id = request.chat_id.take();
     let history_blocked = source_key
         .as_deref()
-        .is_some_and(|key| tracker.is_history_blocked(key));
+        .is_some_and(|key| tracker.is_history_blocked(key))
+        || chat_id
+            .as_deref()
+            .is_some_and(|id| tracker.is_chat_history_blocked(id));
+    if history_blocked && let Some(id) = chat_id.as_deref() {
+        tracker.block_chat_history(id);
+    }
     let history_needed = resume_withheld && !history_blocked;
     if history_blocked {
         effective_plan.fallback_prompt = None;
@@ -4995,6 +5006,9 @@ where
         Err(TurnInterrupt::Failure(AcpFailure::IdentityUnverified { reason })) => {
             if let Some(key) = source_key.as_deref().filter(|_| resume_withheld) {
                 tracker.reject_identity(key);
+                if let Some(id) = chat_id.as_deref() {
+                    tracker.block_chat_history(id);
+                }
             }
             if let Some(sid) = state.session_id.as_deref() {
                 tracker.invalidate_session(&format!("{cwd}:{sid}"));
@@ -6685,6 +6699,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
             },
             |_| {},
         )
@@ -6772,6 +6787,7 @@ done
                 sandbox_host: Some(&host),
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
             },
             |_| {},
         )
@@ -8592,6 +8608,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records,
+                chat_id: None,
             },
             |_| {},
         )
@@ -8757,6 +8774,7 @@ done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                chat_id: None,
             },
             auth_records,
             |_| {},
@@ -8845,6 +8863,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
             },
             |_| {},
         )
@@ -11327,6 +11346,7 @@ done
                     sandbox_host: None,
                     clear_inherited_env: false,
                     auth_records: &AgyProvenanceUsageCache::default(),
+                    chat_id: None,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),
