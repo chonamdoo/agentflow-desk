@@ -77,7 +77,7 @@ final class ProjectOpenCountRealServerTests: XCTestCase {
             let result = await ProjectOpenCountReader.read(kind, request: request, client: repo.workspace(for: profile))
             state.finish(result.count, of: kind, for: request)
         }
-        return ProjectOpenKind.allCases.map { state.visible($0, for: request).spokenText }
+        return ProjectOpenKind.allCases.map { state.visible($0, for: request).spokenText(now: Date()) }
     }
 
     @MainActor
@@ -141,7 +141,8 @@ final class ProjectOpenCountRealServerTests: XCTestCase {
             XCTAssertEqual(project.githubRepository, "acme/widget")
 
             let before = await shown(project, profile: phones[0], repo: repo)
-            XCTAssertEqual(before, ["GitHub에서 가져오기 전", "GitHub에서 가져오기 전"])
+            let never = "가져온 적 없음, 연결된 컴퓨터가 아직 GitHub에서 가져오지 않았습니다."
+            XCTAssertEqual(before, [never, never])
 
             let (refused, _) = try await Self.post(server, "/api/projects/\(project.id)/github/sync", [:], token: tokens[1])
             XCTAssertEqual(refused, 403)
@@ -149,13 +150,13 @@ final class ProjectOpenCountRealServerTests: XCTestCase {
             XCTAssertEqual(synced, 200, "\(syncBody)")
 
             let after = await shown(project, profile: phones[0], repo: repo)
-            XCTAssertEqual(after, ["2개", "2개"])
+            XCTAssertEqual(after, ["2개, 방금 확인", "2개, 방금 확인"])
             let other = await shown(plain, profile: phones[0], repo: repo)
             XCTAssertEqual(other, ["GitHub 연결 없음", "GitHub 연결 없음"])
 
             _ = try await profileStore.selectProfile(id: phones[1].id)
             let readonly = await shown(project, profile: phones[1], repo: repo)
-            XCTAssertEqual(readonly, ["2개", "2개"])
+            XCTAssertEqual(readonly, ["2개, 방금 확인", "2개, 방금 확인"])
         } catch {
             caught = error
         }
