@@ -1143,9 +1143,10 @@ impl CliMemory {
 }
 
 pub(crate) fn cli_memory_not_off() -> ProviderError {
-    ProviderError::IsolationRejected {
-        code: CAPABILITY_UNAVAILABLE_CODE,
-        message: "이 대화에는 휴대폰에서 받은 글이 있습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 없어 실행하지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
+    ProviderError::CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId::PersonalDeviceQuery,
+        reason: crate::capability::Reason::MissingDependency,
+        message: "휴대폰에서 받은 글을 이 AI에 보내지 않았습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 있는지 확인되지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
     }
 }
 

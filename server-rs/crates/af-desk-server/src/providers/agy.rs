@@ -163,7 +163,7 @@ impl ProviderAdapter for AgyAdapter {
             usage_mode: UsageMode::DeduplicatedAcpSession,
             live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
-            cli_memory: crate::providers::CliMemory::NeverSaves,
+            cli_memory: crate::providers::CliMemory::Unknown,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: true,

@@ -1,9 +1,12 @@
 use super::identifier;
 use crate::{
     auth::IngressMode,
-    bot_chat_runner::{BotChatRuntime, prepare_direct_chat_turn, spawn_bot_chat_turn},
+    bot_chat_runner::{
+        BotChatRuntime, device_answer_rejection, prepare_device_answer_turn, spawn_bot_chat_turn,
+    },
     capability::{Capability, Reason, unavailable_response_with_message},
     event_hub::sync_db_events_and_notify,
+    providers::capability_error_response,
     routes_batch1::{db_error_response, run_db},
     routes_batch2::SCOPE_MOBILE_STANDARD,
     routes_batch3::{Batch3Context, connectors_runtime::with_no_store},
@@ -20,7 +23,7 @@ use af_protocol::feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
 };
 use bytes::Bytes;
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Offset, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -312,7 +315,7 @@ impl Inner {
         }
     }
 
-    fn record_answered(&mut self, entry: &PendingEntry, now: Instant) {
+    fn record_answered(&mut self, request_id: &str, entry: AnsweredEntry) {
         if self.answered.len() >= MAX_ANSWERED
             && let Some(oldest) = self
                 .answered
@@ -322,15 +325,7 @@ impl Inner {
         {
             self.answered.remove(&oldest);
         }
-        self.answered.insert(
-            entry.request_id.clone(),
-            AnsweredEntry {
-                permit: entry.permit.clone(),
-                scope: entry.scope.clone(),
-                inserted: false,
-                until: now + ANSWERED_TTL,
-            },
-        );
+        self.answered.insert(request_id.to_owned(), entry);
     }
 
     fn record_tombstone(&mut self, id: String, kind: TombstoneKind, now: Instant) {
@@ -683,11 +678,21 @@ impl DeviceQueryService {
             .remove(request_id)
             .ok_or(RespondError::NotFound)?;
         inner.record_tombstone(request_id.to_owned(), TombstoneKind::Consumed, now);
-        if matches!(outcome, DeviceQueryOutcome::Accepted(_)) {
-            inner.record_answered(&entry, now);
-        }
         let _ = entry.tx.send(outcome);
         Ok(())
+    }
+
+    fn record_delivered(&self, request_id: &str, permit: DeviceQueryPermit, scope: ValidatedScope) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        let entry = AnsweredEntry {
+            permit,
+            scope,
+            inserted: false,
+            until: now + ANSWERED_TTL,
+        };
+        inner.record_answered(request_id, entry);
     }
 
     fn answered(&self, request_id: &str) -> Option<AnsweredEntry> {
@@ -861,16 +866,27 @@ fn validate_payload(scope: &ValidatedScope, raw: Value) -> Result<Value, Respond
 
 const INSERT_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 
-fn time_range(start: DateTime<Tz>, end: DateTime<Tz>) -> String {
+fn clock_changes(start: &DateTime<Tz>, end: &DateTime<Tz>) -> bool {
+    start.offset().fix() != end.offset().fix()
+}
+
+fn time_range(start: DateTime<Tz>, end: DateTime<Tz>, with_offset: bool) -> String {
     let end_format = if start.date_naive() == end.date_naive() {
         "%H:%M"
     } else {
         INSERT_TIME_FORMAT
     };
+    let offset = |at: &DateTime<Tz>| {
+        with_offset
+            .then(|| format!(" (UTC{})", at.format("%:z")))
+            .unwrap_or_default()
+    };
     format!(
-        "{} ~ {}",
+        "{}{} ~ {}{}",
         start.format(INSERT_TIME_FORMAT),
-        end.format(end_format)
+        offset(&start),
+        end.format(end_format),
+        offset(&end)
     )
 }
 
@@ -891,7 +907,9 @@ fn inserted_text(scope: &ValidatedScope, mut raw: Value) -> Result<String, Respo
             let shown = validate_payload(scope, raw)?;
             let busy: Vec<BusyInterval> = serde_json::from_value(shown["busy"].clone())
                 .map_err(|_| RespondError::InvalidPayload)?;
-            let asked = time_range(start.with_timezone(&zone), end.with_timezone(&zone));
+            let (start, end) = (start.with_timezone(&zone), end.with_timezone(&zone));
+            let with_offset = clock_changes(&start, &end);
+            let asked = time_range(start, end, with_offset);
             let head = format!(
                 "휴대폰에서 받은 일정이에요.\n- 물어본 시간: {asked}\n- 시간대: {time_zone}\n\n"
             );
@@ -904,6 +922,7 @@ fn inserted_text(scope: &ValidatedScope, mut raw: Value) -> Result<String, Respo
                     let range = time_range(
                         slot.start.with_timezone(&zone),
                         slot.end.with_timezone(&zone),
+                        with_offset,
                     );
                     format!("- {range}")
                 })
@@ -1415,7 +1434,7 @@ async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         input.request_id.clone(),
         permit.clone(),
         input.query_kind,
-        scope,
+        scope.clone(),
         Duration::from_millis(timeout_ms),
     ) {
         Ok(pair) => pair,
@@ -1581,6 +1600,9 @@ async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                     meta(),
                 );
             }
+            ctx.b2
+                .personal_device_queries
+                .record_delivered(&input.request_id, permit, scope);
             let response = json_response_opts(
                 StatusCode::OK,
                 &json!({
@@ -1901,6 +1923,23 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         Ok(text) => text,
         Err(err) => return respond_error_response(ctx, err),
     };
+    let direct_api = std::sync::Arc::clone(&ctx.state.direct_api);
+    let data_dir = ctx.data_dir.to_path_buf();
+    let checked = std::sync::Arc::clone(&input);
+    match run_db(ctx.db, move |db| {
+        let snapshot =
+            direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(direct_api.keystore()));
+        let probe = crate::capability::ProbeCtx::default().with_direct_api(snapshot);
+        device_answer_rejection(db, &checked.bot_id, &probe)
+    })
+    .await
+    {
+        Ok(None) => {}
+        Ok(Some(err)) => {
+            return capability_error_response(Some(ctx.data_dir), &err, ctx.csp_host, ctx.skip_csp);
+        }
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    }
     let b2 = std::sync::Arc::clone(ctx.b2);
     let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let inserting = std::sync::Arc::clone(&input);
@@ -1908,7 +1947,7 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         b2.with_remote_access_lock(|| {
             let still_standard = standard_device(&b2, &inserting.device_id);
             current_insert_permit(db, still_standard, &inserting, Some(&answered.permit))?;
-            prepare_direct_chat_turn(
+            prepare_device_answer_turn(
                 db,
                 &inserting.bot_id,
                 &json!({
@@ -1916,7 +1955,6 @@ async fn handle_insert(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                     "content": text,
                     "clientMessageId": device_insert_message_id(&inserting.request_id),
                 }),
-                Default::default(),
                 actor_grant,
             )
         })
@@ -1983,6 +2021,82 @@ fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_never_reached_the_owner_cannot_be_inserted() {
+        let service = DeviceQueryService::default();
+        service.set_presence(
+            "phone",
+            true,
+            BTreeSet::from([QueryKind::CalendarBusy]),
+            Duration::from_secs(60),
+        );
+        let permit = DeviceQueryPermit {
+            owner: "owner".into(),
+            binding: "binding".into(),
+            device_id: "phone".into(),
+            bot_id: "bot".into(),
+            conversation_id: "conversation".into(),
+            query_kind: QUERY_KIND_CALENDAR_BUSY.into(),
+            permission_version: 1,
+            stop_epoch: 0,
+        };
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
+        let scope = ValidatedScope::CalendarBusy {
+            time_zone: "Asia/Seoul".into(),
+            start: at("2026-12-20T00:00:00+09:00"),
+            end: at("2026-12-22T00:00:00+09:00"),
+        };
+        let (rx, _) = service
+            .enqueue(
+                "request".into(),
+                permit.clone(),
+                QueryKind::CalendarBusy,
+                scope.clone(),
+                Duration::from_secs(30),
+            )
+            .unwrap_or_else(|_| panic!("enqueue"));
+        drop(rx);
+        let outcome = DeviceQueryOutcome::Accepted(json!({ "busy": [] }));
+        service
+            .complete_response("request", "phone", 1, outcome)
+            .unwrap_or_else(|_| panic!("respond"));
+        assert!(service.answered("request").is_none());
+        service.record_delivered("request", permit, scope);
+        assert!(service.answered("request").is_some());
+    }
+
+    #[test]
+    fn inserted_times_show_the_offset_only_when_the_clock_changes() {
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
+        let scope = |start: &str, end: &str| ValidatedScope::CalendarBusy {
+            time_zone: "America/New_York".into(),
+            start: at(start),
+            end: at(end),
+        };
+        let busy = |start: &str, end: &str| {
+            json!({
+                "timeZone": "America/New_York",
+                "busy": [{ "start": start, "end": end }],
+            })
+        };
+        let changing = inserted_text(
+            &scope("2026-11-01T00:00:00-04:00", "2026-11-03T00:00:00-05:00"),
+            busy("2026-11-01T05:30:00Z", "2026-11-01T06:10:00Z"),
+        )
+        .unwrap_or_else(|_| panic!("clock change"));
+        assert!(
+            changing.contains("- 2026-11-01 01:30 (UTC-04:00) ~ 01:10 (UTC-05:00)"),
+            "{changing}"
+        );
+        let steady = inserted_text(
+            &scope("2026-12-01T00:00:00-05:00", "2026-12-03T00:00:00-05:00"),
+            busy("2026-12-01T15:00:00Z", "2026-12-01T16:00:00Z"),
+        )
+        .unwrap_or_else(|_| panic!("steady clock"));
+        assert!(steady.contains("- 2026-12-01 10:00 ~ 11:00"), "{steady}");
+        assert!(!steady.contains("(UTC"), "{steady}");
+    }
 
     #[test]
     fn recheck_discovery_permits_returns_permission_changed_on_races() {

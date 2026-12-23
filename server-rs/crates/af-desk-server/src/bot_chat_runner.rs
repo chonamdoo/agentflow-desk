@@ -1692,6 +1692,7 @@ pub(crate) fn prepare_direct_chat_turn(
     uploads: crate::chat_attachments::PendingUploads,
     actor: af_protocol::policy::ElevationGrant,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    af_desk_db::personal_connections::device::refuse_device_insert_message_id(body)?;
     prepare_chat_turn(
         db,
         bot_id,
@@ -1701,6 +1702,54 @@ pub(crate) fn prepare_direct_chat_turn(
         Some(actor),
         uploads,
     )
+}
+
+pub(crate) fn prepare_device_answer_turn(
+    db: &DeskDb,
+    bot_id: &str,
+    body: &Value,
+    actor: af_protocol::policy::ElevationGrant,
+) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    prepare_chat_turn(
+        db,
+        bot_id,
+        body,
+        BotChatOrigin::Direct,
+        shared_turn_order_registry(),
+        Some(actor),
+        Default::default(),
+    )
+}
+
+pub(crate) fn device_answer_rejection(
+    db: &DeskDb,
+    bot_id: &str,
+    probe: &crate::capability::ProbeCtx<'_>,
+) -> Result<Option<ProviderError>, DbError> {
+    let direct = json!({});
+    if let Some(rejected) =
+        bot_direct_message_provider_rejection_with_probe(db, bot_id, None, &direct, probe, true)?
+    {
+        return Ok(Some(rejected));
+    }
+    if matches!(
+        direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+        BotSelectionGate::DirectApi(_)
+    ) {
+        return Ok(None);
+    }
+    let (provider, _, _) = resolve_bot_provider(db, bot_id)?;
+    Ok(cli_memory_rejection(&provider))
+}
+
+fn cli_memory_rejection(provider: &str) -> Option<ProviderError> {
+    let known = SupportedProvider::from_id(provider).is_ok_and(|provider| {
+        !matches!(
+            provider.descriptor().capabilities.cli_memory,
+            crate::providers::CliMemory::Unknown
+        )
+    });
+    (!known).then(crate::providers::cli_memory_not_off)
 }
 
 fn prepare_chat_turn(
@@ -12050,6 +12099,21 @@ done
         drop(db);
         let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_provider_with_unknown_memory_is_refused_before_phone_text_is_stored() {
+        for provider in [SupportedProvider::Claude, SupportedProvider::Codex] {
+            assert!(
+                cli_memory_rejection(provider.id()).is_none(),
+                "{}",
+                provider.id()
+            );
+        }
+        for id in [SupportedProvider::Agy.id(), "first-seen-provider"] {
+            let refused = cli_memory_rejection(id).expect(id);
+            assert_eq!(refused.code(), "capability_unavailable", "{id}");
+        }
     }
 
     #[cfg(unix)]

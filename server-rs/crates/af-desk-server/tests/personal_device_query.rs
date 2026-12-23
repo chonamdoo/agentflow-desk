@@ -2289,7 +2289,7 @@ fn blocks_cli_memory(call: &Value) -> bool {
 
 #[tokio::test]
 async fn a_phone_answer_enters_the_chat_once_and_only_when_the_owner_inserts_it() {
-    for (harness, saves_by_itself) in [("claude", true), ("codex", false), ("agy", false)] {
+    for (harness, saves_by_itself) in [("claude", true), ("codex", false)] {
         let fx = InsertFx::start("device-insert", harness).await;
         let answer = fx.ask_calendar("req-insert-1").await;
         assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new(), "{harness}");
@@ -2365,6 +2365,62 @@ async fn an_inserted_contact_is_not_sent_to_a_bot_named_in_its_email() {
     assert!(!text.contains("소속"), "{text}");
     assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
     assert_eq!(fx.messages(OTHER_BOT), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_is_not_stored_for_a_cli_whose_memory_is_unknown() {
+    let fx = InsertFx::start("device-insert-memory", "agy").await;
+    let answer = fx.ask_calendar("req-memory").await;
+    fx.expect_refused(
+        &answer,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capability_unavailable",
+    )
+    .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_waits_until_its_bot_can_run_and_no_message_can_pose_as_one() {
+    let fx = InsertFx::start("device-insert-waits", "codex").await;
+    let answer = fx.ask_calendar("req-waits").await;
+    for id in ["device-insert:req-waits", " device-insert:req-waits"] {
+        let (st, refused) = req(
+            &fx.server,
+            Method::POST,
+            &format!("/api/bots/{BOT_ID}/messages"),
+            &fx.phone.token,
+            Some(json!({ "content": "x", "clientMessageId": id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_client_message_id");
+    }
+    let switch = |disabled: Value| {
+        req(
+            &fx.server,
+            Method::PATCH,
+            "/api/settings",
+            TOKEN,
+            Some(json!({ "providers": { "disabled": disabled } })),
+        )
+    };
+    let (st, off) = switch(json!(["codex"])).await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    fx.expect_refused(&answer, StatusCode::CONFLICT, "provider_disabled")
+        .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+
+    let (st, on) = switch(json!([])).await;
+    assert_eq!(st, StatusCode::OK, "{on}");
+    let (st, inserted) = fx.insert(&answer).await;
+    assert_eq!(st, StatusCode::CREATED, "{inserted}");
+    fx.wait_for_answer(BOT_ID).await;
+    assert_eq!(fx.messages(BOT_ID).len(), 2);
+    assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
     fx.stop().await;
 }
 
