@@ -46,7 +46,7 @@ impl DeskDb {
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(DbError::Conflict { code, message });
                 }
-                if session.af_run_compat.is_some()
+                if (session.af_run_compat.is_some() || session.is_af_bound())
                     && !matches!(session.status.as_str(), "ended" | "archived")
                 {
                     return Err(DbError::Conflict {
