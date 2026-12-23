@@ -158,8 +158,7 @@ private const val HTTP_DATE_PRECISION_MS = 1_000L
 private fun serverLifetimeMs(expiresAt: Long?, response: Response<*>): Long? {
     val endsAt = expiresAt ?: return null
     val servedAt = response.headers().getDate("Date")?.time ?: return null
-    val onTheWay = (response.raw().receivedResponseAtMillis - response.raw().sentRequestAtMillis).coerceAtLeast(0L)
-    return endsAt - servedAt - HTTP_DATE_PRECISION_MS - onTheWay
+    return endsAt - servedAt - HTTP_DATE_PRECISION_MS
 }
 
 private fun requireCleanId(raw: String, label: String): String {

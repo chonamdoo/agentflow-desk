@@ -273,9 +273,10 @@ class BotParityViewModel private constructor(
         _state.update { it.copy(busyPageIds = (it.busyPageIds + pageId).toImmutableSet(), pagesError = null) }
         viewModelScope.launch {
             try {
+                val asked = askedNow()
                 repository.loadPageBundle(host, botId, pageId).onSuccess { bundle ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
-                        val marked = bundle.markedNow()
+                        val marked = bundle.markedFrom(asked)
                         _state.update { it.copy(selectedPageBundle = marked, pagesError = null) }
                         pageWatch.watch(host, botId, pageId)
                     }

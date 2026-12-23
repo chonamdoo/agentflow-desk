@@ -26,7 +26,8 @@ import com.agentflow.mobile.ui.screens.OpenBotPageGuard
 import com.agentflow.mobile.ui.screens.PageClock
 import com.agentflow.mobile.ui.screens.pageTimeLeftMs
 import com.agentflow.mobile.viewmodel.BotParityViewModel
-import com.agentflow.mobile.viewmodel.markedNow
+import com.agentflow.mobile.viewmodel.AskedAt
+import com.agentflow.mobile.viewmodel.markedFrom
 import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -164,9 +165,9 @@ class OpenBotPageScreenTest {
     @Test
     fun theServersLifetimeSetsTheDeadlineOnThePhoneClock() {
         val bundle = BotPageBundle(page(expiresAt = 500L), "page_blocks_v1", emptyList(), null, serverLifetimeMs = 720_000L)
-        assertEquals(BotPageDeadline(1_720_000L, 1_000_000L, 5_000L), bundle.markedNow(1_000_000L, 5_000L).deadline)
+        assertEquals(BotPageDeadline(1_720_000L, 1_000_000L, 5_000L), bundle.markedFrom(AskedAt(1_000_000L, 5_000L)).deadline)
         val silent = bundle.copy(serverLifetimeMs = null)
-        assertEquals(BotPageDeadline(500L, 1_000_000L, 5_000L), silent.markedNow(1_000_000L, 5_000L).deadline)
+        assertEquals(BotPageDeadline(500L, 1_000_000L, 5_000L), silent.markedFrom(AskedAt(1_000_000L, 5_000L)).deadline)
     }
 
     @Test

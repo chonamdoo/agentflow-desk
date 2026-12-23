@@ -21,19 +21,36 @@ internal class OpenBotPageWatch(
     private val events: () -> Flow<DeskRealtimeEvent>,
     private val state: MutableStateFlow<BotParityUiState>,
 ) {
-    private data class Watched(val host: HostProfile, val botId: String, val pageId: String)
+    private class Watched(val host: HostProfile, val botId: String, val pageId: String)
 
     private var watched: Watched? = null
     private var listening: Job? = null
+    private var shownOnScreen = true
+    private var lastCheck = 0L
 
     fun watch(host: HostProfile, botId: String, pageId: String) {
         stop()
-        val page = Watched(host, botId, pageId)
-        watched = page
+        watched = Watched(host, botId, pageId)
+        listen()
+    }
+
+    fun stop() {
+        watched = null
+        silence()
+    }
+
+    fun visible(shown: Boolean) {
+        shownOnScreen = shown
+        if (shown) listen() else silence()
+    }
+
+    private fun listen() {
+        val page = watched ?: return
+        if (!shownOnScreen || listening != null) return
         listening = scope.launch {
             events().collect { event ->
                 if (event is DeskRealtimeEvent.Reconnected ||
-                    (event is DeskRealtimeEvent.BotPageUpdated && event.botId == botId && event.pageId == pageId)
+                    (event is DeskRealtimeEvent.BotPageUpdated && event.botId == page.botId && event.pageId == page.pageId)
                 ) {
                     check(page)
                 }
@@ -41,13 +58,10 @@ internal class OpenBotPageWatch(
         }
     }
 
-    fun stop() {
-        watched = null
+    private fun silence() {
         listening?.cancel()
         listening = null
     }
-
-    fun visible(shown: Boolean) = Unit
 
     fun recheck() {
         val page = watched ?: return
@@ -59,10 +73,13 @@ internal class OpenBotPageWatch(
     }
 
     private suspend fun check(page: Watched) {
+        val turn = ++lastCheck
+        val asked = askedNow()
         val result = repository.loadPageBundle(page.host, page.botId, page.pageId)
-        if (watched != page || state.value.selectedPageBundle?.page?.pageId != page.pageId) return
+        if (watched !== page || state.value.selectedPageBundle?.page?.pageId != page.pageId) return
         result.onSuccess { bundle ->
-            val marked = bundle.markedNow()
+            if (turn != lastCheck) return
+            val marked = bundle.markedFrom(asked)
             state.update { it.copy(selectedPageBundle = marked) }
         }.onFailure { error ->
             val failure = error as? ParityFailureException
@@ -95,13 +112,14 @@ internal class OpenBotPageWatch(
     }
 }
 
-internal fun BotPageBundle.markedNow(
-    wallMs: Long = System.currentTimeMillis(),
-    monotonicMs: Long = SystemClock.elapsedRealtime(),
-): BotPageBundle {
+internal data class AskedAt(val wallMs: Long, val monotonicMs: Long)
+
+internal fun askedNow() = AskedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+
+internal fun BotPageBundle.markedFrom(asked: AskedAt): BotPageBundle {
     val expiresAt = page.expiresAt ?: return this
-    val endsAtMs = serverLifetimeMs?.let { wallMs + it } ?: expiresAt
-    return copy(deadline = BotPageDeadline(endsAtMs, wallMs, monotonicMs))
+    val endsAtMs = serverLifetimeMs?.let { asked.wallMs + it } ?: expiresAt
+    return copy(deadline = BotPageDeadline(endsAtMs, asked.wallMs, asked.monotonicMs))
 }
 
 internal fun closedPageReason(code: String) = when (code) {
