@@ -302,7 +302,11 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
         .expect("open server db");
     assert_eq!(
         resolve_bot_provider(&db, "bot-binding-only-no-pref").expect("resolve binding-only"),
-        ("codex".to_string(), None, None)
+        (
+            "codex".to_string(),
+            Some("gpt-6.2".to_string()),
+            Some("acc-api-key".to_string())
+        )
     );
     assert_eq!(
         resolve_bot_provider(&db, "bot-api-key").expect("resolve api key"),
@@ -665,6 +669,7 @@ async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
             "botId": "bot-direct",
             "slug": "bot-direct",
             "displayName": "bot-direct",
+            "agentHarness": "codex",
             "bindingId": "bind-direct",
             "subagentConfig": { "mode": "off" }
         })),
