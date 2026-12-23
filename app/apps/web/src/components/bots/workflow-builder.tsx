@@ -969,6 +969,10 @@ function SingleBotWorkflowBuilder({
       }
     });
     const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (event.type === "workflow.run.created") {
+        if (event.botId === botId) scheduleRunsRefreshHere(event.workflowRunId);
+        return;
+      }
       if (
         event.workflowRunId &&
         !knownRunIdsRef.current.has(event.workflowRunId) &&

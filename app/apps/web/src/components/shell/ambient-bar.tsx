@@ -30,6 +30,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
+  localTzOffsetMinutes,
   money,
   PROVIDER_NAMES,
   quotaPeriod,
@@ -393,12 +394,6 @@ function localIsoDate(now = new Date()): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-}
-
-export function localTzOffsetMinutes(now = new Date()): number {
-  const offset = -now.getTimezoneOffset();
-  if (!Number.isFinite(offset)) return 0;
-  return Math.max(-840, Math.min(840, Math.trunc(offset)));
 }
 
 export function resolveTodayCostStatus(totals: UsageTotals): UsageCostStatus {

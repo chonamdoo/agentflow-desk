@@ -16,7 +16,7 @@ import {
   type Snapshot,
   TurnProgressEnvelope as TurnProgressEnvelopeSchema,
 } from "@codeden/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import {
   recordBotChatProgress,
   recordBotChatTerminal,
@@ -53,6 +53,7 @@ import {
   settlePersonalAssistCapabilityRefetch,
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
+import { setupKey } from "./queries";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -78,15 +79,22 @@ type BotChatProgressListener = (event: BotChatProgressEvent) => void;
 type WorkflowLifecycleListener = (event: {
   readonly type: string;
   readonly workflowRunId?: string;
+  readonly botId?: string;
 }) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
+  "workflow.run.created",
   "workflow.delegation.verified",
   "workflow.run.needs_you",
   "workflow.run.failed",
   "workflow.run.cancelled",
   "workflow.handoff.completed",
 ]);
+
+function providerViews(): readonly QueryKey[] {
+  return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
+}
+
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
@@ -509,8 +517,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const workflowRunId =
         typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
       for (const listener of workflowLifecycleListeners) {
-        listener({ type: raw.type, workflowRunId });
+        listener({
+          type: raw.type,
+          workflowRunId,
+          botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+        });
       }
+      return;
+    }
+    if (raw.type === "providers.updated") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
