@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 use af_desk_db::ProjectionWriter;
 use af_desk_db::rusqlite::{Connection, OpenFlags};
 use af_desk_db::test_support::migrations_dir;
+use af_desk_server::config::{Config, HostMode};
 use af_desk_server::lock::DeskServerLock;
+use af_desk_server::server::spawn_server_with_isolated_discovery;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -130,6 +132,84 @@ impl Fixture {
         assert!(report.is_complete(), "{report:?}");
     }
 
+    fn config(&self, host_mode: HostMode) -> Config {
+        Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: Some(0),
+            token: TEST_TOKEN.to_string(),
+            version: "0.0.0-test".to_string(),
+            host_mode,
+            headless_host: true,
+            instance_id: "hot-journal-test".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: self.path("lock"),
+            data_dir: Some(self.path("data")),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+        }
+    }
+
+    fn set_host_mode(&self, mode: HostMode) -> String {
+        let file = self.path("mode");
+        fs::write(&file, format!("{}\n", mode.as_str())).expect("write host mode");
+        file.display().to_string()
+    }
+
+    fn publish_board(&self, extra_runs: usize) {
+        let staged = self.path("board.next");
+        fs::write(&staged, self.board(extra_runs).to_string()).expect("write board");
+        fs::rename(&staged, self.path("board.json")).expect("publish board");
+    }
+
+    fn install_af(&self) {
+        install_fake_af(
+            &self.path("bin"),
+            &self.path("data"),
+            &self.path("state"),
+            &self.path("board.json"),
+            Some(&self.path("watch-trigger")),
+        );
+    }
+
+    fn trigger_watch(&self) {
+        fs::write(self.path("watch-trigger"), "{\"watch_seq\":1}\n").expect("trigger refresh");
+    }
+
+    fn kill_server_mid_write(&self, extra: &[&str]) -> Vec<String> {
+        self.publish_board(0);
+        self.install_af();
+        let mut server = self.start("lock", true, extra).expect("first start");
+        let committed = dump(&self.db(), &["projects", "runs"]);
+        let committed_len = fs::metadata(self.db()).expect("db meta").len();
+
+        self.publish_board(4000);
+        self.trigger_watch();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let spilled =
+                fs::metadata(self.db()).is_ok_and(|meta| meta.len() > committed_len + 512 * 1024);
+            let journaled = fs::read(self.journal())
+                .is_ok_and(|journal| journal.first().is_some_and(|byte| *byte != 0));
+            if spilled && journaled {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server never wrote the huge board: {}",
+                server.stderr_text()
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        server.kill();
+        assert_hot(&self.db());
+        self.publish_board(0);
+        committed
+    }
+
     fn board(&self, extra_runs: usize) -> Value {
         let mut projects = vec![project(COMMITTED, &self.path("repo"), 1, 0)];
         if extra_runs > 0 {
@@ -194,6 +274,10 @@ impl Server {
     }
 
     async fn get(&self, path: &str) -> (StatusCode, Value) {
+        self.send(Method::GET, path).await
+    }
+
+    async fn send(&self, method: Method, path: &str) -> (StatusCode, Value) {
         let stream = TcpStream::connect(("127.0.0.1", self.port))
             .await
             .expect("connect");
@@ -204,7 +288,7 @@ impl Server {
             let _ = conn.await;
         });
         let request = Request::builder()
-            .method(Method::GET)
+            .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{}", self.port))
             .header("authorization", format!("Bearer {TEST_TOKEN}"))
@@ -258,7 +342,11 @@ fn journal_of(db: &Path) -> PathBuf {
 }
 
 fn read_only(db: &Path) -> Connection {
-    Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open read-only")
+    let conn =
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open read-only");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("set busy timeout");
+    conn
 }
 
 fn assert_hot(db: &Path) {
@@ -384,46 +472,7 @@ async fn publish_credential_server_starts_over_a_hot_journal() {
 #[tokio::test]
 async fn publish_credential_server_killed_mid_write_starts_again() {
     let fixture = Fixture::new("killed");
-    let board_file = fixture.path("board.json");
-    let trigger = fixture.path("watch-trigger");
-    fs::write(&board_file, fixture.board(0).to_string()).expect("write board");
-    let install = || {
-        install_fake_af(
-            &fixture.path("bin"),
-            &fixture.path("data"),
-            &fixture.path("state"),
-            &board_file,
-            Some(&trigger),
-        )
-    };
-    install();
-
-    let mut server = fixture.start("lock", true, &[]).expect("first start");
-    let committed = dump(&fixture.db(), &["projects", "runs"]);
-    let committed_len = fs::metadata(fixture.db()).expect("db meta").len();
-
-    let staged = fixture.path("board.next");
-    fs::write(&staged, fixture.board(4000).to_string()).expect("write huge board");
-    fs::rename(&staged, &board_file).expect("publish huge board");
-    fs::write(&trigger, "{\"watch_seq\":1}\n").expect("trigger refresh");
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let spilled =
-            fs::metadata(fixture.db()).is_ok_and(|meta| meta.len() > committed_len + 512 * 1024);
-        let journaled = fs::read(fixture.journal())
-            .is_ok_and(|journal| journal.first().is_some_and(|byte| *byte != 0));
-        if spilled && journaled {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "server never wrote the huge board: {}",
-            server.stderr_text()
-        );
-        std::thread::sleep(Duration::from_micros(200));
-    }
-    server.kill();
-    assert_hot(&fixture.db());
+    let committed = fixture.kill_server_mid_write(&[]);
     let crashed_db = fs::read(fixture.db()).expect("crashed db");
     let crashed_journal = fs::read(fixture.journal()).expect("crashed journal");
 
@@ -440,14 +489,89 @@ async fn publish_credential_server_killed_mid_write_starts_again() {
     fs::write(fixture.db(), crashed_db).expect("restore crashed db");
     fs::write(fixture.journal(), crashed_journal).expect("restore crashed journal");
     assert_hot(&fixture.db());
-    fs::write(&board_file, fixture.board(0).to_string()).expect("restore board");
-    install();
+    fixture.install_af();
     let online = fixture
         .start("lock", true, &[])
         .expect("publish credential server with af starts over the crash state");
     online
         .assert_screens_show_only_the_committed_project()
         .await;
+}
+
+#[tokio::test]
+async fn publish_credential_server_rebooted_into_boot_hold_reads_and_resumes() {
+    let fixture = Fixture::new("reboot");
+    let mode_file = fixture.set_host_mode(HostMode::Normal);
+    let resume = format!("printf 'normal\\n' > '{mode_file}'");
+    let unit_flags = [
+        "--headless-host",
+        "--host-mode-file",
+        mode_file.as_str(),
+        "--resume-cmd",
+        resume.as_str(),
+    ];
+    let committed = fixture.kill_server_mid_write(&unit_flags);
+
+    fixture.set_host_mode(HostMode::BootHold);
+    let rebooted = fixture
+        .start("lock", true, &unit_flags)
+        .expect("publish credential server starts in boot-hold after a reboot");
+    rebooted
+        .assert_screens_show_only_the_committed_project()
+        .await;
+    assert!(!fixture.journal().exists());
+    assert_eq!(dump(&fixture.db(), &["projects", "runs"]), committed);
+
+    fixture.trigger_watch();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        fixture.path("watch-trigger").exists(),
+        "boot-hold must not start the af projector watch"
+    );
+
+    let (status, host) = rebooted.get("/api/host/status").await;
+    assert_eq!(
+        (status, &host["mode"]),
+        (StatusCode::OK, &json!("boot-hold"))
+    );
+    let (status, resumed) = rebooted.send(Method::POST, "/api/host/resume").await;
+    assert_eq!(
+        (status, resumed),
+        (
+            StatusCode::OK,
+            json!({ "ok": true, "mode": "normal", "restarting": true })
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&mode_file).expect("mode after resume"),
+        "normal\n"
+    );
+}
+
+#[tokio::test]
+async fn boot_hold_server_without_credential_rolls_back_before_screens_read() {
+    let fixture = Fixture::new("held");
+    fixture.seed_committed();
+    let committed = dump(&fixture.db(), &["projects", "runs", "meta"]);
+    leave_hot_journal(&fixture.db());
+    let mode_file = fixture.set_host_mode(HostMode::BootHold);
+
+    let server = fixture
+        .start(
+            "lock",
+            false,
+            &["--headless-host", "--host-mode-file", mode_file.as_str()],
+        )
+        .expect("boot-hold server starts");
+
+    server
+        .assert_screens_show_only_the_committed_project()
+        .await;
+    assert!(!fixture.journal().exists());
+    assert_eq!(
+        dump(&fixture.db(), &["projects", "runs", "meta"]),
+        committed
+    );
 }
 
 #[test]
@@ -623,33 +747,41 @@ fn read_only_database_is_left_alone_and_reported() {
     );
 }
 
-#[test]
-fn boot_hold_and_comparison_runs_leave_the_hot_journal_untouched() {
-    for label in ["boot-hold", "comparison"] {
-        let fixture = Fixture::new(label);
+#[tokio::test]
+async fn quarantine_adopting_and_comparison_runs_leave_the_hot_journal_untouched() {
+    let untouched = |fixture: &Fixture| {
         fixture.seed_committed();
         leave_hot_journal(&fixture.db());
         backdate(&fixture.db());
         backdate(&fixture.journal());
-        let before = (stamp(&fixture.db()), stamp(&fixture.journal()));
-        let mode_file = fixture.path("mode");
-        fs::write(&mode_file, "boot-hold\n").expect("write host mode");
-        let mode_file = mode_file.display().to_string();
-        let boot_hold = ["--headless-host", "--host-mode-file", mode_file.as_str()];
-        let comparison = ["--legacy-upstream", "http://127.0.0.1:9"];
-        let extra: &[&str] = if label == "boot-hold" {
-            &boot_hold
-        } else {
-            &comparison
-        };
+        (stamp(&fixture.db()), stamp(&fixture.journal()))
+    };
+    for mode in [HostMode::Quarantine, HostMode::Adopting] {
+        let fixture = Fixture::new(mode.as_str());
+        let before = untouched(&fixture);
 
-        let server = fixture.start("lock", false, extra).expect("server starts");
-        drop(server);
+        let server = spawn_server_with_isolated_discovery(
+            fixture.config(mode),
+            fixture.path("home"),
+            fixture.path("bin"),
+            true,
+        )
+        .await
+        .expect("server starts");
+        server.shutdown().await;
 
-        assert_eq!(
-            (stamp(&fixture.db()), stamp(&fixture.journal())),
-            before,
-            "{label}"
-        );
+        let after = (stamp(&fixture.db()), stamp(&fixture.journal()));
+        assert_eq!(after, before, "{}", mode.as_str());
     }
+
+    let fixture = Fixture::new("comparison");
+    let before = untouched(&fixture);
+
+    let server = fixture
+        .start("lock", false, &["--legacy-upstream", "http://127.0.0.1:9"])
+        .expect("server starts");
+    drop(server);
+
+    let after = (stamp(&fixture.db()), stamp(&fixture.journal()));
+    assert_eq!(after, before, "comparison");
 }
