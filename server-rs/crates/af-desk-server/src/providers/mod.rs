@@ -1120,6 +1120,33 @@ pub struct Capabilities {
     pub usage_mode: UsageMode,
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
+    pub cli_memory: CliMemory,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CliMemory {
+    NeverSaves,
+    AutoSaves {
+        turn_off: fn(&mut TurnTransport) -> Result<(), ProviderError>,
+    },
+    Unknown,
+}
+
+impl CliMemory {
+    pub(crate) fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
+        match self {
+            Self::NeverSaves => Ok(()),
+            Self::AutoSaves { turn_off } => turn_off(transport),
+            Self::Unknown => Err(cli_memory_not_off()),
+        }
+    }
+}
+
+pub(crate) fn cli_memory_not_off() -> ProviderError {
+    ProviderError::IsolationRejected {
+        code: CAPABILITY_UNAVAILABLE_CODE,
+        message: "이 대화에는 휴대폰에서 받은 글이 있습니다. 이 AI가 대화를 따로 기억하지 않게 막을 수 없어 실행하지 않았습니다. 다른 AI를 고르거나 새 대화를 시작하세요.".to_string(),
+    }
 }
 
 /// Bot/room routing communication mechanism used by a provider.

@@ -1747,7 +1747,12 @@ fn prepare_chat_turn(
     } else {
         MemoryInjectionBoundary::Forbidden
     };
+    let is_device_answer = body
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .is_some_and(af_desk_db::personal_connections::device::is_device_insert_message_id);
     let (delegation, admission) = if let Some(actor) = direct
+        && !is_device_answer
         && text.contains('@')
     {
         let summary = crate::chat_attachments::format_attachments_summary(uploads.files());
@@ -4026,6 +4031,12 @@ impl BotCliTurn {
             (&effective_prompt, pass.prompt),
         )
         .await;
+        let conversation_id = cancel_ctx.conversation_id.to_owned();
+        let holds_device_answer = run_db(&self.db, move |db| {
+            db.conversation_holds_device_answer(&conversation_id)
+        })
+        .await
+        .map_err(|err| (bot_db_error(err), snapshot_evidence(&evidence_sink)))?;
         let (exec_transport, readonly_mcp_session, _external_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let (session, external_mcp_session) = if self.decision.is_some() {
@@ -4054,7 +4065,7 @@ impl BotCliTurn {
                     (session, external_mcp_session)
                 };
                 let effective_instructions = skill_context.instructions(pass.instructions);
-                let transport = match provider.try_launch_in(
+                let launched = provider.try_launch_in(
                     Some(&cancel_ctx.runtime.data_dir),
                     &TurnRequest {
                         prompt: &skill_context.prompt,
@@ -4078,7 +4089,14 @@ impl BotCliTurn {
                         extra_readable_dirs: launch_extra_dirs,
                         cwd: Some(self.cli.cwd.as_path()),
                     },
-                ) {
+                );
+                let transport = match launched.and_then(|mut transport| {
+                    if holds_device_answer {
+                        let memory = provider.descriptor().capabilities.cli_memory;
+                        memory.turn_off(&mut transport)?;
+                    }
+                    Ok(transport)
+                }) {
                     Ok(mut t) => {
                         if let Some(format) = &self.decision {
                             format
@@ -4103,6 +4121,13 @@ impl BotCliTurn {
                     external_mcp_session,
                 )
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
+                if holds_device_answer {
+                    let err = crate::providers::cli_memory_not_off();
+                    return Err((
+                        CliTurnError::new(err.code(), err.message()),
+                        snapshot_evidence(&evidence_sink),
+                    ));
+                }
                 let mut spawn = legacy_readonly_subagent_invocation(
                     legacy,
                     &skill_context.prompt,
@@ -4616,6 +4641,7 @@ struct BotPassParams<'a> {
 
 struct BotPassCancel<'a> {
     runtime: &'a BotChatRuntime,
+    conversation_id: &'a str,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
@@ -4624,11 +4650,12 @@ struct BotPassCancel<'a> {
 impl<'a> BotPassCancel<'a> {
     fn for_turn(
         runtime: &'a BotChatRuntime,
-        turn: &BotChatTurn,
+        turn: &'a BotChatTurn,
         cancel: Option<&'a mut oneshot::Receiver<()>>,
     ) -> Self {
         Self {
             runtime,
+            conversation_id: &turn.conversation_id,
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
             cancel,
@@ -4803,6 +4830,7 @@ async fn run_delegated_bot_turn(
             .run_cancellable_pass(
                 BotPassCancel {
                     runtime,
+                    conversation_id: &host_turn.conversation_id,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
                     cancel,
@@ -4846,6 +4874,7 @@ async fn run_delegated_bot_turn(
         .run_cancellable_pass_with_profile(
             BotPassCancel {
                 runtime,
+                conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
                 cancel: cancel.as_deref_mut(),
@@ -4891,6 +4920,7 @@ async fn run_delegated_bot_turn(
         .run_cancellable_pass(
             BotPassCancel {
                 runtime,
+                conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
                 cancel,
@@ -12015,6 +12045,83 @@ done
             isolated_hash, repo_hash,
             "the permission line of the binding hash must follow the demotion"
         );
+
+        drop(runtime);
+        drop(db);
+        let _ = fs::remove_dir_all(crate::workspace_isolation::sibling_workspace_root(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_with_unknown_memory_does_not_run_in_a_chat_with_phone_text() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-phone-text-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let spawned_marker = dir.join("spawned.marker");
+        let cli = dir.join("probe");
+        fs::write(
+            &cli,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", spawned_marker.display()),
+        )
+        .expect("write probe");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        for (bot_id, client_message_id, runs) in [
+            ("bot-plain", "message-1", true),
+            ("bot-phone", "device-insert:request-1", false),
+        ] {
+            db.create_bot(&json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "agentHarness": "codex",
+            }))
+            .expect("create bot");
+            let (_, turn) = prepare_bot_chat_turn(
+                &db,
+                bot_id,
+                &json!({"content": "words", "clientMessageId": client_message_id}),
+                BotChatOrigin::Direct,
+            )
+            .expect("prepare turn");
+            let turn = turn.expect("turn");
+            let mut bot_cli = BotCliTurn::resolve(&runtime, &turn, None)
+                .await
+                .expect("resolve bot cli");
+            bot_cli.provider = "cursor".to_string();
+            bot_cli.tool_profile = ToolProfile::ReadOnlyExplorer;
+            let instructions = TurnInstructions::for_test(Some("helper"));
+            let err = bot_cli
+                .run_cancellable_pass(
+                    BotPassCancel::for_turn(&runtime, &turn, None),
+                    BotPassParams {
+                        thread_id: "another-thread",
+                        turn_id: turn.base_turn_id(),
+                        prompt: &turn.prompt,
+                        resume_token: None,
+                        instructions: &instructions,
+                        heartbeat_interval: Duration::from_secs(5),
+                        pass_context: BotTurnContext::Subagent,
+                    },
+                    |_| {},
+                )
+                .await
+                .expect_err("the probe never answers");
+            assert_eq!(err.code != "capability_unavailable", runs, "{}", err.code);
+            assert_eq!(spawned_marker.exists(), runs, "{bot_id}: {}", err.message);
+            let _ = fs::remove_file(&spawned_marker);
+        }
 
         drop(runtime);
         drop(db);

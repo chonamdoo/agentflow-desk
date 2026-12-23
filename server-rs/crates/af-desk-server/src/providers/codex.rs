@@ -252,6 +252,7 @@ impl ProviderAdapter for CodexAdapter {
             usage_mode: UsageMode::CumulativeThread,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: true,
