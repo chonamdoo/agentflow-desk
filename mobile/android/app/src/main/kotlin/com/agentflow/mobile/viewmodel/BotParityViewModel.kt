@@ -446,7 +446,7 @@ class BotParityViewModel @Inject constructor(
                 if (!isCurrentBinding(expectedBinding, host, botId)) return@launch
                 _state.update { it.copy(dashboard = latest) }
                 val items = (latest as? BotDashboardSnapshot.Active)?.decisionItems.orEmpty()
-                val changed = whyDecisionCannotBeConfirmed(shown, items.firstOrNull { it.itemId == itemId })
+                val changed = whyDecisionCannotBeConfirmed(shown, items.filter { it.itemId == itemId })
                 if (changed != null) {
                     _state.update { it.copy(dashboardError = changed) }
                     return@launch
@@ -487,11 +487,12 @@ class BotParityViewModel @Inject constructor(
 
     private fun whyDecisionCannotBeConfirmed(
         shown: BotDashboardDecisionItem?,
-        latest: BotDashboardDecisionItem?,
+        found: List<BotDashboardDecisionItem>,
     ): String? = when {
-        latest == null -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
-        latest.status != "open" -> "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
-        latest.title != shown?.title || latest.reason != shown.reason ->
+        found.isEmpty() -> "그 사이 없어진 항목이에요. 목록을 새로 불러왔어요."
+        found.size > 1 -> "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요."
+        found.single().status != "open" -> "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
+        found.single().let { it.title != shown?.title || it.reason != shown.reason || it.evidenceLinks != shown.evidenceLinks } ->
             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
         else -> null
     }

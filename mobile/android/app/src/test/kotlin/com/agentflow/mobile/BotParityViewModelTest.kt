@@ -388,7 +388,7 @@ class BotParityViewModelTest {
     @Test
     fun confirmingADecisionKeepsItemsAddedAfterTheScreenOpened() = runTest {
         val link = BotDashboardEvidence("bot_message", "m1", "message", true)
-        val repo = DecisionRepo(listOf(decision("a")))
+        val repo = DecisionRepo(listOf(decision("a", links = listOf(link))))
         val vm = BotParityViewModel(repo)
         vm.bind(hostA, "b1")
         advanceUntilIdle()
@@ -456,6 +456,39 @@ class BotParityViewModelTest {
         vm.confirmDecision("a")
         advanceUntilIdle()
         assertEquals("resolved", shownDecisions(vm).single().status)
+    }
+
+    @Test
+    fun anItemWhoseEvidenceChangedIsShownAgainInsteadOfConfirmed() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.stored = listOf(decision("a", links = listOf(BotDashboardEvidence("bot_message", "m1", "message", true))))
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertTrue(repo.writes.isEmpty())
+        assertEquals("그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun twoItemsWithTheSameNumberAreNotChangedTogether() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.stored = listOf(decision("a"), decision("a").copy(title = "못 본 항목"))
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        assertTrue(repo.writes.isEmpty())
+        assertEquals(
+            "번호가 같은 항목이 둘 이상 있어 바꾸지 않았어요. 컴퓨터에서 확인해 주세요.",
+            vm.state.value.dashboardError,
+        )
     }
 
     @Test
