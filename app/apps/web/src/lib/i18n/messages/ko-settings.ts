@@ -138,6 +138,18 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
+  "settings.compaction.threshold": "자동 압축 기준",
+  "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
+  "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",
+  "settings.compaction.thresholdInput": "전역 자동 압축 임계값(%)",
+  "settings.compaction.apply": "적용",
+  "settings.compaction.reset": "해제",
+  "settings.compaction.idle": "쉬는 대화 미리 압축",
+  "settings.compaction.idleHelp":
+    "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.",
+  "settings.compaction.idleMin": "압축할 대화",
+  "settings.compaction.idleMinHelp": "이보다 적게 찬 대화는 그대로 둬요.",
+  "settings.compaction.idleMinInput": "압축할 대화의 최소 사용량(40~90%)",
   "settings.general.backgroundTitle": "백그라운드 작업",
   "settings.general.automations": "자동화",
   "settings.general.automationsHelp":
@@ -497,8 +509,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.allowOffHelp": "AgentFlow가 이 컴퓨터(127.0.0.1)에서만 응답합니다.",
   "settings.network.allowNeedPassword": "먼저 아래에서 비밀번호를 설정하세요.",
   "settings.network.password": "비밀번호",
-  "settings.network.passwordSetHelp":
-    "{ago}에 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
+  "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
   "settings.network.passwordUnsetHelp":
     "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
   "settings.network.addresses": "접속 주소",
@@ -572,6 +583,32 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsPairedDevices": "페어링된 모바일 기기 ({count})",
   "settings.network.tsNoPairedDevices": "페어링된 모바일 기기가 없습니다.",
   "settings.network.tsDeviceMeta": "Tailscale · 최근 접속 {seen} · 페어링 {paired}",
+  "settings.qaNodes.title": "기기 시험용 컴퓨터",
+  "settings.qaNodes.desc":
+    "휴대폰 앱 시험을 대신 돌리는 컴퓨터예요. 연결을 끊으면 새 시험을 맡기지 않아요. 다시 쓰려면 새 연결 명령을 만드세요.",
+  "settings.qaNodes.commandHelp":
+    "시험을 대신 돌릴 컴퓨터에서 실행할 명령을 만들어요. 그 컴퓨터에 qa-node와 app-qa 프로그램이 먼저 있어야 해요. 5분 동안 한 번만 쓸 수 있어요.",
+  "settings.qaNodes.projects": "시험을 맡길 프로젝트",
+  "settings.qaNodes.projectsHelp":
+    "고른 프로젝트의 시험만 맡겨요. 나중에 프로젝트를 더하려면 연결을 끊고 새 명령을 만드세요.",
+  "settings.qaNodes.projectsRequired": "프로젝트를 하나 이상 골라야 명령을 만들 수 있어요.",
+  "settings.qaNodes.projectsNone": "프로젝트가 없어요. 프로젝트를 먼저 추가하세요.",
+  "settings.qaNodes.othersAbove":
+    "위에 보이는 기기만 연결되어 있어요. 아래 단추를 누르면 모두 로그아웃돼요.",
+  "settings.qaNodes.makeCommand": "연결 명령 만들기",
+  "settings.qaNodes.commandToast": "연결 명령을 만들었어요. 5분 동안 쓸 수 있어요",
+  "settings.qaNodes.commandError": "연결 명령을 만들지 못했어요",
+  "settings.qaNodes.commandHeading": "시험용 컴퓨터에서 실행하고 켜 두세요",
+  "settings.qaNodes.commandExpired": "이 연결 명령은 이제 쓸 수 없어요.",
+  "settings.qaNodes.copyCommand": "명령 복사",
+  "settings.qaNodes.commandCopied": "연결 명령을 복사했어요",
+  "settings.qaNodes.count": "연결된 컴퓨터 {count}",
+  "settings.qaNodes.seen": "마지막 연결 {seen}",
+  "settings.qaNodes.disconnect": "연결 끊기",
+  "settings.qaNodes.disconnectNamed": "{name} 연결 끊기",
+  "settings.qaNodes.done": "{name} 연결을 끊었어요.",
+  "settings.qaNodes.error": "연결을 끊지 못했어요",
+  "settings.qaNodes.stillConnected": "컴퓨터가 아직 연결되어 있어요. 다시 시도해 주세요.",
   "settings.network.tsRevoke": "해제",
   "settings.network.tsOnToast": "Tailscale 모바일 페어링이 켜졌습니다",
   "settings.network.tsOffToast": "Tailscale 모바일 페어링이 꺼졌습니다",

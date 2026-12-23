@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { agoLocalized } from "@/lib/format";
+import { ago } from "@/lib/format";
 import {
   applySuggestionDraftText,
   attachmentIdsOf,
@@ -453,7 +453,7 @@ export function ProjectMaterialsPanel({
                     {item.excerpt && (
                       <p className="line-clamp-2 text-xs text-[var(--fg2)]">{item.excerpt}</p>
                     )}
-                    <p className="text-3xs text-[var(--fg3)]">{agoLocalized(item.mtime, lang)}</p>
+                    <p className="text-3xs text-[var(--fg3)]">{ago(item.mtime, lang)}</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-[var(--s2u)]">
                     <Button
