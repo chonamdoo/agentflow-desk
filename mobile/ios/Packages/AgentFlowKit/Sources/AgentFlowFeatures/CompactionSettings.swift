@@ -82,7 +82,7 @@ struct CompactionSettings: View {
         VStack(alignment: .leading, spacing: 0) {
             row(
                 "자동 압축",
-                (policy.autoPercent.map { "\($0)%가 차면 이전 내용을 요약해요." } ?? "모델에 맡겨요.") + " 봇 대화에는 적용되지 않아요.",
+                (policy.autoPercent.map { "\($0)%가 차면 이전 내용을 요약해요." } ?? "모델에 맡겨요.") + " 봇 대화에는 적용되지 않아요. 대화마다 다르게 정하려면 그 대화의 문맥 사용량에서 바꿔요.",
                 opens: .auto, palette: palette
             )
             if let idle = policy.idle {
@@ -111,10 +111,10 @@ struct CompactionSettings: View {
             }
             if !canWrite {
                 Divider()
-                label("Mac에서 바꾸기", "이 기기는 보기만 할 수 있어요. Mac의 설정에서 바꿔 주세요.", palette: palette)
+                label("보기 전용", "이 기기는 보기만 할 수 있어요. 바꾸려면 표준 권한으로 다시 연결해 주세요.", palette: palette)
                     .padding(AgentFlowSpace.u3)
                     .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("compaction-change-on-mac")
+                    .accessibilityIdentifier("compaction-read-only")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

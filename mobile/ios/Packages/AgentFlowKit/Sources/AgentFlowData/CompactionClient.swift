@@ -66,7 +66,7 @@ extension WorkspaceClient {
                 )
             }
         } catch DomainError.serverRefused(let code, _) where ["forbidden", "readonly_forbidden", "mobile_readonly"].contains(code) {
-            throw DomainError.invalidInput("이 기기에서는 바꿀 수 없어요. Mac에서 바꿔 주세요.")
+            throw DomainError.invalidInput("이 기기의 권한으로는 바꿀 수 없어요. 표준 권한으로 다시 연결해 주세요.")
         }
         let saved = try await compactionPolicy()
         guard change.isApplied(to: saved) else {
