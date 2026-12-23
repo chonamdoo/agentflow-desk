@@ -48,6 +48,7 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
+use crate::features::af_cli::worker_autonomy::capped_worker_preset;
 use crate::providers::drivers::ProviderCli;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
 use crate::readonly_brief_mcp::{
@@ -2545,7 +2546,12 @@ impl DeskPmBackend {
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
             resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
-        let preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
+        let preset = capped_worker_preset(
+            &self.data_dir,
+            WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref()),
+            false,
+        )
+        .await;
         let provider = start_provider_from_argv(&argv);
         let argv = with_exec_args(argv, preset.exec_args(provider));
         let pin = worker_pin_from_start_body(&body, &argv);
