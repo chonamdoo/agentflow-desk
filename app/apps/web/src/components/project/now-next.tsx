@@ -29,7 +29,7 @@ function nowState(status: string) {
 }
 
 function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const starter = t("now.startedBy", { who: t(`details.startedBy.${work.startedBy.kind}`) });
   const Icon = starterIcon[work.startedBy.kind];
   const waiting = work.status === "waiting";
@@ -57,7 +57,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
           )}
           title={`Started ${new Date(work.startedAt).toLocaleString()}`}
         >
-          {waiting || queued ? badgeLabel : ageShort(work.startedAt)}
+          {waiting || queued ? badgeLabel : ageShort(work.startedAt, lang)}
         </span>
       </div>
       <p className="mt-1.5 line-clamp-2 text-2xs leading-relaxed text-[var(--fg3)]">
@@ -96,13 +96,13 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
 }
 
 function NextRow({ run }: { run: ScheduledRun }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const skip = useMutation({
     mutationFn: () => client.automations.skipNext(run.automationId, run.projectId ?? ""),
     onSuccess: (skipped) => {
-      toast.success(skipped ? `Skipped the ${formatAt(run.at)} run` : "Nothing left to skip");
+      toast.success(skipped ? `Skipped the ${formatAt(run.at, lang)} run` : "Nothing left to skip");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
     onError: (e) => toast.error("Couldn't skip the run", { description: e.message }),
@@ -112,7 +112,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
       className={cn("lrow py-2.5 text-[13px]", run.skipped && "opacity-65")}
       data-testid="next-run"
       data-skipped={run.skipped || undefined}
-      title={`${run.workKey} · ${formatAt(run.at)}`}
+      title={`${run.workKey} · ${formatAt(run.at, lang)}`}
     >
       <CalendarClock className="g size-4 shrink-0 text-[var(--fg4)]" />
       <div className="min-w-0">
@@ -133,7 +133,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
           </span>
         )}
         <span className="block font-mono text-3xs text-[var(--fg4)] tabular-nums">
-          {until(run.at)}
+          {until(run.at, lang)}
         </span>
       </div>
       {run.skipped ? (

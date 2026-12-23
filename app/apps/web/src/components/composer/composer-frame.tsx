@@ -25,7 +25,9 @@ export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) 
 export function ComposerForm({ children, className, ...props }: ComponentProps<"form">) {
   return (
     <form className="message-dock" {...props}>
-      <ComposerFrame className={className}>{children}</ComposerFrame>
+      <ComposerFrame className={className}>
+        <div className="grid min-w-0 grid-cols-1 gap-[var(--s2u)]">{children}</div>
+      </ComposerFrame>
     </form>
   );
 }
