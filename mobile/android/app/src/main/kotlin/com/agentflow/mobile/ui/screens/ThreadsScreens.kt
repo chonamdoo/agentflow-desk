@@ -1332,6 +1332,7 @@ private fun BotThreadMessageList(
             item(key = "bot-working-card", contentType = "working-card") {
                 WorkingCard(
                     model = workingCard,
+                    onStop = null,
                     onRetry = onRetryWorking,
                 )
             }
