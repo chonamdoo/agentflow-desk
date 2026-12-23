@@ -567,6 +567,14 @@ impl Directory {
     fn entry(&self, index: usize) -> Option<&DirectoryEntry> {
         self.entries.get(*self.matches.get(index)?)
     }
+
+    #[cfg(feature = "test-support")]
+    fn lines(&self) -> Vec<String> {
+        (0..self.matches.len())
+            .filter_map(|ix| self.entry(ix))
+            .map(|entry| format!("{} | {}", entry.title, entry.detail))
+            .collect()
+    }
 }
 
 /// Modal dialog for searching across all session transcripts with project, provider, and kind filters.
@@ -694,6 +702,11 @@ impl GlobalSearchModal {
     #[cfg(feature = "test-support")]
     pub(crate) fn directory_count(&self) -> Option<usize> {
         self.directory.as_ref().map(|d| d.matches.len())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn directory_lines(&self) -> Vec<String> {
+        self.directory.iter().flat_map(Directory::lines).collect()
     }
 
     #[cfg(feature = "test-support")]
