@@ -768,6 +768,7 @@ fn assert_ran_at_real_location(provider: &str, call_file: &Path, real: &Path, li
                 .map(ToString::to_string)
         })
         .collect();
+    assert_eq!(opened_in.is_empty(), provider != "agy", "{provider}: {raw}");
     assert!(
         opened_in.iter().all(|cwd| *cwd == real),
         "{provider}: {opened_in:?}"

@@ -3686,12 +3686,11 @@ fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
     }
 }
 
-pub(crate) async fn resolve_effective_session_cwd(
+async fn at_real_project_folder(
     db: &Arc<DeskDb>,
-    data_dir: &Path,
     session: &SessionRecord,
-) -> Result<String, (&'static str, String)> {
-    let cwd = resolve_recorded_session_cwd(db, data_dir, session).await?;
+    folder: String,
+) -> String {
     let Some(pid) = session
         .project_id
         .as_deref()
@@ -3699,12 +3698,21 @@ pub(crate) async fn resolve_effective_session_cwd(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        return Ok(cwd);
+        return folder;
     };
-    Ok(match run_db(db, move |d| d.get_project(&pid)).await {
-        Ok(project) => inside_real_project_folder(&cwd, &project.path),
-        Err(_) => cwd,
-    })
+    match run_db(db, move |d| d.get_project(&pid)).await {
+        Ok(project) => inside_real_project_folder(&folder, &project.path),
+        Err(_) => folder,
+    }
+}
+
+pub(crate) async fn resolve_effective_session_cwd(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let cwd = resolve_recorded_session_cwd(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, cwd).await)
 }
 
 async fn resolve_recorded_session_cwd(
@@ -3842,6 +3850,15 @@ pub(crate) async fn resolve_session_read_workspace_dir(
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
+    let folder = resolve_recorded_read_workspace_dir(db, data_dir, session).await?;
+    Ok(at_real_project_folder(db, session, folder).await)
+}
+
+async fn resolve_recorded_read_workspace_dir(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
     let raw_worktree = session
         .worktree_path
         .as_deref()
@@ -3887,7 +3904,7 @@ pub(crate) async fn resolve_session_read_workspace_dir(
             Some(&project.path),
         ));
     }
-    resolve_effective_session_cwd(db, data_dir, session).await
+    resolve_recorded_session_cwd(db, data_dir, session).await
 }
 
 #[derive(Debug, Default)]
@@ -19104,54 +19121,82 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 )
                 .unwrap();
 
-            for (cwd, worktree, runs_in, skills_from) in [
-                (registered.clone(), None, real.clone(), real.clone()),
-                (".".into(), None, real.clone(), real.clone()),
-                (
-                    registered.join("packages/ui"),
-                    None,
-                    real.join("packages/ui"),
-                    real.join("packages/ui"),
-                ),
-                (
-                    registered.join("link-out"),
-                    None,
-                    real.join("link-out"),
-                    real.clone(),
-                ),
-                (elsewhere.clone(), None, elsewhere.clone(), real.clone()),
-                (
-                    registered.join("worktrees/task"),
-                    Some(registered.join("worktrees/task")),
-                    real.join("worktrees/task"),
-                    real.join("worktrees/task"),
-                ),
-                (
-                    elsewhere.clone(),
-                    Some(elsewhere.clone()),
-                    elsewhere.clone(),
-                    elsewhere.clone(),
-                ),
-            ] {
-                let mut session = session.clone();
-                session.cwd = cwd.to_string_lossy().to_string();
-                session.worktree_path = worktree.map(|path| path.to_string_lossy().to_string());
-                let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
-                    .await
-                    .unwrap();
-                assert_eq!(std::path::Path::new(&resolved), runs_in, "{cwd:?}");
+            for provider in ["claude", "codex", "agy", "local-llm"] {
+                for (cwd, worktree, runs_in, skills_from) in [
+                    (registered.clone(), None, real.clone(), real.clone()),
+                    (".".into(), None, real.clone(), real.clone()),
+                    (
+                        registered.join("packages/ui"),
+                        None,
+                        real.join("packages/ui"),
+                        real.join("packages/ui"),
+                    ),
+                    (
+                        registered.join("link-out"),
+                        None,
+                        real.join("link-out"),
+                        real.clone(),
+                    ),
+                    (elsewhere.clone(), None, elsewhere.clone(), real.clone()),
+                    (
+                        registered.join("worktrees/task"),
+                        Some(registered.join("worktrees/task")),
+                        real.join("worktrees/task"),
+                        real.join("worktrees/task"),
+                    ),
+                    (
+                        elsewhere.clone(),
+                        Some(elsewhere.clone()),
+                        elsewhere.clone(),
+                        elsewhere.clone(),
+                    ),
+                ] {
+                    let mut session = session.clone();
+                    session.provider = provider.to_string();
+                    session.cwd = cwd.to_string_lossy().to_string();
+                    session.worktree_path = worktree.map(|path| path.to_string_lossy().to_string());
+                    let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&resolved),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
+                    let read_from =
+                        super::resolve_session_read_workspace_dir(&db, &data_dir, &session)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        std::path::Path::new(&read_from),
+                        runs_in,
+                        "{provider} {cwd:?}"
+                    );
 
-                let metadata = super::resolve_session_project_metadata(
-                    &db,
-                    &data_dir,
-                    session.project_id.as_deref(),
-                    session.worktree_path.as_deref(),
-                    &resolved,
-                )
-                .await;
-                assert_eq!(metadata.project_path.as_ref(), Some(&real), "{cwd:?}");
-                assert_eq!(metadata.instructions_dir.as_ref(), Some(&real), "{cwd:?}");
-                assert_eq!(metadata.skill_scan_dir, Some(skills_from), "{cwd:?}");
+                    let metadata = super::resolve_session_project_metadata(
+                        &db,
+                        &data_dir,
+                        session.project_id.as_deref(),
+                        session.worktree_path.as_deref(),
+                        &resolved,
+                    )
+                    .await;
+                    assert_eq!(
+                        metadata.project_path.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.instructions_dir.as_ref(),
+                        Some(&real),
+                        "{provider} {cwd:?}"
+                    );
+                    assert_eq!(
+                        metadata.skill_scan_dir,
+                        Some(skills_from),
+                        "{provider} {cwd:?}"
+                    );
+                }
             }
 
             let mut pm = session.clone();
@@ -19166,6 +19211,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     .await
                     .unwrap(),
                 leader.to_string_lossy()
+            );
+            assert_eq!(
+                super::resolve_session_read_workspace_dir(&db, &data_dir, &pm)
+                    .await
+                    .unwrap(),
+                real.to_string_lossy()
             );
         }
 
