@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::policy::ElevationGrant;
 use bytes::Bytes;
@@ -22,7 +23,7 @@ use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 
 pub(super) struct SendNowAs<'a> {
-    pub(super) provider: Option<&'a str>,
+    pub(super) selected: Option<&'a ChatTurnModel>,
     pub(super) provenance: TurnProvenance,
 }
 
@@ -35,7 +36,19 @@ pub(super) fn check_send_now(
     input: &Value,
     send: &SendNowAs<'_>,
 ) -> Result<(), DbError> {
-    let provider = send.provider.unwrap_or(&session.provider);
+    let current_account = session.account_id.as_deref();
+    let (provider, model, account) = match send.selected {
+        Some(selected) => (
+            selected.provider.as_str(),
+            Some(selected.model.as_str()),
+            selected.account_after(&session.provider, current_account),
+        ),
+        None => (
+            session.provider.as_str(),
+            session.model.as_deref(),
+            current_account,
+        ),
+    };
     let settings = af_desk_db::read_settings_json(data_dir);
     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, session);
     let autonomy = crate::policy_shadow::build_session_autonomy_input(
@@ -43,7 +56,7 @@ pub(super) fn check_send_now(
         &settings,
         session,
         &raw,
-        session.model.as_deref(),
+        model,
         Some(send.provenance),
     );
     let write_targets =
@@ -56,8 +69,8 @@ pub(super) fn check_send_now(
             scope_paused: false,
             project_paused: false,
             requested_provider: provider,
-            requested_model: session.model.as_deref(),
-            requested_account: session.account_id.as_deref(),
+            requested_model: model,
+            requested_account: account,
             account_ready: true,
             backup_accounts: Vec::new(),
             write_targets,
@@ -72,7 +85,7 @@ pub(super) fn check_send_now(
     if !session.is_af_bound() && provider_update.is_provider_id_updating(provider) {
         return Err(crate::provider_update::provider_update_in_progress_db_error());
     }
-    if session_violates_agy_read_only(db, data_dir, session, send.provider) {
+    if session_violates_agy_read_only(db, data_dir, session, Some(provider)) {
         return Err(agy_ro_conflict_err());
     }
     Ok(())
@@ -113,7 +126,8 @@ async fn refuse_other_senders(
         };
         let from_phone = crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid, &turn_id)
             .is_some_and(|sender| sender.grant == ElevationGrant::MobileStandard);
-        Ok((allowed, from_phone))
+        let waits = db.is_session_turn_queued(&sid, &turn_id)?;
+        Ok((allowed, from_phone || !waits))
     })
     .await;
     match checked {
@@ -179,7 +193,7 @@ pub(super) async fn send_now(
             &session,
             &input,
             &SendNowAs {
-                provider: selected.as_ref().map(|model| model.provider.as_str()),
+                selected: selected.as_ref(),
                 provenance,
             },
         )?;
@@ -192,7 +206,6 @@ pub(super) async fn send_now(
         let queued = db.list_queued_messages(&sid_db)?;
         let (thread_id, turn_id, prompt, files) =
             db.put_queued_owner_turn_first(&sid_db, &tid_db)?;
-        crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
         let attachments = rehydrate_saved_attachments(&files, &data_dir, Some(db));
         let (sent, waiting): (Vec<_>, Vec<_>) =
             queued.into_iter().partition(|message| message.id == mid_db);

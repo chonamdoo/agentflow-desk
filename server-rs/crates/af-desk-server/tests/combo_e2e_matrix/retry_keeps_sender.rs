@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -143,10 +144,80 @@ impl Chat {
             Some(&answer("", "completed", &format!("reply-{}", runs.len()))),
             "{runs:#?}"
         );
-        runs.iter()
+        self.full_access()
+    }
+
+    fn full_access(&self) -> Vec<bool> {
+        recorded_runs(&self.recorded)
+            .iter()
             .map(|run| !LIMITED_ACCESS.iter().any(|limit| run.contains(limit)))
             .collect()
     }
+
+    async fn send_now(&self, path: &str) -> Value {
+        let path = format!("{path}/send-now");
+        self.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn two_messages_sent_now_in_line_both_keep_their_senders_rights() {
+    for provider in SupportedProvider::ALL {
+        for phone_first in [true, false] {
+            let case = format!("{} phone first: {phone_first}", provider.id());
+            let chat = Chat::open("now-twice", provider, Some("one")).await;
+            let (first, second) = chat.senders(phone_first);
+            chat.queue(first, "two").await;
+            chat.queue(second, "three").await;
+            let two = waiting_path(&chat.harness, &chat.sid, "two").await;
+            let three = waiting_path(&chat.harness, &chat.sid, "three").await;
+
+            let state = chat.harness.server().state();
+            let lock = state.batch3_state.session_lock(&chat.sid);
+            let held = Arc::clone(&lock).lock_owned().await;
+            let others = Arc::strong_count(&lock);
+            let (first, second, ()) = tokio::join!(
+                chat.send_now(&two),
+                async {
+                    until_waiting(&lock, others).await;
+                    chat.send_now(&three).await
+                },
+                async {
+                    until_waiting(&lock, others + 1).await;
+                    drop(held);
+                },
+            );
+            for sent in [first, second] {
+                assert_eq!(sent["status"], "steered", "{case}: {sent}");
+            }
+            assert_eq!(
+                chat.answers().await,
+                [
+                    answer("one", "interrupted", ""),
+                    answer("two", "completed", "reply-3"),
+                    answer("three", "completed", "reply-2"),
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                chat.full_access(),
+                [true, phone_first, !phone_first],
+                "{case}"
+            );
+            chat.harness.shutdown().await;
+        }
+    }
+}
+
+async fn until_waiting(lock: &Arc<tokio::sync::Mutex<()>>, others: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while Arc::strong_count(lock) <= others {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a request waits for the session");
 }
 
 #[tokio::test]

@@ -931,6 +931,15 @@ pub struct ChatTurnModel {
 }
 
 impl ChatTurnModel {
+    pub fn account_after<'a>(
+        &'a self,
+        provider: &str,
+        account_id: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let keeps = self.preserve_account_if_same_provider && self.provider == provider;
+        self.account_id.as_deref().or(account_id.filter(|_| keeps))
+    }
+
     fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
         let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
             1
@@ -1254,6 +1263,50 @@ fn queued_owner_item_on_tx(
     Ok((item_id, item))
 }
 
+fn interrupt_running_turn_on_tx(
+    tx: &Connection,
+    sid: &str,
+    now: &str,
+) -> Result<Option<(String, String)>, DbError> {
+    let running: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, thread_id FROM turns \
+             WHERE session_id = ?1 AND status IN ('running', 'starting') \
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    tx.execute(
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+         WHERE session_id = ?1 AND status IN ('running', 'starting')",
+        params![sid, now],
+    )?;
+    finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
+    if let Some((turn_id, thread_id)) = &running {
+        append_event_on_conn(
+            tx,
+            Some(sid),
+            "agent.turn.completed",
+            &json!({
+                "type": "turn.completed",
+                "sessionId": sid,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "turn": {
+                    "id": turn_id,
+                    "sessionId": sid,
+                    "threadId": thread_id,
+                    "status": "interrupted",
+                    "completedAt": now
+                },
+                "interrupted": true
+            }),
+        )?;
+    }
+    Ok(running)
+}
+
 impl DeskDb {
     pub fn queued_owner_input(&self, sid: &str, turn_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
@@ -1269,15 +1322,8 @@ impl DeskDb {
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
-            let now = now_iso();
-            let stopped = tx.execute(
-                "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2)
-                 WHERE session_id = ?1 AND status IN ('running', 'starting')",
-                params![sid, now],
-            )?;
-            if stopped > 0 {
-                finalize_aborted_subagents_on_conn(tx, Some(sid), &now)?;
-            }
+            ensure_session_worktree_available_on_conn(tx, sid)?;
+            interrupt_running_turn_on_tx(tx, sid, &now_iso())?;
             Ok(())
         })?;
         self.queued_session_turn_with_attachments(sid, Some(turn_id))?
@@ -3497,21 +3543,7 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
-                    let last_open_turn: Option<(String, String)> = tx
-                        .query_row(
-                            "SELECT id, thread_id FROM turns \
-                             WHERE session_id = ?1 AND status IN ('running', 'starting') \
-                             ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                            [&sid],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    tx.execute(
-                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
-                         WHERE session_id = ?1 AND status IN ('running', 'starting')",
-                        params![sid, now],
-                    )?;
-                    finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    let last_open_turn = interrupt_running_turn_on_tx(tx, &sid, &now)?;
                     tx.execute(
                         "UPDATE sessions SET \
                          status = CASE \
@@ -3535,28 +3567,6 @@ impl DeskDb {
                         .as_ref()
                         .map(|(tid, _)| Value::String(tid.clone()))
                         .unwrap_or(Value::Null);
-                    if let Some((ref tid, ref th_id)) = last_open_turn {
-                        let turn_payload = json!({
-                            "id": tid,
-                            "sessionId": sid,
-                            "threadId": th_id,
-                            "status": "interrupted",
-                            "completedAt": now
-                        });
-                        append_event_on_conn(
-                            tx,
-                            Some(&sid),
-                            "agent.turn.completed",
-                            &json!({
-                                "type": "turn.completed",
-                                "sessionId": sid,
-                                "threadId": eff_thread_id,
-                                "turnId": turn_id_val,
-                                "turn": turn_payload,
-                                "interrupted": true
-                            }),
-                        )?;
-                    }
                     let updated = get_session_on_conn(tx, &sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     let seq = append_event_on_conn(
@@ -5724,6 +5734,53 @@ mod tests {
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
+    }
+
+    #[test]
+    fn sending_a_waiting_message_now_tells_that_the_running_turn_ended() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(
+                &json!({"provider":"codex","cwd":"/tmp"}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let add = |text: &str| {
+            db.append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": text }),
+                TurnOrigin::Owner,
+            )
+            .unwrap()
+        };
+        let running = add("one");
+        let first = add("two");
+        let second = add("three");
+        let ended = |after: i64| -> Vec<serde_json::Value> {
+            db.list_events_after(after, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "agent.turn.completed")
+                .map(|event| event.payload)
+                .collect()
+        };
+        let before = db.head_seq().unwrap();
+        let send_now = |sent: &serde_json::Value| {
+            db.put_queued_owner_turn_first(&session.id, sent["turnId"].as_str().unwrap())
+                .unwrap()
+        };
+
+        send_now(&second);
+        let told = ended(before);
+        assert_eq!(told.len(), 1, "{told:#?}");
+        assert_eq!(told[0]["turnId"], running["turnId"]);
+        assert_eq!(told[0]["threadId"], running["threadId"]);
+        assert_eq!(told[0]["turn"]["status"], "interrupted");
+        assert_eq!(told[0]["interrupted"], true);
+
+        send_now(&first);
+        assert_eq!(ended(before).len(), 1);
     }
 
     #[test]

@@ -1775,6 +1775,59 @@ mod tests {
     }
 
     #[test]
+    fn worktree_claim_keeps_a_waiting_message_from_being_sent_now() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        let elsewhere = fixture.root.join("elsewhere").display().to_string();
+        let chat = fixture.try_session(&elsewhere, None).expect("chat");
+        let add = |text: &str| {
+            fixture
+                .db
+                .append_session_turn_message(
+                    &chat,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Owner,
+                )
+                .expect("append")
+        };
+        let running = add("one");
+        let waiting = add("two");
+        assert_eq!(waiting["status"], "queued");
+        let turn = |sent: &Value| sent["turnId"].as_str().expect("turn").to_string();
+        let send_now = || {
+            fixture
+                .db
+                .put_queued_owner_turn_first(&chat, &turn(&waiting))
+        };
+        let status = |sent: &Value| {
+            fixture
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT status FROM turns WHERE id = ?1",
+                        [turn(sent)],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .expect("turn status")
+        };
+
+        fixture.archive(&owner);
+        let claim = fixture.claim(&owner).expect("claim");
+        fixture.set_worktree_path(&chat, &fixture.path());
+        let before = status(&running);
+        assert!(is_retiring(send_now()));
+        assert_eq!(status(&running), before);
+        assert_eq!(status(&waiting), "queued");
+
+        drop(claim);
+        assert!(send_now().is_ok());
+        assert_eq!(status(&running), "interrupted");
+        assert_eq!(status(&waiting), "queued");
+    }
+
+    #[test]
     fn worktree_claim_refuses_a_session_restored_just_before_the_claim() {
         let fixture = Fixture::new();
         let owner = fixture.desk_created_session();

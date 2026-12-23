@@ -346,6 +346,74 @@ async fn a_retry_after_send_now_keeps_the_rights_of_the_message_it_repeats() {
 }
 
 #[tokio::test]
+async fn a_message_that_picked_another_provider_is_checked_and_sent_as_that_provider() {
+    for from in SupportedProvider::ALL {
+        for to in SupportedProvider::ALL {
+            if from == to {
+                continue;
+            }
+            let case = format!("{} to {}", from.id(), to.id());
+            let harness =
+                SandboxHarness::start(&format!("now-pick-{}-{}", from.id(), to.id())).await;
+            let db = open_db(&harness);
+            let sid = start_held(&harness, from).await;
+            install(&harness, to);
+            let (status, queued) = harness
+                .request(
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/messages"),
+                    Some(json!({
+                        "text": "picked",
+                        "modelSelection": { "provider": to.id(), "model": "default" },
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {queued}");
+            assert_eq!(queued["status"], "queued", "{case}: {queued}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET model = 'not-in-the-list' WHERE id = ?1",
+                    [&sid],
+                )?;
+                Ok(())
+            })
+            .expect("session model");
+
+            let plain = waiting_path(&harness, &sid, "two").await;
+            let (status, refused) = harness
+                .request(Method::POST, &format!("{plain}/send-now"), Some(json!({})))
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {refused}");
+            assert_eq!(
+                refused["error"]["code"], "model_not_allowed",
+                "{case}: {refused}"
+            );
+            assert_eq!(waiting(&harness, &sid).await.len(), 3, "{case}");
+            assert_eq!(calls(&harness), 1, "{case}");
+
+            let picked = waiting_path(&harness, &sid, "picked").await;
+            let (status, sent) = harness
+                .request(Method::POST, &format!("{picked}/send-now"), Some(json!({})))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {sent}");
+            assert_eq!(
+                answers_when_idle(&harness, &sid).await,
+                [
+                    answer("one", "interrupted", ""),
+                    answer("two", "completed", "reply-3"),
+                    answer("three", "completed", "reply-4"),
+                    answer("picked", "completed", "reply-2"),
+                ],
+                "{case}"
+            );
+            let snap = snapshot(&harness, &sid).await;
+            assert_eq!(snap["session"]["provider"], to.id(), "{case}");
+            harness.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_emergency_stop_refuses_send_now_and_keeps_the_message() {
     let harness = SandboxHarness::start("estop-now").await;
     let db = open_db(&harness);
@@ -467,6 +535,29 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
             answer("", "interrupted", ""),
         ]
     );
+    for (token, status, code) in [
+        (&mine, StatusCode::CONFLICT, "already_sent"),
+        (&stranger, StatusCode::FORBIDDEN, "project_forbidden"),
+    ] {
+        for path in [&own, &dropped] {
+            for (method, path) in [
+                (Method::PATCH, path.clone()),
+                (Method::DELETE, path.clone()),
+                (Method::POST, format!("{path}/send-now")),
+            ] {
+                let (answered, late) = call_as(
+                    &harness,
+                    token,
+                    method.clone(),
+                    &path,
+                    json!({ "text": "too late" }),
+                )
+                .await;
+                assert_eq!(answered, status, "{method} {path}: {late}");
+                assert_eq!(late["error"]["code"], code, "{method} {path}: {late}");
+            }
+        }
+    }
     send(&harness, &sid, "later").await;
     harness.shutdown().await;
 }

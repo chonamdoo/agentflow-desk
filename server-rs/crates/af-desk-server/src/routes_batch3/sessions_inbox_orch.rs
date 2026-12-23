@@ -875,15 +875,10 @@ async fn dispatch_session_turn_action_locked(
                 .as_ref()
                 .map(|s| s.model.as_str())
                 .or(current.model.as_deref());
+            let current_account = current.account_id.as_deref();
             let req_account = match selection.as_ref() {
-                Some(s) if s.account_id.is_some() => s.account_id.as_deref(),
-                Some(s)
-                    if s.preserve_account_if_same_provider && s.provider == current.provider =>
-                {
-                    current.account_id.as_deref()
-                }
-                Some(_) => None,
-                None => current.account_id.as_deref(),
+                Some(s) => s.account_after(&current.provider, current_account),
+                None => current_account,
             };
             let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
                 body.get("parentSessionId")
@@ -4704,7 +4699,7 @@ async fn handle_queue(
                 &current,
                 &queued.input,
                 &super::queued_turns::SendNowAs {
-                    provider: None,
+                    selected: None,
                     provenance: send_now_provenance,
                 },
             )?;
