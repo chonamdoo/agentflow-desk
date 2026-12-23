@@ -50,6 +50,7 @@ struct CompactionSettings: View {
     @Environment(\.colorScheme) private var colorScheme
     let client: WorkspaceClient
     let canWrite: Bool
+    let isReadOnly: Bool
     @State private var model = CompactionSettingsModel()
     @State private var attempt = 0
     @State private var editor: Editor?
@@ -64,6 +65,7 @@ struct CompactionSettings: View {
                 InlineNotice(title: "압축 설정을 확인해 주세요", detail: failure)
                 Button("다시 확인") { attempt += 1 }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .disabled(model.isSaving)
                     .accessibilityIdentifier("compaction-retry")
             }
             if let policy = model.policy {
@@ -111,10 +113,16 @@ struct CompactionSettings: View {
             }
             if !canWrite {
                 Divider()
-                label("보기 전용", "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요.", palette: palette)
-                    .padding(AgentFlowSpace.u3)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("compaction-read-only")
+                label(
+                    isReadOnly ? "보기 전용" : "연결 확인 필요",
+                    isReadOnly
+                        ? "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요."
+                        : "컴퓨터 연결을 확인한 뒤 바꿀 수 있어요.",
+                    palette: palette
+                )
+                .padding(AgentFlowSpace.u3)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier(isReadOnly ? "compaction-read-only" : "compaction-disconnected")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

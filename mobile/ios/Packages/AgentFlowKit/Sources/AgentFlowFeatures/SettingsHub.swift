@@ -287,7 +287,7 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
             if let profile = connection.state.activeProfile, let workspace = connection.state.workspace {
-                CompactionSettings(client: workspace, canWrite: connection.state.canEditWorkspace)
+                CompactionSettings(client: workspace, canWrite: connection.state.canEditWorkspace, isReadOnly: profile.scope != .standard)
                     .id("\(profile.id):\(connection.state.pairedGeneration)")
             }
         case .accounts:

@@ -22,9 +22,12 @@ final class CompactionSettingsTests: XCTestCase {
         WorkspaceClient(api: desk.api, profiles: desk.profiles, host: desk.profile)
     }
 
-    private func screen(_ desk: ScreenActionDesk, canWrite: Bool = true, colorScheme: ColorScheme = .light) async -> HostedScreen {
+    private func screen(
+        _ desk: ScreenActionDesk, canWrite: Bool = true, isReadOnly: Bool = false, colorScheme: ColorScheme = .light
+    ) async -> HostedScreen {
         let screen = HostedScreen(
-            CompactionSettings(client: client(desk), canWrite: canWrite), colorScheme: colorScheme, width: 320, height: 800
+            CompactionSettings(client: client(desk), canWrite: canWrite, isReadOnly: isReadOnly),
+            colorScheme: colorScheme, width: 320, height: 800
         )
         await waitForScreen("압축 설정") {
             screen.settle()
@@ -100,7 +103,7 @@ final class CompactionSettingsTests: XCTestCase {
     func testAReadonlyPhoneSeesTheValueAndIsToldWhy() async throws {
         let desk = try await ScreenActionDesk(scope: .readonly)
         desk.server.reply(read, settings(auto: "75", idle: idle(true)))
-        let screen = await screen(desk, canWrite: false)
+        let screen = await screen(desk, canWrite: false, isReadOnly: true)
         defer { screen.close() }
         XCTAssertFalse(screen.press("compaction-auto"))
         XCTAssertFalse(screen.isEnabled("compaction-idle-switch"))
@@ -110,6 +113,55 @@ final class CompactionSettingsTests: XCTestCase {
             XCTFail("보기만 권한으로 저장했습니다")
         } catch {}
         XCTAssertTrue(desk.server.requests(write).isEmpty)
+    }
+
+    func testAConnectionProblemIsNotCalledReadOnly() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(read, settings(auto: "75", idle: idle(true)))
+        let screen = await screen(desk, canWrite: false)
+        defer { screen.close() }
+        XCTAssertFalse(screen.press("compaction-auto"))
+        XCTAssertNotNil(screen.element("compaction-disconnected"))
+        XCTAssertNil(screen.element("compaction-read-only"))
+    }
+
+    func testRetryWaitsUntilTheSaveFinishes() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(read, settings(idle: idle(false)))
+        desk.server.reply(write, status: 500, #"{"error":{"code":"internal","message":"오류"}}"#)
+        let screen = await screen(desk)
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("compaction-idle-switch"))
+        await waitForScreen("저장 실패") {
+            screen.settle()
+            return screen.isEnabled("compaction-retry")
+        }
+        let held = "desk.tail.ts.net \(write)"
+        desk.server.hold(held)
+        XCTAssertTrue(screen.press("compaction-idle-switch"))
+        await waitForScreen("보내는 중") { desk.server.waiting(held) == 1 }
+        screen.settle()
+        XCTAssertFalse(screen.press("compaction-retry"))
+        desk.server.release(held)
+        await waitForScreen("다시 누를 수 있음") {
+            screen.settle()
+            return screen.isEnabled("compaction-retry")
+        }
+    }
+
+    func testTheSameSettingWorksWithAnyProvider() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(write, "{}")
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            desk.server.reply(read, #"{"defaultProvider":"\#(provider)","compaction":{"autoCompactThresholdPercent":75\#(idle(true))}}"#)
+            let loaded = try await client(desk).compactionPolicy()
+            XCTAssertEqual(loaded.autoPercent, 75, provider)
+            XCTAssertEqual(loaded.idle?.enabled, true, provider)
+            _ = try await client(desk).changeCompaction(.auto(75))
+            XCTAssertEqual(
+                try body(desk.server.requests(write).last), ["compaction": ["autoCompactThresholdPercent": 75]], provider
+            )
+        }
     }
 
     func testARefusedChangeKeepsTheSavedValueAndSaysWhy() async throws {
