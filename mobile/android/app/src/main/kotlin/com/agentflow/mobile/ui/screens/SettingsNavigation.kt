@@ -50,8 +50,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 internal enum class SettingsArea(val label: String) { PERSONAL("개인 설정"), WORKSPACE("작업 공간"), SYSTEM("시스템") }
 
 internal enum class SettingsPage(val area: SettingsArea, val title: String, val detail: String) {
-    GENERAL(SettingsArea.PERSONAL, "일반", "화면 테마, 답변 말투와 읽어 주기"),
-    ALERTS(SettingsArea.PERSONAL, "알림", "승인 알림, 지문 인증과 조용한 시간"),
+    GENERAL(SettingsArea.PERSONAL, "일반", "화면 테마, 표시 언어와 후속 제안"),
+    ALERTS(SettingsArea.PERSONAL, "알림 · 음성", "승인 알림, 음성 읽기와 조용한 시간"),
     KEYS(SettingsArea.PERSONAL, "단축키", "외부 키보드로 화면 이동"),
     MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델, 사용 한도"),
     ACCESS(SettingsArea.WORKSPACE, "권한 · 프로젝트", "권한 범위, 확인 기준과 프로젝트 환경"),
