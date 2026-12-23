@@ -385,7 +385,7 @@ pub(crate) fn map_concurrently<T: Sync, R: Send>(
     };
     thread::scope(|scope| {
         for _ in 0..limit {
-            scope.spawn(&work);
+            scope.spawn(work);
         }
     });
     let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
