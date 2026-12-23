@@ -6,6 +6,8 @@ import SwiftUI
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.composerUsageSource) private var usageSource
+    @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -68,6 +70,16 @@ public struct ProjectSessionView: View {
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
+
+    private var checkUsageRequest: CompletionCheckUsageRequest {
+        let isOpen = store.state.sessionId == sessionId
+            && projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        return CompletionCheckUsageRequest(
+            source: usageSource,
+            sessionId: sessionId,
+            checks: isOpen ? store.state.completionChecks : []
+        )
+    }
 
     private var canCompose: Bool {
         sessionScope != .readonly
@@ -182,7 +194,7 @@ public struct ProjectSessionView: View {
                 let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 let completionChecks = CompletionCheckPlacement(
-                    checks: state.completionChecks,
+                    checks: state.completionChecks.withUsage(checkUsage.current(for: checkUsageRequest)),
                     returns: state.automaticReturns,
                     messageIds: state.messages.map(\.id),
                     isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
@@ -304,6 +316,7 @@ public struct ProjectSessionView: View {
                 }
             )
         }
+        .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {

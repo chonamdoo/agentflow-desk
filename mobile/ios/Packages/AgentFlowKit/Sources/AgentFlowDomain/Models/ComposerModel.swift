@@ -315,6 +315,7 @@ public struct ComposerUsage: Decodable, Equatable, Sendable {
 
 public protocol ComposerUsageRepository: Sendable {
     func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage?
+    func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage?
 }
 
 public protocol SessionCompactionPolicyRepository: Sendable {

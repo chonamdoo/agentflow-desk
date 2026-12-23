@@ -12,11 +12,15 @@ public struct CompletionCheckFailure: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-package struct CompletionCheckUsage: Codable, Sendable, Equatable, Hashable {
-    package let totalTokens: Int?
-    package let costUsd: Double?
+public struct CompletionCheckUsage: Codable, Sendable, Equatable, Hashable {
+    public let turns: Int
+    public let unknownTurns: Int
+    public let totalTokens: Int?
+    public let costUsd: Double?
 
-    package init(totalTokens: Int? = nil, costUsd: Double? = nil) {
+    public init(turns: Int, unknownTurns: Int = 0, totalTokens: Int? = nil, costUsd: Double? = nil) {
+        self.turns = turns
+        self.unknownTurns = unknownTurns
         self.totalTokens = totalTokens
         self.costUsd = costUsd
     }
@@ -60,6 +64,17 @@ public struct CompletionCheck: Identifiable, Codable, Sendable, Equatable, Hasha
         self.failures = failures
         self.autoTurnIds = autoTurnIds
         self.afterMessageId = afterMessageId
+    }
+}
+
+extension [CompletionCheck] {
+    package func withUsage(_ usage: CompletionCheckUsage?) -> [CompletionCheck] {
+        let owners = indices.filter { !self[$0].autoTurnIds.isEmpty }
+        guard owners.count == 1, let owner = owners.first, let usage,
+              usage.turns == Set(self[owner].autoTurnIds).count else { return self }
+        var next = self
+        next[owner].usage = usage
+        return next
     }
 }
 

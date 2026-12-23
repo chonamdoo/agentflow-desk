@@ -568,7 +568,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
-    public package(set) var completionChecks: [CompletionCheck]
+    public let completionChecks: [CompletionCheck]
     public let automaticReturns: [AutomaticReturn]
 
     public init(

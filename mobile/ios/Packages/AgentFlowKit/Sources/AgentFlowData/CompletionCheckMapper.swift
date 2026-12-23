@@ -75,6 +75,38 @@ enum CompletionCheckMapper {
         return returns
     }
 
+    static func usage(_ value: JsonValue?) -> CompletionCheckUsage? {
+        guard let object = value?.objectValue, let turns = object["turns"]?.intValue else { return nil }
+        let unknownTurns: Int
+        switch text(object["usageStatus"]) {
+        case "observed"?:
+            unknownTurns = 0
+        case "partial"?:
+            guard let unknown = object["unknownTurns"]?.intValue, unknown > 0, unknown < turns else {
+                return CompletionCheckUsage(turns: turns)
+            }
+            unknownTurns = unknown
+        default:
+            return CompletionCheckUsage(turns: turns)
+        }
+        let totals = object["totals"]?.objectValue
+        let isPriced = (totals?["unpricedTurns"]?.intValue ?? 0) == 0
+        return CompletionCheckUsage(
+            turns: turns,
+            unknownTurns: unknownTurns,
+            totalTokens: totals?["totalTokens"]?.intValue.flatMap { $0 >= 0 ? $0 : nil },
+            costUsd: isPriced ? amount(totals?["costUsd"]) : nil
+        )
+    }
+
+    private static func amount(_ value: JsonValue?) -> Double? {
+        switch value {
+        case .int(let whole)?: return whole >= 0 ? Double(whole) : nil
+        case .double(let cost)?: return cost.isFinite && cost >= 0 ? cost : nil
+        default: return nil
+        }
+    }
+
     private static func checkObject(_ entry: SessionItemDTO) -> [String: JsonValue]? {
         guard let object = entry.item?.objectValue, text(object["kind"]) == kind else { return nil }
         return object

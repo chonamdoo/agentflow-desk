@@ -159,13 +159,16 @@ public struct CompletionCheckPresentation: Sendable, Equatable {
         guard let tokens = usage.totalTokens else {
             return CompletionCheckRow(title, note: "아직 받지 못한 기록이 있어요.", value: unknown)
         }
-        let amount = tokens.formatted(.number.locale(Locale(identifier: "en_US")))
-        return CompletionCheckRow(title, value: "토큰 \(amount) · \(costText(usage.costUsd))")
+        let amount = "토큰 " + tokens.formatted(.number.locale(Locale(identifier: "en_US")))
+        return CompletionCheckRow(
+            title,
+            note: usage.unknownTurns > 0 ? "\(usage.unknownTurns)개 턴은 모름" : nil,
+            value: [amount, usage.costUsd.map(costText)].compactMap { $0 }.joined(separator: " · ")
+        )
     }
 
-    private static func costText(_ costUsd: Double?) -> String {
-        guard let costUsd else { return "금액 모름" }
-        return costUsd > 0 && costUsd < 0.01 ? "$0.01 미만" : "약 \(UsageFormat.usd(costUsd))"
+    private static func costText(_ costUsd: Double) -> String {
+        costUsd > 0 && costUsd < 0.01 ? "$0.01 미만" : "약 \(UsageFormat.usd(costUsd))"
     }
 
     private static func timesText(_ check: CompletionCheck) -> String? {
