@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +36,12 @@ struct Desk {
     ui_tx: async_channel::Sender<BackendMsg>,
     server: Arc<ApprovalServer>,
     api: Api,
+}
+
+fn start_server(server: &ApprovalServer, port: u16, approval_ttl_ms: u64) -> String {
+    let mut command = Command::new(crate::test_server_bin::af_desk_server_bin());
+    server.configure(&mut command, port, approval_ttl_ms);
+    server.wait_until_ready(command.spawn().expect("spawn af-desk-server"))
 }
 
 fn command(id: &str) -> Value {
@@ -406,7 +413,7 @@ async fn a_lost_connection_and_a_late_answer_are_told_apart(
     })
     .await?;
     desk.press_blocked(&card.approval_id, cx)?;
-    desk.server.start(port, SHORT_WINDOW_MS);
+    start_server(&desk.server, port, SHORT_WINDOW_MS);
     desk.ended("서버가 다시 시작돼 거절됐어요", RECONNECT_WAIT, cx)
         .await?;
     ensure(!desk.server.ran("offline"), "a dropped request ran")?;
@@ -461,7 +468,7 @@ pub fn run() {
         panic_server.cleanup();
         std::process::exit(1);
     }));
-    let base = server.start(0, LONG_WINDOW_MS);
+    let base = start_server(&server, 0, LONG_WINDOW_MS);
     let port = base
         .rsplit(':')
         .next()

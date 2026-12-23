@@ -223,12 +223,12 @@ impl ApprovalServer {
         self.root.join(format!("refused-{request}")).is_file()
     }
 
-    pub fn start(&self, port: u16, approval_ttl_ms: u64) -> String {
+    pub fn configure(&self, command: &mut Command, port: u16, approval_ttl_ms: u64) {
         let data = self.root.join("data");
         let home = self.root.join("lock-home");
         let bin = self.root.join("bin");
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-        let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
+        command
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .arg("--data-dir")
             .arg(&data)
@@ -251,9 +251,10 @@ impl ApprovalServer {
             .env("PATH", format!("{}:{path}", bin.display()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn af-desk-server");
+            .stderr(Stdio::inherit());
+    }
+
+    pub fn wait_until_ready(&self, mut child: Child) -> String {
         let stdout = child.stdout.take().expect("server stdout");
         *self.child.lock().expect("server slot") = Some(child);
         let mut reader = BufReader::new(stdout);
