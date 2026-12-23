@@ -2890,6 +2890,9 @@ impl DeskDb {
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
                 )?;
+                if archived {
+                    crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
@@ -5394,7 +5397,7 @@ impl DeskDb {
         force_new: bool,
         body: &Value,
         initiator: UsageInitiatorKind,
-    ) -> Result<(SessionRecord, i64, Option<String>), DbError> {
+    ) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("role".to_string(), Value::String(role.to_string()));
@@ -5417,7 +5420,7 @@ impl DeskDb {
                         active_role_session_id_on_conn(tx, &role_owned, pid_owned.as_deref())?
                     {
                         let existing = get_session_on_conn(tx, &id)?;
-                        return Ok((existing, 0, None));
+                        return Ok((existing, 0, Vec::new()));
                     }
                     let (created, seq) = create_session_on_conn_with_data_dir(
                         tx,
@@ -5425,7 +5428,7 @@ impl DeskDb {
                         data_dir.as_deref(),
                         initiator,
                     )?;
-                    return Ok((created, seq, None));
+                    return Ok((created, seq, Vec::new()));
                 }
                 let mut stmt = tx.prepare(
                     "SELECT id FROM sessions WHERE role = ?1 \
@@ -5437,18 +5440,17 @@ impl DeskDb {
                     .query_map(params![role_owned, pid_owned], |r| r.get(0))?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
-                let archived_primary = stale_ids.first().cloned();
-                for sid in stale_ids {
+                for sid in &stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
                          status = 'archived', updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
-                    let updated = get_session_on_conn(tx, &sid)?;
+                    let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
                         tx,
-                        Some(&sid),
+                        Some(sid),
                         "session.updated",
                         &json!({ "session": updated_val, "archived": true }),
                     )?;
@@ -5460,7 +5462,7 @@ impl DeskDb {
                     data_dir.as_deref(),
                     initiator,
                 )?;
-                Ok((created, seq, archived_primary))
+                Ok((created, seq, stale_ids))
             })
         })
     }
