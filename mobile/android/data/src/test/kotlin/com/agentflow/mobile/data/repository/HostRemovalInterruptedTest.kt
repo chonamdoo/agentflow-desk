@@ -11,12 +11,18 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.HostProfileStore
 import com.agentflow.mobile.core.network.vpn.VpnTransportMonitor
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import okhttp3.RequestBody
 import org.junit.Assert.assertEquals
@@ -33,6 +39,7 @@ class HostRemovalInterruptedTest {
         val savedProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
         val savedTokens = mutableMapOf<String, String>()
         var writesLeft = Int.MAX_VALUE
+        var afterToken: suspend () -> Unit = {}
 
         override val profilesFlow: Flow<List<HostProfile>> = savedProfiles
 
@@ -44,6 +51,7 @@ class HostRemovalInterruptedTest {
 
         override suspend fun saveToken(profileId: String, token: String?) {
             write { if (token == null) savedTokens.remove(profileId) else savedTokens[profileId] = token }
+            afterToken()
         }
 
         override suspend fun readToken(profileId: String): String? = savedTokens[profileId]
@@ -86,14 +94,17 @@ class HostRemovalInterruptedTest {
         isActive = true,
     )
 
-    private fun TestScope.repository(store: HostProfileStore) = HostConnectionRepositoryImpl(
+    private fun TestScope.repository(
+        store: HostProfileStore,
+        dispatcher: TestDispatcher = UnconfinedTestDispatcher(testScheduler),
+    ) = HostConnectionRepositoryImpl(
         store = store,
         activeHostRegistry = ActiveHostRegistry(),
         unauthenticatedApiService = NoNetwork,
         vpnMonitor = NoVpn,
         apiService = StubApiService(),
         biometricKeys = NoBiometricKeys,
-        scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+        scope = TestScope(dispatcher),
         clockMs = { 1_000L },
     )
 
@@ -141,5 +152,47 @@ class HostRemovalInterruptedTest {
 
         assertEquals(mapOf("kept" to "token-kept"), store.savedTokens.toMap())
         assertEquals("token-kept", repository.activeBearerToken())
+    }
+
+    @Test
+    fun aComputerAddedWhileTheAppOpensKeepsItsToken() = runTest {
+        val store = StoppingStore()
+        val tokenIsSaved = CompletableDeferred<Unit>()
+        store.afterToken = { tokenIsSaved.await() }
+        val repository = repository(store, StandardTestDispatcher(testScheduler))
+
+        val adding = launch(UnconfinedTestDispatcher(testScheduler)) {
+            repository.saveAndActivateProfile(host("added"), "token-added")
+        }
+        assertEquals(setOf("added"), store.savedTokens.keys.toSet())
+        assertTrue(store.savedProfiles.value.isEmpty())
+        runCurrent()
+        tokenIsSaved.complete(Unit)
+        adding.join()
+        runCurrent()
+
+        assertEquals(listOf("added"), store.savedProfiles.value.map { it.id })
+        assertEquals("token-added", repository.activeBearerToken())
+    }
+
+    @Test
+    fun aComputerAddedWhileAnotherIsRemovedStaysListedWithItsToken() = runTest {
+        val store = StoppingStore()
+        val repository = repository(store)
+        repository.saveAndActivateProfile(host("kept"), "token-kept")
+        repository.saveAndActivateProfile(host("removed"), "token-removed")
+        val tokenIsSaved = CompletableDeferred<Unit>()
+        store.afterToken = { tokenIsSaved.await() }
+
+        val both = listOf(
+            launch(UnconfinedTestDispatcher(testScheduler)) { repository.saveAndActivateProfile(host("added"), "token-added") },
+            launch(UnconfinedTestDispatcher(testScheduler)) { repository.removeProfile("removed") },
+        )
+        tokenIsSaved.complete(Unit)
+        both.joinAll()
+
+        assertEquals(listOf("added", "kept"), store.savedProfiles.value.map { it.id })
+        assertEquals(mapOf("added" to "token-added", "kept" to "token-kept"), store.savedTokens.toMap())
+        assertEquals("token-added", repository.activeBearerToken())
     }
 }
