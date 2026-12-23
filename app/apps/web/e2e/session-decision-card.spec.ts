@@ -321,6 +321,8 @@ test.describe("session decision card on a real server", () => {
     await expect(card.getByRole("checkbox", { name: "다과" })).not.toBeChecked();
     await card.getByText("안내문", { exact: true }).click();
     await expect(card.getByRole("checkbox", { name: "안내문" })).toBeChecked();
+    await expect(card.getByRole("checkbox", { name: "안내문" })).toHaveCSS("width", "20px");
+    await expect(card.getByRole("checkbox", { name: "안내문" })).toHaveCSS("height", "20px");
     await card.getByRole("textbox").fill("12명");
     await page.screenshot({ path: info.outputPath("checklist.png") });
     await page.setViewportSize({ width: 390, height: 844 });
