@@ -5,6 +5,7 @@ import {
   type NetworkAddress,
   type NetworkStatus,
   type RemoteDevice,
+  type TailscalePairRequest,
   type TailscalePairResponse,
   type TailscaleServeState,
   type TailscaleStatus,
@@ -41,7 +42,13 @@ import { cn } from "@/lib/utils";
 import { DeviceQuerySupport } from "./device-query-support";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
-import { QA_NODES_KEY, QaNodes, qaNodeCommand, useConnectedQaNodes } from "./qa-nodes";
+import {
+  QA_NODES_KEY,
+  QaNodeProjects,
+  QaNodes,
+  qaNodeCommand,
+  useConnectedQaNodes,
+} from "./qa-nodes";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export const TAILSCALE_KEY = ["network", "tailscale"] as const;
@@ -267,10 +274,14 @@ function DeviceRow({
   );
 }
 
+type PairGrant = Pick<TailscalePairRequest, "scope" | "projectIds">;
+type OpenPairing = TailscalePairResponse & PairGrant;
+
 function PairingCard({
   pairing,
   deeplink,
   command,
+  projectNames,
   renewing,
   onRenew,
   onHide,
@@ -278,6 +289,7 @@ function PairingCard({
   pairing: TailscalePairResponse;
   deeplink: string | null;
   command: string | null;
+  projectNames: readonly string[];
   renewing: boolean;
   onRenew: () => void;
   onHide: () => void;
@@ -333,6 +345,12 @@ function PairingCard({
         <dl className="kv">
           <dt>{t("settings.network.tsHost")}</dt>
           <dd>{pairing.host}</dd>
+          {command && (
+            <>
+              <dt>{t("settings.qaNodes.projects")}</dt>
+              <dd>{projectNames.join(", ")}</dd>
+            </>
+          )}
         </dl>
         <code className="cmd block select-all" data-testid="tailscale-pair-uri">
           {command ?? pairing.qrUri}
@@ -401,7 +419,11 @@ function TailscaleMobileSection({
   const { t } = useI18n();
   const serverVersion = useSnapshotData((s) => s.serverVersion, CODEDEN_VERSION);
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
-  const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
+  const [pairing, setPairing] = useState<OpenPairing | null>(null);
+  const projects = useSnapshotData((s) => s.projects, []);
+  const [leftOut, setLeftOut] = useState<readonly string[]>([]);
+  const testable = projects.filter((p) => p.archivedAt === null);
+  const chosen = testable.map((p) => p.id).filter((id) => !leftOut.includes(id));
 
   const {
     data: tsStatus,
@@ -443,17 +465,16 @@ function TailscaleMobileSection({
   });
 
   const createPairing = useMutation({
-    mutationFn: (selectedScope: MobileScope) =>
-      client.network.tailscale.pair({ scope: selectedScope }),
-    onSuccess: (res) => {
-      setPairing(res);
+    mutationFn: (grant: PairGrant) => client.network.tailscale.pair(grant),
+    onSuccess: (res, grant) => {
+      setPairing({ ...res, projectIds: grant.projectIds });
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
       toast.success(t(res.nodeId ? "settings.qaNodes.commandToast" : "settings.network.tsQrToast"));
     },
-    onError: (e, selectedScope) =>
+    onError: (e, grant) =>
       toast.error(
         t(
-          selectedScope === "qa:node"
+          grant.scope === "qa:node"
             ? "settings.qaNodes.commandError"
             : "settings.network.tsQrError",
         ),
@@ -667,6 +688,17 @@ function TailscaleMobileSection({
             )}
           >
             <div className="space-y-3">
+              {scope === "qa:node" && (
+                <QaNodeProjects
+                  projects={testable}
+                  selected={chosen}
+                  onToggle={(id) =>
+                    setLeftOut((ids) =>
+                      ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id],
+                    )
+                  }
+                />
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label={t("settings.network.tsScopeAria")}
@@ -690,8 +722,12 @@ function TailscaleMobileSection({
                 <Button
                   size="sm"
                   data-testid="tailscale-pair-button"
-                  disabled={createPairing.isPending}
-                  onClick={() => createPairing.mutate(scope)}
+                  disabled={createPairing.isPending || (scope === "qa:node" && chosen.length === 0)}
+                  onClick={() =>
+                    createPairing.mutate(
+                      scope === "qa:node" ? { scope, projectIds: chosen } : { scope },
+                    )
+                  }
                 >
                   {scope === "qa:node" ? <Monitor /> : <QrCodeIcon />}
                   {t(
@@ -707,8 +743,13 @@ function TailscaleMobileSection({
                   pairing={pairing}
                   deeplink={mobilePairUri}
                   command={nodeCommand}
+                  projectNames={projects
+                    .filter((p) => pairing.projectIds?.includes(p.id))
+                    .map((p) => p.name)}
                   renewing={createPairing.isPending}
-                  onRenew={() => createPairing.mutate(scope)}
+                  onRenew={() =>
+                    createPairing.mutate({ scope: pairing.scope, projectIds: pairing.projectIds })
+                  }
                   onHide={() => setPairing(null)}
                 />
               )}
@@ -871,11 +912,14 @@ export function NetworkSettings() {
         title={t("settings.network.signedInDevices")}
         description={t("settings.network.signedInDevicesDesc")}
       >
-        {nonMobileDevices.length === 0 ? (
+        {nonMobileDevices.length === 0 && (
           <p className="px-4 py-3.5 text-[13px] text-muted-foreground">
-            {t("settings.network.noDevices")}
+            {t(
+              qaNodes.length === 0 ? "settings.network.noDevices" : "settings.qaNodes.othersAbove",
+            )}
           </p>
-        ) : (
+        )}
+        {nonMobileDevices.length + qaNodes.length > 0 && (
           <>
             {sshAttachDevices.map((d) => (
               <DeviceRow

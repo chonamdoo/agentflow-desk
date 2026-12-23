@@ -1,4 +1,9 @@
-import type { NetworkStatus, QaNodeListResponse, TailscalePairResponse } from "@codeden/contracts";
+import type {
+  NetworkStatus,
+  Project,
+  QaNodeListResponse,
+  TailscalePairResponse,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LogOut, Monitor } from "lucide-react";
 import { toast } from "sonner";
@@ -28,7 +33,48 @@ export function qaNodeCommand(pairing: TailscalePairResponse, baseUrl: string | 
     `--code ${pairing.code}`,
     `--node-id ${pairing.nodeId}`,
     '--device-name "$(hostname -s)"',
+    "&& qa-node run",
   ].join(" ");
+}
+
+export function QaNodeProjects({
+  projects,
+  selected,
+  onToggle,
+}: {
+  projects: readonly Project[];
+  selected: readonly string[];
+  onToggle: (id: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <fieldset className="space-y-2" data-testid="qa-node-projects">
+      <legend className="t-ui font-medium">{t("settings.qaNodes.projects")}</legend>
+      <div className="flex flex-wrap gap-x-4 gap-y-2">
+        {projects.map((project) => (
+          <label key={project.id} className="t-ui flex min-w-0 items-center gap-2">
+            <input
+              type="checkbox"
+              checked={selected.includes(project.id)}
+              onChange={() => onToggle(project.id)}
+            />
+            <span className="truncate" title={project.name}>
+              {project.name}
+            </span>
+          </label>
+        ))}
+      </div>
+      <p className="text-2xs text-muted-foreground">
+        {t(
+          projects.length === 0
+            ? "settings.qaNodes.projectsNone"
+            : selected.length === 0
+              ? "settings.qaNodes.projectsRequired"
+              : "settings.qaNodes.projectsHelp",
+        )}
+      </p>
+    </fieldset>
+  );
 }
 
 export function useConnectedQaNodes(status: NetworkStatus | undefined): ConnectedQaNode[] {
@@ -56,7 +102,8 @@ export function QaNodes({ nodes }: { nodes: readonly ConnectedQaNode[] }) {
   const disconnect = useMutation({
     mutationFn: async (node: ConnectedQaNode) => {
       await client.network.signOutDevice(node.sessionId);
-      const next = await client.qa.listNodes();
+      const [next, network] = await Promise.all([client.qa.listNodes(), client.network.status()]);
+      queryClient.setQueryData(NETWORK_KEY, network);
       queryClient.setQueryData(QA_NODES_KEY, next);
       if (next.nodes.some((n) => n.nodeId === node.nodeId && isConnected(n))) {
         throw new Error(t("settings.qaNodes.stillConnected"));
@@ -88,7 +135,7 @@ export function QaNodes({ nodes }: { nodes: readonly ConnectedQaNode[] }) {
             <div className="truncate text-sm font-medium" title={node.label}>
               {node.label}
             </div>
-            <div className="truncate text-2xs text-muted-foreground">
+            <div className="text-2xs text-muted-foreground">
               {[
                 ...node.platforms.map((platform) => PLATFORM_NAMES[platform]),
                 t("settings.qaNodes.seen", {

@@ -576,11 +576,18 @@ export const enSettings = {
   "settings.qaNodes.desc":
     "These computers run phone app tests for you. A disconnected computer gets no new tests. To use it again, make a new connect command.",
   "settings.qaNodes.commandHelp":
-    "Makes a command to run on the computer that will do the testing. That computer needs the qa-node program first. It works once, for 5 minutes.",
+    "Makes a command to run on the computer that will do the testing. That computer needs the qa-node and app-qa programs first. It works once, for 5 minutes.",
+  "settings.qaNodes.projects": "Projects to test",
+  "settings.qaNodes.projectsHelp":
+    "It only gets tests for the projects you pick. To add one later, disconnect it and make a new command.",
+  "settings.qaNodes.projectsRequired": "Pick at least one project to make the command.",
+  "settings.qaNodes.projectsNone": "There are no projects yet. Add a project first.",
+  "settings.qaNodes.othersAbove":
+    "Only the devices shown above are connected. The button below signs all of them out.",
   "settings.qaNodes.makeCommand": "Make a connect command",
   "settings.qaNodes.commandToast": "Connect command made (valid for 5 minutes)",
   "settings.qaNodes.commandError": "Could not make the connect command",
-  "settings.qaNodes.commandHeading": "Run this on the test computer",
+  "settings.qaNodes.commandHeading": "Run this on the test computer and leave it running",
   "settings.qaNodes.commandExpired": "This connect command no longer works.",
   "settings.qaNodes.copyCommand": "Copy command",
   "settings.qaNodes.commandCopied": "Connect command copied",

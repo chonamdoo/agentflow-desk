@@ -576,11 +576,18 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.qaNodes.desc":
     "휴대폰 앱 시험을 대신 돌리는 컴퓨터예요. 연결을 끊으면 새 시험을 맡기지 않아요. 다시 쓰려면 새 연결 명령을 만드세요.",
   "settings.qaNodes.commandHelp":
-    "시험을 대신 돌릴 컴퓨터에서 실행할 명령을 만들어요. 그 컴퓨터에 qa-node 프로그램이 먼저 있어야 해요. 5분 동안 한 번만 쓸 수 있어요.",
+    "시험을 대신 돌릴 컴퓨터에서 실행할 명령을 만들어요. 그 컴퓨터에 qa-node와 app-qa 프로그램이 먼저 있어야 해요. 5분 동안 한 번만 쓸 수 있어요.",
+  "settings.qaNodes.projects": "시험을 맡길 프로젝트",
+  "settings.qaNodes.projectsHelp":
+    "고른 프로젝트의 시험만 맡겨요. 나중에 프로젝트를 더하려면 연결을 끊고 새 명령을 만드세요.",
+  "settings.qaNodes.projectsRequired": "프로젝트를 하나 이상 골라야 명령을 만들 수 있어요.",
+  "settings.qaNodes.projectsNone": "프로젝트가 없어요. 프로젝트를 먼저 추가하세요.",
+  "settings.qaNodes.othersAbove":
+    "위에 보이는 기기만 연결되어 있어요. 아래 단추를 누르면 모두 로그아웃돼요.",
   "settings.qaNodes.makeCommand": "연결 명령 만들기",
   "settings.qaNodes.commandToast": "연결 명령을 만들었어요. 5분 동안 쓸 수 있어요",
   "settings.qaNodes.commandError": "연결 명령을 만들지 못했어요",
-  "settings.qaNodes.commandHeading": "시험용 컴퓨터에서 실행하세요",
+  "settings.qaNodes.commandHeading": "시험용 컴퓨터에서 실행하고 켜 두세요",
   "settings.qaNodes.commandExpired": "이 연결 명령은 이제 쓸 수 없어요.",
   "settings.qaNodes.copyCommand": "명령 복사",
   "settings.qaNodes.commandCopied": "연결 명령을 복사했어요",
