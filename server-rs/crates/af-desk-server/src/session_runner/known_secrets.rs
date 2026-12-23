@@ -497,6 +497,18 @@ mod tests {
     }
 
     #[test]
+    fn a_known_value_is_found_as_json_writes_it() {
+        let known = KnownSecrets::holding(&["violet/harbor/lantern", "violet\"harbor\\lantern"]);
+        for written in [
+            "violet/harbor/lantern",
+            r"violet\/harbor\/lantern",
+            r#"violet\"harbor\\lantern"#,
+        ] {
+            assert_hidden(&known, written);
+        }
+    }
+
+    #[test]
     fn each_line_of_a_known_value_is_found_before_the_rest_arrives() {
         let known = KnownSecrets::holding(&["first-violet-line\nsecond-violet-line\n"]);
         assert_hidden(&known, "first-violet-line");

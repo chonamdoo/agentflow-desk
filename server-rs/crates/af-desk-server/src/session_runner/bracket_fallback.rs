@@ -140,3 +140,23 @@ fn escaped_char(digits: &str) -> Option<(char, usize)> {
     }
     char::from_u32(0x10000 + ((high - 0xD800) << 10) + low).map(|c| (c, 10))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_is_counted_however_the_quotes_before_it_fall() {
+        for (lead, layer) in [
+            ("", r#"{"a}":"#),
+            (r#"x " "#, r#"{"a}":"#),
+            (r#"x " "#, r#"{"a":"#),
+            (r#"x " "#, "["),
+            (r#"x " "#, r#"{"a\"}":"#),
+        ] {
+            let text = format!("{lead}{}", layer.repeat(70));
+            assert!(nests_too_deep(&text), "{lead}{layer}");
+        }
+        assert!(!nests_too_deep(&r#"x " {"a":1} "#.repeat(70)));
+    }
+}

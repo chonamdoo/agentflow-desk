@@ -627,6 +627,9 @@ fn persist_tool_call_on_db(
 }
 
 #[cfg(test)]
+mod open_bracket_tests;
+
+#[cfg(test)]
 mod tests {
     use af_desk_db::UsageInitiatorKind;
     use af_desk_db::write_sessions::TurnOrigin;
