@@ -91,6 +91,7 @@ import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.OpenProjectPmRequestDto
 import com.agentflow.mobile.core.network.dto.OrchestratorSessionResponseDto
 import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
@@ -173,6 +174,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
     override suspend fun stopSubagent(sessionId: String, request: StopSubagentRequestDto): Response<StopSubagentResponseDto> = unused()
     override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
+    override suspend fun openProjectPm(projectId: String, request: OpenProjectPmRequestDto): Response<OrchestratorSessionResponseDto> = unused()
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun sendHomeProjectRequest(request: HomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun confirmHomeProjectRequest(bindingId: String, request: ConfirmHomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()

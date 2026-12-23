@@ -910,6 +910,12 @@ data class SendMessageResponseDto(
 )
 
 @Serializable
+data class OpenProjectPmRequestDto(
+    val provider: String? = null,
+    val accountId: String? = null,
+)
+
+@Serializable
 data class HomeProjectRequestDto(
     val content: String,
     val targetProjectId: String? = null,

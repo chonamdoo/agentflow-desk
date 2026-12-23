@@ -24,6 +24,7 @@ import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -41,6 +42,14 @@ internal interface TestBotChatRepository : BotChatRepository {
 }
 
 internal interface TestQuickInstructionRepository : QuickInstructionRepository {
+    override suspend fun startProjectChat(
+        projectId: String,
+        text: String,
+        attachments: List<ChatAttachmentDraft>,
+        account: NewChatAccount?,
+    ): Result<String> =
+        error("Unexpected startProjectChat($projectId)")
+
     override suspend fun sendHomeProjectRequest(
         input: HomeProjectRequestInput,
     ): Result<HomeProjectRequestResult> =

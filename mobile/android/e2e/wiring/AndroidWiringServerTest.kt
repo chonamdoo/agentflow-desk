@@ -27,6 +27,7 @@ import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
@@ -54,6 +55,7 @@ import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
@@ -84,6 +86,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -134,6 +137,7 @@ class AndroidWiringServerTest {
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
+        val quick = QuickInstructionRepositoryImpl(hosts, api, registry)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
         val rooms = RoomRepositoryImpl(
@@ -468,7 +472,30 @@ class AndroidWiringServerTest {
             await { prefs.lastChat(host.id) == LastChat(atlas, other) }
             switchTo("empty-room", "대화 0개")
             awaitHeader("empty-room", "새 대화")
+            switchTo("전체 프로젝트", "총괄에게 요청")
+            awaitHeader("전체 프로젝트", "총괄에게 요청")
         }
+    }
+
+    @Test
+    fun theFirstMessageOfARealProjectKeepsItsAttachment() {
+        val project = newProject("first-file")
+        val file = ChatAttachmentDraft("a", "memo.txt", "text/plain", "bm90ZQ==", 4L)
+        val phone = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val sessionId = runBlocking { phone.quick.startProjectChat(project, "첨부 봐 줘", listOf(file), null).getOrThrow() }
+        val saved = call("GET", "/api/sessions/$sessionId")
+        val session = saved.getValue("session").jsonObject
+        assertEquals("pm", session.text("role"))
+        assertEquals(project, session.text("projectId"))
+        val said = saved.getValue("items").jsonArray.map { it.jsonObject.getValue("item").jsonObject }
+            .single { it.text("kind") == "user_message" }.toString()
+        assertTrue(said, said.contains("첨부 봐 줘") && said.contains("memo.txt"))
+        assertEquals(
+            sessionId,
+            runBlocking { phone.quick.startProjectChat(project, "한 번 더", listOf(file), null).getOrThrow() },
+        )
+        val viewer = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        assertTrue(runBlocking { viewer.quick.startProjectChat(project, "보기만", listOf(file), null) }.isFailure)
     }
 
     @Test
