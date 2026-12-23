@@ -106,7 +106,8 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let afState: AfStateDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/af/state", bearerToken: context.token)
             try await profileStore.verifyContextActive(context)
             let allRuns = (afState.projects ?? []).flatMap { $0.runs ?? [] } + (afState.runs ?? [])
-            let actions = RunActionMapper.map(allRuns.first { $0.run == run }?.actions ?? [])
+            let current = allRuns.first { $0.run == run }
+            let actions = RunActionMapper.map(current?.actions ?? [])
 
             var diffFiles: [DiffFile] = []
             let snapshot: SnapshotSessionsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
@@ -149,7 +150,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 runId: run,
                 projectId: project,
                 title: title,
-                cardState: state,
+                cardState: current.map { CardState(rawValue: $0.cardState.uppercased()) ?? .idle } ?? state,
                 diffFiles: diffFiles,
                 visualItems: visual,
                 pullRequest: pullRequests.first { $0.run == run },

@@ -1349,21 +1349,7 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(error.localizedDescription))
-                    }
-                case .runAction(let project, let run, let action, let answer):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action, answer: answer))) } catch { dispatch(.performFailed(error.localizedDescription)) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo) { board.state.pullRequests }
 
         let extractRefusal: @Sendable (Error) -> (code: String?, message: String) = { error in
             if case DomainError.serverRefused(let code, let message) = error {

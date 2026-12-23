@@ -7,9 +7,19 @@ struct RunActionsSection: View {
     let actions: [RunAction]
     let state: EvidenceState
     let blockedReason: String?
+    let onReread: () -> Void
     let onAct: (RunAction, RunActionAnswer) -> Void
 
-    private var ready: Bool { blockedReason == nil && state.pendingActionIndex == nil && !state.isLoading }
+    private var ready: Bool { blockedReason == nil && state.attempt?.isWaiting != true && !state.isLoading }
+
+    private func phase(of action: RunAction) -> ResultButtonPhase {
+        guard let attempt = state.attempt, attempt.action.actionKey == action.actionKey else { return .idle }
+        switch attempt.phase {
+        case .sending: return .working("요청 중")
+        case .confirming: return .awaitingSnapshot
+        case .unconfirmed, .finished: return .idle
+        }
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -39,15 +49,21 @@ struct RunActionsSection: View {
                         .disabled(!ready)
                     }
                 } else {
-                    ResultButton(
-                        title: action.label,
-                        phase: state.pendingActionIndex == action.index ? .working("요청 중") : .idle
-                    ) { onAct(action, RunActionAnswer()) }
+                    ResultButton(title: action.label, phase: phase(of: action)) { onAct(action, RunActionAnswer()) }
                         .disabled(!ready)
                 }
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("run-action-\(action.index)")
+        }
+        if state.attempt?.phase == .unconfirmed {
+            Text("작업 상태가 아직 그대로예요. 잠시 뒤 다시 확인해 주세요.")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            Button(action: onReread) { Text("다시 확인").frame(maxWidth: .infinity) }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(state.isLoading)
+                .accessibilityIdentifier("run-action-reread")
         }
         if !actions.isEmpty {
             Text(blockedReason ?? "서버에 등록된 작업 명령을 실행하고 결과를 확인합니다.")
