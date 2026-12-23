@@ -1,4 +1,4 @@
-import type { Project, SetAutonomyModeResponse } from "@codeden/contracts";
+import { NO_SIZE_LIMIT, type Project, type SetAutonomyModeResponse } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -124,10 +124,15 @@ describe("factory settings in the autonomy dialog", () => {
     });
 
     const lines = (await screen.findByLabelText("Largest change (lines)")) as HTMLInputElement;
-    await waitFor(() => expect(lines.value).toBe("5000"));
+    await waitFor(() => expect(lines.value).toBe("1000"));
     const files = screen.getByLabelText("Most files changed") as HTMLInputElement;
-    expect(files.value).toBe("");
+    expect(files.value).toBe("50");
     expect(files.placeholder).toBe("No limit");
+    const openPrs = screen.getByLabelText("PRs open at most") as HTMLInputElement;
+    expect(openPrs.value).toBe("2");
+    fireEvent.change(openPrs, { target: { value: "9999999999" } });
+    fireEvent.blur(openPrs);
+    expect(screen.getByText("The most is 4294967295.")).toBeTruthy();
     expect(screen.getByText(/Lockfiles and generated files don't count/)).toBeTruthy();
 
     fireEvent.change(lines, { target: { value: "" } });
@@ -139,8 +144,14 @@ describe("factory settings in the autonomy dialog", () => {
     await waitFor(() => expect(setMode).toHaveBeenCalled());
     expect(setMode.mock.calls[0]?.[1]).toMatchObject({
       mode: "dark_factory",
-      limits: { autoMerge: false, trustedAuthors: ["octocat", "my-teammate"] },
-      tuning: { maxChangedLines: null, maxChangedFiles: 120, requireCi: true },
+      limits: {
+        autoMerge: false,
+        trustedAuthors: ["octocat", "my-teammate"],
+        maxOpenPrs: NO_SIZE_LIMIT,
+        maxReviewableLines: NO_SIZE_LIMIT,
+        maxReviewableFiles: 120,
+      },
+      tuning: { requireCi: true },
     });
     success.mockRestore();
   });
@@ -183,7 +194,6 @@ describe("factory settings in the autonomy dialog", () => {
       // Unchanged knobs keep their saved values.
       discoveryIntervalMin: 360,
       maxIssuesPerRound: 3,
-      maxChangedLines: 5000,
       requireCi: true,
       reviewerFallback: "wait",
       reviewerProvider: "auto",
