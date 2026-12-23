@@ -278,17 +278,7 @@ fn with_immediate_tx<T>(
     conn: &af_desk_db::rusqlite::Connection,
     f: impl FnOnce(&af_desk_db::rusqlite::Connection) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    match f(conn) {
-        Ok(val) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
+    af_desk_db::write::with_write_tx(conn, f)
 }
 
 pub fn approve_review_handoff_for_execution(

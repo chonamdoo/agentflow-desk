@@ -387,8 +387,7 @@ impl DeskDb {
             format_ts(now + Duration::milliseconds(ttl_ms)),
         );
 
-        self.with_conn(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
+        self.with_write_tx(|conn| {
             let row_res = conn
                 .query_row(
                     "SELECT provider, sender_id, display_name, requested_scopes_json, allowed_projects_json, confirmation_code_hash, failed_attempts, expires_at, consumed_at FROM channel_pairing_requests WHERE pairing_id = ?1",
@@ -396,19 +395,11 @@ impl DeskDb {
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?, r.get::<_, String>(7)?, r.get::<_, Option<String>>(8)?)),
                 )
                 .optional();
-            let Some((provider, sender_id, display_name, req_scopes_json, req_projects_json, stored_hash, failed_attempts, expires_at, consumed_at)) = (match row_res {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(err.into());
-                }
-            }) else {
-                let _ = conn.execute_batch("ROLLBACK;");
+            let Some((provider, sender_id, display_name, req_scopes_json, req_projects_json, stored_hash, failed_attempts, expires_at, consumed_at)) = row_res? else {
                 return Err(DbError::NotFound { code: "pairing_not_found", message: "Pending pairing not found".to_string() });
             };
 
             if consumed_at.is_some() {
-                let _ = conn.execute_batch("ROLLBACK;");
                 return Err(if failed_attempts >= MAX_CONFIRM_ATTEMPTS {
                     conflict("pairing_locked", "Too many failed pairing confirmation attempts")
                 } else {
@@ -416,7 +407,6 @@ impl DeskDb {
                 });
             }
             if is_expired_iso(&expires_at, now) {
-                let _ = conn.execute_batch("ROLLBACK;");
                 return Err(conflict("pairing_expired", "Pending pairing request has expired"));
             }
             if !ct_eq_hex_64(&stored_hash, &candidate_hash) {
@@ -426,16 +416,12 @@ impl DeskDb {
                 } else {
                     conn.execute("UPDATE channel_pairing_requests SET failed_attempts = ?1 WHERE pairing_id = ?2", params![next, pairing_id])
                 };
-                if let Err(err) = upd {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(err.into());
-                }
-                conn.execute_batch("COMMIT;")?;
-                return Err(if next >= MAX_CONFIRM_ATTEMPTS {
+                upd?;
+                return Ok(Err(if next >= MAX_CONFIRM_ATTEMPTS {
                     conflict("pairing_locked", "Too many failed pairing confirmation attempts")
                 } else {
                     bad_input("invalid_confirmation_code", "Confirmation code does not match")
-                });
+                }));
             }
 
             let finalize = (|| -> Result<PairedChannelRecord, DbError> {
@@ -486,17 +472,8 @@ impl DeskDb {
                     revoked_at: None,
                 })
             })();
-            match finalize {
-                Ok(record) => {
-                    conn.execute_batch("COMMIT;")?;
-                    Ok(record)
-                }
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    Err(err)
-                }
-            }
-        })
+            finalize.map(Ok)
+        })?
     }
 
     pub fn resolve_channel_pairing_lock_id(&self, id: &str) -> Result<String, DbError> {

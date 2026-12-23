@@ -2705,7 +2705,7 @@ async fn mark_workflow_run_needs_you_on_resume_failure(
     let wf_rid = workflow_run_id.to_string();
     let _ = run_db(db, move |d| {
         let now = af_desk_db::write::now_millis();
-        d.with_conn(|conn| {
+        d.with_write_tx(|conn| {
             let changed = conn.execute(
                 "UPDATE workflow_runs \
                  SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?3 \
