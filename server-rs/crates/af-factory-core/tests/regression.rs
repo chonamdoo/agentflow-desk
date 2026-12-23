@@ -1,12 +1,13 @@
 use af_factory_core::{
     AutonomyMode, ChangedFile, Deployment, DeploymentStatus, Effect, FactoryLimits, GatePolicy,
-    HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState,
-    LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations, PauseReason,
-    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT,
-    RevertCheck, RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading,
-    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
-    WorkflowRun, build_protected_path_policy_with_vision, check_revert_conditions, compare_revert,
-    decide_watch, desired_inbox, judge_ci, judge_deployments, next, plan,
+    HEALTH_MIN_INTERVAL_SECONDS, HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent,
+    ItemStage, ItemState, LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations,
+    PauseReason, PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts,
+    REVERT_LOOKUP_LIMIT, RevertCheck, RevertComparison, RevertCreation, RevertFacts,
+    RevertPrRecord, SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile,
+    TreeListing, WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
+    check_revert_conditions, compare_revert, decide_watch, desired_inbox, judge_ci,
+    judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;
@@ -322,6 +323,20 @@ fn regression_health_fails_on_three_consecutive_5xx() {
             SignalVerdict::Unknown,
             "{reset:?}"
         );
+    }
+}
+
+#[test]
+fn regression_health_is_due_at_once_then_after_a_minute_or_a_clock_that_moved_back() {
+    assert!(HealthProgress::start(URL).is_due(SINCE));
+    let checked = health(&[(1_100, OK)]);
+    for (at, due) in [
+        (1_100, false),
+        (1_100 + HEALTH_MIN_INTERVAL_SECONDS - 1, false),
+        (1_100 + HEALTH_MIN_INTERVAL_SECONDS, true),
+        (1_099, true),
+    ] {
+        assert_eq!(checked.is_due(at), due, "{at}");
     }
 }
 
@@ -1524,6 +1539,30 @@ fn regression_watch_decision_closes_or_keeps_the_item() {
     assert!(failed.has_failed_after_merge());
     assert!(!record.resumed_after_failure(4));
     assert!(record.resumed_after_failure(5));
+}
+
+#[test]
+fn regression_watch_keeps_health_checks_only_while_it_watches() {
+    let checked = |status, at| ItemEvent::HealthChecked {
+        url: URL.to_string(),
+        status,
+        at,
+    };
+    let once = next(&started(), checked(BROKEN, 1_060)).expect("first check");
+    let twice = next(&once, checked(BROKEN, 1_120)).expect("second check");
+    let record = twice.post_merge.as_ref().expect("record");
+    assert_eq!(
+        record.health,
+        Some(health(&[(1_060, BROKEN), (1_120, BROKEN)]))
+    );
+    assert_eq!(record.outcome, outcome(WatchResult::Watching, &[]));
+    for state in [
+        old_record(),
+        decided(WatchResult::Passed, &[]),
+        decided(WatchResult::Failed, &[SignalSource::Ci]),
+    ] {
+        assert!(next(&state, checked(OK, 1_060)).is_err());
+    }
 }
 
 #[test]
