@@ -1563,6 +1563,23 @@ gates:
 - **등록하는 때.** `af project add`(앱의 "프로젝트 추가"도 이것이다), 그리고 등록되지 않은 저장소에서 처음 부른 **`af start`**(§3.4의 0단계. `--request-id`가 있든 없든). `af scope init`은 기계 층의 틀을 만드는 명령이라 등록하지 않는다.
 - **하는 일.** 전체 제어 원장 lock 아래에서 `project.added{id, path, by, auto?}`를 적고, 저장소에 `project.json`을 쓴다(§25.1). 같은 `id`가 이미 다른 경로로 등록돼 있으면(저장소를 옮겼다) 2(`project_moved`)와 `--rebind` 안내.
 - 자동 등록은 실패해도 시작을 막지 않는다(전체 제어 원장을 쓸 수 없으면 경고 한 줄을 내고 계속한다. 그 저장소는 `--all`에 나오지 않는다는 것이 `af doctor`에 보인다).
+- **이름만으로 새로 만들기 (`POST /api/projects/empty`, #2882).** Desk 서버가 새 폴더, `git init`, 빈 첫 커밋을 만든 뒤 `POST /api/af/project-add`의 처리에 그 경로를 넘긴다. `af` 호출은 `af project add <경로>` 하나다. 코어의 등록과 거절 규칙은 바꾸지 않는다. 이미 있는 폴더에서 `git init`을 하지 않는다.
+  - **요청.** `{"name": string, "parentDir"?: string | null}`. 폴더 자리는 `<parentDir>/<name>`이고, `parentDir`가 없거나 비었으면 `<데이터 폴더>/projects/<name>`이다. `name`의 앞뒤 공백은 뗀다. `parentDir`는 절대 경로다. 없는 부모 폴더는 `POST /api/projects/clone`처럼 만든다.
+  - **권한.** `project-add`와 같다. 같은 검사를 폴더를 만들기 전에 한다. 소유자와 프로젝트 제한이 없는 `mobile:standard`는 되고, 프로젝트가 제한된 `mobile:standard`는 `403 project_add_restricted`, `mobile:readonly`는 `403 forbidden`이다. 승인 단계는 없다.
+  - **응답.** `project-add`의 응답을 상태 코드와 본문 그대로 준다. 성공은 `200`, `code: 0`, `registration.project.{id, path}`다. `af`가 거절하면 `code`가 0이 아니다.
+  - **넘기기 전의 오류.** 본문은 `{"error": {"code", "message"}}`다.
+
+    | HTTP | 코드 | 언제 |
+    |---|---|---|
+    | 400 | `invalid_project_name` | `name`이 문자열이 아니거나 비었다. `/`, `\`, `..`, 제어 문자가 들었다. `.`으로 시작한다. 255바이트를 넘는다 |
+    | 400 | `invalid_request` | `parentDir`가 절대 경로 문자열이 아니다 |
+    | 400 | `project_folder_unavailable` | 그 자리에 폴더를 만들 수 없다 |
+    | 409 | `project_folder_exists` | 같은 이름의 파일이나 폴더가 있다. 덮어쓰지 않는다 |
+    | 503 | `git_not_found` | 이 컴퓨터에 Git이 없다 |
+    | 502 | `git_init_failed` | `git init`이나 첫 커밋이 실패했거나 30초를 넘겼다 |
+
+  - **첫 커밋.** 만든 사람의 이름과 이메일은 그 명령의 환경에만 준다. 두 명령 모두 훅을 돌리지 않고, 첫 커밋은 서명하지 않으며, `git init`은 템플릿을 쓰지 않는다. 사용자의 Git 설정 파일은 쓰지 않는다.
+  - **정리.** 폴더는 "이미 있으면 실패"로 만들고, 실패하면 이 요청이 만든 그 폴더만 지운다. 부모 폴더와 이미 있던 폴더는 지우지 않는다. `af`가 성공했거나 그 저장소에 `<common>/agent-flow/project.json` 또는 `project-pending.json`을 남겼으면 등록됐을 수 있으므로 폴더를 남긴다.
 - **해제.** `af project remove`(§16.3). 끝나지 않은 run이 있으면 거부한다. 원장과 run은 지우지 않는다.
 
 ### 25.4 kit — 설치도 자동이다
@@ -4229,6 +4246,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
+
+§25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
