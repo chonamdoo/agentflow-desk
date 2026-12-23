@@ -770,7 +770,25 @@ fn with_plain_home(run: impl FnOnce(&Path)) {
 fn every_spelling_of_a_folder_gets_the_same_verdict() {
     with_plain_home(|root| {
         let home = root.join("home");
-        for spelled_home in every_spelling(&home) {
+        let other_homes = other_spellings(&home);
+        let mut pairs = vec![(home.clone(), home.clone())];
+        pairs.extend(
+            other_homes
+                .iter()
+                .map(|other| (other.clone(), home.clone())),
+        );
+        pairs.extend(
+            other_homes
+                .iter()
+                .map(|other| (home.clone(), other.clone())),
+        );
+        pairs.extend(
+            other_homes
+                .iter()
+                .cloned()
+                .zip(other_homes.iter().rev().cloned()),
+        );
+        for (spelled_home, target_home) in pairs {
             let home_name = spelled_home.to_str().expect("utf-8 home");
             for (rels, blocked) in [
                 (DENIED_LOGIN_PATHS, true),
@@ -778,14 +796,13 @@ fn every_spelling_of_a_folder_gets_the_same_verdict() {
                 (&["repo/notes.md"][..], false),
             ] {
                 for rel in rels {
-                    for target in every_spelling(&home.join(rel)) {
-                        assert_eq!(
-                            blocked_by_every_guard(&target, root, home_name),
-                            blocked,
-                            "HOME={home_name} {}",
-                            target.display()
-                        );
-                    }
+                    let target = target_home.join(rel);
+                    assert_eq!(
+                        blocked_by_every_guard(&target, root, home_name),
+                        blocked,
+                        "HOME={home_name} {}",
+                        target.display()
+                    );
                 }
             }
         }
@@ -795,9 +812,12 @@ fn every_spelling_of_a_folder_gets_the_same_verdict() {
 #[test]
 fn every_spelling_of_a_profile_dir_gets_the_same_verdict() {
     with_plain_home(|root| {
-        let profile = root.join("profile");
-        let sibling = root.join("profile-notes");
-        for spelled_profile in every_spelling(&profile) {
+        for (profile, spelled_profile) in [root, Path::new("/usr/local/af-login-name")]
+            .map(|base| base.join("profile"))
+            .iter()
+            .flat_map(|dir| every_spelling(dir).into_iter().map(move |name| (dir, name)))
+        {
+            let sibling = profile.with_file_name("profile-notes");
             let value = spelled_profile.to_str().expect("utf-8 profile");
             for follows_links in [true, false] {
                 let guard = || LoginGuard::for_home_and_env(root, None, &[(value, follows_links)]);

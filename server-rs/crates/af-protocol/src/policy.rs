@@ -109,8 +109,73 @@ pub fn normalize_lexical_path(path: &Path) -> String {
     normalize_slash_path(&current.to_string_lossy())
 }
 
+#[cfg(target_os = "macos")]
+fn is_shared_with_data_volume(parts: &[Component<'_>]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |root: &str, end: usize| {
+        let path: PathBuf = Path::new(root)
+            .components()
+            .chain(parts[..end].iter().copied())
+            .collect();
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    (1..=parts.len())
+        .map_while(|end| Some(id("/", end)? == id("/System/Volumes/Data", end)?))
+        .any(|shared| shared)
+}
+
+#[cfg(target_os = "macos")]
+pub fn usual_path_spelling(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let parts: Vec<Component<'_>> = path
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
+        .collect();
+    let mut rest = parts.as_slice();
+    loop {
+        let starts_with = |names: &[&str]| {
+            rest.len() >= names.len()
+                && names
+                    .iter()
+                    .zip(rest)
+                    .all(|(name, part)| part.as_os_str().eq_ignore_ascii_case(name))
+        };
+        let skipped = if starts_with(&[".vol"]) {
+            return None;
+        } else if starts_with(&[".nofollow"]) {
+            1
+        } else if starts_with(&[".resolve"]) {
+            2
+        } else if starts_with(&["System", "Volumes", "Data"])
+            && !rest.contains(&Component::ParentDir)
+            && is_shared_with_data_volume(&rest[3..])
+        {
+            3
+        } else {
+            return Some([Component::RootDir].iter().chain(rest).collect());
+        };
+        rest = rest.get(skipped..).unwrap_or_default();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn usual_path_spelling(path: &Path) -> Option<PathBuf> {
+    Some(path.to_path_buf())
+}
+
 pub fn resolve_path_for_policy_strict(path: &Path) -> Option<PathBuf> {
-    resolve_path_with_hops_strict(path, 0)
+    let mut current = usual_path_spelling(path)?;
+    for _ in 0..=MAX_POLICY_SYMLINK_HOPS {
+        let resolved = resolve_path_with_hops_strict(&current, 0)?;
+        current = usual_path_spelling(&resolved)?;
+        if current == resolved {
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 pub fn resolve_path_for_policy(path: &Path) -> String {

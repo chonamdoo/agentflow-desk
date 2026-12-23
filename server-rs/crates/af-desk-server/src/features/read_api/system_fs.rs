@@ -475,6 +475,18 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn is_forbidden_artifact_target(resolved: &Path, data_dir: &Path) -> bool {
+    let (Some(target), Some(data_dir)) = (
+        resolve_path_for_guard(resolved),
+        resolve_path_for_guard(data_dir),
+    ) else {
+        return true;
+    };
+    target
+        .strip_prefix(&data_dir)
+        .is_ok_and(is_forbidden_config_relative_path)
+}
+
 fn serve_artifact_file(
     rel_or_abs: &str,
     media_type: &str,
@@ -513,18 +525,7 @@ fn serve_artifact_file(
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
-    let Some(canon_data_dir) = resolve_path_for_guard(ctx.data_dir) else {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading daemon state or credential files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
-    if let Ok(canon_rel) = resolved.strip_prefix(&canon_data_dir)
-        && is_forbidden_config_relative_path(canon_rel)
-    {
+    if is_forbidden_artifact_target(&resolved, ctx.data_dir) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1074,6 +1075,39 @@ mod tests {
             Some(10)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_links_to_credential_files_are_refused_in_every_spelling_of_the_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-artifact-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        fs::write(root.join("auth.json"), "canary").expect("credential file");
+        fs::write(root.join("report.md"), "report").expect("artifact file");
+        for (link, target) in [("a.md", "auth.json"), ("b.md", "report.md")] {
+            std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+        }
+        let mut data_dirs = vec![root.clone()];
+        if cfg!(target_os = "macos") {
+            data_dirs.push(format!("/System/Volumes/Data{}", root.display()).into());
+        }
+        for data_dir in data_dirs {
+            for (link, forbidden) in [("a.md", true), ("b.md", false)] {
+                let resolved =
+                    super::resolve_contained_path(&data_dir, link).expect("resolve artifact");
+                assert_eq!(
+                    super::is_forbidden_artifact_target(&resolved, &data_dir),
+                    forbidden,
+                    "{}",
+                    resolved.display()
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

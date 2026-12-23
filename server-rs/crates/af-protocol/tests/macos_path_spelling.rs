@@ -48,16 +48,21 @@ fn other_spellings(path: &Path) -> Vec<PathBuf> {
 fn every_spelling_of_a_path_resolves_to_the_same_name() {
     let root = TempRoot::new("af-path-spelling");
     let folder = root.0.join("folder");
-    fs::create_dir_all(&folder).expect("create folder");
-    for target in [
-        folder.clone(),
-        folder.join("missing/file.md"),
-        root.0.join("missing"),
+    fs::create_dir_all(folder.join("inner")).expect("create folder");
+    symlink(folder.join("inner"), root.0.join("link")).expect("symlink");
+    for (target, resolved) in [
+        (folder.clone(), folder.clone()),
+        (
+            folder.join("missing/file.md"),
+            folder.join("missing/file.md"),
+        ),
+        (root.0.join("missing"), root.0.join("missing")),
+        (root.0.join("link/../file.md"), folder.join("file.md")),
     ] {
         for spelled in other_spellings(&target) {
             assert_eq!(
                 resolve_path_for_policy_strict(&spelled).as_ref(),
-                Some(&target),
+                Some(&resolved),
                 "{}",
                 spelled.display()
             );
@@ -90,7 +95,12 @@ fn a_path_that_hides_its_folder_is_not_resolved() {
     assert!(hidden.is_dir(), "{}", hidden.display());
     let link = root.0.join("link");
     symlink(&hidden, &link).expect("symlink");
-    for path in [hidden.clone(), hidden.join("file.md"), link.join("file.md")] {
+    for path in [
+        hidden.clone(),
+        hidden.join("file.md"),
+        hidden.join("../../../file.md"),
+        link.join("file.md"),
+    ] {
         assert_eq!(
             resolve_path_for_policy_strict(&path),
             None,
@@ -102,11 +112,16 @@ fn a_path_that_hides_its_folder_is_not_resolved() {
 
 #[test]
 fn a_data_volume_folder_missing_from_the_root_keeps_its_name() {
-    for name in [
-        "/System/Volumes/Data",
-        "/System/Volumes/Data/af-only-on-the-data-volume/file.md",
+    let only_there = "/System/Volumes/Data/af-only-on-the-data-volume";
+    for (name, resolved) in [
+        ("/System/Volumes/Data", "/System/Volumes/Data"),
+        (only_there, only_there),
+        (
+            "/System/Volumes/Data/private/../af-only-on-the-data-volume",
+            only_there,
+        ),
     ] {
-        assert_eq!(resolve_path_for_policy(Path::new(name)), name);
+        assert_eq!(resolve_path_for_policy(Path::new(name)), resolved);
     }
 }
 
