@@ -666,7 +666,11 @@ pub async fn handle(
         let write_scope = scope.clone();
         let state = std::sync::Arc::clone(ctx.state);
         let written = run_db(ctx.db, move |db| {
-            let aliases = Registry::aliases(db)?;
+            let aliases = if write_scope.is_restricted() {
+                Registry::aliases(db)?
+            } else {
+                Registry::default()
+            };
             let _held = crate::budget_store::one_save_at_a_time();
             if write_scope.is_restricted() {
                 let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
