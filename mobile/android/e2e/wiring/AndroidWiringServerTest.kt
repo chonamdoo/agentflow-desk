@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
+import com.agentflow.mobile.data.repository.EstopRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
@@ -56,11 +57,13 @@ import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
@@ -86,6 +89,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -127,6 +132,7 @@ class AndroidWiringServerTest {
         private val retrofit = NetworkModule.provideRetrofit(http, json)
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
+        val halts = EstopRepositoryImpl(hosts, api, registry, expiry)
         val sessions = ProjectSessionRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
@@ -272,6 +278,43 @@ class AndroidWiringServerTest {
         sqlite.outputStream.bufferedWriter().use { it.write(sql) }
         val output = sqlite.inputStream.bufferedReader().readText()
         check(sqlite.waitFor() == 0) { output }
+    }
+
+    @Test
+    fun theHaltScreenDoesNotInventAProtectionLevelTheRealServerNeverSends() {
+        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        fun load(): DeskSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+
+        assertTrue(runBlocking { staleReadonly.halts.engage("wiring") }.isFailure)
+        var snapshot by mutableStateOf(load())
+        assertFalse(snapshot.estop.active)
+        assertNull(snapshot.estop.containmentGrade)
+
+        compose.setContent {
+            AgentFlowTheme {
+                GlobalHaltScreen(
+                    state = GlobalHaltUiState(estop = snapshot.estop),
+                    connected = true,
+                    onEngage = {
+                        runBlocking { owner.halts.engage("wiring").getOrThrow() }
+                        snapshot = load()
+                    },
+                    onConfirmStepOne = {},
+                    onRequestBiometricRelease = {},
+                    onResetRelease = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNodeWithText("확인할 수 없음").assertIsDisplayed()
+        compose.onNode(hasText("전체 정지") and hasClickAction()).performClick()
+
+        await { snapshot.estop.active }
+        assertTrue(load().estop.active)
+        compose.onNodeWithText("전체 정지 중").assertIsDisplayed()
+        compose.onNodeWithText("확인할 수 없음").assertIsDisplayed()
+        compose.onAllNodesWithText("seatbelt", substring = true).assertCountEquals(0)
     }
 
     @Test
