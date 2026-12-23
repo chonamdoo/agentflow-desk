@@ -47,22 +47,16 @@ pub struct ConflictInbox {
     changes: watch::Sender<u64>,
 }
 
-impl Default for ConflictInbox {
-    fn default() -> Self {
+impl ConflictInbox {
+    pub fn new(changes: watch::Sender<u64>) -> Self {
         Self {
             state: Mutex::new(ConflictState::default()),
-            changes: watch::channel(0).0,
+            changes,
         }
     }
-}
 
-impl ConflictInbox {
     pub fn items(&self) -> Vec<InboxItemRecord> {
         self.lock_state().items.values().cloned().collect()
-    }
-
-    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ConflictState> {
@@ -501,8 +495,8 @@ mod tests {
         git(&fx.worktree("run-a"), &["commit", "-q", "-am", "a"]);
         fx.edit("run-b", SHARED);
         fx.edit("run-c", "src/other.rs");
-        let inbox = ConflictInbox::default();
-        let mut changes = inbox.subscribe_changes();
+        let (sender, mut changes) = watch::channel(0);
+        let inbox = ConflictInbox::new(sender);
 
         inbox.refresh(&fx.board());
         assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
@@ -530,7 +524,7 @@ mod tests {
         assert!(!changes.has_changed().expect("sender alive"));
         assert_eq!(inbox.items()[0].created_at, first[0].created_at);
 
-        let restarted = ConflictInbox::default();
+        let restarted = ConflictInbox::new(watch::channel(0).0);
         restarted.refresh(&fx.board());
         assert_eq!(ids(&restarted), ids(&inbox));
 
@@ -547,7 +541,7 @@ mod tests {
             let mut fx = Fixture::new(&["run-a", "run-b"]);
             fx.edit("run-a", SHARED);
             fx.edit("run-b", SHARED);
-            let inbox = ConflictInbox::default();
+            let inbox = ConflictInbox::new(watch::channel(0).0);
             inbox.refresh(&fx.board());
             assert_eq!(inbox.items().len(), 2, "{state}");
             fx.set_card_state("run-b", state);
@@ -561,7 +555,7 @@ mod tests {
         let fx = Fixture::new(&["run-a", "run-b"]);
         fx.edit("run-a", SHARED);
         fx.edit("run-b", SHARED);
-        let inbox = ConflictInbox::default();
+        let inbox = ConflictInbox::new(watch::channel(0).0);
         inbox.refresh(&fx.board());
         assert_eq!(inbox.items().len(), 2);
 
@@ -579,7 +573,7 @@ mod tests {
         let fx = Fixture::new(&["run-a", "run-b"]);
         fx.edit("run-a", ".claude/settings.json");
         fx.edit("run-b", ".claude/settings.json");
-        let inbox = ConflictInbox::default();
+        let inbox = ConflictInbox::new(watch::channel(0).0);
         inbox.refresh(&fx.board());
         assert_eq!(ids(&inbox), Vec::<String>::new());
     }

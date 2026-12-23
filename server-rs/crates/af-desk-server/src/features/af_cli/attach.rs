@@ -31,6 +31,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
+use crate::features::af_cli::conflict_inbox::{ConflictInbox, spawn_conflict_watch};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport,
@@ -861,6 +862,7 @@ pub struct AfAttachSupervisor {
     config: AfAttachConfig,
     limits: Mutex<AttachLimits>,
     changes: watch::Sender<u64>,
+    conflicts: Arc<ConflictInbox>,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
@@ -911,6 +913,7 @@ impl AfAttachSupervisor {
             local_stop_tx,
             config,
             limits,
+            conflicts: Arc::new(ConflictInbox::new(changes.clone())),
             changes,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
@@ -1246,7 +1249,17 @@ impl AfAttachSupervisor {
         out
     }
 
+    pub fn conflicts(&self) -> &ConflictInbox {
+        &self.conflicts
+    }
+
     pub fn spawn_loop(self: &Arc<Self>) {
+        spawn_conflict_watch(
+            Arc::clone(&self.conflicts),
+            self.home_dir.clone(),
+            self.host_mode.clone(),
+            self.shutdown_rx.clone(),
+        );
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();

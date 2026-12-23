@@ -52,7 +52,6 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
-use crate::features::af_cli::conflict_inbox::{ConflictInbox, spawn_conflict_watch};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
@@ -172,7 +171,6 @@ pub struct ServerState {
     #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
-    af_conflicts: Option<Arc<ConflictInbox>>,
     pub af_projector: Option<Arc<AfProjector>>,
     pub(crate) af_cli_probe: Arc<AfCliCapabilityProbe>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
@@ -203,7 +201,6 @@ impl ServerState {
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
         Arc::new(AfAttachRead::new(
             self.af_attach.clone(),
-            self.af_conflicts.clone(),
             self.data_dir.clone(),
         ))
     }
@@ -404,27 +401,18 @@ impl ServerState {
             self.db.clone(),
         );
         supervisor.spawn_loop();
-        let conflicts = Arc::new(ConflictInbox::default());
         if let Some(db) = self.db.clone() {
             spawn_af_inbox_broadcaster(
                 &supervisor,
-                Arc::clone(&conflicts),
                 dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
                 self.shutdown_tx.subscribe(),
             );
         }
-        spawn_conflict_watch(
-            Arc::clone(&conflicts),
-            dir.clone(),
-            self.host_state.mode_handle(),
-            self.shutdown_tx.subscribe(),
-        );
         self.batch3_state
             .set_af_attach(Some(Arc::clone(&supervisor)));
         self.af_attach = Some(supervisor);
-        self.af_conflicts = Some(conflicts);
     }
 
     async fn from_config_inner(
@@ -1108,7 +1096,6 @@ impl ServerState {
             #[cfg(feature = "skills-sync")]
             skills_sync,
             af_attach: None,
-            af_conflicts: None,
             af_projector,
             af_cli_probe,
             factory_supervisor: None,
