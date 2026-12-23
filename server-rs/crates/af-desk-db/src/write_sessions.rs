@@ -5821,6 +5821,7 @@ impl DeskDb {
 mod tests {
     use std::path::PathBuf;
 
+    use rusqlite::params;
     use serde_json::json;
 
     use crate::DeskDb;
