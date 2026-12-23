@@ -34,8 +34,9 @@ use crate::theme::{
 use super::af_workflow_codec::{
     AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
     af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
-    normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    clamp_af_effort_for_model, format_start_refusal_ko, format_unfinished_start_ko,
+    lookup_workflow_default, normalize_af_provider_id, parse_v2_composition_yaml,
+    resolve_af_models_for_provider,
 };
 use super::review_slots_panel::render_preflight_banner;
 
@@ -975,12 +976,18 @@ impl AfStartModalState {
     pub fn apply_start_result(&mut self, result: Result<AfStartRunOutcome, String>) -> bool {
         self.submitting = false;
         match result {
-            Ok(AfStartRunOutcome::Started(op)) => {
+            Ok(AfStartRunOutcome::Started(op)) if op.code == 0 && !op.timed_out => {
                 self.review_preflight = op.review_preflight;
                 self.validation_error_ko = None;
                 self.refusal_banner = None;
                 self.diagnostics_open = false;
                 true
+            }
+            Ok(AfStartRunOutcome::Started(op)) => {
+                self.validation_error_ko = None;
+                self.refusal_banner = Some(format_unfinished_start_ko(&op));
+                self.diagnostics_open = false;
+                false
             }
             Ok(AfStartRunOutcome::Refused {
                 diagnostic, stderr, ..

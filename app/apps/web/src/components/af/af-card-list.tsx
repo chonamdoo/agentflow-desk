@@ -41,6 +41,7 @@ import {
   type TaskDetailTrigger,
   useAfTaskNavStore,
 } from "./af-task-navigation";
+import { explainStartRefusal } from "./af-workflow-codec";
 import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
@@ -617,7 +618,9 @@ export function AfCardList({
             setStartRefusal({ message: description });
           }
         }
-        toast.error("조작 실패", { description });
+        const startReason =
+          op === "start" && err instanceof ApiRequestError ? explainStartRefusal(err.stdout) : null;
+        toast.error("조작 실패", { description: startReason ?? description });
         return false;
       } finally {
         setPending((current) => {
