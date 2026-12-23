@@ -185,6 +185,7 @@ final class HostedScreen {
     }
 
     func close() {
+        window.sheets.forEach { window.endSheet($0) }
         window.close()
         Self.setAccessibilityTree(enabled: false)
     }
@@ -192,6 +193,7 @@ final class HostedScreen {
     private func elements() -> [NSAccessibilityElementProtocol] {
         var found: [NSAccessibilityElementProtocol] = []
         var queue: [Any] = [window]
+        queue += window.sheets as [Any]
         while !queue.isEmpty {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }

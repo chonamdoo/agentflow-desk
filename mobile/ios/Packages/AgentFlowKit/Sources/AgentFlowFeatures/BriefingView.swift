@@ -17,6 +17,8 @@ public struct BriefingView: View {
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
+    private let newChatSelection: NewChatSelection
+    private let onTarget: (ProjectSummary?) -> Void
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
     private let onOpenProjects: () -> Void
@@ -36,6 +38,7 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+    private let onSwitchProject: ((ProjectSummary?) -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -50,8 +53,8 @@ public struct BriefingView: View {
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var choosingTarget = false
+    @State private var choosingFromTitle = false
     @State private var browsingMaterials = false
-    @State private var focusComposerAfterTargetDismiss = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
     @AppStorage("home.showSuggestions") private var suggestions = true
@@ -69,6 +72,9 @@ public struct BriefingView: View {
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
+        newChatSelection: NewChatSelection = .empty,
+        onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
+        onSwitchProject: ((ProjectSummary?) -> Void)? = nil,
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -100,6 +106,9 @@ public struct BriefingView: View {
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
+        self.newChatSelection = newChatSelection
+        self.onTarget = onTarget
+        self.onSwitchProject = onSwitchProject
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -126,24 +135,14 @@ public struct BriefingView: View {
         let boardState = board.state
         let state = orchestrator.state
         let isConnected = connection.state.activeProfile != nil
-        let isUnreachable = isConnected
-            && !connection.state.requiresRepair
-            && connection.state.health == nil
-            && !connection.state.isCheckingHealth
-            && connection.state.errorMessage != nil
-        let topPill = HomeConnectionPillState.resolve(
-            isConnected: isConnected,
-            pendingConfirmations: boardState.titleCount,
-            requiresRepair: connection.state.requiresRepair,
-            isUnreachable: isUnreachable
-        )
+        let topPill = HomeConnectionPillState.resolve(connection.state, pendingConfirmations: boardState.titleCount)
 
         GeometryReader { proxy in
             ScrollView {
-                if isConnected && state.isLoading && state.messages.isEmpty {
+                if showsHomeConversation && isConnected && state.isLoading && state.messages.isEmpty {
                     HomeConversationLoadingView()
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
-                } else if state.messages.isEmpty {
+                } else if !showsHomeConversation || state.messages.isEmpty {
                     idleCanvas(
                         width: proxy.size.width,
                         minHeight: max(0, proxy.size.height),
@@ -174,7 +173,8 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "AgentFlow",
+                title: isConnected && projects != nil ? HomeStartCopy.projectTitle(state) : "AgentFlow",
+                subtitle: HomeStartCopy.subtitle(state),
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -185,7 +185,7 @@ public struct BriefingView: View {
                 onTapPill: { handlePillAction(topPill.action) },
                 onChooseProject: isConnected && projects != nil ? {
                     composerFocused = false
-                    focusComposerAfterTargetDismiss = false
+                    choosingFromTitle = true
                     choosingTarget = true
                 } : nil,
                 projectFocus: $targetButtonFocused,
@@ -234,25 +234,23 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    Button("전체 검색") { searching = true }
-                    .keyboardShortcut("k")
-                    .frame(width: .zero, height: .zero)
-                    .clipped()
-                    .opacity(0)
-                    .accessibilityHidden(true)
-                    .sheet(isPresented: $choosingTarget, onDismiss: {
-                        if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterTargetDismiss) {
-                            focusComposerAfterTargetDismiss = false
-                            composerFocused = true
-                        } else {
+                    Color.clear
+                        .frame(width: .zero, height: .zero)
+                        .sheet(isPresented: $choosingTarget, onDismiss: {
+                            choosingFromTitle = false
                             targetButtonFocused = true
+                        }) {
+                            ProjectChooser(
+                                store: projects,
+                                connection: connection,
+                                selected: state.selectedProjectId,
+                                title: "프로젝트 바꾸기",
+                                allTitle: HomeStartCopy.overallChat,
+                                allDetail: HomeStartCopy.overallChatDetail,
+                                waits: waitsForSend,
+                                choose: chooseProject
+                            )
                         }
-                    }) {
-                        ProjectChooser(store: projects, connection: connection, selected: state.selectedProjectId, home: true) { project in
-                            target(project)
-                            focusComposerAfterTargetDismiss = project == nil
-                        }
-                    }
                 }
 
                 let allowsHomeAttachments = HomeComposerStateHelper.allowsHomeAttachments(
@@ -260,6 +258,10 @@ public struct BriefingView: View {
                     composerText: state.composerText,
                     attachments: state.attachments
                 )
+
+                if isConnected, let startLabel = newChatStartLabel {
+                    NewChatStartLine(text: startLabel)
+                }
 
                 UnifiedChatComposer(
                     text: Binding(
@@ -311,9 +313,8 @@ public struct BriefingView: View {
                         )
                     } : nil,
                     projectModel: isConnected ? projects?.state.projects.first { $0.id == state.selectedProjectId }?.defaultModel : nil,
-                    footerDevice: footerStyle == .workspace && !pickedBotUnavailable ? connection.state.activeProfile?.label : nil,
                     footerLabel: isConnected ? footer : nil,
-                    footerStyle: footerStyle,
+                    footerStyle: .status,
                     cursorEndRequestToken: state.cursorEndRequestToken,
                     textFieldIdentifier: "home-composer-field",
                     sendButtonIdentifier: "home-composer-send",
@@ -384,7 +385,7 @@ public struct BriefingView: View {
         }
         .onAppear {
             if let projects { syncTargets(projects.state.projects) }
-            if isConnected && (state.sessionId == nil || state.messages.isEmpty) && !state.isFetching {
+            if showsHomeConversation && isConnected && (state.sessionId == nil || state.messages.isEmpty) && !state.isFetching {
                 orchestrator.send(.load)
             }
             if isConnected, let projects, projects.state.projects.isEmpty && !projects.state.isLoading {
@@ -397,7 +398,6 @@ public struct BriefingView: View {
             pendingDeviceUpdateAction = nil
             choosingTarget = false
             browsingMaterials = false
-            focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
             searching = false
         }
@@ -410,8 +410,8 @@ public struct BriefingView: View {
         .onChange(of: projects?.state.projects ?? []) { _, updated in
             syncTargets(updated)
         }
-        .task(id: "\(isConnected)-\(scenePhase == .active)-\(state.sessionId ?? "")") {
-            guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
+        .task(id: "\(isConnected)-\(scenePhase == .active)-\(showsHomeConversation)-\(state.sessionId ?? "")") {
+            guard showsHomeConversation, isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
             await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
         .modifier(WorkspaceDrawer(
@@ -422,6 +422,8 @@ public struct BriefingView: View {
                 composerFocused = false
             },
             orchestrator: orchestrator,
+            currentProjectId: state.selectedProjectId,
+            waits: { state.isSending && $0.id != state.selectedProjectId },
             connection: connection,
             projects: projects,
             appUpdates: appUpdates,
@@ -452,7 +454,7 @@ public struct BriefingView: View {
                 availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                 activeHostLabel: connection.state.activeProfile?.label,
                 isConnected: isConnected,
-                needsAttention: isUnreachable || connection.state.requiresRepair,
+                needsAttention: connection.state.isUnreachable || connection.state.requiresRepair,
                 onOpenUpdates: {
                     pendingDeviceUpdateAction = .openUpdates
                     deviceUpdateMenuPresented = false
@@ -639,31 +641,22 @@ public struct BriefingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var showsHomeConversation: Bool {
+        orchestrator.state.selectedProjectId == nil
+    }
+
     private var needsTarget: Bool {
         orchestrator.state.needsTargetReselection
     }
 
     private var footer: String? {
-        if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
+        if needsTarget { return "선택한 프로젝트가 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요." }
         if estopActive { return "전체 정지 중입니다." }
         if !connection.state.canEditWorkspace { return "연결 상태와 쓰기 권한을 확인하세요." }
         if pickedBotUnavailable {
             return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."
         }
-        if let name = orchestrator.state.selectedProjectName ?? parseHomeProjectDirective(orchestrator.state.composerText)?.projectName {
-            return name
-        }
         return nil
-    }
-
-    private var footerStyle: ComposerFooterStyle {
-        HomeComposerStateHelper.footerStyle(
-            selectedProjectName: orchestrator.state.selectedProjectName,
-            hasDirective: parseHomeProjectDirective(orchestrator.state.composerText) != nil,
-            needsTarget: needsTarget,
-            estopActive: estopActive,
-            canEditWorkspace: connection.state.canEditWorkspace
-        )
     }
 
     private var botMentions: [ComposerCandidate] {
@@ -699,9 +692,34 @@ public struct BriefingView: View {
         return projects?.state.projects.contains(where: { $0.id == id }) == true
     }
 
+    private var selectedNewChatProject: ProjectSummary? {
+        projects?.state.projects.first {
+            $0.id == orchestrator.state.selectedProjectId && $0.visibleManager(fallback: nil) == nil
+        }
+    }
+
+    private var newChatStartLabel: String? {
+        guard connection.state.canEditWorkspace else { return nil }
+        return selectedNewChatProject.map { newChatSelection.startLabel(defaultProvider: $0.defaultProvider) }
+    }
+
+    private func waitsForSend(_ project: ProjectSummary?) -> Bool {
+        if choosingFromTitle && onSwitchProject != nil { return ChatStart.waitsForSend(project, orchestrator.state) }
+        return orchestrator.state.isSending && project?.id != orchestrator.state.selectedProjectId
+    }
+
+    private func chooseProject(_ project: ProjectSummary?) {
+        if choosingFromTitle, let onSwitchProject {
+            onSwitchProject(project)
+        } else {
+            target(project)
+        }
+    }
+
     private func target(_ project: ProjectSummary?) {
         guard !orchestrator.state.isSending else { return }
         if let project, projects?.state.projects.contains(where: { $0.id == project.id }) != true { return }
+        onTarget(project)
         orchestrator.send(.selectProjectTarget(id: project?.id, name: project?.name))
     }
 
@@ -719,6 +737,9 @@ public struct BriefingView: View {
             return
         }
         composerFocused = false
+        orchestrator.send(.chooseNewChatAccount(selectedNewChatProject.flatMap {
+            newChatSelection.account(defaultProvider: $0.defaultProvider)
+        }))
         orchestrator.send(.submitPrompt)
     }
 
@@ -729,7 +750,6 @@ public struct BriefingView: View {
         case .openProjectPicker:
             composerFocused = false
             if connection.state.activeProfile != nil, projects != nil {
-                focusComposerAfterTargetDismiss = false
                 choosingTarget = true
             } else if connection.state.activeProfile == nil {
                 onPair()
@@ -757,7 +777,6 @@ public struct BriefingView: View {
         case .chooseProject:
             guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
             composerFocused = false
-            focusComposerAfterTargetDismiss = false
             choosingTarget = true
         case .openMaterials:
             guard connection.state.activeProfile != nil, !orchestrator.state.isSending,

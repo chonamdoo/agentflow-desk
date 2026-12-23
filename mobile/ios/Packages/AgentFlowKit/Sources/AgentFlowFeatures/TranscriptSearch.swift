@@ -146,7 +146,7 @@ struct TranscriptSearch: View {
             #endif
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction) } }
             .sheet(isPresented: $chooser) {
-                ProjectChooser(store: store, connection: connection, selected: projectId, home: false) { projectId = $0?.id }
+                ProjectChooser(store: store, connection: connection, selected: projectId) { projectId = $0?.id }
             }
             .sheet(item: Binding(
                 get: { ownerViewModel.inspectingHit },
