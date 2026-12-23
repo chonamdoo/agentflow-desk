@@ -5,8 +5,6 @@ use std::sync::{LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::providers::SupportedProvider;
-
 pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 pub const AGY_MIN_USAGE_FETCH_INTERVAL_SECS: u64 = 300;
 pub const AGY_HOST_LOGIN_GUIDANCE: &str = "이 컴퓨터에서 연결 확인";
@@ -227,13 +225,13 @@ pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id:
 }
 
 pub(crate) fn acp_account_scope_key(
-    provider: SupportedProvider,
+    provider_id: &str,
     profile_kind: AgyProfileKind,
     account_id: &str,
 ) -> String {
     let key = canonical_agy_account_scope_key(profile_kind, account_id);
     if key == AGY_HOST_SHARED_CACHE_KEY {
-        format!("host:{}", provider.id())
+        format!("host:{provider_id}")
     } else {
         key
     }

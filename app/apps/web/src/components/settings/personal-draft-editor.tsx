@@ -1,5 +1,5 @@
 import type { PersonalAssistContext, PersonalDraft } from "@codeden/contracts";
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -25,7 +25,10 @@ export function PersonalDraftEditor({
   owner,
   shown = true,
 }: PersonalDraftEditorProps & { shown?: boolean }) {
-  const key = JSON.stringify([owner.accountId, owner.deviceId, draft.requestId]);
+  const key = useMemo(
+    () => JSON.stringify([owner.accountId, owner.deviceId, draft.requestId]),
+    [owner.accountId, owner.deviceId, draft.requestId],
+  );
   return <OwnedDraft key={key} draft={draft} owner={owner} shown={shown} />;
 }
 

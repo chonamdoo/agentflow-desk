@@ -1211,6 +1211,10 @@ async fn cr1_beyond_200_page2_subthread_archived_compact_restart_and_one_shot_is
         let arch_iid = arch_turn["itemId"].as_str().expect("arch id").to_string();
         db.with_conn(|conn| {
             conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = '2026-12-02T00:02:00Z' WHERE session_id = ?1",
+                params![src_sid],
+            )?;
+            conn.execute(
                 "UPDATE sessions SET archived_at = '2026-12-03T00:00:00Z' WHERE id = ?1",
                 params![arch_sid],
             )?;
