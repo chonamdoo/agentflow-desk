@@ -8,7 +8,7 @@ import {
   useConfirmCount,
 } from "@/components/shell/sidebar/sidebar-bots";
 import { createMockClient } from "@/lib/api/mock";
-import { useLocaleStore } from "@/lib/i18n";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const { language: initialLanguage } = useLocaleStore.getState();
@@ -138,6 +138,28 @@ it("still lets the owner answer a question that is not a stopped run", async () 
   fireEvent.click(screen.getByRole("button", { name: "Answer & Resume" }));
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toMatchObject({ body: { kind: "answer", selectedOption: "14:00" } });
+});
+
+it("keeps approve and deny on a question card as the server sends it", async () => {
+  const sent = recordRequests();
+  const question: BotCardItem = {
+    ...card("ask-2"),
+    kind: "question",
+    questionOptions: ["09:00", "14:00"],
+  };
+  renderWithClient(<InboxBotApprovals cards={[question]} />);
+  const view = within(screen.getByRole("article"));
+  expect(view.getAllByRole("radio")).toHaveLength(2);
+  expect(view.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    "Approve",
+    "Deny",
+  ]);
+  fireEvent.click(view.getByRole("button", { name: "Deny" }));
+  await waitFor(() => expect(sent.length).toBeGreaterThan(0));
+  expect(sent[0]).toMatchObject({
+    path: "/api/bots/tickets/issue",
+    body: { approvalId: "ask-2", action: "deny" },
+  });
 });
 
 function CountAndState() {
