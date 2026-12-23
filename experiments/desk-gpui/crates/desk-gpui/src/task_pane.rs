@@ -312,8 +312,7 @@ impl SidebarReveal {
     }
 }
 
-const SIDEBAR_NAV_PROBE_KEYS: [&str; 6] = [
-    "sidebar-nav-home",
+const SIDEBAR_NAV_PROBE_KEYS: [&str; 5] = [
     "sidebar-nav-confirm",
     "sidebar-nav-connections",
     "sidebar-nav-workflows",
@@ -581,7 +580,6 @@ pub struct SidebarCallbacks {
     pub on_select_room: RoomSelectHandler,
     pub on_create_room: NavClickHandler,
     pub on_add_bot: NavClickHandler,
-    pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
     pub on_select_connections: NavClickHandler,
     pub on_open_workflows: NavClickHandler,
@@ -1430,7 +1428,6 @@ impl Render for TaskListPane {
 impl TaskListPane {
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let on_brand_home = self.callbacks.on_select_home.clone();
 
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
@@ -1452,13 +1449,9 @@ impl TaskListPane {
             .justify_between()
             .child(
                 div()
-                    .id("sidebar-brand-trigger")
-                    .rounded(px(radius::SM))
                     .flex()
                     .items_center()
                     .gap(px(space::S2_5U))
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| on_brand_home())
                     .child(
                         crate::icons::brand_logo(crate::theme::SHELL_METRICS.sidebar.logo)
                             .id("sidebar-brand-logo"),
@@ -1833,13 +1826,11 @@ impl TaskListPane {
             return root.child(search_body).child(footer);
         }
 
-        let home_active = self.active_selection == SidebarSelection::Home;
         let confirm_active = self.active_selection == SidebarSelection::Confirm;
         let connections_active = self.active_selection == SidebarSelection::Connections;
         let schedule_active = self.active_selection == SidebarSelection::Schedule;
         let health_studio_active = self.active_selection == SidebarSelection::HealthStudio;
         let confirm_count = self.confirm_count;
-        let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
         let on_connections = self.callbacks.on_select_connections.clone();
         let on_open_workflows = self.callbacks.on_open_workflows.clone();
@@ -1893,17 +1884,8 @@ impl TaskListPane {
             }))
             .pb(px(space::S0_5U))
             .child(render_primary_sidebar_row(
-                "sidebar-nav-home",
-                IconName::Home,
-                "홈",
-                home_active,
-                None,
-                palette,
-                move || on_home(),
-            ))
-            .child(render_primary_sidebar_row(
                 "sidebar-nav-confirm",
-                IconName::Check,
+                IconName::ShieldCheck,
                 "확인",
                 confirm_active,
                 if confirm_count > 0 {
