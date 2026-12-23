@@ -21,9 +21,15 @@ internal fun completionChecksWithUsage(
     val source = LocalComposerUsage.current ?: return checks
     val scope = ComposerUsageScope(source.hostId, source.baseUrl, source.pairedAt, sessionId)
     val returned = checks.filter { it.autoTurnIds.isNotEmpty() }
+    val asks = sessionId.isNotEmpty() && returned.size == 1
     var usage by remember(scope) { mutableStateOf<CompletionCheckUsage?>(null) }
+    var answered by remember(scope) { mutableStateOf<List<CompletionCheck>?>(null) }
     LaunchedEffect(scope, returned) {
-        if (sessionId.isNotEmpty() && returned.size == 1) usage = source.readChecks(sessionId).getOrNull()
+        if (asks) {
+            usage = source.readChecks(sessionId).getOrNull()
+            answered = returned
+        }
     }
-    return remember(checks, usage) { checks.withUsage(usage) }
+    val isLoading = asks && answered != returned
+    return remember(checks, usage, isLoading) { checks.withUsage(usage, isLoading) }
 }

@@ -30,6 +30,7 @@ internal fun completionCheckPresentation(check: CompletionCheck): CompletionChec
 private const val NOT_RUN_TITLE = "실행하지 못함"
 private const val NOT_RUN_BADGE = "안 함"
 private const val UNKNOWN = "모름"
+private const val LOADING = "불러오는 중…"
 
 private fun knownPresentation(check: CompletionCheck): CompletionCheckPresentation = when (check.state) {
     "check_pending" -> running(
@@ -127,6 +128,7 @@ private fun costRows(check: CompletionCheck, withLimit: Boolean): List<Completio
 private fun usageRow(check: CompletionCheck): CompletionCheckRow {
     val title = "그동안 쓴 양"
     if (check.returnedCount == 0) return CompletionCheckRow(title, null, "없음")
+    if (check.isUsageLoading) return CompletionCheckRow(title, null, LOADING)
     val usage = check.usage ?: return CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", UNKNOWN)
     val tokens = usage.totalTokens ?: return CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", UNKNOWN)
     val note = usage.unknownTurns.takeIf { it > 0 }?.let { "${it}개 턴은 모름" }
