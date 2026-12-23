@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -273,15 +273,28 @@ case "$cmd" in
     printf '%s\n' "$*" >> "{root}/af-start.log"
     printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
     sleep 0.3
+    while [ -f "{root}/hold-start" ]; do sleep 0.02; done
     n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
     if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
+    if [ -f "{root}/show-started-run" ]; then
+      printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-pm-%s","request_id":"%s","desired":"live","card_state":"WORKING","waiting":{{"kind":"none"}}}}],"requests":[],"prs":[]}}' "$n" "$3" > "{root}/board-${{PWD##*/}}.json"
+    fi
     printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt"}}\n' "$n" "$n"
     exit 0
     ;;
   status)
+    if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.fail" ]; then exit 1; fi
     if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.json" ]; then
       cat "{root}/board-all.json"
       exit 0
+    fi
+    if [ "${{2:-}}" = "--project" ]; then
+      printf '%s\n' "${{PWD##*/}}" >> "{root}/board-reads.log"
+      if [ -f "{root}/board-${{PWD##*/}}.fail" ]; then exit 1; fi
+      if [ -f "{root}/board-${{PWD##*/}}.json" ]; then
+        cat "{root}/board-${{PWD##*/}}.json"
+        exit 0
+      fi
     fi
     printf '%s\n' '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}'
     exit 0
@@ -371,6 +384,7 @@ fn acp_report(detail: &Value) -> Value {
 
 struct Seeded {
     project_id: String,
+    other_id: String,
     pm_session: String,
     same_session: String,
     provider: String,
@@ -731,6 +745,18 @@ impl Fx {
             .to_string(),
         )
         .expect("board");
+        let pm_session = self.boot_pm(&project_id, provider).await;
+        Seeded {
+            project_id,
+            other_id,
+            pm_session,
+            same_session,
+            provider: provider.to_owned(),
+        }
+    }
+
+    async fn boot_pm(&self, project_id: &str, provider: &str) -> String {
+        self.set_scenario("");
         let (status, role) = self
             .api(
                 Method::POST,
@@ -752,8 +778,8 @@ impl Fx {
                 Some(json!({
                     "content": "bootstrap the PM session",
                     "targetProjectId": project_id,
-                    "homeMessageId": "hm-boot",
-                    "requestId": "rq-boot",
+                    "homeMessageId": format!("hm-boot-{project_id}"),
+                    "requestId": format!("rq-boot-{project_id}"),
                 })),
             )
             .await;
@@ -769,12 +795,72 @@ impl Fx {
             );
         }
         self.clear_records();
-        Seeded {
-            project_id,
-            pm_session,
-            same_session,
-            provider: provider.to_owned(),
+        pm_session
+    }
+
+    fn write_board(&self, dir: &str, runs: usize, waiting: &str) {
+        let runs: Vec<Value> = (1..=runs)
+            .map(|n| {
+                json!({
+                    "run": format!("{dir}-run-{n}"),
+                    "desired": "live",
+                    "card_state": if waiting == "human" { "NEEDS_YOU" } else { "WORKING" },
+                    "waiting": {"kind": waiting},
+                })
+            })
+            .collect();
+        fs::write(
+            self.sub(&format!("board-{dir}.json")),
+            json!({"schema": "af-board/1", "runs": runs, "requests": [], "prs": []}).to_string(),
+        )
+        .expect("project board");
+    }
+
+    async fn wait_board_read(&self, dir: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !fs::read_to_string(self.sub("board-reads.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == dir)
+        {
+            assert!(Instant::now() < deadline, "the board of {dir} was not read");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn fill_seven_slots(&self) {
+        for (dir, runs) in [("busy-1", 2), ("busy-2", 2), ("busy-3", 2), ("busy-4", 1)] {
+            self.write_board(dir, runs, "none");
+            let path = self.make_repo(dir);
+            self.create_project(dir, &path).await;
+            self.wait_board_read(dir).await;
+        }
+    }
+
+    async fn approve(&self, path: &str, body: Value) -> Value {
+        let (status, result) = self
+            .api(Method::POST, &format!("{path}/approve"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    }
+
+    async fn second_project_batch(&self, first: &Seeded) -> (String, Value) {
+        let second = Seeded {
+            project_id: first.other_id.clone(),
+            other_id: first.project_id.clone(),
+            pm_session: self.boot_pm(&first.other_id, &first.provider).await,
+            same_session: first.same_session.clone(),
+            provider: first.provider.clone(),
+        };
+        let ctx_path = self.sub("logs").join("ctx.json");
+        let mut ctx: Value =
+            serde_json::from_str(&fs::read_to_string(&ctx_path).expect("ctx")).expect("ctx json");
+        ctx["projectId"] = json!(second.project_id);
+        ctx["head"] = json!(git(&self.sub("beta"), &["rev-parse", "HEAD"]));
+        fs::write(&ctx_path, ctx.to_string()).expect("ctx");
+        proposed_batch(self, &second).await
     }
 
     fn clear_records(&self) {
@@ -1748,6 +1834,100 @@ async fn first_dispatch_failure_returns_every_consumed_slice() {
         StatusCode::CONFLICT
     );
     assert_eq!(fx.af_start_lines().len(), 1);
+}
+
+#[tokio::test]
+async fn pm_start_goes_ahead_when_another_project_or_the_whole_board_cannot_be_read() {
+    let fx = Fx::start("start-unreadable", &[]).await;
+    fs::write(fx.sub("board-beta.fail"), "").expect("beta is unreadable");
+    let seeded = fx.seed().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fx.wait_board_read("alpha").await;
+    fx.wait_board_read("beta").await;
+    fs::write(fx.sub("board-all.fail"), "").expect("no fresh board");
+    let result = fx.approve(&path, body).await;
+    assert!(result["dispatchError"].is_null(), "{result}");
+    assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn pm_start_skips_runs_waiting_for_a_person_and_defers_when_the_project_is_full() {
+    for (waiting, starts) in [("human", 2), ("none", 0)] {
+        let fx = Fx::start(&format!("start-{waiting}"), &[]).await;
+        fx.write_board("alpha", 2, waiting);
+        let seeded = fx.seed().await;
+        let (path, body) = proposed_batch(&fx, &seeded).await;
+        fx.wait_board_read("alpha").await;
+        let result = fx.approve(&path, body).await;
+        assert_eq!(result["dispatchError"].is_null(), starts == 2, "{result}");
+        if starts == 0 {
+            assert_eq!(result["dispatchError"]["code"], "admission_deferred");
+        }
+        assert_eq!(fx.af_start_lines().len(), starts);
+    }
+}
+
+#[tokio::test]
+async fn pm_start_does_not_pass_the_global_limit_before_the_next_board_read() {
+    for provider in ["claude", "codex"] {
+        let fx = Fx::start(&format!("start-ninth-{provider}"), &[]).await;
+        let seeded = fx.seed_provider(provider).await;
+        fx.fill_seven_slots().await;
+        let (path, body) = proposed_batch(&fx, &seeded).await;
+        fs::write(fx.sub("show-started-run"), "").expect("show the started run");
+        let result = fx.approve(&path, body).await;
+        assert_eq!(
+            result["dispatchError"],
+            json!({
+                "code": "admission_deferred",
+                "message": "global live run capacity is full (8/8)",
+            })
+        );
+        assert_eq!(fx.af_start_lines().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pm_start_in_progress_holds_the_last_slot_and_an_ended_run_gives_it_back() {
+    let fx = Fx::start("start-race", &[]).await;
+    let alpha = fx.seed().await;
+    fx.fill_seven_slots().await;
+    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
+    let (beta_path, beta_body) = fx.second_project_batch(&alpha).await;
+    fs::write(fx.sub("hold-start"), "").expect("hold the start");
+    let race_beta = async {
+        while fx.af_start_lines().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let result = fx.approve(&beta_path, beta_body).await;
+        let starts = fx.af_start_lines().len();
+        fs::remove_file(fx.sub("hold-start")).expect("release the start");
+        (result, starts)
+    };
+    let (alpha_result, (beta_result, starts)) =
+        tokio::join!(fx.approve(&alpha_path, alpha_body), race_beta);
+    assert_eq!(
+        beta_result["dispatchError"]["code"], "admission_deferred",
+        "{beta_result}"
+    );
+    assert_eq!(starts, 1);
+    assert!(alpha_result["dispatchError"].is_null(), "{alpha_result}");
+    assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn pm_start_failure_returns_the_last_slot_at_once() {
+    let fx = Fx::start("start-failed", &[]).await;
+    let alpha = fx.seed().await;
+    fx.fill_seven_slots().await;
+    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
+    let (beta_path, beta_body) = fx.second_project_batch(&alpha).await;
+    fs::write(fx.sub("fail-start-1"), "").expect("fail the first start");
+    let alpha_result = fx.approve(&alpha_path, alpha_body).await;
+    assert_eq!(alpha_result["dispatchError"]["code"], "af_start_declined");
+    let beta_result = fx.approve(&beta_path, beta_body).await;
+    assert!(beta_result["dispatchError"].is_null(), "{beta_result}");
+    assert_eq!(fx.af_start_lines().len(), 3);
 }
 
 #[tokio::test]
