@@ -10,6 +10,7 @@ import {
   subagentStatsTitle,
   until,
 } from "@/lib/format";
+import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -66,6 +67,13 @@ describe("times on a Korean screen", () => {
     expect(messageTimestamp(at(-DAY), "ko", now)).toBe("어제 12:00");
     expect(messageTimestamp(at(-3 * DAY), "ko", now)).toBe("12월 20일 12:00");
   });
+
+  it.each(["inbox.resolved", "settings.network.passwordSetHelp"] as const)(
+    "reads naturally after a day name in %s",
+    (key) => {
+      expect(translate("ko", key, { ago: ago(at(-DAY), "ko", now) })).toMatch(/^어제 [가-힣]/);
+    },
+  );
 
   it("names what a subagent used", () => {
     const stats = { totalTokens: 48_213, toolUses: 23, durationMs: 72_000 };

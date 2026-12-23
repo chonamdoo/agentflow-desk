@@ -100,7 +100,7 @@ export function SessionRow({ session }: { session: Session }) {
             ) : null}
             <span
               className={cn(
-                "w-6 shrink-0 text-right text-3xs tabular-nums transition-opacity group-focus-within/session:opacity-0 group-hover/session:opacity-0 group-has-[[data-state=open]]/session:opacity-0 touch:opacity-0",
+                "min-w-6 shrink-0 whitespace-nowrap text-right text-3xs tabular-nums transition-opacity group-focus-within/session:opacity-0 group-hover/session:opacity-0 group-has-[[data-state=open]]/session:opacity-0 touch:opacity-0",
                 tone === "waiting" ? "font-medium text-status-waiting" : "text-muted-foreground/70",
               )}
             >
