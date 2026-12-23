@@ -707,6 +707,10 @@ impl TurnExecutionEvidence {
         }
     }
 
+    pub fn produced_nothing(&self) -> bool {
+        self.tool_use_count == 0 && self.output_text_bytes == 0
+    }
+
     pub fn is_side_effect_free(&self) -> bool {
         self.tool_use_count == 0
             && self.unknown_tool_or_block_count == 0
