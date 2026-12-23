@@ -191,10 +191,9 @@ async fn release_ended_starts(
             })
         });
         if !is_live {
-            rt.fair.with_scheduler(|scheduler| {
-                scheduler.release_reservation(&start.project_id, &start.request_id)
+            released |= rt.fair.with_scheduler(|scheduler| {
+                scheduler.release_ended_start(&start.project_id, &start.request_id)
             });
-            released = true;
         }
     }
     released
@@ -3392,6 +3391,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn start_called_again_after_a_dropped_call_keeps_its_slot_while_it_runs() {
+        for provider in every_provider() {
+            let rt = capped_runtime(1, 0, 0);
+            let (_, dropped) = start(&rt, "p1", "q1", &provider);
+            rt.fair
+                .with_scheduler(|s| s.open_start_call("p1", "q1", "af-request"));
+            drop(dropped);
+
+            let (again, running) = start(&rt, "p1", "q1", &provider);
+            assert!(again.is_allowed());
+            let empty = FixedBoard(Some(board("p1", &[])));
+            assert!(!release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(
+                !rt.fair
+                    .with_scheduler(|s| s.release_ended_start("p1", "q1"))
+            );
+            assert!(!start(&rt, "p2", "q2", &provider).0.is_allowed());
+
+            drop(running);
+            assert!(release_ended_starts(&rt, &empty, Duration::from_secs(1)).await);
+            assert!(start(&rt, "p2", "q2", &provider).0.is_allowed());
+        }
+    }
+
     #[test]
     fn same_request_id_in_two_projects_takes_two_slots() {
         for provider in every_provider() {
@@ -3409,6 +3433,13 @@ mod tests {
             drop(first);
             assert!(start(&rt, "p2", "other", &provider).0.is_allowed());
             drop(second);
+
+            let rt = capped_runtime(3, 0, 0);
+            poll(&rt, "p1", &[("r-1", "same")]);
+            let (_, _held) = start(&rt, "p2", "same", &provider);
+            let boards = capacity_snapshots_from_fleet(&rt, &BTreeMap::new());
+            let summary = rt.fair.with_scheduler(|s| s.summarize(&boards));
+            assert_eq!((summary.active_reservations, summary.global_usage), (1, 2));
         }
     }
 

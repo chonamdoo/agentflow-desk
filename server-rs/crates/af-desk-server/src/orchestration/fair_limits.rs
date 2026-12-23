@@ -259,6 +259,10 @@ pub struct InFlightReservation {
 }
 
 impl InFlightReservation {
+    fn has_ended(&self) -> bool {
+        self.settled && self.holders == 0
+    }
+
     /// Returns true when the board names this start by its request or run identifier.
     pub fn is_run(&self, run_id: &str, request_id: Option<&str>) -> bool {
         self.board_ids.contains(run_id)
@@ -418,6 +422,7 @@ impl FairScheduler {
     }
 
     /// Releases an in-flight admission reservation when `af start` fails, cancels, or completes.
+    #[cfg(test)]
     pub fn release_reservation(
         &mut self,
         project_id: &str,
@@ -430,16 +435,16 @@ impl FairScheduler {
     /// Drops in-flight reservations that are now reflected as live runs in healthy project snapshots.
     #[cfg(test)]
     pub fn reconcile_reservations(&mut self, snapshots: &[ProjectCapacitySnapshot]) -> usize {
-        let observed = observed_healthy_request_ids(snapshots);
+        let observed = observed_healthy_starts(snapshots);
         let before = self.in_flight_reservations.len();
         self.in_flight_reservations
-            .retain(|_, start| !observed.contains(&start.request_id));
+            .retain(|key, _| !observed.contains(key));
         before.saturating_sub(self.in_flight_reservations.len())
     }
 
     /// Computes fleet-wide admission and live worker process occupancy across all snapshots and unreflected reservations.
     pub fn summarize(&self, snapshots: &[ProjectCapacitySnapshot]) -> FleetCapacitySummary {
-        let observed = observed_healthy_request_ids(snapshots);
+        let observed = observed_healthy_starts(snapshots);
         let mut summary = FleetCapacitySummary {
             global_usage: 0,
             live_worker_processes: 0,
@@ -488,8 +493,8 @@ impl FairScheduler {
         }
 
         if !self.guard_no_inflight_reservation() {
-            for res in self.in_flight_reservations.values() {
-                if observed.contains(&res.request_id) {
+            for (key, res) in &self.in_flight_reservations {
+                if observed.contains(key) {
                     continue;
                 }
                 summary.active_reservations += 1;
@@ -526,7 +531,7 @@ impl FairScheduler {
             });
         }
 
-        let observed = observed_healthy_request_ids(snapshots);
+        let observed = observed_healthy_starts(snapshots);
         let unreflected_by_project = self.unreflected_reservations_by_project(&observed);
 
         let mut saw_any_queued = false;
@@ -900,26 +905,36 @@ impl FairScheduler {
         }
     }
 
-    /// Lists ended starts that no board snapshot has shown yet.
+    /// Lists ended starts that nobody is calling again and that no board snapshot has shown yet.
     pub fn settled_starts(&self) -> Vec<InFlightReservation> {
         self.in_flight_reservations
             .values()
-            .filter(|start| start.settled && !start.shown)
+            .filter(|start| start.has_ended() && !start.shown)
             .cloned()
             .collect()
+    }
+
+    /// Releases an ended start unless it is being called again, and reports whether it did.
+    pub fn release_ended_start(&mut self, project_id: &str, request_id: &str) -> bool {
+        let key = start_key(project_id, request_id);
+        let ended = self
+            .in_flight_reservations
+            .get(&key)
+            .is_some_and(InFlightReservation::has_ended);
+        ended && self.in_flight_reservations.remove(&key).is_some()
     }
 
     #[cfg(test)]
     fn unreflected_reservations_by_project(
         &self,
-        observed: &BTreeSet<String>,
+        observed: &BTreeSet<StartKey>,
     ) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
         if self.guard_no_inflight_reservation() {
             return counts;
         }
-        for res in self.in_flight_reservations.values() {
-            if observed.contains(&res.request_id) {
+        for (key, res) in &self.in_flight_reservations {
+            if observed.contains(key) {
                 continue;
             }
             *counts.entry(res.project_id.clone()).or_insert(0) += 1;
@@ -1086,16 +1101,16 @@ impl FairScheduler {
     }
 }
 
-fn observed_healthy_request_ids(snapshots: &[ProjectCapacitySnapshot]) -> BTreeSet<String> {
+fn observed_healthy_starts(snapshots: &[ProjectCapacitySnapshot]) -> BTreeSet<StartKey> {
     let mut ids = BTreeSet::new();
     for project in snapshots {
         if project.health.is_degraded() {
             continue;
         }
         for run in &project.live_runs {
-            ids.insert(run.run_id.clone());
+            ids.insert(start_key(&project.project_id, &run.run_id));
             if let Some(req_id) = &run.request_id {
-                ids.insert(req_id.clone());
+                ids.insert(start_key(&project.project_id, req_id));
             }
         }
     }
