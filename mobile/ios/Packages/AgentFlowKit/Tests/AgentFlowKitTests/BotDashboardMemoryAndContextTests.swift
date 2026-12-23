@@ -382,18 +382,40 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
     @MainActor
     func testDecidingKeepsItemsAddedWhileTheScreenWasOpen() async {
         let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인")
-        let edited = BotDashboardDecisionItem(itemId: "d1", title: "배포 시각", reason: "새 이유")
         let added = BotDashboardDecisionItem(itemId: "d2", title: "그 사이 더해진 항목")
         let (vm, client) = await decisionScreen([shown])
-        await client.setDashboard(.success(decisionBoard([edited, added])))
+        await client.setDashboard(.success(decisionBoard([shown, added])))
 
         let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
 
         XCTAssertTrue(saved)
-        let expected = [BotDashboardDecisionItem(itemId: "d1", title: "배포 시각", reason: "새 이유", status: .resolved), added]
+        let expected = [BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .resolved), added]
         let sent = await client.sentDecisions
         XCTAssertEqual(sent, [expected])
         XCTAssertEqual(vm.dashboard?.decisionItems, expected)
+    }
+
+    @MainActor
+    func testDecidingAnItemThatChangedMeanwhileOnlyShowsTheNewList() async {
+        let shown = BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인")
+        let cases = [
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 여부", reason: "소유자 확인", status: .dismissed),
+             "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."),
+            (BotDashboardDecisionItem(itemId: "d1", title: "배포 시각", reason: "소유자 확인"),
+             "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.")
+        ]
+        for (latest, message) in cases {
+            let (vm, client) = await decisionScreen([shown])
+            await client.setDashboard(.success(decisionBoard([latest])))
+
+            let saved = await vm.updateDecisionStatus(item: shown, to: .resolved, client: client)
+
+            XCTAssertFalse(saved)
+            XCTAssertEqual(vm.mutationError, message)
+            XCTAssertEqual(vm.dashboard?.decisionItems, [latest])
+            let writes = await client.writeCallCount
+            XCTAssertEqual(writes, 0)
+        }
     }
 
     @MainActor
