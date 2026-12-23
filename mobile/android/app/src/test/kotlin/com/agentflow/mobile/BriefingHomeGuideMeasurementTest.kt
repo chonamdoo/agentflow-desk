@@ -517,15 +517,18 @@ class BriefingHomeGuideMeasurementTest {
 
         selectedProjectId = "proj-supervised"
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("승인 후 수정").assertIsDisplayed()
+        composeRule.onNodeWithText("승인 후 실행").assertIsDisplayed()
 
         selectedProjectId = "proj-auto"
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("자동 수정").assertIsDisplayed()
+        composeRule.onNodeWithText("자동").assertIsDisplayed()
 
         selectedProjectId = "proj-full"
         composeRule.waitForIdle()
         composeRule.onNodeWithText("전체 허용").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-composer-permission-mode").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("묻지 않고 모두 실행해요.").assertIsDisplayed()
 
         selectedProjectId = null
         composeRule.waitForIdle()

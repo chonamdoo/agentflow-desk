@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.BriefingSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
+import com.agentflow.mobile.core.model.PermissionLevel
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeContentState
@@ -88,32 +89,13 @@ fun resolveHomeComposerPermissionMode(
         )
     }
     val projectName = selectedProject?.name ?: "선택한 프로젝트"
-    return when (selectedProject?.autonomy?.trim()?.lowercase()) {
-        "readonly", "read_only", "read-only" -> HomeComposerPermissionMode(
-            label = "읽기 전용",
-            detail = "${projectName}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
-            isReadOnly = true,
-            policyLabel = "프로젝트 읽기 전용",
+    return PermissionLevel.from(selectedProject?.autonomy)?.let { level ->
+        HomeComposerPermissionMode(
+            label = level.labelKo,
+            detail = if (level == PermissionLevel.AUTO) "${projectName}는 ${level.descriptionKo}" else level.descriptionKo,
+            isReadOnly = level == PermissionLevel.READ_ONLY,
+            policyLabel = level.labelKo,
         )
-        "supervised" -> HomeComposerPermissionMode(
-            label = "승인 후 수정",
-            detail = "파일을 바꾸기 전에 확인 탭에서 변경 내용을 먼저 검토하고 승인합니다.",
-            isReadOnly = false,
-            policyLabel = "승인 후 수정 (supervised)",
-        )
-        "auto" -> HomeComposerPermissionMode(
-            label = "자동 수정",
-            detail = "${projectName}는 작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
-            isReadOnly = false,
-            policyLabel = "자동 수정 (auto)",
-        )
-        "full" -> HomeComposerPermissionMode(
-            label = "전체 허용",
-            detail = "${projectName}는 전체 허용(full) 정책이라 별도 승인 없이 작업이 실행될 수 있습니다.",
-            isReadOnly = false,
-            policyLabel = "전체 허용 (full)",
-        )
-        else -> null
     }
 }
 
