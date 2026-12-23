@@ -632,6 +632,7 @@ async fn every_registered_and_unseen_provider_gets_the_same_result() {
          WHERE key = 'bot_provider_pref:{unseen}' AND instr(value, '\"claude\"') > 0"
     ));
     bots.push((UNSEEN_PROVIDER, unseen));
+    let project = fx.create_repo_project().await;
 
     for (index, (provider, bot)) in bots.iter().enumerate() {
         let approval = fx.ask_boot(bot).await;
@@ -644,6 +645,15 @@ async fn every_registered_and_unseen_provider_gets_the_same_result() {
             "approval_not_approved_or_consumed",
         );
         assert_eq!(fx.ios_boots(), index + 1, "{provider}");
+
+        let (approval, body) = fx.ask_delegation(bot, &project).await;
+        let (status, approved) = fx.screen_approve(bot, &approval).await;
+        assert_eq!(status, StatusCode::OK, "{provider}: {approved}");
+        assert_eq!(approved["status"], "approved", "{provider}: {approved}");
+        let path = format!("/api/bots/{bot}/delegate-af");
+        fx.assert_delegates_exactly_once(&path, &approval, &body)
+            .await;
+        assert_eq!(fx.af_starts(), index + 1, "{provider}");
     }
 }
 
@@ -930,6 +940,7 @@ async fn screen_approval_lets_a_bot_and_a_room_delegate_exactly_once() {
             Method::POST,
             "/api/bots/rooms",
             Some(json!({
+                "roomId": "room-delegate",
                 "name": "room",
                 "mode": "coordinator",
                 "members": [bot],
@@ -938,20 +949,23 @@ async fn screen_approval_lets_a_bot_and_a_room_delegate_exactly_once() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{room}");
-    let room_id = room["room"]["roomId"].as_str().expect("roomId");
+    let phone = fx.pair("mobile:standard").await;
 
-    for path in [
-        format!("/api/bots/{bot}/delegate-af"),
-        format!("/api/bots/rooms/{room_id}/delegate-af"),
-    ] {
-        let (approval, mut body) = fx.ask_delegation(&bot, &project).await;
-        body["botId"] = json!(bot);
-        let (status, approved) = fx.screen_approve(&bot, &approval).await;
-        assert_eq!(status, StatusCode::OK, "{path}: {approved}");
-        assert_eq!(approved["status"], "approved", "{path}: {approved}");
-        assert_eq!(fx.row(&approval).status, "approved");
-        fx.assert_delegates_exactly_once(&path, &approval, &body)
-            .await;
+    for (who, bearer) in [("owner", TOKEN), ("phone", phone.as_str())] {
+        for path in [
+            format!("/api/bots/{bot}/delegate-af"),
+            "/api/bots/rooms/room-delegate/delegate-af".to_string(),
+        ] {
+            let (approval, mut body) = fx.ask_delegation(&bot, &project).await;
+            body["botId"] = json!(bot);
+            let row = fx.row(&approval);
+            let (status, approved) = screen_approve(fx.port(), bearer, &bot, &approval, &row).await;
+            assert_eq!(status, StatusCode::OK, "{who} {path}: {approved}");
+            assert_eq!(approved["status"], "approved", "{who} {path}: {approved}");
+            assert_eq!(fx.row(&approval).status, "approved");
+            fx.assert_delegates_exactly_once(&path, &approval, &body)
+                .await;
+        }
     }
 }
 
