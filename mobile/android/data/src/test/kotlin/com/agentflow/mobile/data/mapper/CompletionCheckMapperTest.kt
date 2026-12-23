@@ -39,8 +39,12 @@ class CompletionCheckMapperTest {
             {"index":1,"command":"sleep 900","exitCode":null,"timedOut":true,"logTailBytes":0}],
             "autoTurnIds":$autoTurnIds,"updatedAt":"2026-12-22T04:00:00Z"}"""
 
-    private fun detail(items: List<String>, turns: List<String> = emptyList()): ProjectSessionDetail {
-        val body = """{"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"local-llm"},
+    private fun detail(
+        items: List<String>,
+        turns: List<String> = emptyList(),
+        provider: String = "local-llm",
+    ): ProjectSessionDetail {
+        val body = """{"session":{"id":"s-1","projectId":"proj-1","title":"대화","status":"idle","provider":"$provider"},
             "threads":[],"turns":[${turns.joinToString(",")}],"items":[${items.joinToString(",")}],"queuedMessages":[]}"""
         return DeskMappers.mapSessionDetail(json.decodeFromString(SessionDetailResponseDto.serializer(), body), "s-1")
     }
@@ -70,6 +74,24 @@ class CompletionCheckMapperTest {
             listOf(CompletionCheckFailure("pnpm test", 1, false), CompletionCheckFailure("sleep 900", null, true)),
             check.failures,
         )
+    }
+
+    @Test
+    fun everyProviderReadsTheSameCheckAndHidesTheSameAutomaticMessage() {
+        for (provider in listOf("claude", "codex", "agy", "local-llm")) {
+            val detail = detail(
+                listOf(
+                    row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+                    row(2, "t-1", check()),
+                    row(3, "t-2", userMessage("u-2", "실패 로그", origin = "completion_check")),
+                ),
+                provider = provider,
+            )
+            assertEquals(provider, detail.session.provider)
+            assertEquals(provider, listOf("u-1"), detail.messages.map { it.messageId })
+            assertEquals(provider, listOf("retry_running"), detail.completionChecks.map { it.state })
+            assertEquals(provider, listOf(AutomaticReturn("u-2", 1, "u-1")), detail.automaticReturns)
+        }
     }
 
     @Test
