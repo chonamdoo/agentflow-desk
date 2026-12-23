@@ -18,6 +18,10 @@ const KIND_LABELS: Readonly<Record<OutboundSendPreview["kind"], string>> = {
   linkedin: "LinkedIn",
 };
 
+export function sendChannelName(preview: OutboundSendPreview): string {
+  return Object.hasOwn(KIND_LABELS, preview.kind) ? KIND_LABELS[preview.kind] : preview.kind;
+}
+
 export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreviewCardProps) {
   return (
     <div
@@ -38,7 +42,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
           className="font-mono break-all text-foreground"
           data-testid={`send-preview-target-${cardId}`}
         >
-          [{KIND_LABELS[preview.kind]}] {preview.recipientsOrTarget.join(", ")}
+          [{sendChannelName(preview)}] {preview.recipientsOrTarget.join(", ")}
         </dd>
         <dt className="font-semibold text-muted-foreground">계정</dt>
         <dd className="font-mono break-all text-foreground">{preview.accountLabel}</dd>

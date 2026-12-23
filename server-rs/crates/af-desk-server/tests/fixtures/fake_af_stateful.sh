@@ -50,6 +50,8 @@ card_state_of() {
     printf CANCELLED
   elif [ "$desired" = done ]; then
     printf READY_TO_MERGE
+  elif [ "$(read_file "$d/waiting_kind" "")" = human ]; then
+    printf NEEDS_YOU
   elif [ -d "$d/lock" ]; then
     printf WORKING
   else
@@ -224,8 +226,12 @@ case "$cmd" in
     if [ "$all" -eq 1 ]; then
       [ -f "$st/status_delay" ] && sleep "$(cat "$st/status_delay")"
       runs=$(all_runs)
-      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}],"global":{}}\n' \
-        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
+      broken=""
+      if [ -f "$st/unreadable_project" ]; then
+        broken=$(printf ',{"id":"%s","path":"/nowhere","error":"cannot read"}' "$(cat "$st/unreadable_project")")
+      fi
+      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}%s],"global":{}}\n' \
+        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" "$broken"
       exit 0
     fi
     if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then

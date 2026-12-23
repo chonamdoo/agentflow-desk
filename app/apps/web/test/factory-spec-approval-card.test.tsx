@@ -1,8 +1,12 @@
 import { FactoryItem } from "@codeden/contracts";
 import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RetryButton } from "@/components/factory/retry-button";
 import { InboxSpecDecision, SpecApprovalCard } from "@/components/factory/spec-approval";
+import { httpFactoryApi } from "@/lib/api/factory-api";
+import { createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { FactoryItemPage } from "@/routes/factory-item";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -69,6 +73,8 @@ const item = (patch: Partial<FactoryItem>): FactoryItem =>
 const card = () => screen.getByTestId("spec-approval").textContent ?? "";
 
 describe("the spec card after a request for changes (#365)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it("says the agent revises the spec while it does", () => {
     renderWithClient(<SpecApprovalCard item={item({})} projectId="p-app" />);
     expect(card()).toMatch(/the agent revises its analysis/);
@@ -81,12 +87,86 @@ describe("the spec card after a request for changes (#365)", () => {
       <SpecApprovalCard item={item({ specApproval })} projectId="p-app" />,
     );
     expect(card()).toContain("It isn't sent to the agent automatically yet.");
+    expect(card()).toContain("If spec approval is off by then, it starts right away.");
     expect(card()).not.toMatch(/revises its analysis/);
     unmount();
     renderWithClient(
       <SpecApprovalCard item={item({ specApproval, stage: "backlog" })} projectId="p-app" />,
     );
-    expect(card()).toContain("It asks for your approval again when its turn comes.");
+    expect(card()).toContain("It asks for your approval again when its turn comes");
+    expect(card()).toContain("If spec approval is off by then, it starts right away.");
+  });
+
+  it("doesn't offer Retry or an approval once the work runs without one", () => {
+    const spec = item({}).specApproval;
+    const running = item({ specApproval: spec && { ...spec, sentAt: null }, runId: "run-1" });
+    renderWithClient(
+      <>
+        <SpecApprovalCard item={running} projectId="p-app" />
+        <RetryButton item={running} projectId="p-app" />
+      </>,
+    );
+    expect(card()).toContain("The agent started without the changes you asked for.");
+    expect(card()).toContain("Also offer JSON");
+    expect(card()).not.toMatch(/revises its analysis|asks for your approval again/);
+    expect(screen.queryByTestId("factory-retry")).toBeNull();
+  });
+
+  const run = "run-1";
+  const pr = { number: 9, url: "https://github.com/acme/app/pull/9" };
+  const verifying = { stage: "verifying", substage: "gates", run, done_sha: "a1", pr };
+  const building = { stage: "building", request_id: "r1" };
+
+  it.each([
+    ["is being verified", verifying, "started"],
+    ["is ready", { stage: "ready", run, done_sha: "a1", pr, head_sha: "a1" }, "started"],
+    [
+      "is held while verified",
+      { stage: "held", reason: "too_large", previous: verifying },
+      "started",
+    ],
+    [
+      "is held while built",
+      { stage: "held", reason: "too_large", previous: { ...building, run } },
+      "started",
+    ],
+    [
+      "is watched after the merge",
+      { stage: "watching", merge_sha: "a1", since: revised },
+      "started",
+    ],
+    ["is merged", { stage: "merged", merge_sha: "a1" }, "started"],
+    ["is reverted", { stage: "reverted", revert_pr: 10 }, "started"],
+    [
+      "is held before it ran",
+      { stage: "held", reason: "too_large", previous: { ...building, run: null } },
+      "stopped",
+    ],
+    ["failed", { stage: "failed", code: "af_error", aborted_by_human: false }, "stopped"],
+    ["is rejected", { stage: "rejected", reason: "declined" }, "stopped"],
+  ] as const)("says the changes weren't sent when the server's item %s", async (_, data, said) => {
+    const specApproval = { ...item({}).specApproval, sentAt: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          id: "item-1",
+          projectId: "p-app",
+          workKey: "issue:170",
+          stage: data.stage,
+          updatedAt: revised,
+          item: { id: "item-1", title: "Add CSV export", data, specApproval },
+        }),
+      ),
+    );
+    const read = await httpFactoryApi(createFetcher("http://localhost")).item("p-app", "item-1");
+    renderWithClient(<SpecApprovalCard item={read.item} projectId="p-app" />);
+    expect(card()).toContain(
+      said === "started"
+        ? "The agent started without the changes you asked for."
+        : "This item stopped. The changes you asked for weren't sent to the agent.",
+    );
+    expect(card()).not.toContain("before the agent submitted a revised spec");
   });
 
   it("shows the final decision once the revised analysis decided not to build it", () => {
@@ -172,6 +252,32 @@ describe("the decision on an inbox spec", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec").value).toBe(
       "Also offer JSON",
     );
+  });
+
+  it("keeps what you were writing on the item page when a later read fails", async () => {
+    let down = false;
+    const client = createMockClient();
+    vi.spyOn(client.factory, "item").mockImplementation(async () => {
+      if (down) throw new Error("offline");
+      return { item: { ...pending, projectId: "p-storefront" }, cost: null };
+    });
+    const { queryClient } = renderWithClient(
+      <FactoryItemPage projectId="p-storefront" itemId="item-1" />,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    const words = () => screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec");
+    fireEvent.change(words(), { target: { value: "Also offer JSON" } });
+    down = true;
+    await act(() => queryClient.refetchQueries());
+    expect(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .some((q) => q.state.error),
+    ).toBe(true);
+    expect(words().value).toBe("Also offer JSON");
   });
 
   it("says why when the spec can't be read", async () => {

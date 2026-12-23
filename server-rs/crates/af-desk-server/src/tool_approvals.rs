@@ -1599,8 +1599,14 @@ fn list_approvals(
     broker: &ToolApprovalBroker,
     session: Option<&str>,
     status: Option<&str>,
+    allowed: Option<&[String]>,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    Ok(broker.listed(db.list_session_tool_approvals(session, status, &Utc::now().to_rfc3339())?))
+    Ok(broker.listed(db.list_session_tool_approvals_in_projects(
+        session,
+        status,
+        allowed,
+        &Utc::now().to_rfc3339(),
+    )?))
 }
 
 pub async fn handle_route(
@@ -1610,6 +1616,7 @@ pub async fn handle_route(
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
     if *method == Method::GET && trimmed == "/tool-approvals" {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
         let session_filter = q
             .get("sessionId")
@@ -1631,6 +1638,7 @@ pub async fn handle_route(
                 &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
+                scope.allowed_in(d)?.as_deref(),
             )
         })
         .await;
@@ -1682,7 +1690,13 @@ pub async fn handle_route(
                 .map(ToString::to_string);
             let broker = Arc::clone(&ctx.state.tool_approvals);
             let res = run_db(ctx.db, move |d| {
-                list_approvals(d, &broker, Some(&session_id), status_filter.as_deref())
+                list_approvals(
+                    d,
+                    &broker,
+                    Some(&session_id),
+                    status_filter.as_deref(),
+                    None,
+                )
             })
             .await;
             return Some(match res {
@@ -2186,7 +2200,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied() {
+    async fn request_user_question_waiter_drop_by_turn_expiry_attributes_cancelled_not_user_denied()
+    {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),

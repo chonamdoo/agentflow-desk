@@ -5,7 +5,7 @@ export const VIEW_ONLY_CHANGE_REASON = "보기만 권한에서는 변경할 수 
 const OTHER_DEVICE_REASON = "연결된 기기에서는 할 수 없는 작업입니다.";
 
 const DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
-const BOT_PATH = /^\/api\/bots(?:\/|$)/;
+const BOT_PATH = /^\/api\/(?:bots(?:\/|$)|schedules\/parse$)/;
 const MESSAGE_PATH = /^\/api\/bots\/(?:rooms\/)?[^/]+\/messages$/;
 const CLOSED_TO_EVERY_DEVICE = /^\/api\/bots\/(?:import|packs|templates|backups)(?:\/|$)/;
 
