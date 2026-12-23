@@ -172,6 +172,8 @@ data class ProjectSessionUiState(
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
     val awaitingRefresh: Boolean = false,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -282,6 +284,7 @@ class ProjectSessionViewModel internal constructor(
     private var pendingRecallFingerprint: PendingRecallSendFingerprint? = null
     private var pendingRecallClientMessageId: String? = null
     private var visibleSessionId: String? = null
+    private var focusItemId: String? = null
     private val subagentCoordinator = SubagentControlCoordinator()
     private val subagentStopJobs = mutableMapOf<String, Job>()
     private var subagentStopEpoch: Long = 0L
@@ -345,6 +348,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun resetConnection() {
         visibleSessionId = null
+        focusItemId = null
         activeSendId = null
         loadGeneration += 1L
         expectActivePollsRemaining = 0
@@ -421,10 +425,13 @@ class ProjectSessionViewModel internal constructor(
         sessionId: String,
         projectName: String = "",
         cachedSession: ProjectSessionSummary? = null,
+        focusItemId: String? = null,
     ) {
         val current = mutableState.value
         val sameSession = current.sessionId == sessionId
         val wasVisible = visibleSessionId == sessionId
+        val focusChanged = this.focusItemId != focusItemId
+        this.focusItemId = focusItemId
         visibleSessionId = sessionId
         mutableState.value = if (sameSession) {
             val nextSubagents = if (!wasVisible) {
@@ -440,6 +447,7 @@ class ProjectSessionViewModel internal constructor(
                 errorMessage = null,
                 isConnectionLost = false,
                 subagents = nextSubagents,
+                awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
         } else {
             saveCurrentSessionDraft()
@@ -488,7 +496,7 @@ class ProjectSessionViewModel internal constructor(
             )
         }
         ensureRealtime(sessionId)
-        if (!sameSession || !wasVisible || loadJob?.isActive != true) {
+        if (!sameSession || !wasVisible || loadJob?.isActive != true || focusChanged) {
             loadInternal(sessionId, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
         }
@@ -567,7 +575,7 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
-    fun setVisible(sessionId: String, visible: Boolean) {
+    fun setVisible(sessionId: String, visible: Boolean, focusItemId: String? = this.focusItemId) {
         if (!visible) {
             if (visibleSessionId == sessionId) {
                 visibleSessionId = null
@@ -641,6 +649,7 @@ class ProjectSessionViewModel internal constructor(
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
             visibleSessionId = sessionId
+            this.focusItemId = focusItemId
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
@@ -2954,7 +2963,8 @@ class ProjectSessionViewModel internal constructor(
     ): LoadOutcome {
         val requestGeneration = ++loadGeneration
         val capturedSubagentEpoch = subagentStopEpoch
-        val result = repository.loadSession(sessionId)
+        val around = focusItemId
+        val result = if (around == null) repository.loadSession(sessionId) else repository.loadSessionAround(sessionId, around)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
             visibleSessionId != sessionId
@@ -3074,6 +3084,8 @@ class ProjectSessionViewModel internal constructor(
             messages = detail.messages,
             isLoading = false,
             awaitingRefresh = false,
+            resumesAtMessageId = detail.resumesAtMessageId,
+            hasEarlierTurns = detail.hasEarlierTurns,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,

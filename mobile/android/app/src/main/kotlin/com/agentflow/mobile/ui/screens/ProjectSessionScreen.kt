@@ -252,6 +252,11 @@ fun ProjectSessionScreen(
                     }
                 }
             }
+            if (state.hasEarlierTurns) {
+                item(key = "search-window-line") {
+                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
+                }
+            }
             if (state.sessionId.isNotBlank()) {
                 item(key = "session-work-items") {
                     SessionWorkItemsSection(
@@ -337,6 +342,9 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+                if (state.messages[index].messageId == state.resumesAtMessageId) {
+                    SearchWindowLine("중간 대화는 생략했어요")
+                }
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
                     val requestId = userQuestion.requestId

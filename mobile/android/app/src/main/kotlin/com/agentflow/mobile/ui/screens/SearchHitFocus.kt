@@ -1,5 +1,12 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.ui.components.ChatFocus
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 
@@ -17,3 +24,14 @@ internal fun searchHitMissing(state: ProjectSessionUiState, itemId: String?): Bo
         !state.awaitingRefresh &&
         state.errorMessage == null &&
         state.messages.none { it.messageId == itemId }
+
+@Composable
+internal fun SearchWindowLine(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = AgentFlowTokens.colors.fg3,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}

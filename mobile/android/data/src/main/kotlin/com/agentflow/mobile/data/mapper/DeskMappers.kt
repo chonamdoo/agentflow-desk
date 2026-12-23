@@ -141,6 +141,7 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
@@ -1104,6 +1105,26 @@ object DeskMappers {
             session = session,
             messages = messages,
             subagents = validatedSubagents,
+        )
+    }
+
+    fun mapSessionWindow(dto: SessionWindowResponseDto, fallbackSessionId: String): ProjectSessionDetail {
+        val older = dto.focused?.items.orEmpty()
+        val detail = mapSessionDetail(
+            SessionDetailResponseDto(dto.session, older + dto.items, dto.focused?.threads.orEmpty() + dto.threads),
+            fallbackSessionId,
+        )
+        val recent = dto.items.mapTo(mutableSetOf()) { entry ->
+            (entry.item as? JsonObject)?.get("id").primitiveContentOrNull()?.takeIf { it.isNotBlank() }
+                ?: "${entry.turnId}-${entry.position}"
+        }
+        val onlyOneOlderTurn = older.isNotEmpty() && dto.earlierTurns == 1
+        val adjacent = onlyOneOlderTurn ||
+            (older.isNotEmpty() && dto.items.minOfOrNull { it.position } == older.maxOf { it.position } + 1)
+        val skipsTurns = !adjacent && detail.messages.any { it.messageId !in recent }
+        return detail.copy(
+            resumesAtMessageId = if (skipsTurns) detail.messages.firstOrNull { it.messageId in recent }?.messageId else null,
+            hasEarlierTurns = dto.hasMoreTurns && !onlyOneOlderTurn,
         )
     }
 

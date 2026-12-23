@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +18,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.ui.components.ChatFocus
+import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.searchHitFocus
 import com.agentflow.mobile.ui.screens.searchHitMissing
@@ -150,6 +152,38 @@ class SearchHitFocusScreenTest {
         show("m2")
         compose.onNodeWithText("알림 2 끝").assertIsDisplayed()
         compose.onNodeWithText(notice).assertDoesNotExist()
+    }
+
+    @Test
+    fun aWindowedConversationSaysWhatWasLeftOut() {
+        shown = conversation(4).copy(hasEarlierTurns = true, resumesAtMessageId = "m3")
+        show("m2")
+        compose.onNodeWithText("찾은 메시지와 최근 대화만 불러왔어요.").assertIsDisplayed()
+        compose.onNodeWithText("중간 대화는 생략했어요").assertIsDisplayed()
+    }
+
+    @Test
+    fun aWholeConversationHasNoLeftOutLines() {
+        shown = conversation(4)
+        show("m2")
+        compose.onNodeWithText("찾은 메시지와 최근 대화만 불러왔어요.").assertDoesNotExist()
+        compose.onNodeWithText("중간 대화는 생략했어요").assertDoesNotExist()
+    }
+
+    @Test
+    fun aListThatFillsLateStillGoesToTheHit() {
+        var rows by mutableStateOf(0)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ChatScreenList(conversationKey = "s1", hasMessages = rows > 0, focus = ChatFocus("m30", 10)) {
+                    items(rows) { Text("늦게 온 $it 끝") }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { rows = 40 }
+        compose.waitForIdle()
+        compose.onNodeWithText("늦게 온 30 끝").assertIsDisplayed()
     }
 
     @Test

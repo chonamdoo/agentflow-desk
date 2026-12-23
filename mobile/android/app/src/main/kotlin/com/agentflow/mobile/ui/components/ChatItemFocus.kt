@@ -10,6 +10,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.first
 
 data class ChatFocus(val key: String, val itemsBelow: Int)
 
@@ -28,9 +29,9 @@ internal fun ChatFocusEffect(
         if (!followed) follow.onUserScroll()
         if (!shown) {
             withFrameNanos { }
-            val target = latest ?: return@LaunchedEffect
-            val index = state.layoutInfo.totalItemsCount - 1 - target.itemsBelow
-            if (index < 0) return@LaunchedEffect
+            val index = snapshotFlow {
+                latest?.let { state.layoutInfo.totalItemsCount - 1 - it.itemsBelow } ?: -1
+            }.first { it >= 0 }
             state.scrollToItem(index)
             shown = true
         }
