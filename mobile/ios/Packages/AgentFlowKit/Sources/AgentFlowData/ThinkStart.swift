@@ -33,3 +33,15 @@ extension WorkspaceClient {
         }
     }
 }
+
+extension DtoMapper {
+    static func mapThinkSessions(_ snapshot: SnapshotResponseDTO) -> [ProjectSessionSummary] {
+        let modes: Set<String> = ["general", "ideation", "doc"]
+        let blank: (String?) -> Bool = { ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return (snapshot.sessions ?? [])
+            .filter { modes.contains($0.sessionMode ?? "") && blank($0.projectId) && blank($0.archivedAt) }
+            .reversed()
+            .prefix(5)
+            .map { mapProjectSession($0, projectName: "생각 정리") }
+    }
+}

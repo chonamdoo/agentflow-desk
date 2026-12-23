@@ -94,11 +94,24 @@ final class ProjectNoteThinking {
                 await notes.clear(ifStill: text, from: editor, to: client)
                 opened(sessionId)
             } catch {
-                let reason = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
-                failures[slot] = "생각 세션을 시작할 수 없습니다. \(reason)"
+                failures[slot] = Self.message(for: error)
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
+    }
+
+    private static func message(for error: Error) -> String {
+        let unanswered = "응답을 받지 못했어요. 대화가 시작됐을 수 있으니 지난 생각 정리를 확인해 주세요."
+        guard let failure = error as? DomainError else { return unanswered }
+        switch failure {
+        case .serverRefused, .invalidInput, .unauthorized, .keychainLocked:
+            break
+        case .transportFailure(let kind, _) where kind.requestNeverLeftDevice:
+            break
+        default:
+            return unanswered
+        }
+        return "생각 세션을 시작할 수 없습니다. \(failure.userFacingMessageKo)"
     }
 }
 
@@ -136,6 +149,54 @@ struct ProjectNoteThinkButton: View {
                 Text(failure)
                     .font(.footnote)
                     .accessibilityIdentifier("project-note-think-failure")
+            }
+        }
+    }
+}
+
+struct ProjectNoteEraseButton: View {
+    let hasMemo: Bool
+    let sending: Bool
+    let erase: () -> Void
+    @State private var asking = false
+
+    var body: some View {
+        Button("지우기", role: .destructive) { asking = true }
+            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .disabled(!hasMemo || sending)
+            .accessibilityIdentifier("project-note-erase")
+            .alert("메모를 지울까요?", isPresented: $asking) {
+                Button("지우기", role: .destructive) {
+                    if !sending { erase() }
+                }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text("이 iPhone에 남긴 메모를 지워요. 이미 보낸 대화는 그대로예요.")
+            }
+    }
+}
+
+struct ProjectNotePastThoughts: View {
+    let sessions: [ProjectSessionSummary]
+    let open: @MainActor (String) -> Void
+
+    var body: some View {
+        if !sessions.isEmpty {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                SectionHeading(text: "지난 생각 정리")
+                VStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(sessions) { session in
+                        Button { open(session.id) } label: {
+                            NavRowLabel(
+                                title: session.title,
+                                subtitle: session.updatedAt?.formatted(date: .abbreviated, time: .shortened)
+                            )
+                        }
+                        .accessibilityIdentifier("project-note-past-\(session.id)")
+                    }
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .agentFlowCard()
             }
         }
     }

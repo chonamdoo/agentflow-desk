@@ -52,6 +52,7 @@ final class ProjectNotes {
 struct ProjectWorkspaceTools: View {
     let project: ProjectSummary
     let connection: ConnectionStore
+    var projects: ProjectsStore? = nil
     @Environment(ProjectNotes.self) private var notes
     @Environment(AppRouter.self) private var router: AppRouter?
     @State private var panel: Panel?
@@ -100,7 +101,8 @@ struct ProjectWorkspaceTools: View {
                         opened: { sessionId in
                             self.panel = nil
                             router?.push(.thinkSession(sessionId: sessionId))
-                        }
+                        },
+                        projects: projects
                     ) { text in
                         notes.thinking.keep(text, from: opened, notes: notes, connection: connection)
                     }
@@ -119,32 +121,62 @@ struct ProjectScratchpad: View {
     let notes: ProjectNotes
     let connection: ConnectionStore
     let opened: @MainActor (String) -> Void
+    var projects: ProjectsStore? = nil
     let save: (String) -> Void
     @Environment(\.dismiss) var dismiss
+    @State var erased = false
+
+    private var original: String { erased ? "" : note }
+
+    func erase() {
+        draft = ""
+        erased = true
+        save("")
+    }
 
     var body: some View {
+        let sending = notes.thinking.isSending(editor)
+        let kept = notes.value(for: editor.project, in: editor.scope)
         NavigationStack {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("이 기기에만 암호화해 저장합니다.")
-                    .font(.footnote)
-                TextEditor(text: $draft)
-                    .accessibilityLabel("다음에 살펴볼 내용")
-                    .agentFlowCard()
-                    .disabled(notes.thinking.isSending(editor))
-                ProjectNoteThinkButton(
-                    text: draft, editor: editor, notes: notes, connection: connection, opened: opened
-                )
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    Text("이 iPhone에만 남아요. 누르기 전에는 보내지 않아요.")
+                        .font(.footnote)
+                        .accessibilityIdentifier("project-note-local")
+                    TextEditor(text: $draft)
+                        .accessibilityLabel("다음에 살펴볼 내용")
+                        .frame(minHeight: 200)
+                        .agentFlowCard()
+                        .disabled(sending)
+                    ProjectNoteThinkButton(
+                        text: draft, editor: editor, notes: notes, connection: connection,
+                        opened: { sessionId in
+                            projects?.send(.load)
+                            opened(sessionId)
+                        }
+                    )
+                    ProjectNoteEraseButton(
+                        hasMemo: !draft.isEmpty || !kept.isEmpty, sending: sending, erase: erase
+                    )
+                    ProjectNotePastThoughts(sessions: projects?.state.thinkSessions ?? []) { sessionId in
+                        if draft != original && !draft.isEmpty { save(draft) }
+                        opened(sessionId)
+                    }
+                }
+                .padding(AgentFlowSpace.u4)
             }
-            .padding(AgentFlowSpace.u4)
             .navigationTitle("생각 정리")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") { save(draft); dismiss() }.disabled(draft == note)
+                    Button("저장") { save(draft); dismiss() }.disabled(draft == original)
                 }
             }
         }
-        .interactiveDismissDisabled(note != draft)
+        .interactiveDismissDisabled(original != draft)
+        .onChange(of: notes.thinking.failure(editor)) { _, failure in
+            if failure != nil { projects?.send(.load) }
+        }
     }
 }
 

@@ -1076,9 +1076,10 @@ public final class AppStores {
                 requests.directory?.cancel()
                 requests.directory = Task {
                     do {
-                        let loaded = try await projectRepo.fetchProjectsWithCapabilities()
+                        let loaded = try await projectRepo.fetchProjectDirectory()
                         guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
+                        dispatch(.thinkSessionsLoaded(loaded.thinkSessions))
                     } catch {
                         guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         notifyIfUnauthorized(error)

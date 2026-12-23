@@ -2742,6 +2742,7 @@ public struct ProjectsState: Sendable, Equatable {
     public var materialPreviewError: String?
     public var isLoading: Bool
     public var errorMessage: String?
+    public var thinkSessions: [ProjectSessionSummary]
 
     public init(
         projects: [ProjectSummary] = [],
@@ -2755,7 +2756,8 @@ public struct ProjectsState: Sendable, Equatable {
         materialPreviewLoadingId: String? = nil,
         materialPreviewError: String? = nil,
         isLoading: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        thinkSessions: [ProjectSessionSummary] = []
     ) {
         self.projects = projects
         self.serverCapabilities = serverCapabilities
@@ -2769,6 +2771,7 @@ public struct ProjectsState: Sendable, Equatable {
         self.materialPreviewError = materialPreviewError
         self.isLoading = isLoading
         self.errorMessage = errorMessage
+        self.thinkSessions = thinkSessions
     }
 }
 
@@ -2776,6 +2779,7 @@ public enum ProjectsIntent: Sendable, Equatable {
     case load
     case loaded([ProjectSummary])
     case loadedWithCapabilities([ProjectSummary], PhaseBServerCapabilities)
+    case thinkSessionsLoaded([ProjectSessionSummary])
     case selectProject(String)
     case issuesLoaded([IssueSummary])
     case loadMaterials(projectId: String, query: String? = nil)
@@ -2811,10 +2815,15 @@ public struct ProjectsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchProjects])
 
         case .loaded(let projects):
+            next.thinkSessions = []
             return Self.applyLoaded(projects: projects, capabilities: nil, into: next)
 
         case .loadedWithCapabilities(let projects, let capabilities):
             return Self.applyLoaded(projects: projects, capabilities: capabilities, into: next)
+
+        case .thinkSessionsLoaded(let sessions):
+            next.thinkSessions = sessions
+            return ReduceResult(state: next)
 
         case .selectProject(let id):
             guard next.projects.contains(where: { $0.id == id }) else { return ReduceResult(state: next) }

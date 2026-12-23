@@ -50,6 +50,53 @@ final class ProjectNoteThinkTests: XCTestCase {
         return notes.value(for: "atlas", in: phone.editor.scope)
     }
 
+    private static func row(
+        _ id: String, mode: String? = "ideation", project: String? = nil, archived: String? = nil,
+        provider: String = "codex"
+    ) -> [String: Any] {
+        var row: [String: Any] = [
+            "id": id, "title": "제목 \(id)", "provider": provider, "updatedAt": 1_700_000_000_000
+        ]
+        if let mode { row["sessionMode"] = mode }
+        if let project { row["projectId"] = project }
+        if let archived { row["archivedAt"] = archived }
+        return row
+    }
+
+    private func directory(_ sessions: [[String: Any]], on phone: Phone) async throws
+        -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities, thinkSessions: [ProjectSessionSummary]) {
+        let snapshot: [String: Any] = [
+            "projects": [["id": "atlas", "name": "Atlas", "path": "/work/atlas"]], "sessions": sessions
+        ]
+        let data = try JSONSerialization.data(withJSONObject: snapshot)
+        phone.desk.server.reply("GET /api/snapshot", String(decoding: data, as: UTF8.self))
+        return try await phone.desk.repository.fetchProjectDirectory()
+    }
+
+    private func projects(
+        _ sessions: [ProjectSessionSummary] = [],
+        effect: @escaping @MainActor (ProjectsEffect) -> Void = { _ in }
+    ) -> ProjectsStore {
+        ProjectsStore(initialState: ProjectsState(thinkSessions: sessions), reducer: ProjectsReducer()) { next, _ in
+            effect(next)
+        }
+    }
+
+    private func sheet(
+        _ memo: String, on phone: Phone, projects: ProjectsStore? = nil,
+        opened: @escaping @MainActor (String) -> Void = { _ in },
+        save: @escaping (String) -> Void = { _ in }
+    ) -> ProjectScratchpad {
+        ProjectScratchpad(
+            note: memo, draft: memo, editor: phone.editor, notes: phone.notes, connection: phone.connection,
+            opened: opened, projects: projects, save: save
+        )
+    }
+
+    private func past(_ screen: HostedScreen) -> Set<String> {
+        Set(screen.identifiers().filter { $0.hasPrefix("project-note-past-") })
+    }
+
     private func failed(_ phone: Phone) async {
         await waitForScreen("실패가 보임") {
             phone.notes.thinking.failure(phone.editor) != nil && !phone.notes.thinking.isSending(phone.editor)
@@ -91,6 +138,7 @@ final class ProjectNoteThinkTests: XCTestCase {
             await failed(phone)
 
             XCTAssertEqual(opened, [])
+            XCTAssertEqual(phone.notes.thinking.failure(phone.editor)?.hasPrefix("생각 세션을 시작할 수 없습니다."), true)
             XCTAssertEqual(phone.note, "남아야 하는 메모 \(reply.0)")
             let kept = await restarted(phone)
             XCTAssertEqual(kept, "남아야 하는 메모 \(reply.0)")
@@ -162,6 +210,148 @@ final class ProjectNoteThinkTests: XCTestCase {
         try await phone.desk.profiles.saveProfile(phone.desk.profile, bearerToken: "next-pairing")
         let afterPairing = try await workspace.projectNote("atlas", in: folder)
         XCTAssertEqual(afterPairing, "")
+    }
+
+    func testTheListShowsOnlyProjectlessEverydayConversationsNewestFirst() async throws {
+        let phone = try await phone()
+        let loaded = try await directory([
+            Self.row("general", mode: "general"),
+            Self.row("ideation"),
+            Self.row("doc", mode: "doc", provider: "never-seen"),
+            Self.row("code", mode: "code"),
+            Self.row("unknown", mode: "something-new"),
+            Self.row("no-mode", mode: nil),
+            Self.row("in-project", project: "atlas"),
+            Self.row("archived", archived: "2026-01-01T00:00:00Z")
+        ], on: phone)
+
+        XCTAssertEqual(loaded.thinkSessions.map(\.id), ["doc", "ideation", "general"])
+        XCTAssertEqual(loaded.thinkSessions.first?.title, "제목 doc")
+        XCTAssertNotNil(loaded.thinkSessions.first?.updatedAt)
+        XCTAssertEqual(loaded.projects.map(\.id), ["atlas"])
+        XCTAssertEqual(loaded.projects.first?.sessions.map(\.id), ["in-project"])
+    }
+
+    func testTheListKeepsFiveAndCanBeEmpty() async throws {
+        let phone = try await phone()
+        let six = try await directory((1...6).map { Self.row("t\($0)") }, on: phone)
+        XCTAssertEqual(six.thinkSessions.map(\.id), ["t6", "t5", "t4", "t3", "t2"])
+        let none = try await directory([Self.row("code", mode: "code")], on: phone)
+        XCTAssertEqual(none.thinkSessions, [])
+    }
+
+    func testAPastConversationOpensFromUnderTheMemoOnAViewOnlyPhone() async throws {
+        let phone = try await phone(scope: .readonly)
+        let loaded = try await directory(
+            [Self.row("past-1"), Self.row("past-2", provider: "never-seen")], on: phone
+        )
+        var opened: [String] = []
+        var saved: [String] = []
+        let screen = HostedScreen(ProjectScratchpad(
+            note: "", draft: "아이디어", editor: phone.editor, notes: phone.notes, connection: phone.connection,
+            opened: { opened.append($0) }, projects: projects(loaded.thinkSessions), save: { saved.append($0) }
+        ))
+        defer { screen.close() }
+
+        XCTAssertEqual(past(screen), ["project-note-past-past-1", "project-note-past-past-2"])
+        XCTAssertFalse(screen.isEnabled("project-note-think"))
+        XCTAssertTrue(screen.isEnabled("project-note-erase"))
+        XCTAssertTrue(screen.press("project-note-past-past-2"))
+        XCTAssertEqual(opened, ["past-2"])
+        XCTAssertEqual(saved, ["아이디어"])
+    }
+
+    func testWithoutPastConversationsThereAreNoRows() async throws {
+        let phone = try await phone()
+        let screen = HostedScreen(sheet("", on: phone, projects: projects()))
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("project-note-erase"))
+        XCTAssertFalse(screen.isEnabled("project-note-erase"))
+        XCTAssertEqual(past(screen), [])
+    }
+
+    func testTheMemoScreenSaysItStaysOnThisPhone() async throws {
+        let phone = try await phone()
+        let screen = HostedScreen(sheet("아이디어", on: phone))
+        defer { screen.close() }
+        let line = try XCTUnwrap(screen.element("project-note-local") as? NSObject)
+        let shown = ["accessibilityLabel", "accessibilityValue"].compactMap { line.value(forKey: $0) as? String }
+        XCTAssertTrue(shown.contains("이 iPhone에만 남아요. 누르기 전에는 보내지 않아요."), "\(shown)")
+    }
+
+    func testABlankMemoCannotStart() async throws {
+        let phone = try await phone()
+        let screen = HostedScreen(sheet(" \n ", on: phone))
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("project-note-think"))
+        XCTAssertFalse(screen.isEnabled("project-note-think"))
+        start(" \n ", on: phone) { _ in XCTFail("빈 메모로 대화를 열면 안 됩니다") }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(phone.desk.server.requests(create), [])
+    }
+
+    func testReopeningTheMemoWhileSendingStartsNothingMore() async throws {
+        let phone = try await phone()
+        phone.desk.server.hold(held)
+        var opened: [String] = []
+        start("아이디어", on: phone) { opened.append($0) }
+        await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+        let reopened = HostedScreen(sheet("아이디어", on: phone, opened: { opened.append($0) }))
+        defer { reopened.close() }
+        XCTAssertNotNil(reopened.element("project-note-think"))
+        XCTAssertFalse(reopened.isEnabled("project-note-think"))
+        XCTAssertFalse(reopened.isEnabled("project-note-erase"))
+        start("아이디어", on: phone) { opened.append($0) }
+        phone.desk.server.release(held)
+        await waitForScreen("대화가 열림") { !opened.isEmpty && !phone.notes.thinking.isSending(phone.editor) }
+
+        XCTAssertEqual(opened, ["think-1"])
+        XCTAssertEqual(phone.desk.server.requests(create).count, 1)
+    }
+
+    func testStartingAsksForTheConversationListAgain() async throws {
+        let phone = try await phone()
+        var effects: [ProjectsEffect] = []
+        var opened: [String] = []
+        let screen = HostedScreen(sheet(
+            "아이디어", on: phone, projects: projects { effects.append($0) }, opened: { opened.append($0) }
+        ))
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("project-note-think"))
+        await waitForScreen("대화가 열림") { opened == ["think-1"] }
+        XCTAssertEqual(effects, [.fetchProjects])
+    }
+
+    func testAnUnansweredStartSaysItMayHaveStartedAndSendsOnce() async throws {
+        let phone = try await phone()
+        phone.desk.server.reply(create, status: 502, "{}")
+        start("아이디어", on: phone) { _ in XCTFail("응답이 없는데 대화를 열었습니다") }
+        await failed(phone)
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertEqual(
+            phone.notes.thinking.failure(phone.editor),
+            "응답을 받지 못했어요. 대화가 시작됐을 수 있으니 지난 생각 정리를 확인해 주세요."
+        )
+        XCTAssertEqual(phone.desk.server.requests(create).count, 1)
+        XCTAssertEqual(phone.note, "아이디어")
+    }
+
+    func testErasingRemovesTheStoredMemoAndSendsNothing() async throws {
+        let phone = try await phone(scope: .readonly)
+        try await phone.notes.keep("지울 메모", from: phone.editor, to: phone.workspace)
+        let before = await restarted(phone)
+        XCTAssertEqual(before, "지울 메모")
+
+        sheet("지울 메모", on: phone, save: { text in
+            phone.notes.thinking.keep(text, from: phone.editor, notes: phone.notes, connection: phone.connection)
+        }).erase()
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(phone.note, "")
+        let after = await restarted(phone)
+        XCTAssertEqual(after, "")
+        XCTAssertEqual(phone.desk.server.requests(create), [])
     }
 
     func testTheConversationRouteStaysUntilTheConnectionChanges() {
