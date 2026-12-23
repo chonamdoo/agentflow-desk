@@ -14,6 +14,7 @@ use af_desk_db::{
     normalize_provider_id, read_sessions_settings, read_settings_json,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
+use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
@@ -3648,7 +3649,11 @@ fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
 }
 
 pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool {
-    folder == Path::new("/") || home == Some(folder)
+    let Some(folder) = resolve_path_for_policy_strict(folder) else {
+        return true;
+    };
+    folder == Path::new("/")
+        || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
