@@ -74,11 +74,10 @@ test("a sentence fills the schedule, and the added schedule survives a restart",
   });
 });
 
-test("a one-time wish is refused instead of becoming a daily repeat", async ({ page }) => {
+test("a one-time wish is shown as a daily repeat before it is added", async ({ page }) => {
   await openCreator(page);
   await page.getByTestId("routine-say-input").fill("10분 뒤에 서버 점검");
   await page.getByTestId("routine-say-input").press("Enter");
-  await expect(page.getByTestId("routine-say-error")).toContainText("한 번만 하는 예약");
-  await expect(page.getByTestId("routine-say-filled")).toBeHidden();
-  expect(await routines()).toHaveLength(0);
+  await expect(page.getByTestId("routine-say-filled")).toContainText("한 번이 아니라 매일");
+  await expect(page.getByTestId("routine-mode-select")).toHaveValue("daily");
 });

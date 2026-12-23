@@ -1739,7 +1739,6 @@ async fn schedules_parse_reads_day_lists_and_refuses_what_cannot_repeat() {
     for (text, reason) in [
         ("내일 오후 3시에 회의 준비", "한 번만"),
         ("격주 월요일 10시 정리", "격주"),
-        ("30분 뒤에 알려 줘", "한 번만"),
     ] {
         let (status, body) = harness
             .req(
