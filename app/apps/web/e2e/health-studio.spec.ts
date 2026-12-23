@@ -297,6 +297,8 @@ test.describe("HealthStudio real server E2E", () => {
     page,
   }) => {
     await openHealthStudio(page, server);
+    await page.goto("about:blank");
+    await expect.poll(() => server.proxy.webSockets().length).toBe(0);
     pageSenders.length = 0;
 
     const waiting = page.getByTestId("initial-connection");

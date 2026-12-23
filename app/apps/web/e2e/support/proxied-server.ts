@@ -31,6 +31,18 @@ const matches = (match: PathMatch, pathname: string) =>
 
 const fromPage = (ctx: ProxyHttpContext) => ctx.headers["sec-fetch-mode"] !== undefined;
 
+async function failTestOnAssertion(hook: ProxyHttpHook, ctx: ProxyHttpContext) {
+  try {
+    return await hook(ctx);
+  } catch (error) {
+    if (error instanceof Error && "matcherResult" in error)
+      queueMicrotask(() => {
+        throw error;
+      });
+    throw error;
+  }
+}
+
 export async function proxyPageTraffic(
   target: string | (() => string),
   onServerMessage?: ServerMessageHook,
@@ -47,7 +59,7 @@ export async function proxyPageTraffic(
         .find((entry) => entry.left > 0 && matches(entry.match, ctx.pathname));
       if (!rule) return undefined;
       rule.left -= 1;
-      return rule.hook(ctx);
+      return failTestOnAssertion(rule.hook, ctx);
     },
   });
   return {

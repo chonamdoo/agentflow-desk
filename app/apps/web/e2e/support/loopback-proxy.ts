@@ -152,13 +152,20 @@ function pipeServerMessages(upstream: Socket, client: Socket, hook: ServerMessag
   let raw: Buffer[] = [];
   let text: Buffer[] = [];
   const send = (message: string) => {
-    client.write(wsTextFrame(message));
+    if (!client.writableEnded) client.write(wsTextFrame(message));
   };
-  upstream.on("data", (chunk: Buffer) => {
+  const relay = (chunk: Buffer) => {
+    if (client.writableEnded) return;
     buffered = Buffer.concat([buffered, chunk]);
     if (!upgraded) {
       const end = buffered.indexOf("\r\n\r\n");
       if (end < 0) return;
+      if (buffered.subarray(0, 12).toString("latin1") !== "HTTP/1.1 101") {
+        upstream.off("data", relay);
+        client.write(buffered);
+        upstream.pipe(client);
+        return;
+      }
       client.write(buffered.subarray(0, end + 4));
       buffered = buffered.subarray(end + 4);
       upgraded = true;
@@ -178,7 +185,8 @@ function pipeServerMessages(upstream: Socket, client: Socket, hook: ServerMessag
       raw = [];
       text = [];
     }
-  });
+  };
+  upstream.on("data", relay);
   upstream.on("end", () => client.end());
 }
 
