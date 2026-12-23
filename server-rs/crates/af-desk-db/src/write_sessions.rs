@@ -1000,7 +1000,7 @@ impl ChatTurnModel {
     }
 }
 
-fn turn_model_on_conn(
+pub(crate) fn turn_model_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,

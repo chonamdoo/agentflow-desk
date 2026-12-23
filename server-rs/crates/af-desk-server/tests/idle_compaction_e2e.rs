@@ -68,6 +68,15 @@ printf '{"type":"assistant","message":{"id":"msg-%s","model":"claude-sonnet-4-6"
 printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"reply-%s","usage":%s}\n' "$session" "$count" "$usage"
 "#;
 
+const FAKE_MODEL_CLI: &str = r#"#!/bin/sh
+if [ "$1" = "auth" ]; then
+  echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+  exit 0
+fi
+read -r request
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"models":[{"value":"claude-sonnet-4-6","displayName":"Sonnet"}]}}}'
+"#;
+
 struct Desk {
     child: Child,
     port: u16,
@@ -96,6 +105,7 @@ fn launch(root: &Path, class_b_off: bool) -> (Child, u16) {
     .env("PATH", "/usr/bin:/bin")
     .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
     .env("AFDESK_TEST_PROVIDER_BIN", root.join("provider.sh"))
+    .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", root.join("models.sh"))
     .env_remove("CLAUDE_CONFIG_DIR")
     .env_remove("AF_B_OFF")
     .env_remove("AFDESK_B_OFF");
@@ -152,6 +162,7 @@ impl Desk {
             &FAKE_CLI.replace("__ROOT__", &root.display().to_string()),
             0o755,
         );
+        write_mode("models.sh", FAKE_MODEL_CLI, 0o755);
         let (child, port) = launch(&root, class_b_off);
         Self { child, port, root }
     }
@@ -283,6 +294,24 @@ impl Desk {
             Some(json!({ "text": format!("NOW:{text}") })),
         )
         .await;
+    }
+
+    async fn say_with_host_login(&self, sid: &str, text: &str, turns: usize) -> String {
+        self.ok(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({
+                "text": format!("NOW:{text}"),
+                "modelSelection": {
+                    "accountId": "host:claude",
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-6"
+                }
+            })),
+        )
+        .await;
+        self.wait_settled(sid, turns).await;
+        self.calls().last().expect("provider call").clone()
     }
 
     async fn wait_settled(&self, sid: &str, turns: usize) {
@@ -775,6 +804,76 @@ async fn account_change_is_not_reported_as_idle_compaction() {
             json!([false, "account_changed", 0, 0]),
             json!([false, "threshold_applies", 0, 1]),
         ]
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn host_login_choice_is_not_reported_as_an_account_change() {
+    let desk = Desk::start("host-login", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.add_account("acc-active").await;
+    desk.say_with_host_login(&sid, "tokens-120000 long", 1)
+        .await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    let reported = desk.compaction(&sid).await["idle"].clone();
+    let next = desk.say_with_host_login(&sid, "tokens-20000 next", 2).await;
+    assert!(!next.contains("--resume"), "{next}");
+    let done = desk.compaction(&sid).await["idle"]["idleCompactCount"].clone();
+    assert_eq!(
+        json!([reported["wouldTrigger"], reported["blockedReason"], done]),
+        json!([true, null, 1])
+    );
+    desk.finish();
+}
+
+#[tokio::test]
+async fn date_range_does_not_change_the_idle_report() {
+    let desk = Desk::start("range", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 long", 1).await;
+    desk.age(&sid, 3 * 24 * 60 * MINUTE_MS);
+    let today = Utc::now().format("%Y-%m-%d");
+    let ranged = format!("/api/usage/sessions/{sid}?from={today}&to={today}");
+    let mut rows = Vec::new();
+    for (model, threshold) in [
+        ("claude-sonnet-4-6", Value::Null),
+        ("claude-sonnet-4-6", json!(55)),
+        ("default", Value::Null),
+        ("default", json!(55)),
+    ] {
+        desk.conn()
+            .execute(
+                "UPDATE sessions SET model = ?1 WHERE id = ?2",
+                params![model, sid],
+            )
+            .expect("session model");
+        desk.set_compaction(json!({ "autoCompactThresholdPercent": threshold }))
+            .await;
+        let whole = desk.compaction(&sid).await["idle"].clone();
+        let summary = desk.ok(Method::GET, &ranged, None).await;
+        assert_eq!(summary["turns"], 0, "{summary}");
+        let part = summary["contextUsage"]["compaction"]["idle"].clone();
+        rows.push(json!([model, whole["blockedReason"], part == whole, part]));
+    }
+    let expected = |model: &str, reason: Value| json!([model, reason, true]);
+    let seen: Vec<Value> = rows
+        .iter()
+        .map(|row| json!([row[0], row[1], row[2]]))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            expected("claude-sonnet-4-6", Value::Null),
+            expected("claude-sonnet-4-6", json!("threshold_applies")),
+            expected("default", Value::Null),
+            expected("default", json!("threshold_applies")),
+        ],
+        "{rows:?}"
     );
     desk.finish();
 }

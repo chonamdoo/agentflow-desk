@@ -5444,8 +5444,11 @@ pub(crate) fn next_message_reseeds_for_account_change(
     session_id: &str,
 ) -> Result<bool, DbError> {
     let session = d.get_session(session_id)?;
-    let accounts = d.list_provider_accounts()?;
-    let active = select_active_account_for_provider(&accounts, &session.provider, None);
+    let active = if d.last_turn_chose_host_login(session_id)? {
+        None
+    } else {
+        select_active_account_for_provider(&d.list_provider_accounts()?, &session.provider, None)
+    };
     let outlook = assess_session_reseed(
         d,
         data_dir,
