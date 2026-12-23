@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, Read as _};
+use std::io::Read as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -1165,52 +1165,32 @@ fn optional_git_lines(
     }
 }
 
-fn created_oid_of_first_log_line(line: &str) -> Option<String> {
-    let mut fields = line.split(' ');
-    let previous = fields.next()?;
-    let created = fields.next().filter(|oid| validate_base_oid(oid).is_ok())?;
-    (previous.len() == created.len() && previous.bytes().all(|byte| byte == b'0'))
-        .then(|| created.to_string())
-}
-
-fn run_branch_created_at(
-    worktree: &Path,
-    run_id: &str,
+pub fn resolve_origin_default_oid_with_timeout(
+    repo: &Path,
     timeout: Duration,
 ) -> Result<Option<String>, ScopeGitError> {
-    let log_name = format!("logs/refs/heads/int-{run_id}");
-    let Some(log) =
-        optional_git_lines(worktree, "rev-parse", &["--git-path", &log_name], timeout)?.pop()
-    else {
-        return Ok(None);
-    };
-    let first = fs::File::open(worktree.join(log))
-        .ok()
-        .and_then(|file| std::io::BufReader::new(file).lines().next())
-        .and_then(Result::ok);
-    Ok(first.as_deref().and_then(created_oid_of_first_log_line))
-}
-
-pub fn resolve_run_fork_points_with_timeout(
-    worktree: &Path,
-    run_id: &str,
-    project_head: &str,
-    timeout: Duration,
-) -> Result<Vec<String>, ScopeGitError> {
-    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
-    let remote_default = optional_git_lines(
-        worktree,
+    Ok(optional_git_lines(
+        repo,
         "rev-parse",
         &["--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"],
         timeout,
     )?
-    .pop();
+    .pop())
+}
+
+pub fn resolve_run_fork_points_with_timeout(
+    worktree: &Path,
+    started_at: Option<&str>,
+    project_head: &str,
+    merged_from: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
     let mut forks = BTreeSet::new();
-    for reference in [created_at, Some(project_head.to_string()), remote_default]
+    for reference in [started_at, Some(project_head), merged_from]
         .into_iter()
         .flatten()
     {
-        let oid = validate_base_oid(&reference)?;
+        let oid = validate_base_oid(reference)?;
         forks.extend(optional_git_lines(
             worktree,
             "merge-base",
