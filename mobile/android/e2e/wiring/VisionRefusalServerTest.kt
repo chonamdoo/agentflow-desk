@@ -64,6 +64,6 @@ class VisionRefusalServerTest : WiringServerCase() {
                 )
             }
         }
-        await { compose.onAllNodesWithText("처리하지 못했습니다 (symlink_rejected)").fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodesWithText("보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.").fetchSemanticsNodes().isNotEmpty() }
     }
 }
