@@ -1161,4 +1161,21 @@ mod tests {
         assert!(!wal_is_confirmed_empty(None));
         assert!(!wal_is_confirmed_empty(Some("")));
     }
+
+    #[test]
+    fn sqlite_build_keeps_memory_statistics_off() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let options = db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare("PRAGMA compile_options")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("read compile options");
+        assert!(
+            options.iter().any(|option| option == "DEFAULT_MEMSTATUS=0"),
+            "SQLite must be built with the flag in .cargo/config.toml: {options:?}"
+        );
+    }
 }

@@ -118,7 +118,7 @@ sh tools/lint-diff.sh --staged
 
 로컬 macOS에서 Python 3.9 이상을 사용합니다. 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
 
-저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
+저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다. 저장소 폴더 밖에서 시작한 Cargo 빌드는 `.cargo/config.toml`의 SQLite 설정을 읽지 않습니다.
 
 ```sh
 python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
