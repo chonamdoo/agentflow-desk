@@ -96,7 +96,7 @@ data class BotsStatusDto(
     val estop: Boolean = false,
     val estopEpoch: Int = 0,
     val policyEpoch: Int = 1,
-    val guaranteeGrade: String = "D · seatbelt",
+    val guaranteeGrade: String? = null,
 )
 
 @Serializable
