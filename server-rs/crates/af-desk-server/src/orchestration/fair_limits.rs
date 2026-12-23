@@ -241,6 +241,34 @@ pub struct InFlightReservation {
     pub provider: String,
     /// Monotonic admission sequence assigned at admission time.
     pub admit_seq: u64,
+    /// Request and run identifiers under which the board reports this start.
+    #[serde(default)]
+    pub board_ids: BTreeSet<String>,
+    /// True once the start ended and may have left a run behind.
+    #[serde(default)]
+    pub settled: bool,
+    /// True once a board snapshot showed the run of the ended start.
+    #[serde(default)]
+    pub shown: bool,
+    /// Callers that hold this start; the slot returns when the last one drops it.
+    #[serde(default)]
+    pub holders: usize,
+}
+
+impl InFlightReservation {
+    /// Returns true when the board names this start by its request or run identifier.
+    pub fn is_run(&self, run_id: &str, request_id: Option<&str>) -> bool {
+        self.board_ids.contains(run_id)
+            || request_id.is_some_and(|id| id == self.request_id || self.board_ids.contains(id))
+    }
+
+    fn live_slot<'a>(&self, snapshots: &'a [ProjectCapacitySnapshot]) -> Option<&'a LiveRunSlot> {
+        snapshots
+            .iter()
+            .filter(|p| p.project_id == self.project_id && !p.health.is_degraded())
+            .flat_map(|p| &p.live_runs)
+            .find(|run| self.is_run(&run.run_id, run.request_id.as_deref()))
+    }
 }
 
 /// Reason why admission or attach was denied.
@@ -336,7 +364,6 @@ struct PolicyGuards {
 #[derive(Debug, Clone)]
 pub struct FairScheduler {
     config: FairLimitsConfig,
-    #[cfg(test)]
     next_admit_seq: u64,
     #[cfg(test)]
     last_admitted_seq: BTreeMap<String, u64>,
@@ -350,7 +377,6 @@ impl FairScheduler {
     pub fn new(config: FairLimitsConfig) -> Self {
         Self {
             config,
-            #[cfg(test)]
             next_admit_seq: 0,
             #[cfg(test)]
             last_admitted_seq: BTreeMap::new(),
@@ -383,7 +409,6 @@ impl FairScheduler {
     }
 
     /// Releases an in-flight admission reservation when `af start` fails, cancels, or completes.
-    #[cfg(test)]
     pub fn release_reservation(&mut self, request_id: &str) -> Option<InFlightReservation> {
         self.in_flight_reservations.remove(request_id)
     }
@@ -633,6 +658,10 @@ impl FairScheduler {
                     project_id: project_id.clone(),
                     provider: provider.clone(),
                     admit_seq,
+                    board_ids: BTreeSet::new(),
+                    settled: false,
+                    shown: false,
+                    holders: 1,
                 },
             );
         }
@@ -703,6 +732,146 @@ impl FairScheduler {
         }
 
         AttachDecision::Allowed
+    }
+
+    /// Checks `check_attach` and then the host-wide caps again with every other start that no board snapshot shows yet.
+    ///
+    /// The per-project cap ignores unfinished starts because `af start` enforces `max_live_runs` itself and keeps the refused request queued.
+    pub fn check_start(
+        &self,
+        hold_gate: &GlobalHoldGate,
+        snapshots: &[ProjectCapacitySnapshot],
+        project_id: &str,
+        request: &QueuedAdmission,
+    ) -> AttachDecision {
+        let provider = request.provider.as_str();
+        let decision = self.check_attach(hold_gate, snapshots, project_id, provider);
+        if decision != AttachDecision::Allowed || self.guard_no_inflight_reservation() {
+            return decision;
+        }
+        let summary = self.summarize(snapshots);
+        let mut global_used = summary.live_worker_processes;
+        let mut provider_used = summary
+            .provider_live_processes
+            .get(provider)
+            .copied()
+            .unwrap_or(0);
+        for start in self.in_flight_reservations.values() {
+            if start.request_id == request.request_id {
+                continue;
+            }
+            let same_provider = start.provider == provider;
+            match start.live_slot(snapshots) {
+                None if start.shown => {}
+                None => {
+                    global_used += 1;
+                    provider_used += usize::from(same_provider);
+                }
+                Some(run) => {
+                    provider_used +=
+                        usize::from(same_provider && run.attached && run.provider != provider);
+                }
+            }
+        }
+        if let Some(cap) = self.config.effective_global_cap()
+            && global_used >= cap
+        {
+            return AttachDecision::Denied(GateDenyReason::GlobalCapacityFull {
+                used: global_used,
+                cap,
+            });
+        }
+        if let Some(cap) = self.config.effective_provider_cap(provider)
+            && provider_used >= cap
+        {
+            return AttachDecision::Denied(GateDenyReason::ProviderCapacityFull {
+                provider: provider.to_string(),
+                used: provider_used,
+                cap,
+            });
+        }
+        AttachDecision::Allowed
+    }
+
+    /// Hands settled starts that the board now shows under their provider over to the snapshot, runs `check_start`, and records the start or one more holder of it.
+    pub fn reserve_start(
+        &mut self,
+        hold_gate: &GlobalHoldGate,
+        snapshots: &[ProjectCapacitySnapshot],
+        project_id: &str,
+        request: &QueuedAdmission,
+    ) -> AttachDecision {
+        self.in_flight_reservations.retain(|_, start| {
+            if !start.settled {
+                return true;
+            }
+            if let Some(run) = start.live_slot(snapshots) {
+                start.shown = true;
+                return run.provider != start.provider;
+            }
+            !start.shown
+                || snapshots
+                    .iter()
+                    .any(|p| p.project_id == start.project_id && p.health.is_degraded())
+        });
+        let decision = self.check_start(hold_gate, snapshots, project_id, request);
+        if decision != AttachDecision::Allowed {
+            return decision;
+        }
+        if let Some(start) = self.in_flight_reservations.get_mut(&request.request_id) {
+            start.holders += 1;
+            return decision;
+        }
+        self.next_admit_seq = self.next_admit_seq.saturating_add(1);
+        self.in_flight_reservations.insert(
+            request.request_id.clone(),
+            InFlightReservation {
+                request_id: request.request_id.clone(),
+                project_id: project_id.to_string(),
+                provider: request.provider.clone(),
+                admit_seq: self.next_admit_seq,
+                board_ids: BTreeSet::new(),
+                settled: false,
+                shown: false,
+                holders: 1,
+            },
+        );
+        decision
+    }
+
+    /// Records the identifier under which the board will report the start.
+    pub fn link_start(&mut self, request_id: &str, board_id: &str) {
+        if let Some(start) = self.in_flight_reservations.get_mut(request_id) {
+            start.board_ids.insert(board_id.to_string());
+        }
+    }
+
+    /// Keeps the start counted after it ended, until the board shows its run or shows that no such run is live.
+    pub fn settle_start(&mut self, request_id: &str, run_id: Option<&str>) {
+        if let Some(start) = self.in_flight_reservations.get_mut(request_id) {
+            start.settled = true;
+            start.board_ids.extend(run_id.map(str::to_string));
+        }
+    }
+
+    /// Drops one holder of a start, and the start itself when no holder is left and it never reached the board.
+    pub fn abandon_start(&mut self, request_id: &str) {
+        self.in_flight_reservations.retain(|id, start| {
+            if id != request_id {
+                return true;
+            }
+            start.holders = start.holders.saturating_sub(1);
+            start.settled || start.holders > 0
+        });
+    }
+
+    /// Lists ended starts that no board snapshot has shown yet.
+    pub fn settled_starts(&self) -> Vec<InFlightReservation> {
+        self.in_flight_reservations
+            .values()
+            .filter(|start| start.settled && !start.shown)
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]
@@ -919,6 +1088,28 @@ impl SharedFairScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard)
+    }
+
+    /// Wraps a start recorded by `reserve_start` so that dropping it returns the slot unless the start was settled.
+    pub fn start_permit(&self, request_id: &str) -> StartPermit {
+        StartPermit {
+            fair: self.clone(),
+            request_id: request_id.to_string(),
+        }
+    }
+}
+
+/// Holds the slot of one start from admission until the start ends.
+#[derive(Debug)]
+pub struct StartPermit {
+    fair: SharedFairScheduler,
+    request_id: String,
+}
+
+impl Drop for StartPermit {
+    fn drop(&mut self) {
+        self.fair
+            .with_scheduler(|scheduler| scheduler.abandon_start(&self.request_id));
     }
 }
 

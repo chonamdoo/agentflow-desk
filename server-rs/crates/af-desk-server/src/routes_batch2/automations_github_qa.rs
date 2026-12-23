@@ -2632,6 +2632,12 @@ async fn handle_github(
                     ctx,
                 ));
             };
+            if let Some(refusal) =
+                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
+                    .await
+            {
+                return Some(refusal);
+            }
             let repo = match repo_or_err(&project, ctx) {
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),
