@@ -31,6 +31,39 @@ final class ExpiredLinkNoticeTests: XCTestCase {
         XCTAssertEqual(ExpiredLinkCopy.accessibilityLabel, "연결 만료, 다시 연결")
     }
 
+    func testReconnectScreenReadsTheExpiryTitleWhenEnteredThroughExpiry() throws {
+        let expired = ConnectionReducer().reduce(
+            state: try Self.connection(requiresRepair: false),
+            intent: .sessionUnauthorized
+        ).state
+        for failureTitle in ["주소를 읽지 못했습니다", "연결 정보를 확인해 주세요"] {
+            let card = try XCTUnwrap(PairingErrorCard(state: expired, failureTitle: failureTitle))
+            XCTAssertEqual(card.title, "연결이 만료됐어요")
+            XCTAssertEqual(card.detail, "다시 연결해 주세요.")
+        }
+    }
+
+    func testWrongAddressAfterExpiryReadsTheFailureTitleAgain() throws {
+        let reducer = ConnectionReducer()
+        let expired = reducer.reduce(
+            state: try Self.connection(requiresRepair: false),
+            intent: .sessionUnauthorized
+        ).state
+        let attempts: [(ConnectionIntent, String)] = [
+            (.submitPairingURI("wrong-address"), "주소를 읽지 못했습니다"),
+            (.startManualPairing(host: "", credential: "afp_manual_1"), "연결 정보를 확인해 주세요")
+        ]
+        for (attempt, failureTitle) in attempts {
+            XCTAssertEqual(PairingErrorCard(state: expired, failureTitle: failureTitle)?.title, "연결이 만료됐어요")
+            let wrong = reducer.reduce(state: expired, intent: attempt).state
+            XCTAssertTrue(wrong.requiresRepair)
+            let card = try XCTUnwrap(PairingErrorCard(state: wrong, failureTitle: failureTitle))
+            XCTAssertEqual(card.title, failureTitle)
+            XCTAssertEqual(card.detail, wrong.errorMessage)
+            XCTAssertNotEqual(card.detail, "다시 연결해 주세요.")
+        }
+    }
+
     func testLinkIsExpiredOnlyWhilePhoneNeedsRepair() throws {
         let expired = try Self.connection(requiresRepair: true)
         XCTAssertTrue(expired.isLinkExpired)

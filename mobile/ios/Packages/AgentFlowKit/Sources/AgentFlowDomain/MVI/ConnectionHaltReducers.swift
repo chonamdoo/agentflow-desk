@@ -59,7 +59,10 @@ public struct ConnectionState: Sendable, Equatable {
     public var pushRegistration: PushRegistrationStatus
     public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
-    public var errorMessage: String?
+    public var errorMessage: String? {
+        didSet { errorIsExpiredLink = false }
+    }
+    public fileprivate(set) var errorIsExpiredLink = false
     public var requiresRepair: Bool
     public var isSigningOut: Bool
 
@@ -515,6 +518,7 @@ public struct ConnectionReducer: MviReducer {
             next.isSigningOut = false
             next.health = nil
             next.errorMessage = ExpiredLinkCopy.reconnectScreenMessage
+            next.errorIsExpiredLink = true
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):

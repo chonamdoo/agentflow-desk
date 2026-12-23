@@ -27,6 +27,17 @@ extension View {
     }
 }
 
+struct PairingErrorCard {
+    let title: String
+    let detail: String
+
+    init?(state: ConnectionState, failureTitle: String) {
+        guard let error = state.errorMessage else { return nil }
+        title = state.errorIsExpiredLink ? ExpiredLinkCopy.reconnectScreenTitle : failureTitle
+        detail = state.errorIsExpiredLink ? ExpiredLinkCopy.reconnectScreenDetail : error
+    }
+}
+
 extension AppRoute {
     var showsExpiredLinkAtTop: Bool {
         switch self {
