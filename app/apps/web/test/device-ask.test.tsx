@@ -363,11 +363,8 @@ describe("asking a phone once", () => {
       queryKind: "calendar_busy",
       permissionVersion: 1,
     }));
-    const view = show(
-      network(),
-      { discoverDeviceQueries, askDevice, setDeviceQueryPermission },
-      () => (open ? OPEN : CLOSED),
-    );
+    const methods = { discoverDeviceQueries, askDevice, setDeviceQueryPermission };
+    const view = show(network(), methods, () => (open ? OPEN : CLOSED));
     const calendar = await row("calendar_busy");
     await waitFor(() => expect(button(calendar, "Ask")).not.toBeNull());
     open = false;
