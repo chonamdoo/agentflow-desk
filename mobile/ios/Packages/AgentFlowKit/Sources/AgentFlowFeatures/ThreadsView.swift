@@ -972,7 +972,7 @@ public struct BotLiveRunView: View {
     }
 
     nonisolated static func composerPlaceholder(botName: String, isKnownBot: Bool) -> String {
-        isKnownBot ? "\(botName)에게 말하기" : "봇에게 말하기"
+        isKnownBot ? "\(botName)에게 메시지 입력…" : "봇에게 메시지 입력…"
     }
 
     public nonisolated static func shouldAnchorToBottom(

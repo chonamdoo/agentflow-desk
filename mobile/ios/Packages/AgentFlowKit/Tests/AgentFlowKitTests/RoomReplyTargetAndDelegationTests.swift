@@ -637,7 +637,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
                 isCompleted: false,
                 sendMode: .steer
             ),
-            "그룹에 메시지 보내기, @로 봇 멘션"
+            "그룹에 할 말을 입력하세요…"
         )
         XCTAssertEqual(
             RoomReplyTarget.bot(botId: "bot-a", displayName: longBotName).labelKo,

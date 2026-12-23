@@ -1759,7 +1759,7 @@ public struct RoomDetailView: View {
             case .queue: return "현재 작업이 끝나면 보낼 메시지 입력"
             }
         }
-        return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "그룹에 메시지 보내기, @로 봇 멘션"
+        return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "그룹에 할 말을 입력하세요…"
     }
 
     static func botMessageBody(_ content: String, palette: AgentFlowPalette) -> MarkdownText {
