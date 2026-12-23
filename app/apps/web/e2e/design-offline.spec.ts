@@ -1,27 +1,36 @@
 import { expect, type FrameLocator, type Locator, test } from "@playwright/test";
 
-async function expectIndicatorColor(target: Locator, token: "--good" | "--bad" | "--accent") {
-  const colors = await target.evaluate((element, token) => {
-    const style = getComputedStyle(element);
-    const value = style.getPropertyValue(token).trim();
-    const channels = value
-      .slice(1)
-      .match(/../g)
-      ?.map((hex) => Number.parseInt(hex, 16));
-    const dot = getComputedStyle(element, "::before");
-    return {
-      visibleDot:
-        dot.display !== "none" &&
-        dot.visibility === "visible" &&
-        dot.content !== "none" &&
-        Number.parseFloat(dot.width) > 0 &&
-        Number.parseFloat(dot.height) > 0,
-      actual: token === "--accent" ? style.color : dot.backgroundColor,
-      expected: `rgb(${channels?.join(", ")})`,
-    };
-  }, token);
-  if (token !== "--accent") expect(colors.visibleDot).toBe(true);
+async function expectTokenColor(
+  target: Locator,
+  property: "color" | "backgroundColor",
+  token: "--af-done" | "--af-failed" | "--accent",
+) {
+  const colors = await target.evaluate(
+    (element, { property, token }) => {
+      const probe = document.createElement("i");
+      probe.style.color = `var(${token}, transparent)`;
+      element.append(probe);
+      const expected = getComputedStyle(probe).color;
+      probe.remove();
+      return { actual: getComputedStyle(element)[property], expected };
+    },
+    { property, token },
+  );
+  expect(colors.expected).not.toBe("rgba(0, 0, 0, 0)");
   expect(colors.actual).toBe(colors.expected);
+}
+
+async function expectDeviceState(device: Locator, offline: boolean) {
+  const dot = device.locator(".af-dot");
+  if (offline) {
+    await expect(device).toHaveText("다시 연결");
+    await expect(dot).toHaveCount(0);
+    await expectTokenColor(device, "color", "--af-failed");
+    return;
+  }
+  await expect(device).toHaveText("");
+  await expect(dot).toBeVisible();
+  await expectTokenColor(dot, "backgroundColor", "--af-done");
 }
 
 async function expectConnection(page: FrameLocator, state: "connected" | "offline" | "restored") {
@@ -29,11 +38,10 @@ async function expectConnection(page: FrameLocator, state: "connected" | "offlin
   const notice = page.locator(".path-notice");
   const offline = state === "offline";
   await expect(device).toBeVisible();
-  await expect(device).toHaveText(offline ? "오프라인" : "Studio Mac 연결됨");
   await expect(device).toHaveAccessibleName(
     offline ? "Studio Mac 오프라인 · 다시 연결" : "Studio Mac 연결됨",
   );
-  await expectIndicatorColor(device, offline ? "--bad" : "--good");
+  await expectDeviceState(device, offline);
   if (offline) {
     await expect(device).not.toHaveAttribute("aria-haspopup");
     await expect(device).toHaveAttribute("data-path", "restore");
@@ -51,7 +59,7 @@ async function expectConnection(page: FrameLocator, state: "connected" | "offlin
       - text: ${offline ? "오프라인 · 초안 보관 중" : "연결 복구됨 · 전송 전"}
       - button "${offline ? "다시 연결" : "다시 보내기"}"
   `);
-  await expectIndicatorColor(notice, "--accent");
+  await expectTokenColor(notice, "color", "--accent");
   await expect(page.locator(".path-send")).toBeEnabled({ enabled: !offline });
 }
 
