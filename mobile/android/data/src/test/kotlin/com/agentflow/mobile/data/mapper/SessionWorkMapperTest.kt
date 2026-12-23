@@ -122,6 +122,30 @@ class SessionWorkMapperTest {
     }
 
     @Test
+    fun separateEditsStaySeparateRows() {
+        providers.forEach { provider ->
+            val mapped = messages(
+                item(question, 1),
+                item(
+                    """{"kind":"assistant_message","id":"a1","text":"끝","fileEvidence":{"truncated":false,"files":[
+                      {"path":"a.kt","action":"edit","state":"applied","patchTruncated":false},
+                      {"path":"a.kt","action":"edit","state":"failed","patchTruncated":false},
+                      {"path":"b.kt","action":"edit","state":"proposed","patchTruncated":false},
+                      {"path":"b.kt","action":"edit","state":"applied","patchTruncated":false},
+                      {"path":"c.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":false},
+                      {"path":"c.kt","action":"edit","state":"applied","patch":"+one","patchTruncated":false}]}}""",
+                    2,
+                ),
+                provider = provider,
+            )
+            val work = mapped.last().work
+            assertEquals(provider, List(6) { "a1:file:$it" }, work.map { it.rowId })
+            assertEquals(provider, listOf("적용됨", "실패", "제안됨", "적용됨", "적용됨", "적용됨"), work.map { it.status })
+            assertEquals(provider, 1, work.count { it.isFailed })
+        }
+    }
+
+    @Test
     fun aCompletedCallWithAnErrorReadsAsFailed() {
         providers.forEach { provider ->
             val mapped = messages(

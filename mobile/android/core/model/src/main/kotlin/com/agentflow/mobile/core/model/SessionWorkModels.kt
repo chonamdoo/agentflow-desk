@@ -61,7 +61,8 @@ object SessionWorkJsonParser {
 
     fun parseFileEvidence(item: JsonObject, itemId: String): List<SessionWorkRow> {
         val evidence = item["fileEvidence"] as? JsonObject ?: return emptyList()
-        val shown = LinkedHashMap<List<String>, SessionWorkRow>()
+        val rows = mutableListOf<SessionWorkRow>()
+        val proposed = mutableMapOf<List<String>, Int>()
         (evidence["files"] as? JsonArray).orEmpty().forEachIndexed { index, element ->
             val file = element as? JsonObject ?: return@forEachIndexed
             val path = file.text("path")?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
@@ -70,16 +71,18 @@ object SessionWorkJsonParser {
             val patch = file.text("patch").orEmpty()
             val cut = if (file.flag("patchTruncated")) "… 변경 내용 일부만 표시" else ""
             val key = listOf(path, action, patch, cut)
-            shown[key] = SessionWorkRow(
-                rowId = shown[key]?.rowId ?: "$itemId:file:$index",
+            val earlier = proposed.remove(key)
+            val row = SessionWorkRow(
+                rowId = earlier?.let { rows[it].rowId } ?: "$itemId:file:$index",
                 title = actionLabel(action),
                 status = fileStateLabel(state),
                 summary = path,
                 detail = listOf(path, patch, cut).filter { it.isNotBlank() }.joinToString("\n\n"),
                 isFailed = state == "failed",
             )
+            if (earlier == null) rows += row else rows[earlier] = row
+            if (state == "proposed" && patch.isNotBlank()) proposed[key] = earlier ?: rows.lastIndex
         }
-        val rows = shown.values.toList()
         if (!evidence.flag("truncated")) return rows
         return rows + SessionWorkRow(rowId = "$itemId:file:more", title = "파일 기록 일부만 표시", isNote = true)
     }
