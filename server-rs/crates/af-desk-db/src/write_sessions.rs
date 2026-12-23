@@ -1266,9 +1266,16 @@ impl DeskDb {
         &self,
         sid: &str,
         turn_id: &str,
+        (last_sender_key, last_sender): (&str, &str),
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
             queued_owner_item_on_tx(tx, sid, turn_id)?;
+            crate::write::set_policy_flag_on_tx(
+                tx,
+                last_sender_key,
+                last_sender,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
             let now = now_iso();
             let stopped = tx.execute(
                 "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2)

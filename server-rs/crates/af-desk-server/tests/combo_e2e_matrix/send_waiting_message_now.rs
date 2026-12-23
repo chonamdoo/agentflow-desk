@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -152,18 +152,30 @@ async fn every_provider_sends_the_chosen_message_now_and_the_rest_in_order() {
     }
 }
 
+const FULL_ACCESS: &str = "--dangerously-skip-permissions";
+const RUN_MARK: &str = "@@run ";
+
 fn install_recording(harness: &SandboxHarness, provider: SupportedProvider) -> PathBuf {
     install(harness, provider);
     let binary = harness.bin_dir.join(provider.descriptor().binary_name);
     let recorded = harness.root.join("arguments");
     let script = std::fs::read_to_string(&binary).expect("fake CLI");
     let recording = format!(
-        "set -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+        "set -eu\nprintf '{RUN_MARK}%s\\n' \"$*\" >> \"{}\"\n",
         recorded.display()
     );
     assert!(script.contains("set -eu\n"));
     write_executable(&binary, &script.replacen("set -eu\n", &recording, 1));
     recorded
+}
+
+fn recorded_runs(recorded: &Path) -> Vec<String> {
+    std::fs::read_to_string(recorded)
+        .expect("arguments")
+        .split(RUN_MARK)
+        .filter(|run| run.contains("-p "))
+        .map(ToString::to_string)
+        .collect()
 }
 
 #[tokio::test]
@@ -226,11 +238,100 @@ async fn a_message_left_in_a_resting_session_is_sent_alone_with_its_senders_righ
             ],
             "{sender}"
         );
-        let arguments = std::fs::read_to_string(&recorded).expect("arguments");
+        let runs = recorded_runs(&recorded);
+        assert_eq!(runs.len(), 1, "{sender}: {runs:#?}");
         assert_eq!(
-            arguments.contains("--dangerously-skip-permissions"),
+            runs[0].contains(FULL_ACCESS),
             full_access,
-            "{sender}: {arguments}"
+            "{sender}: {runs:#?}"
+        );
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_retry_after_send_now_keeps_the_rights_of_the_message_it_repeats() {
+    for phone_waits in [true, false] {
+        let harness = SandboxHarness::start(&format!("retry-now-{phone_waits}")).await;
+        let recorded = install_recording(&harness, SupportedProvider::ALL[0]);
+        std::fs::write(harness.root.join("hold-1"), "1").expect("hold");
+        let (status, created) = harness
+            .request(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": SupportedProvider::ALL[0].id(),
+                    "autonomy": "full",
+                    "text": "one",
+                    "cwd": harness.repo_dir.display().to_string(),
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while calls(&harness) == 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("the first answer starts");
+
+        let phone = phone(&harness, "mobile:standard", &[]).await;
+        let (two, three) = if phone_waits {
+            (phone.as_str(), SANDBOX_TOKEN)
+        } else {
+            (SANDBOX_TOKEN, phone.as_str())
+        };
+        for (token, text) in [(two, "two"), (three, "three")] {
+            let (status, sent) = call_as(
+                &harness,
+                token,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                json!({ "text": text }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            assert_eq!(sent["status"], "queued", "{sent}");
+        }
+        let path = waiting_path(&harness, &sid, "three").await;
+        let (status, sent) = harness
+            .request(Method::POST, &format!("{path}/send-now"), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(
+            answers_when_idle(&harness, &sid).await,
+            [
+                answer("one", "interrupted", ""),
+                answer("two", "completed", "reply-3"),
+                answer("three", "completed", "reply-2"),
+            ]
+        );
+
+        let (status, retried) = harness
+            .request(
+                Method::POST,
+                &format!("/api/sessions/{sid}/resume-recovery"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        assert_eq!(retried["alreadyQueued"], false, "{retried}");
+        assert_eq!(
+            answers_when_idle(&harness, &sid).await.last(),
+            Some(&answer("", "completed", "reply-4"))
+        );
+        let runs = recorded_runs(&recorded);
+        assert!(
+            phone_waits || runs.last().is_some_and(|run| run.contains("two")),
+            "only a full access prompt is an argument: {runs:#?}"
+        );
+        let full_access: Vec<bool> = runs.iter().map(|run| run.contains(FULL_ACCESS)).collect();
+        assert_eq!(
+            full_access,
+            [true, phone_waits, !phone_waits, !phone_waits],
+            "phone waits: {phone_waits} {runs:#?}"
         );
         harness.shutdown().await;
     }
