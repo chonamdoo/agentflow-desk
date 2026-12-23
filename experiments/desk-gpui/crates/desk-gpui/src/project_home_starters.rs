@@ -979,6 +979,7 @@ pub(crate) type SimpleWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) struct StarterSurfaceCallbacks {
     pub on_select_starter: StarterSelectAction,
     pub on_resume_session: Option<ResumeSessionAction>,
+    pub on_hide_problem: Option<ResumeSessionAction>,
     pub on_undo_starter: Option<SimpleWindowAction>,
 }
 
@@ -1583,11 +1584,11 @@ pub(crate) fn render_project_starter_surface(
                         .text_color(rgb(palette.fg3))
                         .child("이전 작업 문제 확인하기"),
                 )
-                .child(render_resume_row(
-                    PROJECT_PROBLEM_SESSION_ROW,
+                .child(crate::previous_problem::render_problem_card(
                     hint,
                     palette,
                     on_resume,
+                    callbacks.on_hide_problem,
                 )),
         );
     }

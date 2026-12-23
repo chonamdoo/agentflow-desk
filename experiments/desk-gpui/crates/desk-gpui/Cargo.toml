@@ -160,6 +160,11 @@ path = "tests/entrypoints/run_connection_status_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "previous_problem_real_server_journey"
+path = "tests/entrypoints/run_previous_problem_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "channels_ops_real_server_journey"
 path = "tests/entrypoints/run_channels_ops_real_server_journey.rs"
 harness = false
