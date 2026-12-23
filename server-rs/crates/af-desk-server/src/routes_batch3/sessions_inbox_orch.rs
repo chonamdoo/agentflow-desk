@@ -3349,6 +3349,7 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
                 if crate::policy_shadow::raises_read_only_chat(
                     &current,
                     patch_body.get("autonomy").and_then(Value::as_str),
