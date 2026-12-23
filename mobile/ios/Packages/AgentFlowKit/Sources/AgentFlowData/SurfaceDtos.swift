@@ -913,6 +913,16 @@ public struct OrchestratorInput: Encodable, Sendable {
 public struct OrchestratorSessionResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let seq: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case session, seq
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
+        seq = try? container.decodeIfPresent(Int.self, forKey: .seq)
+    }
 }
 
 public struct OrchestratorMessageRequestDTO: Encodable, Sendable {
