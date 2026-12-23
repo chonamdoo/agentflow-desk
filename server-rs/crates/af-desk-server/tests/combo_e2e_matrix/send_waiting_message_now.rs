@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -14,12 +12,10 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-mod common;
-#[path = "common/waiting_messages.rs"]
-mod waiting_messages;
-
-use common::sandbox_env::{SANDBOX_TOKEN, SandboxHarness};
-use waiting_messages::{answer, answers_when_idle, calls, install, send, snapshot, start_held};
+use crate::common::sandbox_env::{SANDBOX_TOKEN, SandboxHarness};
+use crate::common::waiting_messages::{
+    answer, answers_when_idle, calls, install, send, snapshot, start_held,
+};
 
 async fn call_as(
     harness: &SandboxHarness,

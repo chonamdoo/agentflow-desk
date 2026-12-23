@@ -44,6 +44,9 @@ use common::sandbox_env::{
     validate_loopback_url,
 };
 
+#[path = "combo_e2e_matrix/send_waiting_message_now.rs"]
+mod send_waiting_message_now;
+
 async fn run_session_turn(
     harness: &SandboxHarness,
     provider: SupportedProvider,
