@@ -192,7 +192,7 @@ fun SessionToolApprovalsSection(
             }
         }
     }
-    pendingDecision?.let { (approval, decision) ->
+    pendingDecision?.takeIf { (asked, _) -> state.toolApprovals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         AlertDialog(
