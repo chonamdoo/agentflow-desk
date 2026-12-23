@@ -39,7 +39,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .general: "테마 · 표시 언어 · 후속 제안"
+        case .general: "테마 · 표시 언어 · 후속 제안 · 대화 압축"
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
         case .accounts: "역할별 기본 모델 · 구독 · 대체 계정"
@@ -283,9 +283,13 @@ struct PreferenceControls: View {
                     Text("어둡게").tag("dark")
                 }.pickerStyle(.segmented)
                 LabeledContent("표시 언어", value: "한국어")
-                Toggle("후속 제안 표시", isOn: $suggestions)
+                Toggle("후속 제안 표시", isOn: $suggestions).toggleStyle(SurfaceSwitchStyle())
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
+            if let profile = connection.state.activeProfile, let workspace = connection.state.workspace {
+                CompactionSettings(client: workspace, canWrite: connection.state.canEditWorkspace, isReadOnly: profile.scope != .standard)
+                    .id("\(profile.id):\(connection.state.pairedGeneration)")
+            }
         case .accounts:
             Picker("모델 및 계정 탭", selection: $accountsSubTab) {
                 Text("연결 계정").tag("accounts")
