@@ -4080,7 +4080,7 @@ function installWorkBoard(){
   copy:[['모집 기간은 3월 20일까지, 남은 자리는 일곱 자리예요.',['파일 2개 읽음']],['문구를 길이가 다르게 3가지 썼어요.',['marketing/spring-copy.md 만듦']],['맞춤법을 확인했어요. 고칠 곳은 없었어요.',['맞춤법 확인']]],
   publish:[['고른 포스터와 문구를 한 게시물로 합쳤어요.',['파일 2개 읽음']],['지난 게시물이 가장 많이 읽힌 시간으로 정했어요.',['marketing/schedule.md 만듦']],['승인받은 시간에 올리도록 예약했어요.',['예약 1개 만듦']]]
  }
- const ui={open:true,tab:'tasks',session:'',finished:undefined,link:0,linking:false}
+ const ui={open:true,tab:'tasks',session:'',finished:undefined,link:0,linking:false,todo:'',adding:false,log:false}
  const pool={
   38:{n:38,kind:'issue',title:'모집 기간과 남은 자리가 안 보여요',task:'dev'},
   42:{n:42,kind:'pr',title:'신청 화면에 모집 기간과 남은 자리 표시',task:'dev',branch:'feat/apply-window'},
@@ -4159,14 +4159,59 @@ function installWorkBoard(){
   if(id==='poster')return '<div class="afw-posters afw-view">'+(b.picked?[b.picked]:['A','B']).map(k=>'<figure>'+poster(k)+'<figcaption>'+k+'안</figcaption></figure>').join('')+'</div>'
   return id==='copy'?'<ol class="afw-copies">'+copies.slice(0,state==='run'&&done<2?2:3).map((c,i)=>'<li'+(state==='done'&&i===1?' class="afw-chosen"':'')+'>'+c+(state==='done'&&i===1?' <small>승인함</small>':'')+'</li>').join('')+'</ol>':''
  }
+ const todoStates={run:'진행 중',ask:'확인 필요',stop:'막힘',done:'완료',wait:'',drop:'뺌'}
+ const todoBase=(b,id)=>{
+  if(id){
+   const [state,,done]=at(b,id)
+   return task(id).steps.map((title,i)=>({title,s:state==='done'||i<done?'done':i===done&&state==='run'?'run':i===done&&['ask','stop'].includes(state)?state:'wait',proof:state==='done'||i<done?logs[id]?.[i]?.[1]?.[0]:''}))
+  }
+  if(b.stage==='single')return b.solo?[['신청 화면에 모집 기간 표시','run'],['포스터 시안 만들기','wait'],['모집 문구 쓰기','wait'],['예약 게시 준비','wait']].map(([title,s])=>({title,s})):[['남은 자리 계산하기','done','src/apply/seats.ts 만듦'],['신청 화면에 표시하기','done','src/apply/ApplyForm.tsx 고침'],['검사 실행하기','run']].map(([title,s,proof])=>({title,s,proof}))
+  const plan=b.stage==='plan',poster=at(b,'poster')[0],dev=at(b,'dev')[0],post=at(b,'publish')[0]
+  return [
+   {title:'나눈 계획 승인받기',s:plan?'ask':'done',proof:plan?'':'계획을 승인함'},
+   {title:'포스터 시안 고르기',s:poster==='done'?'done':poster==='ask'?'ask':'wait',proof:poster==='done'?(b.picked||'A')+'안으로 정함':''},
+   {title:'신청 화면 PR 확인하고 병합하기',s:b.merged?'done':dev==='done'?'ask':'wait',proof:b.merged?'PR #42 병합됨':''},
+   {title:'게시 승인받기',s:post==='done'?'done':post==='ask'?'ask':'wait',proof:post==='done'?'12월 26일 09:00 예약':'',rule:'게시는 승인을 따로 받아요'}
+  ]
+ }
+ const todoKept=(b,id)=>((b.todos??={})[id||'pm']??={set:{},more:[],log:[]})
+ const todoRows=(b,id)=>{const kept=todoKept(b,id);return [...todoBase(b,id),...kept.more].map((x,i)=>({...x,...kept.set[i]}))}
+ function todos(b,id=''){
+  const rows=todoRows(b,id),kept=todoKept(b,id),live=rows.filter(x=>x.s!=='drop'),done=live.filter(x=>x.s==='done').length
+  const row=(x,i)=>{
+   const on=ui.todo===(id||'pm')+i,shut=['done','drop'].includes(x.s)
+   return '<li class="afw-check" data-state="'+x.s+'"><button type="button" data-work="todo:'+i+'" aria-expanded="'+on+'" aria-label="'+escape(x.title+' · '+(todoStates[x.s]||'시작 전'))+'"><i aria-hidden="true">'+(x.s==='done'?svg('check',12):'')+'</i><span>'+escape(x.title)+'</span>'+(x.s==='wait'?'':'<small>'+todoStates[x.s]+'</small>')+'</button>'+
+    (on?'<div class="afw-more">'+(x.rule||x.proof||shut?facts([x.rule?['지킬 것',escape(x.rule)]:0,x.proof?['근거',escape(x.proof)]:0,shut&&!x.proof?['상태',x.s==='drop'?'목록에서 뺐어요':'끝났어요']:0].filter(Boolean)):'')+
+     (shut?'':'<input type="text" data-todo-proof aria-label="'+escape(x.title)+' 끝난 근거" placeholder="끝난 근거. 예: 검사 통과" autocomplete="off"><div class="afw-actions"><button type="button" class="afw-btn afw-primary" data-work="tododone:'+i+'" disabled><span>완료</span></button>'+(x.s==='run'?'':action('todorun:'+i,'진행'))+(x.s==='stop'?'':action('todostop:'+i,'막힘'))+action('tododrop:'+i,'빼기')+'</div>')+'</div>':'')+'</li>'
+  }
+  const idle=id?at(b,id)[0]==='stop':false
+  return '<section class="afw-links afw-todos" aria-label="할 일"><div class="afw-sec"><h4>할 일 '+done+'/'+live.length+'</h4><button type="button" class="afw-add-link" data-work="todoadd" aria-expanded="'+ui.adding+'" aria-label="할 일 '+(ui.adding?'추가 닫기':'추가')+'">'+svg(ui.adding?'close':'plus',16)+'<span>'+(ui.adding?'닫기':'추가')+'</span></button></div>'+
+   (ui.adding?'<div class="afw-find"><input type="text" data-todo-title aria-label="할 일 제목" placeholder="할 일" autocomplete="off"><input type="text" data-todo-rule aria-label="지킬 것" placeholder="지킬 것 (선택)" autocomplete="off"><div class="afw-actions"><button type="button" class="afw-btn afw-primary" data-work="todosave" disabled><span>저장</span></button></div></div>':'')+
+   '<ol class="afw-checks">'+rows.map(row).join('')+'</ol>'+
+   (idle?'<div class="afw-actions">'+action('go:'+id,'남은 할 일 이어서 하기')+'</div>':'')+
+   (kept.log.length?'<button type="button" class="afw-fold" data-work="todolog" aria-expanded="'+ui.log+'"><span>바뀐 기록</span><b>'+kept.log.length+'</b>'+svg(ui.log?'down':'next',16)+'</button>'+(ui.log?'<ul class="afw-log">'+kept.log.map(x=>'<li><span>'+escape(x)+'</span></li>').join('')+'</ul>':''):'')+'</section>'
+ }
+ function changeTodo(b,verb,arg){
+  const id=ui.session,kept=todoKept(b,id),field=q=>document.querySelector(q)?.value.trim()||''
+  if(verb==='todo'){const key=(id||'pm')+arg;ui.todo=ui.todo===key?'':key;return '[data-work="todo:'+arg+'"]'}
+  if(verb==='todoadd'){ui.adding=!ui.adding;ui.todo='';return ui.adding?'[data-todo-title]':'[data-work=todoadd]'}
+  if(verb==='todolog'){ui.log=!ui.log;return '[data-work=todolog]'}
+  if(verb==='todosave'){
+   const title=field('[data-todo-title]'),rule=field('[data-todo-rule]')
+   if(!title)return '[data-todo-title]'
+   kept.more.push({title,rule,s:'wait'});kept.log.unshift('더함 · '+title);ui.adding=false
+   return '[data-work=todoadd]'
+  }
+  const s={tododone:'done',todorun:'run',todostop:'stop',tododrop:'drop'}[verb],title=todoRows(b,id)[arg].title,proof=s==='done'?field('[data-todo-proof]'):''
+  if(s==='done'&&!proof)return '[data-todo-proof]'
+  kept.set[arg]={s,...(proof?{proof}:{})};kept.log.unshift({done:'완료',run:'진행',stop:'막힘',drop:'뺌'}[s]+' · '+title)
+  ui.todo=''
+  return '[data-work="todo:'+arg+'"]'
+ }
  function detail(b,id){
-  const t=task(id),[state,,done]=at(b,id),started=!['plan','wait'].includes(state)
-  const step=t.steps.map((s,i)=>{
-   const k=state==='done'||i<done?'done':i===done&&state==='run'?'run':i===done&&['ask','stop'].includes(state)?state:'wait'
-   return '<li data-state="'+k+'"><i aria-hidden="true">'+(k==='done'?svg('check',12):'')+'</i><span>'+escape(s)+'</span>'+(k==='wait'?'':'<small>'+states[k][0]+'</small>')+'</li>'
-  }).join('')
+  const t=task(id),[state]=at(b,id),started=!['plan','wait'].includes(state)
   const files=t.files.map(([name,a,d])=>'<li>'+svg('file',16)+'<code>'+escape(name)+'</code>'+(a?'<b class="afw-add">+'+a+'</b><b class="afw-del">−'+d+'</b>':'')+'</li>').join('')
-  return '<section class="afw-detail" aria-label="지금 보는 작업"><h4>할 일 '+(state==='done'?t.steps.length:done)+'/'+t.steps.length+'</h4><ol class="afw-steps">'+step+'</ol>'+linked(b,id)+(started?'<h4>바뀐 파일</h4><ul class="afw-files">'+files+'</ul>':'')+(id==='dev'&&started?'<div class="afw-actions">'+(wide()?'':action('tab:diff','변경 보기')+action('tab:git','커밋과 푸시'))+action('gap:helpers','도우미 보기')+action('gap:manage','작업 관리')+'</div>':'')+'</section>'
+  return '<section class="afw-detail" aria-label="지금 보는 작업">'+todos(b,id)+linked(b,id)+(started?'<h4>바뀐 파일</h4><ul class="afw-files">'+files+'</ul>':'')+(id==='dev'&&started?'<div class="afw-actions">'+(wide()?'':action('tab:diff','변경 보기')+action('tab:git','커밋과 푸시'))+action('gap:helpers','도우미 보기')+action('gap:manage','작업 관리')+'</div>':'')+'</section>'
  }
  const talkBack=t=>({dev:'알겠어요. 이 작업에 바로 반영할게요. PM에게도 알렸어요.',design:'알겠어요. 시안에 반영할게요. PM에게도 알렸어요.',ad:'알겠어요. 문구에 반영할게요. PM에게도 알렸어요.'})[t.kind]
  function tell(b,id,text){(b.talk[id]??=[]).push(['me',text],['agent',talkBack(task(id))])}
@@ -4199,7 +4244,7 @@ function installWorkBoard(){
  }
  const lanes=(b,items)=>'<ul class="afw-lanes">'+items.map(t=>lane(b,t)).join('')+'</ul>'
  function body(b){
-  if(b.stage==='single')return '<div class="afw-none"><h3>나눈 작업이 없어요</h3><p>지금은 대화에서 바로 하고 있어요. 나눠서 하라고 말하거나 PM이 나누자고 제안하면 여기에 모여요.</p><div class="afw-actions">'+action('splitask','나눠서 하자고 말하기')+'</div></div>'
+  if(b.stage==='single')return todos(b)+'<div class="afw-none"><h3>나눈 작업이 없어요</h3><p>지금은 대화에서 바로 하고 있어요. 나눠서 하라고 말하거나 PM이 나누자고 제안하면 여기에 모여요.</p><div class="afw-actions">'+action('splitask','나눠서 하자고 말하기')+'</div></div>'
   const by=(...keys)=>tasks.filter(t=>keys.includes(at(b,t.id)[0])),live=by('run','ask','stop','fail'),wait=by('wait','plan'),done=by('done')
   const running=count(b,'run'),need=waiting(b),halted=count(b,'stop')
   const state=[running?running+'개 진행 중':'',need?need+'개 확인 필요':'',halted?halted+'개 멈춤':''].filter(Boolean).join(' · ')||(b.stage==='plan'?'시작 전':'모두 끝남')
@@ -4209,7 +4254,7 @@ function installWorkBoard(){
    (live.length?lanes(b,live):'')+
    (wait.length?'<h4>기다리는 작업 '+wait.length+'</h4>'+lanes(b,wait):'')+
    (done.length?'<button type="button" class="afw-fold" data-work="finished" aria-expanded="'+open+'">'+svg('check',16)+'<span>끝난 작업</span><b>'+done.length+'</b>'+svg(open?'down':'next',16)+'</button>'+(open?lanes(b,done):''):'')+
-   (ui.session&&wide()?detail(b,ui.session):linked(b))
+   (ui.session&&wide()?detail(b,ui.session):todos(b,ui.session)+linked(b))
  }
  function panel(b){
   return '<aside class="afw-panel" aria-label="작업 패널"><div class="afw-tabs" role="tablist" aria-label="작업 패널 보기">'+tabs.map(([k,name])=>'<button type="button" role="tab" data-work="tab:'+k+'" aria-selected="'+(k===ui.tab)+'">'+name+'</button>').join('')+'<button type="button" class="afw-x" data-work="close" aria-label="작업 패널 닫기" title="작업 패널 닫기">'+svg('close',16)+'</button></div><div class="afw-scroll" role="tabpanel" aria-label="'+tabs.find(([k])=>k===ui.tab)[1]+'">'+(ui.tab==='tasks'?body(b):window.afGap.panel(ui.tab))+'</div></aside>'
@@ -4222,8 +4267,8 @@ function installWorkBoard(){
  }
  const say=text=>'<div class="afw-say">'+escape(text)+'</div>'
  const pm=(text,time)=>window.afPM.reply(text,time)
- const todo=(items,done)=>'<section class="afw-card afw-todo" aria-label="할 일">'+head('할 일 '+done+'/'+items.length,'')+'<ol class="afw-steps">'+items.map((s,i)=>{const k=i<done?'done':i===done?'run':'wait';return '<li data-state="'+k+'"><i aria-hidden="true">'+(k==='done'?svg('check',12):'')+'</i><span>'+escape(s)+'</span>'+(k==='wait'?'':'<small>'+states[k][0]+'</small>')+'</li>'}).join('')+'</ol></section>'
- const solo=first=>'<div class="afw-turn"><ul class="afw-log"><li>'+svg('check',14)+'<span>파일 6개 읽음</span></li>'+(first?'':'<li>'+svg('check',14)+'<span>src/apply/ApplyForm.tsx 고침</span></li>')+'</ul></div>'+(first?todo(['신청 화면에 모집 기간 표시','포스터 시안 만들기','모집 문구 쓰기','예약 게시 준비'],0):todo(['남은 자리 계산하기','신청 화면에 표시하기','검사 실행하기'],2))+'<p class="afw-live"><i aria-hidden="true"></i>'+(first?'모집 기간을 넣는 중 · 1분':'검사 실행 중 · 2분')+'</p>'
+ const todo=(items,done,open=false)=>'<section class="afw-card afw-todo" aria-label="할 일">'+head('할 일 '+done+'/'+items.length,'',open?'<button type="button" class="afw-add-link" data-work="list" aria-label="할 일 목록 열기"><span>목록</span>'+svg('next',14)+'</button>':'')+'<ol class="afw-steps">'+items.map((s,i)=>{const k=i<done?'done':i===done?'run':'wait';return '<li data-state="'+k+'"><i aria-hidden="true">'+(k==='done'?svg('check',12):'')+'</i><span>'+escape(s)+'</span>'+(k==='wait'?'':'<small>'+states[k][0]+'</small>')+'</li>'}).join('')+'</ol></section>'
+ const solo=first=>'<div class="afw-turn"><ul class="afw-log"><li>'+svg('check',14)+'<span>파일 6개 읽음</span></li>'+(first?'':'<li>'+svg('check',14)+'<span>src/apply/ApplyForm.tsx 고침</span></li>')+'</ul></div>'+(first?todo(['신청 화면에 모집 기간 표시','포스터 시안 만들기','모집 문구 쓰기','예약 게시 준비'],0,true):todo(['남은 자리 계산하기','신청 화면에 표시하기','검사 실행하기'],2,true))+'<p class="afw-live"><i aria-hidden="true"></i>'+(first?'모집 기간을 넣는 중 · 1분':'검사 실행 중 · 2분')+'</p>'
  function transcript(b){
   if(b.stage==='single')return (b.solo?say(story.request)+pm('나누지 않고 이 대화에서 하나씩 할게요. 신청 화면부터 시작했어요.','10:03')+solo(true):say('신청 화면에 남은 자리도 보여 줘.')+pm('신청 화면에 남은 자리를 넣고 있어요.','09:41')+solo(false))+b.notes.map(([who,text,time])=>who==='me'?say(text):pm(text,time||'10:12')).join('')
   const start=(b.swarm?'<div class="afw-say"><span class="afw-skill">'+svg('tasks',14)+'swarm</span> '+escape(b.swarm)+'</div>':say(story.request))+pm(b.stage==='plan'?'필요한 일을 나눠 봤어요. 시작하기 전에 확인해 주세요.':'세 가지를 동시에 시작했어요. 게시 준비는 포스터와 문구가 정해지면 이어서 할게요.','10:02')
@@ -4307,8 +4352,8 @@ function installWorkBoard(){
  html body .afw-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:var(--af-s1_5u);width:auto;min-width:0;min-height:var(--af-control_md);padding:0 var(--af-s3_5u);border:1px solid var(--af-stroke);border-radius:var(--af-r_button);background:var(--af-s1);color:var(--af-fg);font:inherit;font-size:var(--af-type_body);font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer;box-shadow:none}
  html body .afw-btn svg{flex:none}
  html body .afw-primary{border-color:transparent;background:var(--af-action);color:var(--af-action_ink)}
- @media(hover:hover){html body :is(.afw-row,.afw-lane:not(.afw-on),.afw-fold,.afw-add-link,.afw-brief,.afw-tabs button,.afw-strip,.afw-btn:not(.afw-primary)):hover{background:var(--af-hover)}html body .afw-primary:hover{background:var(--af-brandHover)}}
- html body :is(.afw-row,.afw-lane,.afw-fold,.afw-add-link,.afw-inline,.afw-find input,.afw-brief,.afw-btn,.afw-pick,.afw-tabs button,.afw-strip):focus-visible{outline:2px solid var(--af-ring);outline-offset:2px}
+ @media(hover:hover){html body :is(.afw-row,.afw-lane:not(.afw-on),.afw-fold,.afw-check>button,.afw-add-link,.afw-brief,.afw-tabs button,.afw-strip,.afw-btn:not(.afw-primary)):hover{background:var(--af-hover)}html body .afw-primary:hover{background:var(--af-brandHover)}}
+ html body :is(.afw-row,.afw-lane,.afw-fold,.afw-check>button,.afw-check input,.afw-add-link,.afw-inline,.afw-find input,.afw-brief,.afw-btn,.afw-pick,.afw-tabs button,.afw-strip):focus-visible{outline:2px solid var(--af-ring);outline-offset:2px}
  html body .afw-posters{display:grid;grid-template-columns:repeat(2,minmax(0,124px));gap:var(--af-s3u);margin:var(--af-s3u) 0 0}
  html body .afw-pick{appearance:none;display:grid;grid-template-columns:minmax(0,1fr);justify-content:stretch;gap:var(--af-s2u);width:100%;min-height:0;height:auto;padding:var(--af-s2u);border:1px solid var(--af-stroke);border-radius:var(--af-r_lg);background:var(--af-s1);color:var(--af-fg);font:inherit;font-size:var(--af-type_body);font-weight:600;text-align:center;justify-items:stretch;cursor:pointer;box-shadow:none}
  html body .afw-pick>span:last-child{display:block;padding:var(--af-s1u) 0;text-align:center}
@@ -4426,6 +4471,30 @@ function installWorkBoard(){
  html body .afw-find{padding:0 0 var(--af-s2u)}
  html body .afw-find input{box-sizing:border-box;width:100%;min-height:var(--af-control_md);margin:0 0 var(--af-s1u);padding:0 var(--af-s3u);border:1px solid var(--af-stroke);border-radius:var(--af-r_md);background:var(--af-s1);color:var(--af-fg);font:inherit;font-size:var(--af-type_body);box-shadow:none}
  html body .afw-find li[hidden],html body .afw-find .afw-hint[hidden]{display:none}
+ html body .afw-checks{list-style:none;margin:0;padding:0;display:grid}
+ html body .afw-check{margin:0;padding:0}
+ html body .afw-check>button{appearance:none;display:flex;align-items:center;gap:var(--af-s2_5u);width:100%;min-height:36px;padding:var(--af-s1u) var(--af-s2u);border:0;border-radius:var(--af-r_md);background:none;color:var(--af-fg);font:inherit;font-size:var(--af-type_body);line-height:1.45;text-align:start;cursor:pointer;box-shadow:none}
+ html body .afw-check i{display:grid;place-items:center;place-content:center;box-sizing:border-box;width:18px;height:18px;margin-inline:5px;flex:none;border:1.5px solid var(--af-line2);border-radius:var(--af-r_pill);overflow:hidden}
+ html body .afw-check[data-state=done] i{border:0;background:var(--af-done);color:var(--af-s1)}
+ html body .afw-check[data-state=run] i{border:5px solid var(--af-running)}
+ html body .afw-check[data-state=ask] i{border:5px solid var(--af-needs)}
+ html body .afw-check[data-state=stop] i{border:2px solid var(--af-fg2)}
+ html body .afw-check>button>span{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+ html body .afw-check:is([data-state=wait],[data-state=done],[data-state=drop])>button>span{color:var(--af-fg2)}
+ html body .afw-check[data-state=drop]>button>span{text-decoration:line-through}
+ html body .afw-check small{flex:none;font-size:var(--af-type_ui);color:var(--af-fg2)}
+ html body .afw-check[data-state=ask] small{color:var(--af-needs);font-weight:650}
+ html body .afw-check .afw-more input{box-sizing:border-box;width:100%;min-height:var(--af-control_md);margin:var(--af-s1u) 0 0;padding:0 var(--af-s3u);border:1px solid var(--af-stroke);border-radius:var(--af-r_md);background:var(--af-s1);color:var(--af-fg);font:inherit;font-size:var(--af-type_body);box-shadow:none}
+ html body .afw-todos>.afw-actions{margin:var(--af-s2u) 0 0;padding-inline:var(--af-s2u)}
+ html body .afw-todos .afw-btn:disabled{border-color:transparent;background:var(--af-hover);color:var(--af-fg2);cursor:default}
+ html body .afw-todos>.afw-log{margin:0;padding:0 var(--af-s3u)}
+ html body .afw-todos .afw-find .afw-actions{margin-top:var(--af-s1u)}
+ html.af-handheld body :is(.afw-check>button,.afw-check .afw-more input){min-height:var(--mh-hit,44px)}
+ html body .afw-scroll>.afw-todos:first-child{margin-top:0;border-top:0}
+ html body .afw-detail>.afw-todos:first-child{margin-top:0;padding-top:0;border-top:0}
+ html body .afw-todo .afw-head{align-items:center}
+ html body .afw-todo .afw-head .afw-add-link{flex:none;margin-inline:auto calc(var(--af-s2u)*-1)}
+ html body .afw-todos+.afw-none{margin-top:var(--af-s4u);border-top:1px solid var(--af-stroke);padding-top:var(--af-s4u)}
  html body .afw-links .afw-hint{margin:var(--af-s1u) 0 0;padding-inline:var(--af-s2u)}
  html body .afw-detail .afw-links{margin-top:var(--af-s4u);padding-inline:0;margin-inline:calc(var(--af-s2u)*-1)}
  html body .afw-inline{appearance:none;display:inline;width:auto;min-width:0;min-height:0;height:auto;padding:0;border:0;background:none;color:var(--af-action);font:inherit;font-weight:650;text-decoration:underline;text-underline-offset:3px;cursor:pointer;box-shadow:none}
@@ -4497,6 +4566,7 @@ function installWorkBoard(){
    dialog.addEventListener('close',()=>{dialog.remove();document.querySelector('.afw-strip')?.focus({preventScroll:true})})
    dialog.addEventListener('click',e=>{if(e.target===dialog)dialog.close()})
   }
+  const kept=dialog.querySelector('.afw-scroll')?.scrollTop||0
   dialog.innerHTML='<div class="afw-sheet"><div class="afw-cap"><span>작업</span><button type="button" data-work="close" aria-label="작업 닫기">'+svg('close',18)+'</button></div></div>'
   const box=dialog.firstElementChild
   box.style.cssText='display:flex;flex-direction:column;min-height:0;flex:1 1 auto'
@@ -4505,6 +4575,7 @@ function installWorkBoard(){
   scroll.innerHTML=body(b)
   box.append(scroll)
   if(!dialog.open)dialog.showModal()
+  scroll.scrollTop=kept
   return dialog
  }
  function mount(){
@@ -4514,12 +4585,14 @@ function installWorkBoard(){
   style.textContent=css
   document.head.append(style)
   document.addEventListener('input',e=>{
+   if(e.target.matches?.('[data-todo-title],[data-todo-proof]')){const go=e.target.parentElement.querySelector('.afw-primary');if(go)go.disabled=!e.target.value.trim();return}
    if(!e.target.matches?.('[data-work-find]'))return
    const term=e.target.value.trim().replace(/^#/,'').toLowerCase(),box=e.target.parentElement
    let shown=0
    box.querySelectorAll('li').forEach(li=>{li.hidden=!li.textContent.toLowerCase().includes(term);shown+=!li.hidden})
    box.querySelector('.afw-hint').hidden=!!shown
   })
+  document.addEventListener('keydown',e=>{if(e.key!=='Enter'||e.isComposing||!e.target.matches?.('[data-todo-title],[data-todo-rule],[data-todo-proof]'))return;e.preventDefault();e.target.parentElement.querySelector('.afw-primary')?.click()})
   document.addEventListener('click',e=>{
    const b=e.target.closest?.('[data-work]')
    if(!b||b.disabled)return
@@ -4543,6 +4616,7 @@ function installWorkBoard(){
    if(verb==='pmchat'){closeSheet();b.gap='';ui.session='';b.unread=0;host.draw('.afw-brief,.afw-strip,.afw-row');return host.top('')}
    if(verb==='splitask'){closeSheet();return host.write('이 일은 나눠서 동시에 해 줘.')}
    if(verb==='finished'){ui.finished=!(document.querySelector('.afw-fold')?.getAttribute('aria-expanded')==='true');return inSheet?sheet(b):host.draw('.afw-fold')}
+   if(verb.startsWith('todo')){const focus=changeTodo(b,verb,arg);const place=inSheet?'dialog.afw-dialog ':'.afw-panel ';inSheet?sheet(b):host.draw(place+focus);const at=document.querySelector(place+focus);if(inSheet)at?.focus({preventScroll:true});at?.closest('li,.afw-find')?.scrollIntoView({block:'nearest'});return}
    if(verb==='linkadd'){ui.linking=!ui.linking;ui.link=0;return inSheet?sheet(b):host.draw(ui.linking?'[data-work-find]':'.afw-add-link')}
    if(verb==='link'){const from=event.detail.origin.closest('.afw-links');ui.link=ui.link===+arg&&from?0:+arg;ui.linking=false;if(!wide()){if(ui.session&&!from){closeSheet()}return sheet(b)}ui.open=true;ui.tab='tasks';return host.draw('[data-work="link:'+arg+'"].afw-lane')}
    if(verb==='close'){if(inSheet)return closeSheet();ui.open=false;return host.draw('[data-k=workPanel]')}
