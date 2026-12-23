@@ -212,7 +212,7 @@ public struct ProjectSessionView: View {
                         message,
                         palette: palette,
                         canChoose: isLatest && canCompose && !choiceBlocked,
-                        draft: canCompose && !isArchived && !state.isSending ? state.composerText : nil
+                        draft: canCompose && choiceSession?.isArchived != true && !state.isSending ? state.composerText : nil
                     )
                     questionCards(after: message.id, state: state, isConnected: !disconnected)
                 }
