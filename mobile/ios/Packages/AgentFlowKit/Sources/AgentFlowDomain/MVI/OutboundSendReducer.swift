@@ -1,7 +1,8 @@
 import Foundation
 
 enum OutboundSendReducer {
-    static let alreadyApprovedCode = "approval_not_pending"
+    static let notPendingCode = "approval_not_pending"
+    private static let unconfirmedMessage = "연결이 끊겨 승인됐는지 확인하지 못했어요. 메시지는 보내지 않았어요."
 
     static func decide(
         _ state: InboxState, approval: ApprovalRequest, decision: ApprovalResolution
@@ -19,9 +20,19 @@ enum OutboundSendReducer {
     }
 
     static func decided(_ state: inout InboxState, outcome: ApprovalOutcome) -> ReduceResult<InboxState, InboxEffect>? {
-        guard let card = state.outboundSends[outcome.approvalId], card.phase == .approving else { return nil }
-        let approved = outcome.refusalCode.map { $0 == alreadyApprovedCode } ?? outcome.acceptedByServer
-        guard approved else {
+        let accepted = outcome.refusalCode == nil && outcome.acceptedByServer
+        guard let card = state.outboundSends[outcome.approvalId], card.phase == .approving else {
+            if accepted { forget(&state.outboundSends, replacedBy: outcome.approvalId) }
+            return nil
+        }
+        if let code = outcome.refusalCode, code == notPendingCode {
+            state.outboundSends[outcome.approvalId] = OutboundSendCard(
+                approval: card.approval, phase: .confirming(ApprovalRefusal(code: code, message: outcome.message))
+            )
+            let fetch = state.fetchApprovals()
+            return ReduceResult(state: state, effects: [fetch])
+        }
+        guard accepted else {
             state.outboundSends[outcome.approvalId] = nil
             return nil
         }
@@ -41,8 +52,11 @@ enum OutboundSendReducer {
               let card = state.outboundSends[approvalId],
               card.phase == .sending, card.attempt == attempt else { return nil }
         var next = state
+        var shown = result
+        if card.isCheck, case .refused = result { shown = .unanswered }
+        if case .sent = shown { forget(&next.outboundSends, replacedBy: approvalId) }
         next.outboundSends[approvalId] = OutboundSendCard(
-            approval: card.approval, phase: .settled(result), attempt: attempt
+            approval: card.approval, phase: .settled(shown), attempt: attempt
         )
         next.settledSendCount += 1
         return next
@@ -52,10 +66,19 @@ enum OutboundSendReducer {
         guard let card = state.outboundSends[approvalId], card.result == .unanswered else {
             return ReduceResult(state: state)
         }
-        return start(state, approval: card.approval)
+        return start(state, approval: card.approval, isCheck: true)
     }
 
-    static func loaded(_ state: inout InboxState) {
+    static func loadFailed(_ state: inout InboxState) {
+        for (id, card) in state.outboundSends {
+            guard case .confirming = card.phase else { continue }
+            state.outboundSends[id] = nil
+            state.decisionErrors[id] = unconfirmedMessage
+        }
+    }
+
+    static func loaded(_ state: inout InboxState) -> [InboxEffect] {
+        let effects = confirm(&state)
         let liveKeys = Dictionary(
             state.approvals.map { ($0.id, ApprovalDraftKey(approval: $0)) }, uniquingKeysWith: { first, _ in first }
         )
@@ -68,15 +91,43 @@ enum OutboundSendReducer {
             .filter { id, card in liveKeys[id].map { $0 != ApprovalDraftKey(approval: card.approval) } ?? false }
             .map { $0.key }
         for id in finished + replaced { state.outboundSends[id] = nil }
+        return effects
     }
 
-    private static func start(_ state: InboxState, approval: ApprovalRequest) -> ReduceResult<InboxState, InboxEffect> {
+    private static func confirm(_ state: inout InboxState) -> [InboxEffect] {
+        var effects: [InboxEffect] = []
+        for (id, card) in state.outboundSends.sorted(by: { $0.key < $1.key }) {
+            guard case .confirming(let refusal) = card.phase else { continue }
+            let key = ApprovalDraftKey(approval: card.approval)
+            if state.approvals.contains(where: { $0.awaitingSend && ApprovalDraftKey(approval: $0) == key }) {
+                let started = start(state, approval: card.approval)
+                state = started.state
+                effects += started.effects
+            } else {
+                state.outboundSends[id] = nil
+                state.refusals[id] = refusal
+                state.refusalBanner = "[\(refusal.code)] \(refusal.message)"
+            }
+        }
+        return effects
+    }
+
+    private static func forget(_ cards: inout [String: OutboundSendCard], replacedBy approvalId: String) {
+        for id in cards.filter({ $0.value.retryApprovalId == approvalId }).map(\.key) {
+            cards[id] = nil
+            forget(&cards, replacedBy: id)
+        }
+    }
+
+    private static func start(
+        _ state: InboxState, approval: ApprovalRequest, isCheck: Bool = false
+    ) -> ReduceResult<InboxState, InboxEffect> {
         var next = state
         next.outboundSendAttempt += 1
         next.decisionErrors[approval.id] = nil
         next.refusals[approval.id] = nil
         next.outboundSends[approval.id] = OutboundSendCard(
-            approval: approval, phase: .sending, attempt: next.outboundSendAttempt
+            approval: approval, phase: .sending, attempt: next.outboundSendAttempt, isCheck: isCheck
         )
         return ReduceResult(state: next, effects: [.executeSend(
             approval: approval, connection: next.connectionGeneration, attempt: next.outboundSendAttempt
