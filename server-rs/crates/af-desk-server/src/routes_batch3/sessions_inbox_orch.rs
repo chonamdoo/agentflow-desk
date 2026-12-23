@@ -3811,13 +3811,16 @@ pub async fn handle(
                     }
                 }
             }
-            let target = if rest == "dismiss" {
-                "dismissed"
-            } else {
-                "open"
-            };
+            let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
-            let res = run_db(ctx.db, move |db| db.mutate_inbox_items(&ids, target, None)).await;
+            let res = run_db(ctx.db, move |db| {
+                if dismiss {
+                    db.dismiss_open_inbox_items(&ids)
+                } else {
+                    db.reopen_dismissed_inbox_items(&ids)
+                }
+            })
+            .await;
             return Some(match res {
                 Ok(updated) => json_response_opts(
                     StatusCode::OK,
