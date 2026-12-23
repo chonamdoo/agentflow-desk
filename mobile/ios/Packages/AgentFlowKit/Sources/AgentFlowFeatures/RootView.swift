@@ -862,8 +862,8 @@ public struct RootView: View {
                 onLoadScreenshot: { artifactId in
                     try await stores.loadBrowserScreenshot(botId: botId, artifactId: artifactId)
                 },
-                onResolveBrowserWall: { action, wallRunId in
-                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
+                onResolveBrowserWall: { action, wallRunId, wallAt in
+                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId, wallAt: wallAt))
                 },
                 onResumeSession: { sessionId in
                     stores.bots.send(.resumeSessionRecovery(sessionId: sessionId))

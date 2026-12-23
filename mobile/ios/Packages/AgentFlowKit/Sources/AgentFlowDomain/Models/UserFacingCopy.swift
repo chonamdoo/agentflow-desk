@@ -179,6 +179,8 @@ public enum UserFacingCopy {
             return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
         case "approval_expired":
             return "확인 유효 시간이 지나 처리할 수 없습니다."
+        case "run_state_not_waiting_human_wall":
+            return "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요."
         case "busy":
             return "다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."
         case "payload_mismatch":
@@ -590,7 +592,8 @@ public enum UserFacingCopy {
             "policy_epoch_stale",
             "approval_expired",
             "busy",
-            "invalid_datetime"
+            "invalid_datetime",
+            "run_state_not_waiting_human_wall"
         ].map { refusalMessageKo(code: $0, fallback: "") })
         labels.append(contentsOf: [
             "general", "coding", "codebase-gardener", "codebase_gardener", "research", "ops", "finance", "pm", "orchestrator"

@@ -20,7 +20,7 @@ final class BrowserWallRealServerTests: XCTestCase {
             }
 
             let given = try await waitingRun()
-            await assertRefused("보기만 하는 휴대폰의 그만두기") {
+            await assertRefused("보기만 하는 휴대폰의 그만두기", codes: ["forbidden"]) {
                 try await readonly.resolveBrowserWall(botId: botId, action: "abort", runId: given)
             }
             XCTAssertEqual(try state(given), "WAITING_HUMAN_WALL")

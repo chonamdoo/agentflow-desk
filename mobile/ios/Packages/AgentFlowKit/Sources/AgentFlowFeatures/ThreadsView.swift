@@ -626,7 +626,7 @@ public struct BotLiveRunView: View {
     private let onOpenSchedules: (() -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
-    private let onResolveBrowserWall: ((String, String?) -> Void)?
+    private let onResolveBrowserWall: ((String, String?, String) -> Void)?
     private let onResumeSession: ((String) -> Void)?
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
@@ -765,7 +765,7 @@ public struct BotLiveRunView: View {
         onOpenSchedules: (() -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
-        onResolveBrowserWall: ((String, String?) -> Void)? = nil,
+        onResolveBrowserWall: ((String, String?, String) -> Void)? = nil,
         onResumeSession: ((String) -> Void)? = nil,
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
