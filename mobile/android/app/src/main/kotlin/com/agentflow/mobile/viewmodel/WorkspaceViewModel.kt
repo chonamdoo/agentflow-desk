@@ -73,6 +73,10 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = exclusively { repository.changeAnswerTone(host, tone) }
 
+    suspend fun limitRetry(host: HostProfile) = repository.limitRetry(host)
+
+    suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean) = exclusively { repository.changeLimitRetry(host, enabled) }
+
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> =
         exclusively {
             if (change is WorkspaceEdit.Archive && !change.restore) {

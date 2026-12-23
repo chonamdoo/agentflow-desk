@@ -544,6 +544,38 @@ class DeskRealtimeEventParserTest {
     }
 
     @Test
+    fun aLimitStopThatIsSentAgainAfterAReconnectIsMarkedAsReplayed() = runBlocking {
+        MockWebServer().use { server ->
+            fun connection(helloSeq: Int, eventSeq: Int, close: Boolean) = MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"hello","protocolVersion":1,"seq":$helloSeq}""")
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        webSocket.send(
+                            """{"type":"events","events":[{"seq":$eventSeq,"type":"provider.limit_reached","ts":1764755172000,"payload":{"sessionId":"s-1","provider":"claude"}}]}""",
+                        )
+                        if (close) webSocket.close(1000, "idle-drop")
+                    }
+                },
+            )
+            server.enqueue(connection(helloSeq = 898, eventSeq = 899, close = true))
+            server.enqueue(connection(helloSeq = 901, eventSeq = 900, close = false))
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+            val collected = withTimeout(5_000L) {
+                async { client.observeEvents(server.url("/").toString().trimEnd('/'), bearerToken = null).take(3).toList() }.await()
+            }
+            assertEquals(false, (collected[0] as DeskRealtimeEvent.ProviderLimitReached).replayed)
+            assertEquals(true, (collected[2] as DeskRealtimeEvent.ProviderLimitReached).replayed)
+        }
+    }
+
+    @Test
     fun parsesSessionUpdatedAgentItemCompletedAndNestedTurnIdOnAgentTurnCompleted() {
         val raw = """
             {

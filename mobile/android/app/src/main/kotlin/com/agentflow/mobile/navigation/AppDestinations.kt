@@ -132,7 +132,7 @@ enum class ProjectStart(val title: String) {
 }
 
 @Serializable
-enum class SettingsStart { INDEX, FLOW, CHANNELS }
+enum class SettingsStart { INDEX, FLOW, CHANNELS, LIMIT }
 
 enum class TopLevelTab(
     val destination: AppDestination,

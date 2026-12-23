@@ -71,6 +71,11 @@ internal interface TestWorkspace : Workspace {
 
     override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone): Result<AnswerTone> =
         error("Unexpected changeAnswerTone($tone)")
+
+    override suspend fun limitRetry(host: HostProfile): Result<Boolean?> = Result.success(null)
+
+    override suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean): Result<Boolean> =
+        error("Unexpected changeLimitRetry($enabled)")
 }
 
 internal interface TestProjectSessionRepository : ProjectSessionRepository {

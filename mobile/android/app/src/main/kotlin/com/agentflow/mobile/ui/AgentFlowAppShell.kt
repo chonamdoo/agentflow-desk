@@ -99,7 +99,10 @@ import com.agentflow.mobile.ui.screens.SideChatUi
 import com.agentflow.mobile.ui.screens.sideChatBlockedReason
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
+import com.agentflow.mobile.ui.screens.USAGE_LIMIT_NOTICE
+import com.agentflow.mobile.ui.screens.rememberUsageLimit
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.canStartWithAnotherAccount
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
@@ -215,6 +218,7 @@ fun AgentFlowAppShell(
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
     val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
+    val limitStops by settingsViewModel.limitStops.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
@@ -1006,6 +1010,24 @@ fun AgentFlowAppShell(
                     val pastSideChats = remember(snapshot?.projects, key.sessionId) {
                         snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
                     }
+                    val stoppedByLimit = projectSessionState.sessionId == key.sessionId &&
+                        projectSessionState.messages.lastOrNull()?.isUsageLimit == true
+                    val usageLimit = rememberUsageLimit(
+                        host = homeState.activeHost,
+                        sessionId = key.sessionId,
+                        stoppedByLimit = stoppedByLimit,
+                        stop = limitStops[key.sessionId],
+                        nowMs = nowMs,
+                        canPickAccount = allowEdit && canStartWithAnotherAccount(
+                            accounts = accountFailoverState,
+                            provider = projectSessionState.session?.provider,
+                            project = cachedMatch?.first,
+                            providers = snapshot?.providers ?: ProviderDirectory(),
+                        ),
+                        workspace = workspace,
+                        loadAccounts = settingsViewModel::loadAccountFailover,
+                        onOpenSettings = { push(AppDestination.Settings(SettingsStart.LIMIT)) },
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -1048,6 +1070,7 @@ fun AgentFlowAppShell(
                             onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                             headerStatus = chatStatus,
                             onQuoteAnswer = projectSessionViewModel::quoteAnswer,
+                            usageLimit = usageLimit,
                             sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
                                 SideChatUi(
                                     state = sideChatState,
@@ -1863,13 +1886,18 @@ fun AgentFlowAppShell(
         }
     }
 
-    activeLimitNotice?.let { limitNotice ->
+    val limitedHere = activeLimitNotice != null &&
+        activeLimitNotice?.sessionId == (currentKey as? AppDestination.ProjectSession)?.sessionId
+    LaunchedEffect(limitedHere) { if (limitedHere) settingsViewModel.dismissLimitNotice() }
+    activeLimitNotice?.takeIf { USAGE_LIMIT_NOTICE && !limitedHere }?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
             providers = snapshot?.providers ?: ProviderDirectory(),
+            nowMs = nowMs,
+            hasCard = snapshot?.projects.orEmpty().any { project -> project.sessions.any { it.sessionId == limitNotice.sessionId } },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
-                push(AppDestination.Settings())
+                push(AppDestination.Settings(SettingsStart.LIMIT))
             },
             onDismiss = settingsViewModel::dismissLimitNotice,
         )

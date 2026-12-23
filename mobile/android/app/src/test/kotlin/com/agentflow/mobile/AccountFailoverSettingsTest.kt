@@ -5,7 +5,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.*
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
-import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.*
@@ -108,41 +107,6 @@ class AccountFailoverSettingsTest {
     }
 
     @Test
-    fun limitNoticeDialogOmitsDoNotAskAgainAndAutoSwitchControls() {
-        val notice = DeskRealtimeEvent.ProviderLimitReached(
-            sessionId = "s1",
-            projectId = "p1",
-            provider = "codex",
-            model = "gpt-5",
-            accountId = "cx1",
-            accountLabel = "계정 1",
-            resetsAt = "16:20",
-            allBackupsLimited = false,
-            recommendedBackupAccountId = "cx2",
-            recommendedBackupAccountLabel = "계정 2",
-            message = "한도 도달",
-            lastPrompt = null,
-            timestampEpochMs = 1234L,
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme {
-                LimitNoticeDialog(
-                    notice = notice,
-                    providers = testProviders,
-                    onOpenSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-
-        composeRule.onNodeWithText("Codex 구독 한도에 도달했습니다").assertIsDisplayed()
-        composeRule.onNodeWithText("16:20", substring = true).assertIsDisplayed()
-        composeRule.onAllNodesWithTag("limit-modal-do-not-ask").assertCountEquals(0)
-        composeRule.onAllNodesWithText("자동 전환 켜기").assertCountEquals(0)
-    }
-
-    @Test
     fun mobileStandardSwitchPermissionHonorsHostFlagAndVerifiedState() {
         val snapshot = AccountFailoverSnapshot(
             policies = persistentMapOf(),
@@ -173,6 +137,7 @@ class AccountFailoverSettingsTest {
 
         composeRule.onNodeWithText("Studio Mac · 새 대화 계정 선택 허용됨").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
+        composeRule.onNodeWithText("새 작업이나 프로젝트의 첫 대화처럼 새로 만드는 대화에 한 번만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.").assertIsDisplayed()
         composeRule.onNodeWithText("이번 새 대화에 선택").assertIsDisplayed().performClick()
         assertEquals(listOf("cx1"), selectedIds)
     }
@@ -207,5 +172,6 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithText("Studio Mac · 조회 전용").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
         composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
+        composeRule.onAllNodesWithText("새 작업이나 프로젝트의 첫 대화처럼 새로 만드는 대화에 한 번만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.").assertCountEquals(0)
     }
 }

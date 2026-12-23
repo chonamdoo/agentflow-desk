@@ -112,6 +112,13 @@ fun AccountFailoverSectionPanel(
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )
+                    if (allowPick) {
+                        Text(
+                            "새 작업이나 프로젝트의 첫 대화처럼 새로 만드는 대화에 한 번만 쓰여요. 기본 AI가 다른 프로젝트에는 쓰이지 않아요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -278,30 +285,4 @@ fun FailoverToastBanner(
             TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) }
         }
     }
-}
-
-@Composable
-fun LimitNoticeDialog(
-    notice: DeskRealtimeEvent.ProviderLimitReached,
-    providers: ProviderDirectory,
-    onOpenSettings: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val tokens = AgentFlowTokens.colors
-    val providerDisplay = providers.nameOf(notice.provider)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("$providerDisplay 구독 한도에 도달했습니다") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                Text(
-                    FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg2,
-                )
-            }
-        },
-        confirmButton = { TextButton(onClick = onOpenSettings) { Text(FailoverNoticeCopy.OPEN_SETTINGS_LABEL) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) } },
-    )
 }

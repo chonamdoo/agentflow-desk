@@ -34,6 +34,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
@@ -247,6 +248,14 @@ class WorkspaceRepository @Inject constructor(
         saved
     }
 
+    override suspend fun limitRetry(host: HostProfile) = request(host) { binding -> limitRetry(api.settings(binding).value()) }
+
+    override suspend fun changeLimitRetry(host: HostProfile, enabled: Boolean) = request(host, write = true) { binding ->
+        val saved = limitRetry(changedSettings(binding, buildJsonObject { putJsonObject("sessions") { put("autoRetry", enabled) } }))
+        if (saved != enabled) throw Rejected("한도 설정이 저장되지 않았어요. 다시 확인해 주세요.")
+        enabled
+    }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -327,6 +336,9 @@ internal fun answerTonePatch(tone: AnswerTone) = buildJsonObject {
         if (tone.preset == AnswerTonePreset.CUSTOM) put("customText", tone.customText)
     }
 }
+
+internal fun limitRetry(settings: JsonObject): Boolean? =
+    ((settings["sessions"] as? JsonObject)?.get("autoRetry") as? JsonPrimitive)?.booleanOrNull
 
 internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     put("projectId", change.project.projectId)
