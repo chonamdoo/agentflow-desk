@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.GitChange
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -111,7 +112,14 @@ class WorkspaceRepository @Inject constructor(
                     }
                     if (query.git) {
                         val status = api.changes(binding, id).value()
-                        ProjectRecord.Git(status.branch, status.ahead, status.behind, status.files.map { "${it.status}  ${it.path}" }, status.truncated)
+                        ProjectRecord.Git(
+                            branch = status.branch,
+                            ahead = status.ahead,
+                            behind = status.behind,
+                            files = status.files.map { GitChange(it.status, it.path) },
+                            truncated = status.truncated,
+                            baseBranch = status.baseBranch,
+                        )
                     } else {
                         ProjectRecord.Commands(detail.items.asReversed().mapNotNull { item ->
                             if (item.sessionId != id) return@mapNotNull null

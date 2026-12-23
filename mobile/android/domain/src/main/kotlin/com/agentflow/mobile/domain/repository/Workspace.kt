@@ -78,7 +78,14 @@ data class BotFlow(val name: String, val description: String, val enabled: Boole
 
 sealed interface ProjectRecord {
     data class Note(val text: String) : ProjectRecord
-    data class Git(val branch: String?, val ahead: Int, val behind: Int, val files: List<String>, val truncated: Boolean) : ProjectRecord
+    data class Git(
+        val branch: String?,
+        val ahead: Int,
+        val behind: Int,
+        val files: List<GitChange>,
+        val truncated: Boolean,
+        val baseBranch: String? = null,
+    ) : ProjectRecord
     data class Commands(val events: List<CommandEvent>) : ProjectRecord
 }
 
