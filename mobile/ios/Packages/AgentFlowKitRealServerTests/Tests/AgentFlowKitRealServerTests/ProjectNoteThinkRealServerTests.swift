@@ -50,11 +50,11 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
     }
 
     private func connected(
-        _ profile: RemoteHostProfile, on repository: LiveAgentFlowRepository, vault: URL
+        _ profile: RemoteHostProfile, on repository: LiveAgentFlowRepository
     ) -> (ConnectionStore, ProjectNotes, ProjectNotes.Editor) {
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
         connection.send(.pairingSucceeded(profile, attemptId: 0))
-        let notes = ProjectNotes(vault: vault)
+        let notes = ProjectNotes()
         let workspace = repository.workspace(for: profile)
         notes.thinking.workspace = { _ in workspace }
         let scope = DirectoryScope(connection.state)
@@ -82,11 +82,15 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
         )
         let base = server.baseURL
         let admin = server.token
-        let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let vault = server.rootDir.appendingPathComponent("phone-notes", isDirectory: true)
+        let profiles = RemoteProfileStore(
+            tokenStore: RealServerTokenStore(), apiClient: AgentFlowAPIClient(),
+            roomOutbox: RoomOutbox(directory: server.rootDir.appendingPathComponent("phone-rooms", isDirectory: true)),
+            noteVault: ProjectNoteVault(directory: vault)
+        )
         let repository = LiveAgentFlowRepository(
             apiClient: AgentFlowAPIClient(), profileStore: profiles, signer: RealServerStubSigner()
         )
-        let vault = server.rootDir.appendingPathComponent("phone-notes", isDirectory: true)
         var caught: Error?
         do {
             _ = try await Self.call(base, "POST", "/api/setup/complete", [:], token: admin)
@@ -95,7 +99,7 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
 
             _ = try await profiles.selectProfile(id: readonly.id)
             let before = try await sessionCount(base, admin: admin)
-            let (viewOnly, viewNotes, viewEditor) = connected(readonly, on: repository, vault: vault)
+            let (viewOnly, viewNotes, viewEditor) = connected(readonly, on: repository)
             viewNotes.thinking.start("보기 전용 메모", from: viewEditor, notes: viewNotes, connection: viewOnly) { _ in
                 XCTFail("보기 전용에서 대화를 열면 안 됩니다")
             }
@@ -105,7 +109,7 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
             XCTAssertEqual(viewNotes.value(for: "atlas", in: viewEditor.scope), "보기 전용 메모")
 
             _ = try await profiles.selectProfile(id: standard.id)
-            let (connection, notes, editor) = connected(standard, on: repository, vault: vault)
+            let (connection, notes, editor) = connected(standard, on: repository)
             var opened: [String] = []
             notes.thinking.start("메모에서 시작한 생각", from: editor, notes: notes, connection: connection) { opened.append($0) }
             try await until("대화가 열림") { !opened.isEmpty || notes.thinking.failure(editor) != nil }
@@ -135,6 +139,12 @@ final class ProjectNoteThinkRealServerTests: XCTestCase {
             XCTAssertEqual(archived, 200)
             let emptied = try await repository.fetchProjectDirectory()
             XCTAssertFalse(emptied.thinkSessions.contains { $0.id == sessionId })
+
+            let kept = try await repository.workspace(for: readonly).projectNote("atlas")
+            XCTAssertEqual(kept, "보기 전용 메모")
+            try await profiles.deleteProfile(id: readonly.id)
+            let left = try FileManager.default.subpathsOfDirectory(atPath: vault.path)
+            XCTAssertFalse(left.contains(RoomDeliveryKey.routeDigest(profile: readonly)), "\(left)")
         } catch {
             caught = error
         }

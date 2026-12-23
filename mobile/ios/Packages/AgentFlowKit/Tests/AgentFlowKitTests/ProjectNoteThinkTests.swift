@@ -7,12 +7,14 @@ import XCTest
 
 @MainActor
 final class ProjectNoteThinkTests: XCTestCase {
-    private let create = "POST /api/sessions"
+    let create = "POST /api/sessions"
     private let held = "desk.tail.ts.net POST /api/sessions"
-    private let folder = FileManager.default.temporaryDirectory.appending(path: "project-notes-\(UUID().uuidString)")
+    let folder = FileManager.default.temporaryDirectory.appending(path: "project-notes-\(UUID().uuidString)")
 
-    private struct Phone {
+    struct Phone {
         let desk: ScreenActionDesk
+        let tokens: ScreenActionTokenStore
+        let profiles: RemoteProfileStore
         let connection: ConnectionStore
         let notes: ProjectNotes
         let editor: ProjectNotes.Editor
@@ -21,32 +23,58 @@ final class ProjectNoteThinkTests: XCTestCase {
         @MainActor var note: String { notes.value(for: editor.project, in: editor.scope) }
     }
 
-    private func phone(scope: MobileScope = .standard) async throws -> Phone {
+    func phone(scope: MobileScope = .standard) async throws -> Phone {
         let desk = try await ScreenActionDesk(scope: scope)
         desk.server.reply(create, #"{"status":"started","sessionId":"think-1"}"#)
         let directory = folder
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
         connection.send(.pairingSucceeded(desk.profile, attemptId: 0))
-        let notes = ProjectNotes(vault: folder)
+        let notes = ProjectNotes()
         notes.select(DirectoryScope(connection.state))
-        let workspace = desk.repository.workspace(for: desk.profile)
+        let tokens = ScreenActionTokenStore()
+        try tokens.saveToken("desk-token", forKey: "token.\(desk.profile.id)")
+        let profiles = store(desk.api, tokens)
+        let workspace = workspace(desk.profile, in: profiles, api: desk.api)
         notes.thinking.workspace = { _ in workspace }
         return Phone(
-            desk: desk, connection: connection, notes: notes,
+            desk: desk, tokens: tokens, profiles: profiles, connection: connection, notes: notes,
             editor: notes.editor(for: "atlas", in: DirectoryScope(connection.state)),
             workspace: workspace
         )
     }
 
-    private func start(_ text: String, on phone: Phone, opened: @escaping @MainActor (String) -> Void) {
+    func store(_ api: AgentFlowAPIClient, _ tokens: ScreenActionTokenStore) -> RemoteProfileStore {
+        RemoteProfileStore(
+            tokenStore: tokens, apiClient: api,
+            roomOutbox: RoomOutbox(directory: folder.appending(path: "rooms")),
+            noteVault: ProjectNoteVault(directory: folder.appending(path: "notes"))
+        )
+    }
+
+    func workspace(
+        _ profile: RemoteHostProfile, in profiles: RemoteProfileStore, api: AgentFlowAPIClient
+    ) -> WorkspaceClient {
+        LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: ScreenActionSigner()).workspace(for: profile)
+    }
+
+    func storedFiles() throws -> [URL] {
+        let notes = folder.appending(path: "notes")
+        guard FileManager.default.fileExists(atPath: notes.path) else { return [] }
+        return try FileManager.default.subpathsOfDirectory(atPath: notes.path)
+            .map { notes.appending(path: $0) }
+            .filter { !$0.hasDirectoryPath && (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) == nil }
+    }
+
+    func start(_ text: String, on phone: Phone, opened: @escaping @MainActor (String) -> Void) {
         phone.notes.thinking.start(text, from: phone.editor, notes: phone.notes, connection: phone.connection, opened: opened)
     }
 
-    private func restarted(_ phone: Phone) async -> String {
-        let notes = ProjectNotes(vault: folder)
+    func restarted(_ phone: Phone) async -> String {
+        let notes = ProjectNotes()
         notes.select(phone.editor.scope)
-        await notes.restore("atlas", in: phone.editor.scope, from: phone.workspace)
+        let workspace = workspace(phone.desk.profile, in: store(phone.desk.api, phone.tokens), api: phone.desk.api)
+        await notes.restore("atlas", in: phone.editor.scope, from: workspace)
         return notes.value(for: "atlas", in: phone.editor.scope)
     }
 
@@ -82,7 +110,7 @@ final class ProjectNoteThinkTests: XCTestCase {
         }
     }
 
-    private func sheet(
+    func sheet(
         _ memo: String, on phone: Phone, projects: ProjectsStore? = nil,
         opened: @escaping @MainActor (String) -> Void = { _ in },
         save: @escaping (String) -> Void = { _ in }
@@ -97,7 +125,7 @@ final class ProjectNoteThinkTests: XCTestCase {
         Set(screen.identifiers().filter { $0.hasPrefix("project-note-past-") })
     }
 
-    private func failed(_ phone: Phone) async {
+    func failed(_ phone: Phone) async {
         await waitForScreen("실패가 보임") {
             phone.notes.thinking.failure(phone.editor) != nil && !phone.notes.thinking.isSending(phone.editor)
         }
@@ -198,17 +226,17 @@ final class ProjectNoteThinkTests: XCTestCase {
     func testTheMemoIsEncryptedAndOnlyThisPairingReadsIt() async throws {
         let phone = try await phone()
         let workspace = phone.workspace
-        try await workspace.saveProjectNote("비밀 아이디어", for: "atlas", in: folder)
+        try await workspace.saveProjectNote("비밀 아이디어", for: "atlas")
 
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        let files = try storedFiles()
         XCTAssertEqual(files.count, 1)
         let stored = try Data(contentsOf: try XCTUnwrap(files.first))
         XCTAssertNil(stored.range(of: Data("비밀 아이디어".utf8)))
-        let other = try await workspace.projectNote("other", in: folder)
+        let other = try await workspace.projectNote("other")
         XCTAssertEqual(other, "")
 
-        try await phone.desk.profiles.saveProfile(phone.desk.profile, bearerToken: "next-pairing")
-        let afterPairing = try await workspace.projectNote("atlas", in: folder)
+        try await phone.profiles.saveProfile(phone.desk.profile, bearerToken: "next-pairing")
+        let afterPairing = try await workspace.projectNote("atlas")
         XCTAssertEqual(afterPairing, "")
     }
 
@@ -339,14 +367,12 @@ final class ProjectNoteThinkTests: XCTestCase {
 
     func testErasingRemovesTheStoredMemoAndSendsNothing() async throws {
         let phone = try await phone(scope: .readonly)
-        try await phone.notes.keep("지울 메모", from: phone.editor, to: phone.workspace)
+        try await phone.notes.keep("지울 메모", from: phone.editor, to: phone.workspace).value
         let before = await restarted(phone)
         XCTAssertEqual(before, "지울 메모")
 
-        sheet("지울 메모", on: phone, save: { text in
-            phone.notes.thinking.keep(text, from: phone.editor, notes: phone.notes, connection: phone.connection)
-        }).erase()
-        try await Task.sleep(for: .milliseconds(100))
+        sheet("지울 메모", on: phone).erase()
+        try await phone.notes.inOrder {}.value
 
         XCTAssertEqual(phone.note, "")
         let after = await restarted(phone)
