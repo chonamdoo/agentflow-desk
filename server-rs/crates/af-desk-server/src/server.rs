@@ -186,6 +186,12 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
+        if let Some(manager) = &self.qa_browser {
+            manager.set_test_binary(bin).await;
+        }
+    }
+
     pub fn ui_host(&self) -> &str {
         &self.auth.ui_host
     }
@@ -1753,9 +1759,7 @@ impl RunningServer {
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
-        if let Some(manager) = &self.state.qa_browser {
-            manager.set_test_binary(bin).await;
-        }
+        self.state.set_test_qa_browser_bin(bin).await;
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
@@ -3701,6 +3705,11 @@ async fn handle_http_request(
             &[],
             auth_parts.proxy_only,
         )
+        && !crate::mobile_project_guard::is_project_scoped(
+            &parts,
+            &auth_parts.actor,
+            &state.batch2_state,
+        )
         && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
     {
         let (drained_body, finished) =
@@ -3932,6 +3941,32 @@ async fn handle_http_request(
                 None => None,
             }
         };
+        let ws_project_scope = if let Some(session_id) = mobile_ticket.as_deref() {
+            let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
+            else {
+                return Ok(ws_rejected_response(
+                    empty_status_response(StatusCode::UNAUTHORIZED),
+                    is_head,
+                ));
+            };
+            crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ))
+        } else {
+            match crate::mobile_project_guard::mobile_session_scope(
+                &auth_parts.actor,
+                bearer_token(&parts),
+                |token| state.batch2_state.verify_cds_token(token),
+            ) {
+                Ok(scope) => scope,
+                Err(_) => {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                }
+            }
+        };
         if !auth_parts.proxy_only
             && state.db.is_some()
             && let Some(resp) = capability::gate(
@@ -3958,6 +3993,7 @@ async fn handle_http_request(
                         )
                     })
                     .flatten(),
+                project_scope: ws_project_scope,
                 subagent_control: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         build_ws_subagent_control(
@@ -4181,6 +4217,66 @@ async fn dispatch_authenticated(
     args: OwnedDispatchArgs,
     state: &Arc<ServerState>,
 ) -> Result<Response<BoxBody>, std::io::Error> {
+    if args.proxy_only {
+        return Box::pin(dispatch_in_request_scope(args, state)).await;
+    }
+    let authorized =
+        crate::mobile_project_guard::authorize(crate::mobile_project_guard::GuardedRequest {
+            parts: &args.parts,
+            path: &args.decoded_path,
+            body: &args.body_bytes,
+            actor: &args.actor,
+            handler_bearer: bearer_token(&args.parts),
+            db: state.db.as_ref(),
+            b2: &state.batch2_state,
+            data_dir: state.data_dir.as_deref(),
+            starts_held: is_boot_hold_blocked(
+                state,
+                &args.parts.method,
+                &args.decoded_path,
+                &args.body_bytes,
+                args.proxy_only,
+            ),
+            csp_host: args.csp_host.as_deref(),
+            skip_csp: args.skip_csp,
+        })
+        .await;
+    match authorized {
+        Ok(authorized) => {
+            let missing = authorized
+                .missing_answer(args.csp_host.as_deref(), args.skip_csp)
+                .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
+            let response = crate::mobile_project_guard::with_request_scope(
+                authorized.scope.clone(),
+                Box::pin(dispatch_in_request_scope(args, state)),
+            )
+            .await?;
+            let is_refused =
+                response.status().is_client_error() || response.status().is_server_error();
+            if let Some(missing) = missing.filter(|_| is_refused) {
+                return Ok(finalize_local_response(missing, false));
+            }
+            if !authorized.strip_foreign_items {
+                return Ok(response);
+            }
+            crate::mobile_project_guard::strip_foreign_items(
+                state.db.as_ref(),
+                authorized.scope,
+                response,
+            )
+            .await
+        }
+        Err(denial) => Ok(finalize_local_response(
+            attach_cookie(*denial, args.set_cookie),
+            args.parts.method == Method::HEAD,
+        )),
+    }
+}
+
+async fn dispatch_in_request_scope(
+    args: OwnedDispatchArgs,
+    state: &Arc<ServerState>,
+) -> Result<Response<BoxBody>, std::io::Error> {
     let OwnedDispatchArgs {
         parts,
         body_bytes,
@@ -4302,6 +4398,7 @@ async fn dispatch_authenticated(
             &decoded_path,
             QaContext {
                 manager,
+                db: state.db.as_ref(),
                 raw_query: parts.uri.query(),
                 body: &body_bytes,
                 csp_host: csp_host_ref,

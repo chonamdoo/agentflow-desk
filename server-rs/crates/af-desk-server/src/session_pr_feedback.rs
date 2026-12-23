@@ -1653,6 +1653,7 @@ async fn flush_pending_pr_feedback_dispatches(
                 "session.pr_feedback",
                 row.project_id.as_deref(),
                 &payload,
+                &crate::approved_recall::RecallProjectScope::Unrestricted,
             )
             .await;
             if deferred {
