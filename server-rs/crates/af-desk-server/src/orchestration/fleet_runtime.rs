@@ -9,15 +9,16 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::watch;
 
+#[cfg(test)]
+use super::fair_limits::{AdmissionDecision, AdmittedSlice};
 use super::fair_limits::{
-    AdmissionPermit, FairLimitsConfig, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission,
-    SharedFairScheduler,
+    AttachDecision, FairLimitsConfig, GateDenyReason, ProjectCapacitySnapshot, SharedFairScheduler,
 };
 use super::fleet_projector::{
     FleetProjector, FleetProjectorConfig, FleetTriagePage, HOME_COUNTER_MAX_BYTES, HoldMode,
-    ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError, ProjectSnapshotFetcher,
-    SharedFleetProjector, TriageCategory, TriageCursorError, TriagePageRequest,
-    truncate_utf8_with_ellipsis,
+    LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
+    ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory, TriageCursorError,
+    TriagePageRequest, truncate_utf8_with_ellipsis,
 };
 use super::role_wake::{
     RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
@@ -75,40 +76,67 @@ impl Default for OrchestrationRuntime {
     }
 }
 
-/// Returns the denial when the Class A global hold is active.
-pub fn hold_gate_denial(rt: &OrchestrationRuntime) -> Option<GateDenyReason> {
+/// Outcome of a PM slice admission check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionVerdict {
+    /// The slice may start.
+    Allowed,
+    /// The slice must not start for the stated reason.
+    Denied(GateDenyReason),
+}
+
+impl AdmissionVerdict {
+    /// Returns true when the slice may start.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+fn hold_gate_denial(rt: &OrchestrationRuntime) -> Option<GateDenyReason> {
     rt.fleet
         .with_projector(|p| p.hold_gate().is_active())
         .then_some(GateDenyReason::GlobalHoldActive)
 }
 
-/// Admits one requested PM start: Class A hold gate first, then fair limits (passthrough when Class B is off).
+/// Checks whether one PM slice for `(project_id, provider)` may attach: Class A hold gate first, then fair limits (passthrough when Class B is off).
 pub fn admit_pm_slice(
     rt: &OrchestrationRuntime,
-    mut snapshots: Vec<ProjectCapacitySnapshot>,
+    snapshots: &[ProjectCapacitySnapshot],
     project_id: &str,
-    request: QueuedAdmission,
-) -> Result<AdmissionPermit, GateDenyReason> {
+    provider: &str,
+) -> AdmissionVerdict {
+    if let Some(reason) = hold_gate_denial(rt) {
+        return AdmissionVerdict::Denied(reason);
+    }
     let gate = rt.fleet.with_projector(|p| p.hold_gate().clone());
-    let Some(project) = snapshots.iter_mut().find(|p| p.project_id == project_id) else {
-        return Err(GateDenyReason::UnknownProject);
-    };
-    project.queued.push(request);
-    rt.fair.admit_requested(&gate, &snapshots)
+    rt.fair.with_scheduler(|scheduler| {
+        if scheduler.config().class_b_off {
+            return AdmissionVerdict::Allowed;
+        }
+        match scheduler.check_attach(&gate, snapshots, project_id, provider) {
+            AttachDecision::Allowed => AdmissionVerdict::Allowed,
+            AttachDecision::Denied(reason) => AdmissionVerdict::Denied(reason),
+        }
+    })
 }
 
-pub fn check_pm_slice(
+/// Selects and reserves the next queued slice fleet-wide: Class A hold gate first, then fair scheduling (passthrough when Class B is off).
+#[cfg(test)]
+pub fn select_next_pm_admission(
     rt: &OrchestrationRuntime,
-    mut snapshots: Vec<ProjectCapacitySnapshot>,
-    project_id: &str,
-    request: QueuedAdmission,
-) -> Result<(), GateDenyReason> {
+    snapshots: &[ProjectCapacitySnapshot],
+) -> Result<AdmittedSlice, GateDenyReason> {
+    if let Some(reason) = hold_gate_denial(rt) {
+        return Err(reason);
+    }
     let gate = rt.fleet.with_projector(|p| p.hold_gate().clone());
-    let Some(project) = snapshots.iter_mut().find(|p| p.project_id == project_id) else {
-        return Err(GateDenyReason::UnknownProject);
-    };
-    project.queued.push(request);
-    rt.fair.check_requested(&gate, &snapshots)
+    match rt
+        .fair
+        .with_scheduler(|scheduler| scheduler.select_next_admission(&gate, snapshots))
+    {
+        AdmissionDecision::Admitted(slice) => Ok(slice),
+        AdmissionDecision::Denied(reason) => Err(reason),
+    }
 }
 
 /// Returns one exception-first fleet triage page bounded to the projector byte and row budgets.
@@ -166,11 +194,15 @@ pub fn project_snapshot_from_board(
     project_id: &str,
     board: &BoardSnapshot,
 ) -> ProjectBoardSnapshot {
-    let live_runs = board
+    let live_run_refs: Vec<LiveRunRef> = board
         .runs
         .iter()
         .filter(|run| run.desired == BoardRunDesired::Live)
-        .count();
+        .map(|run| LiveRunRef {
+            run_id: run.run.0.clone(),
+            waiting: run.waiting,
+        })
+        .collect();
     let queued_runs = board
         .requests
         .iter()
@@ -221,8 +253,9 @@ pub fn project_snapshot_from_board(
     }
     ProjectBoardSnapshot {
         project_id: project_id.to_string(),
-        live_runs,
+        live_runs: live_run_refs.len(),
         queued_runs,
+        live_run_refs,
         exceptions,
     }
 }
@@ -470,7 +503,7 @@ pub async fn sync_global_hold_with_estop(db: &Arc<DeskDb>, fleet: &SharedFleetPr
     fleet.with_projector(|projector| apply_estop_observation(projector, active, epoch));
 }
 
-/// Applies one observed `(active, estop_epoch)` E-STOP reading: stale epochs are ignored across both activations and releases, engaging under a newer epoch raises a fresh `pause` hold.
+/// Applies one observed `(active, estop_epoch)` E-STOP reading: stale epochs are ignored across both activations and releases, engaging under a newer epoch raises a fresh `pause` hold, and `cancel` holds keep their drain-verified clear.
 pub fn apply_estop_observation(projector: &mut FleetProjector, active: bool, estop_epoch: u64) {
     if !projector.note_estop_observation(active, estop_epoch) {
         return;
@@ -483,6 +516,7 @@ pub fn apply_estop_observation(projector: &mut FleetProjector, active: bool, est
         return;
     }
     match gate.mode() {
+        Some(HoldMode::Cancel) => return,
         Some(HoldMode::Pause { estop_epoch: held }) if held >= estop_epoch => return,
         _ => {}
     }
@@ -542,7 +576,7 @@ pub fn spawn_fleet_poll_loop<P>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::fair_limits::LiveRunSlot;
+    use super::super::fair_limits::{HostLiveChild, LiveRunSlot, WaitingKind as FairWaiting};
     use super::super::fleet_projector::ProjectPollResult;
     use super::*;
 
@@ -631,27 +665,18 @@ mod tests {
     fn full_snapshots() -> Vec<ProjectCapacitySnapshot> {
         let mut p = ProjectCapacitySnapshot::healthy("p1");
         p.project_cap_override = Some(1);
-        p.live_runs = vec![LiveRunSlot::attached("r1", "claude")];
-        vec![p]
-    }
-
-    fn denial(
-        rt: &OrchestrationRuntime,
-        snapshots: &[ProjectCapacitySnapshot],
-        project_id: &str,
-    ) -> Option<GateDenyReason> {
-        let request = QueuedAdmission {
-            request_id: af_desk_db::write::new_uuid(),
+        p.host_live_children = vec![HostLiveChild {
+            pid: 7,
             provider: "claude".to_string(),
-        };
-        let verdict = admit_pm_slice(rt, snapshots.to_vec(), project_id, request);
-        let denied = verdict.err();
-        rt.fair.with_scheduler(|s| {
-            for id in s.settled_reservations() {
-                s.release_reservation(&id);
-            }
-        });
-        denied
+        }];
+        p.live_runs = vec![LiveRunSlot {
+            run_id: "r1".to_string(),
+            request_id: Some("r1".to_string()),
+            provider: "claude".to_string(),
+            attached: true,
+            waiting: FairWaiting::None,
+        }];
+        vec![p]
     }
 
     #[test]
@@ -659,13 +684,17 @@ mod tests {
         for off in [false, true] {
             let rt = runtime(off);
             let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
-            assert_eq!(denial(&rt, &snaps, "p1"), None);
+            assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
             rt.fleet
-                .with_projector(|p| p.activate_global_hold(1, HoldMode::Pause { estop_epoch: 1 }))
+                .with_projector(|p| p.activate_global_hold(1, HoldMode::Cancel))
                 .expect("hold");
             assert_eq!(
-                denial(&rt, &snaps, "p1"),
-                Some(GateDenyReason::GlobalHoldActive)
+                admit_pm_slice(&rt, &snaps, "p1", "claude"),
+                AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+            );
+            assert_eq!(
+                select_next_pm_admission(&rt, &snaps),
+                Err(GateDenyReason::GlobalHoldActive)
             );
         }
     }
@@ -674,13 +703,16 @@ mod tests {
     fn fair_limits_apply_unless_class_b_is_off() {
         let snaps = full_snapshots();
         assert_eq!(
-            denial(&runtime(false), &snaps, "p1"),
-            Some(GateDenyReason::ProjectCapacityFull)
+            admit_pm_slice(&runtime(false), &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::ProjectCapacityFull)
         );
-        assert_eq!(denial(&runtime(true), &snaps, "p1"), None);
         assert_eq!(
-            denial(&runtime(false), &[], "missing"),
-            Some(GateDenyReason::UnknownProject)
+            admit_pm_slice(&runtime(true), &snaps, "p1", "claude"),
+            AdmissionVerdict::Allowed
+        );
+        assert_eq!(
+            admit_pm_slice(&runtime(false), &[], "missing", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::UnknownProject)
         );
     }
 
@@ -720,6 +752,46 @@ mod tests {
     use super::super::role_wake::WakeGrant;
     use af_desk_db::DbError;
 
+    fn live_board(runs: &[(&str, &str, &str)]) -> BoardSnapshot {
+        let entries: Vec<String> = runs
+            .iter()
+            .map(|(run, desired, waiting)| {
+                format!(
+                    r#"{{"run": "{run}", "desired": "{desired}", "waiting": {{"kind": "{waiting}"}}, "card_state": "WORKING"}}"#
+                )
+            })
+            .collect();
+        let raw = format!(
+            r#"{{"schema": "af-board/1", "runs": [{}], "requests": [], "prs": []}}"#,
+            entries.join(",")
+        );
+        parse_board_snapshot(&raw).expect("board")
+    }
+
+    #[test]
+    fn snapshot_keeps_live_runs_with_waiting_state_for_exact_attribution() {
+        let board = live_board(&[
+            ("r-a", "live", "none"),
+            ("r-b", "live", "human"),
+            ("r-gone", "done", "none"),
+        ]);
+        let snap = project_snapshot_from_board("p1", &board);
+        assert_eq!(snap.live_runs, 2);
+        assert_eq!(
+            snap.live_run_refs,
+            vec![
+                LiveRunRef {
+                    run_id: "r-a".to_string(),
+                    waiting: WaitingKind::None,
+                },
+                LiveRunRef {
+                    run_id: "r-b".to_string(),
+                    waiting: WaitingKind::Human,
+                },
+            ]
+        );
+    }
+
     fn notice_fleet(rt: &OrchestrationRuntime, exceptions: &[(TriageCategory, &str)]) {
         let now = Instant::now();
         rt.fleet.with_projector(|p| {
@@ -731,6 +803,7 @@ mod tests {
                     project_id: "p1".to_string(),
                     live_runs: 0,
                     queued_runs: 0,
+                    live_run_refs: Vec::new(),
                     exceptions: exceptions
                         .iter()
                         .map(|(category, run)| exception(*category, run, "summary"))
@@ -973,6 +1046,12 @@ mod tests {
                     project_id: project_id.to_string(),
                     live_runs: live,
                     queued_runs: 0,
+                    live_run_refs: (0..live)
+                        .map(|index| LiveRunRef {
+                            run_id: format!("r-{index}"),
+                            waiting: WaitingKind::None,
+                        })
+                        .collect(),
                     exceptions: Vec::new(),
                 }),
                 now,
@@ -988,17 +1067,17 @@ mod tests {
         let rt = runtime(false);
         let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
         poll_live(&rt, "p1", 0);
-        assert_eq!(denial(&rt, &snaps, "p1"), None);
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
         db.set_estop(true).expect("engage");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
         assert_eq!(
-            denial(&rt, &snaps, "p1"),
-            Some(GateDenyReason::GlobalHoldActive)
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
         );
         poll_live(&rt, "p1", 0);
         db.set_estop(false).expect("release");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
-        assert_eq!(denial(&rt, &snaps, "p1"), None);
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
     }
 
     #[tokio::test]
@@ -1017,12 +1096,12 @@ mod tests {
         db.set_estop(true).expect("engage");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
         assert_eq!(
-            denial(&rt, &snaps, "p1"),
-            Some(GateDenyReason::GlobalHoldActive)
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
         );
         db.set_estop(false).expect("release");
         sync_global_hold_with_estop(&db, &rt.fleet).await;
-        assert_eq!(denial(&rt, &snaps, "p1"), None);
+        assert!(admit_pm_slice(&rt, &snaps, "p1", "claude").is_allowed());
     }
 
     #[tokio::test]
@@ -1077,7 +1156,26 @@ mod tests {
     }
 
     #[test]
-    fn stale_active_reading_never_re_activates_a_released_hold() {
+    fn estop_release_keeps_a_cancel_hold_for_its_drain_verified_clear() {
+        let rt = runtime(false);
+        let snaps = vec![ProjectCapacitySnapshot::healthy("p1")];
+        rt.fleet.with_projector(|p| {
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+            apply_estop_observation(p, true, 3);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+            apply_estop_observation(p, false, 4);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+        });
+        assert_eq!(
+            admit_pm_slice(&rt, &snaps, "p1", "claude"),
+            AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)
+        );
+    }
+
+    #[test]
+    fn stale_active_reading_never_re_activates_a_released_hold_and_cancel_clear_reapplies_live_estop()
+     {
         let rt = runtime(false);
         rt.fleet.with_projector(|p| {
             apply_estop_observation(p, true, 5);
@@ -1108,6 +1206,25 @@ mod tests {
             assert!(
                 !p.hold_gate().is_active(),
                 "stale active=true after cold release observation must be ignored"
+            );
+        });
+
+        let cancel_rt = runtime(false);
+        let now = Instant::now();
+        cancel_rt.fleet.with_projector(|p| {
+            p.register_project("p1", now);
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+            apply_estop_observation(p, true, 3);
+            assert_eq!(p.hold_gate().mode(), Some(HoldMode::Cancel));
+            p.mark_project_drained(1, "p1").expect("drain p1");
+            p.clear_global_hold(1).expect("clear cancel hold");
+            assert!(!p.hold_gate().is_active());
+            apply_estop_observation(p, true, 3);
+            assert_eq!(
+                p.hold_gate().mode(),
+                Some(HoldMode::Pause { estop_epoch: 3 }),
+                "unchanged active E-STOP must re-apply as Pause after Cancel hold clears"
             );
         });
     }

@@ -382,7 +382,7 @@ impl ServerState {
         let Some(dir) = self.data_dir.as_ref() else {
             return;
         };
-        let Some(mut attach_cfg) = af_attach_config else {
+        let Some(attach_cfg) = af_attach_config else {
             return;
         };
         if self.config.legacy_upstream.is_some()
@@ -392,7 +392,6 @@ impl ServerState {
         }
         self.executed_startup_steps
             .push(StartupStep::SpawnAfAttachLoop);
-        attach_cfg.fair = self.batch3_state.orchestration().fair.clone();
         let supervisor = AfAttachSupervisor::new_with_db(
             dir.clone(),
             self.host_state.mode_handle(),

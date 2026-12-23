@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_desk_db::{
     DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
@@ -13,10 +13,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::fair_limits::{
-    AdmissionPermit, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission,
+    GateDenyReason, LiveRunSlot, ProjectCapacitySnapshot, ProjectHealth, WaitingKind,
 };
 use super::fleet_projector::ProjectSyncHealth;
-use super::fleet_runtime::{admit_pm_slice, check_pm_slice, hold_gate_denial};
+use super::fleet_runtime::{AdmissionVerdict, OrchestrationRuntime, admit_pm_slice};
 use super::pm_mcp::{
     PmAdmission, PmAdmissionVerdict, PmDigestQuery, PmMcpBackend, PmMcpHandle, PmMcpTurn,
     PmMessage, PmMessageReceipt, PmMessageTarget, PmPlanCheck, PmPlanSlice, PmSliceVerdict,
@@ -54,6 +54,7 @@ use crate::swarm_scope_core::{
     resolve_fork_point_with_timeout, resolve_head_oid_with_timeout,
 };
 
+const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
 const GLOBAL_ROLE_PROJECT: &str = "global";
 
@@ -81,6 +82,72 @@ fn health_text(health: ProjectSyncHealth) -> &'static str {
     }
 }
 
+fn capacity_health(health: ProjectSyncHealth) -> ProjectHealth {
+    match health {
+        ProjectSyncHealth::Healthy => ProjectHealth::Healthy,
+        ProjectSyncHealth::Stale => ProjectHealth::Stale,
+        ProjectSyncHealth::LockStuck => ProjectHealth::LockStuck,
+    }
+}
+
+/// Maps run id to provider for a project's submitted slices that already hold a run id.
+pub fn submitted_slice_runs(slices: &[PmSwarmSlice]) -> BTreeMap<String, String> {
+    slices
+        .iter()
+        .filter(|slice| slice.state == SliceState::Submitted)
+        .filter_map(|slice| {
+            slice
+                .af_run_id
+                .clone()
+                .map(|run_id| (run_id, slice.pinned_provider.clone()))
+        })
+        .collect()
+}
+
+fn capacity_waiting(kind: af_factory_core::WaitingKind) -> WaitingKind {
+    match kind {
+        af_factory_core::WaitingKind::None => WaitingKind::None,
+        af_factory_core::WaitingKind::Controller => WaitingKind::Controller,
+        af_factory_core::WaitingKind::Human => WaitingKind::Human,
+        af_factory_core::WaitingKind::ProviderBackoff => WaitingKind::ProviderBackoff,
+        af_factory_core::WaitingKind::Ci => WaitingKind::Ci,
+    }
+}
+
+/// Derives capacity snapshots for every tracked project, attributing each live run to the provider of the submitted slice with the same run id and leaving every other live run `unattributed`.
+pub fn capacity_snapshots_from_fleet(
+    rt: &OrchestrationRuntime,
+    submitted: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<ProjectCapacitySnapshot> {
+    rt.fleet.with_projector(|projector| {
+        projector
+            .projects()
+            .values()
+            .map(|state| {
+                let providers = submitted.get(&state.project_id);
+                let mut snapshot = ProjectCapacitySnapshot::healthy(state.project_id.clone());
+                snapshot.health = capacity_health(state.health);
+                snapshot.live_runs = state
+                    .snapshot
+                    .iter()
+                    .flat_map(|board| board.live_run_refs.iter())
+                    .map(|run| LiveRunSlot {
+                        run_id: run.run_id.clone(),
+                        request_id: None,
+                        provider: providers
+                            .and_then(|runs| runs.get(&run.run_id))
+                            .cloned()
+                            .unwrap_or_else(|| UNATTRIBUTED_PROVIDER.to_string()),
+                        attached: true,
+                        waiting: capacity_waiting(run.waiting),
+                    })
+                    .collect();
+                snapshot
+            })
+            .collect()
+    })
+}
+
 fn deny_reason_text(reason: &GateDenyReason) -> String {
     match reason {
         GateDenyReason::GlobalHoldActive => "global hold is active".to_string(),
@@ -88,9 +155,6 @@ fn deny_reason_text(reason: &GateDenyReason) -> String {
         GateDenyReason::AllQueuedReserved => "every queued slice is already reserved".to_string(),
         GateDenyReason::UnknownProject => "project is not tracked by the fleet yet".to_string(),
         GateDenyReason::ProjectDegraded => "project board snapshot is degraded".to_string(),
-        GateDenyReason::CapacityUnknown { project_id } => {
-            format!("project {project_id} cannot be read, so the live run count is unknown")
-        }
         GateDenyReason::GlobalCapacityFull { used, cap } => {
             format!("global live run capacity is full ({used}/{cap})")
         }
@@ -104,14 +168,16 @@ fn deny_reason_text(reason: &GateDenyReason) -> String {
 }
 
 /// Maps a fleet admission verdict onto the `afdesk_pm` admission contract.
-pub fn admission_to_pm(verdict: Result<AdmissionPermit, GateDenyReason>) -> PmAdmissionVerdict {
+pub fn admission_to_pm(verdict: AdmissionVerdict) -> PmAdmissionVerdict {
     match verdict {
-        Ok(permit) => PmAdmissionVerdict::Admitted(Some(permit)),
-        Err(GateDenyReason::GlobalHoldActive) => PmAdmissionVerdict::Rejected {
-            code: "global_hold_active".to_string(),
-            message: deny_reason_text(&GateDenyReason::GlobalHoldActive),
-        },
-        Err(reason) => PmAdmissionVerdict::Deferred {
+        AdmissionVerdict::Allowed => PmAdmissionVerdict::Admitted,
+        AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive) => {
+            PmAdmissionVerdict::Rejected {
+                code: "global_hold_active".to_string(),
+                message: deny_reason_text(&GateDenyReason::GlobalHoldActive),
+            }
+        }
+        AdmissionVerdict::Denied(reason) => PmAdmissionVerdict::Deferred {
             reason: deny_reason_text(&reason),
         },
     }
@@ -1889,32 +1955,27 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
-        let permit = match self
+        match self
             .admit(PmAdmission {
                 project_id: slice.project_id.clone(),
-                request_id: af_request_id_for_slice(slice).to_string(),
+                request_id: slice.request_id.clone(),
                 provider: slice.pinned_provider.clone(),
                 model: slice.pinned_model.clone(),
-                reserve: true,
             })
             .await
         {
-            PmAdmissionVerdict::Admitted(permit) => permit,
+            PmAdmissionVerdict::Admitted => {}
             PmAdmissionVerdict::Deferred { reason } => {
                 return Err(PmToolError::new("admission_deferred", reason));
             }
             PmAdmissionVerdict::Rejected { code, message } => {
                 return Err(PmToolError::new(code, message));
             }
-        };
-        let id = slice.slice_id.clone();
-        if let Err(err) = run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id)).await {
-            if let Some(permit) = permit {
-                permit.release();
-            }
-            return Err(db_error(err));
         }
-        let _permit = permit;
+        let id = slice.slice_id.clone();
+        run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
+            .await
+            .map_err(db_error)?;
         let id = slice.slice_id.clone();
         match self.start_pinned_slice(slice, task).await {
             Ok(run) => run_db(&self.db, move |db| {
@@ -2247,48 +2308,26 @@ impl PmMcpBackend for DeskPmBackend {
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
         Box::pin(async move {
             let rt = self.state.orchestration();
-            if let Some(reason) = hold_gate_denial(rt) {
-                return admission_to_pm(Err(reason));
-            }
-            let own_project = ProjectCapacitySnapshot::healthy(request.project_id.clone());
-            let class_b_off = rt.fair.with_scheduler(|s| s.config().class_b_off);
-            let snapshots = if class_b_off {
-                vec![own_project]
-            } else {
-                let settled = rt.fair.with_scheduler(|s| s.settled_reservations());
-                let read = match self.project_root().await {
-                    Ok(root) => self.read_board(&root).await,
-                    Err(err) => Err(err),
-                };
-                let board = match read {
-                    Ok(board) => board,
-                    Err(err) => {
-                        return PmAdmissionVerdict::Deferred {
-                            reason: err.message,
-                        };
-                    }
-                };
-                let children = self.state.host_live_children();
-                let mut snapshots = rt
-                    .fair
-                    .with_scheduler(|s| s.snapshots_from_board(&settled, &board, &children));
-                if !snapshots.iter().any(|p| p.project_id == request.project_id) {
-                    snapshots.push(own_project);
-                }
-                snapshots
-            };
-            let queued = QueuedAdmission {
-                request_id: request.request_id,
-                provider: request.provider,
-            };
-            if request.reserve {
-                admission_to_pm(admit_pm_slice(rt, snapshots, &request.project_id, queued))
-            } else {
-                match check_pm_slice(rt, snapshots, &request.project_id, queued) {
-                    Ok(()) => PmAdmissionVerdict::Admitted(None),
-                    Err(reason) => admission_to_pm(Err(reason)),
+            let tracked: Vec<String> = rt.fleet.with_projector(|projector| {
+                projector.register_project(request.project_id.clone(), Instant::now());
+                projector.projects().keys().cloned().collect()
+            });
+            let mut submitted = BTreeMap::new();
+            for project_id in tracked {
+                let lookup = project_id.clone();
+                if let Ok(slices) =
+                    run_db(&self.db, move |db| db.list_pm_swarm_slices(&lookup)).await
+                {
+                    submitted.insert(project_id, submitted_slice_runs(&slices));
                 }
             }
+            let snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+            admission_to_pm(admit_pm_slice(
+                rt,
+                &snapshots,
+                &request.project_id,
+                &request.provider,
+            ))
         })
     }
 
@@ -2701,6 +2740,11 @@ impl RoleScopeExec {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fair_limits::FairLimitsConfig;
+    use super::super::fleet_projector::{
+        FleetProjectorConfig, ProjectBoardSnapshot, ProjectPollResult,
+    };
+    use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
     use crate::features::af_cli::attach_plan::BoardProject;
 
@@ -2792,23 +2836,179 @@ mod tests {
     #[test]
     fn global_hold_is_rejected_and_capacity_is_deferred() {
         assert!(matches!(
-            admission_to_pm(Err(GateDenyReason::GlobalHoldActive)),
+            admission_to_pm(AdmissionVerdict::Allowed),
+            PmAdmissionVerdict::Admitted
+        ));
+        assert!(matches!(
+            admission_to_pm(AdmissionVerdict::Denied(GateDenyReason::GlobalHoldActive)),
             PmAdmissionVerdict::Rejected { .. }
         ));
         assert!(matches!(
-            admission_to_pm(Err(GateDenyReason::GlobalCapacityFull { used: 3, cap: 3 })),
+            admission_to_pm(AdmissionVerdict::Denied(
+                GateDenyReason::GlobalCapacityFull { used: 3, cap: 3 }
+            )),
             PmAdmissionVerdict::Deferred { .. }
         ));
-        let PmAdmissionVerdict::Deferred { reason } =
-            admission_to_pm(Err(GateDenyReason::CapacityUnknown {
-                project_id: "p-broken".to_string(),
-            }))
-        else {
-            panic!("an unknown count must defer the start");
-        };
-        assert!(reason.contains("p-broken"), "{reason}");
     }
 
+    fn runtime_with(
+        provider_caps: &[(&str, usize)],
+        class_b_off: bool,
+        live_runs: &[&str],
+    ) -> OrchestrationRuntime {
+        let fair = FairLimitsConfig {
+            max_global_live_runs: 0,
+            default_provider_cap: 0,
+            provider_caps: provider_caps
+                .iter()
+                .map(|(name, cap)| ((*name).to_string(), *cap))
+                .collect(),
+            default_project_max_live_runs: 0,
+            class_b_off,
+        };
+        let rt = OrchestrationRuntime::new(
+            fair,
+            WakeCoalesceConfig::default(),
+            FleetProjectorConfig::default(),
+        );
+        rt.fleet.with_projector(|p| {
+            p.register_project("p1".to_string(), Instant::now());
+            p.apply_poll_result(
+                "p1",
+                ProjectPollResult::Ok(ProjectBoardSnapshot {
+                    project_id: "p1".to_string(),
+                    live_runs: live_runs.len(),
+                    queued_runs: 0,
+                    live_run_refs: live_refs(live_runs),
+                    exceptions: Vec::new(),
+                }),
+                Instant::now(),
+            );
+        });
+        rt
+    }
+
+    use super::super::fleet_projector::LiveRunRef;
+
+    fn live_refs(runs: &[&str]) -> Vec<LiveRunRef> {
+        runs.iter()
+            .map(|run| LiveRunRef {
+                run_id: (*run).to_string(),
+                waiting: af_factory_core::WaitingKind::None,
+            })
+            .collect()
+    }
+
+    fn two_claude_submitted() -> BTreeMap<String, BTreeMap<String, String>> {
+        BTreeMap::from([(
+            "p1".to_string(),
+            BTreeMap::from([
+                ("r-1".to_string(), "claude".to_string()),
+                ("r-2".to_string(), "claude".to_string()),
+            ]),
+        )])
+    }
+
+    #[test]
+    fn live_runs_are_attributed_to_submitted_slice_providers_for_provider_caps() {
+        let rt = runtime_with(&[("claude", 2)], false, &["r-1", "r-2"]);
+        let snapshots = capacity_snapshots_from_fleet(&rt, &two_claude_submitted());
+        assert_eq!(
+            snapshots[0]
+                .live_runs
+                .iter()
+                .map(|run| (run.run_id.as_str(), run.provider.as_str()))
+                .collect::<Vec<_>>(),
+            [("r-1", "claude"), ("r-2", "claude")]
+        );
+        assert!(matches!(
+            admission_to_pm(admit_pm_slice(&rt, &snapshots, "p1", "claude")),
+            PmAdmissionVerdict::Deferred { .. }
+        ));
+        assert!(matches!(
+            admission_to_pm(admit_pm_slice(&rt, &snapshots, "p1", "codex")),
+            PmAdmissionVerdict::Admitted
+        ));
+    }
+
+    #[test]
+    fn ended_past_slices_and_unmatched_live_runs_are_never_attributed_by_position() {
+        let rt = runtime_with(&[("claude", 2)], false, &["r-live", "r-foreign"]);
+        let submitted = BTreeMap::from([(
+            "p1".to_string(),
+            BTreeMap::from([
+                ("r-ended".to_string(), "claude".to_string()),
+                ("r-live".to_string(), "codex".to_string()),
+            ]),
+        )]);
+        let snapshots = capacity_snapshots_from_fleet(&rt, &submitted);
+        assert_eq!(
+            snapshots[0]
+                .live_runs
+                .iter()
+                .map(|run| (run.run_id.as_str(), run.provider.as_str()))
+                .collect::<Vec<_>>(),
+            [("r-live", "codex"), ("r-foreign", UNATTRIBUTED_PROVIDER)]
+        );
+        assert!(admit_pm_slice(&rt, &snapshots, "p1", "claude").is_allowed());
+    }
+
+    #[test]
+    fn provider_caps_pass_through_under_class_b_off_and_unmatched_runs_stay_unattributed() {
+        let off = runtime_with(&[("claude", 2)], true, &["r-1", "r-2"]);
+        let snapshots = capacity_snapshots_from_fleet(&off, &two_claude_submitted());
+        assert!(matches!(
+            admission_to_pm(admit_pm_slice(&off, &snapshots, "p1", "claude")),
+            PmAdmissionVerdict::Admitted
+        ));
+        let on = runtime_with(&[("claude", 2)], false, &["r-1", "r-2"]);
+        let unmatched = capacity_snapshots_from_fleet(&on, &BTreeMap::new());
+        assert!(
+            unmatched[0]
+                .live_runs
+                .iter()
+                .all(|run| run.provider == UNATTRIBUTED_PROVIDER)
+        );
+        assert!(admit_pm_slice(&on, &unmatched, "p1", "claude").is_allowed());
+    }
+
+    fn slice(state: SliceState, run: Option<&str>, provider: &str) -> PmSwarmSlice {
+        PmSwarmSlice {
+            slice_id: format!("s-{}", run.unwrap_or("none")),
+            project_id: "p1".to_string(),
+            mode: af_desk_db::SliceMode::Single,
+            state,
+            provenance: af_desk_db::SliceProvenance::User,
+            declared_owned_paths_json: "[]".to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: 0,
+            start_attempted: true,
+            request_id: "rq".to_string(),
+            af_run_id: run.map(str::to_string),
+            pinned_provider: provider.to_string(),
+            pinned_model: "m".to_string(),
+            pinned_effort: None,
+            model_observation_status: "unobserved".to_string(),
+            created_at: "t".to_string(),
+            updated_at: "t".to_string(),
+        }
+    }
+
+    #[test]
+    fn submitted_slice_runs_keep_only_submitted_slices_that_hold_a_run_id() {
+        let slices = [
+            slice(SliceState::Submitted, Some("r-1"), "claude"),
+            slice(SliceState::Submitted, None, "codex"),
+            slice(SliceState::Approved, Some("r-2"), "codex"),
+        ];
+        assert_eq!(
+            submitted_slice_runs(&slices),
+            BTreeMap::from([("r-1".to_string(), "claude".to_string())])
+        );
+        let rt = OrchestrationRuntime::from_env();
+        assert!(capacity_snapshots_from_fleet(&rt, &BTreeMap::new()).is_empty());
+    }
     fn pm_turn_fixture() -> (Arc<DeskDb>, af_desk_db::SessionRecord, String) {
         let db =
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");

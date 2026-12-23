@@ -273,7 +273,6 @@ case "$cmd" in
     printf '%s\n' "$*" >> "{root}/af-start.log"
     printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
     sleep 0.3
-    while [ -f "{root}/hold-start" ]; do sleep 0.02; done
     n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
     if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
     printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt"}}\n' "$n" "$n"
@@ -372,7 +371,6 @@ fn acp_report(detail: &Value) -> Value {
 
 struct Seeded {
     project_id: String,
-    other_id: String,
     pm_session: String,
     same_session: String,
     provider: String,
@@ -733,17 +731,6 @@ impl Fx {
             .to_string(),
         )
         .expect("board");
-        let pm_session = self.boot_pm(&project_id, provider).await;
-        Seeded {
-            project_id,
-            other_id,
-            pm_session,
-            same_session,
-            provider: provider.to_owned(),
-        }
-    }
-
-    async fn boot_pm(&self, project_id: &str, provider: &str) -> String {
         let (status, role) = self
             .api(
                 Method::POST,
@@ -765,8 +752,8 @@ impl Fx {
                 Some(json!({
                     "content": "bootstrap the PM session",
                     "targetProjectId": project_id,
-                    "homeMessageId": format!("hm-boot-{project_id}"),
-                    "requestId": format!("rq-boot-{project_id}"),
+                    "homeMessageId": "hm-boot",
+                    "requestId": "rq-boot",
                 })),
             )
             .await;
@@ -782,15 +769,12 @@ impl Fx {
             );
         }
         self.clear_records();
-        pm_session
-    }
-
-    fn write_board(&self, projects: Vec<Value>) {
-        fs::write(
-            self.sub("board-all.json"),
-            json!({"schema": "af-board/1", "projects": projects, "global": {}}).to_string(),
-        )
-        .expect("board");
+        Seeded {
+            project_id,
+            pm_session,
+            same_session,
+            provider: provider.to_owned(),
+        }
     }
 
     fn clear_records(&self) {
@@ -1280,9 +1264,6 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
 async fn concurrent_start_session_in_one_user_turn_starts_exactly_one_worker() {
     let fx = Fx::start("conc", &[]).await;
     let seeded = fx.seed().await;
-    fx.write_board(vec![
-        json!({"id": seeded.project_id, "path": "/tmp", "cards": [], "runs": []}),
-    ]);
     let record = fx.pm_turn(&seeded, "concurrent", "start two workers").await;
     let a = pm_entry(&record, "start_a");
     let b = pm_entry(&record, "start_b");
@@ -1767,186 +1748,6 @@ async fn first_dispatch_failure_returns_every_consumed_slice() {
         StatusCode::CONFLICT
     );
     assert_eq!(fx.af_start_lines().len(), 1);
-}
-
-fn board_with_runs(project: &str, provider: &str, state: &str, waiting: &str) -> Value {
-    let run = |n: usize| format!("{project}-run-{n}");
-    let cards = [1, 2]
-        .map(|n| json!({"key": format!("card:{}", run(n)), "run": run(n), "card_state": state}));
-    let runs = [1, 2].map(|n| {
-        json!({
-            "run": run(n), "desired": "live", "provider": provider, "waiting": {"kind": waiting},
-        })
-    });
-    json!({"id": project, "path": "/tmp", "cards": cards, "runs": runs})
-}
-
-async fn approve_with_board(tag: &str, board: impl Fn(&Seeded) -> Vec<Value>) -> (Value, usize) {
-    let fx = Fx::start(tag, &[]).await;
-    let seeded = fx.seed().await;
-    let (path, body) = proposed_batch(&fx, &seeded).await;
-    fx.write_board(board(&seeded));
-    let (status, result) = fx
-        .api(Method::POST, &format!("{path}/approve"), Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    (result, fx.af_start_lines().len())
-}
-
-#[tokio::test]
-async fn pm_start_ignores_runs_waiting_for_a_person_and_is_deferred_when_full() {
-    let (result, starts) = approve_with_board("cap-human", |seeded| {
-        vec![board_with_runs(
-            &seeded.project_id,
-            "claude",
-            "NEEDS_YOU",
-            "human",
-        )]
-    })
-    .await;
-    assert!(result["dispatchError"].is_null(), "{result}");
-    assert_eq!(starts, 2);
-
-    let (result, starts) = approve_with_board("cap-full", |seeded| {
-        vec![board_with_runs(
-            &seeded.project_id,
-            "claude",
-            "WORKING",
-            "none",
-        )]
-    })
-    .await;
-    assert_eq!(result["dispatchError"]["code"], "admission_deferred");
-    assert_eq!(starts, 0);
-}
-
-#[tokio::test]
-async fn pm_start_is_deferred_and_names_the_project_that_was_never_read() {
-    let (result, starts) = approve_with_board("cap-unknown", |seeded| {
-        vec![
-            json!({"id": seeded.project_id, "path": "/tmp", "cards": [], "runs": []}),
-            json!({"id": "never-read", "path": "/tmp", "error": "cannot read"}),
-        ]
-    })
-    .await;
-    assert_eq!(result["dispatchError"]["code"], "admission_deferred");
-    assert!(
-        result["dispatchError"]["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("never-read")),
-        "{result}"
-    );
-    assert_eq!(starts, 0);
-}
-
-#[tokio::test]
-async fn pm_start_in_progress_holds_the_last_slot_against_another_project() {
-    let fx = Fx::start("cap-race", &[]).await;
-    let alpha = fx.seed().await;
-    let beta = Seeded {
-        project_id: alpha.other_id.clone(),
-        other_id: alpha.project_id.clone(),
-        pm_session: fx.boot_pm(&alpha.other_id, "claude").await,
-        same_session: alpha.same_session.clone(),
-        provider: "claude".to_string(),
-    };
-    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
-    let ctx_path = fx.sub("logs").join("ctx.json");
-    let mut ctx: Value =
-        serde_json::from_str(&fs::read_to_string(&ctx_path).expect("ctx")).expect("ctx json");
-    ctx["projectId"] = json!(beta.project_id);
-    ctx["head"] = json!(git(&fx.sub("beta"), &["rev-parse", "HEAD"]));
-    fs::write(&ctx_path, ctx.to_string()).expect("ctx");
-    let (beta_path, beta_body) = proposed_batch(&fx, &beta).await;
-    let mut projects: Vec<Value> = ["busy-1", "busy-2", "busy-3"]
-        .iter()
-        .map(|id| board_with_runs(id, "codex", "WORKING", "none"))
-        .collect();
-    let mut single = board_with_runs("busy-4", "claude", "WORKING", "none");
-    single["runs"].as_array_mut().expect("runs").truncate(1);
-    projects.push(single);
-    fx.write_board(projects);
-
-    fs::write(fx.sub("hold-start"), "").expect("hold");
-    let alpha_approve = format!("{alpha_path}/approve");
-    let approve_alpha = fx.api(Method::POST, &alpha_approve, Some(alpha_body));
-    let approve_beta = async {
-        while fx.af_start_lines().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let beta_result = fx
-            .api(
-                Method::POST,
-                &format!("{beta_path}/approve"),
-                Some(beta_body),
-            )
-            .await;
-        let starts = fx.af_start_lines().len();
-        fs::remove_file(fx.sub("hold-start")).expect("release");
-        (beta_result, starts)
-    };
-    let ((alpha_status, alpha_result), ((_, beta_result), starts)) =
-        tokio::join!(approve_alpha, approve_beta);
-    assert_eq!(
-        beta_result["dispatchError"]["code"], "admission_deferred",
-        "{beta_result}"
-    );
-    assert_eq!(starts, 1);
-    assert_eq!(alpha_status, StatusCode::OK);
-    assert!(alpha_result["dispatchError"].is_null(), "{alpha_result}");
-}
-
-#[tokio::test]
-async fn pm_start_failure_returns_the_last_slot_and_plan_check_does_not_hold_it() {
-    let fx = Fx::start("cap-fail-return", &[]).await;
-    let alpha = fx.seed().await;
-    let beta = Seeded {
-        project_id: alpha.other_id.clone(),
-        other_id: alpha.project_id.clone(),
-        pm_session: fx.boot_pm(&alpha.other_id, "claude").await,
-        same_session: alpha.same_session.clone(),
-        provider: "claude".to_string(),
-    };
-    let mut projects: Vec<Value> = ["busy-1", "busy-2", "busy-3"]
-        .iter()
-        .map(|id| board_with_runs(id, "codex", "WORKING", "none"))
-        .collect();
-    let mut single = board_with_runs("busy-4", "claude", "WORKING", "none");
-    single["runs"].as_array_mut().expect("runs").truncate(1);
-    projects.push(single);
-    fx.write_board(projects);
-
-    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
-    let ctx_path = fx.sub("logs").join("ctx.json");
-    let mut ctx: Value =
-        serde_json::from_str(&fs::read_to_string(&ctx_path).expect("ctx")).expect("ctx json");
-    ctx["projectId"] = json!(beta.project_id);
-    ctx["head"] = json!(git(&fx.sub("beta"), &["rev-parse", "HEAD"]));
-    fs::write(&ctx_path, ctx.to_string()).expect("ctx");
-    let (beta_path, beta_body) = proposed_batch(&fx, &beta).await;
-
-    fs::write(fx.sub("fail-start-1"), "").expect("fail first start");
-    let (alpha_status, alpha_result) = fx
-        .api(
-            Method::POST,
-            &format!("{alpha_path}/approve"),
-            Some(alpha_body),
-        )
-        .await;
-    assert_eq!(alpha_status, StatusCode::OK, "{alpha_result}");
-    assert!(alpha_result["dispatchError"].is_object(), "{alpha_result}");
-    assert_eq!(fx.af_start_lines().len(), 1);
-
-    let (beta_status, beta_result) = fx
-        .api(
-            Method::POST,
-            &format!("{beta_path}/approve"),
-            Some(beta_body),
-        )
-        .await;
-    assert_eq!(beta_status, StatusCode::OK, "{beta_result}");
-    assert!(beta_result["dispatchError"].is_null(), "{beta_result}");
-    assert_eq!(fx.af_start_lines().len(), 3);
 }
 
 #[tokio::test]

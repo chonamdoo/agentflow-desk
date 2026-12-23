@@ -31,11 +31,6 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
-use crate::orchestration::GlobalHoldGate;
-use crate::orchestration::fair_limits::{
-    AdmissionDecision, FairLimitsConfig, GateDenyReason, HostLiveChild, LiveRunSlot,
-    ProjectCapacitySnapshot, QueuedAdmission, SharedFairScheduler,
-};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport,
@@ -90,7 +85,6 @@ pub struct AfAttachConfig {
     pub max_log_bytes: usize,
     pub class_b_off_override: Option<bool>,
     pub clock: AttachClock,
-    pub fair: SharedFairScheduler,
 }
 
 impl Default for AfAttachConfig {
@@ -103,7 +97,6 @@ impl Default for AfAttachConfig {
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             class_b_off_override: None,
             clock: AttachClock::system(),
-            fair: SharedFairScheduler::new(FairLimitsConfig::from_env()),
         }
     }
 }
@@ -187,8 +180,6 @@ enum ScopeObservation {
 }
 
 struct LiveSupervisor {
-    project_id: String,
-    provider: SupportedProvider,
     term_tx: Option<oneshot::Sender<()>>,
     watcher: JoinHandle<()>,
 }
@@ -1462,10 +1453,6 @@ impl AfAttachSupervisor {
             }
         }
 
-        let settled = self
-            .config
-            .fair
-            .with_scheduler(|fair| fair.settled_reservations());
         let board_argv = vec![
             "status".to_string(),
             "--all".to_string(),
@@ -1550,7 +1537,6 @@ impl AfAttachSupervisor {
 
         let decisions = plan_attach(&board, &host_id, &local, now_ms);
         let mut report = AttachTickReport::default();
-        let mut waiting = Vec::new();
 
         for decision in decisions {
             if self.host_mode.current_mode() != HostMode::Normal
@@ -1583,133 +1569,13 @@ impl AfAttachSupervisor {
                     }
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
-                AttachDecision::Attach(target) => waiting.push(*target),
-            }
-        }
-        if b_off {
-            for target in waiting {
-                if self.host_mode.current_mode() != HostMode::Normal
-                    || self.is_stopping(&self.shutdown_rx)
-                {
-                    break;
+                AttachDecision::Attach(target) => {
+                    self.attach_target(*target, &mut report).await;
                 }
-                self.attach_target(target, &mut report).await;
             }
-        } else {
-            let children = self.host_live_children();
-            let snapshots = self
-                .config
-                .fair
-                .with_scheduler(|fair| fair.snapshots_from_board(&settled, &board, &children));
-            self.attach_within_capacity(waiting, snapshots, &mut report)
-                .await;
         }
 
         report
-    }
-
-    pub fn host_live_children(&self) -> Vec<HostLiveChild> {
-        self.inner
-            .lock()
-            .map(|guard| {
-                guard
-                    .live_children
-                    .iter()
-                    .map(|(run_id, live)| HostLiveChild {
-                        project_id: live.project_id.clone(),
-                        run_id: run_id.clone(),
-                        provider: live.provider.id().to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    async fn attach_within_capacity(
-        self: &Arc<Self>,
-        mut waiting: Vec<AttachTarget>,
-        mut snapshots: Vec<ProjectCapacitySnapshot>,
-        report: &mut AttachTickReport,
-    ) {
-        if let Ok(guard) = self.inner.lock() {
-            waiting.sort_by_key(|target| {
-                guard
-                    .run_states
-                    .get(&target.run)
-                    .map_or(0, |rec| rec.total_attaches)
-            });
-        }
-        for project in &mut snapshots {
-            project.live_runs.retain(|run| run.attached);
-            project.queued = waiting
-                .iter()
-                .filter(|target| target.project_id == project.project_id)
-                .map(|target| QueuedAdmission {
-                    request_id: target.run.clone(),
-                    provider: target.provider.id().to_string(),
-                })
-                .collect();
-        }
-        while !waiting.is_empty() {
-            if self.host_mode.current_mode() != HostMode::Normal
-                || self.is_stopping(&self.shutdown_rx)
-            {
-                return;
-            }
-            let decision = self.config.fair.with_scheduler(|fair| {
-                fair.select_next_admission(&GlobalHoldGate::default(), &snapshots)
-            });
-            let run = match decision {
-                AdmissionDecision::Admitted(slice) => slice.request_id,
-                AdmissionDecision::Denied(reason) => {
-                    let code = match reason {
-                        GateDenyReason::CapacityUnknown { .. } => AttachSkipReason::CapacityUnknown,
-                        _ => AttachSkipReason::AtCapacity,
-                    };
-                    for target in &waiting {
-                        self.record_self_refusal(target, code.as_str(), report);
-                    }
-                    return;
-                }
-            };
-            if let Some(index) = waiting.iter().position(|target| target.run == run) {
-                self.attach_target(waiting.remove(index), report).await;
-            }
-            let child = self
-                .host_live_children()
-                .into_iter()
-                .find(|child| child.run_id == run);
-            for project in &mut snapshots {
-                project.queued.retain(|req| req.request_id != run);
-                if let Some(child) = child
-                    .as_ref()
-                    .filter(|c| c.project_id == project.project_id)
-                {
-                    project
-                        .live_runs
-                        .push(LiveRunSlot::attached(&child.run_id, &child.provider));
-                }
-            }
-            self.config
-                .fair
-                .with_scheduler(|fair| fair.release_reservation(&run));
-        }
-    }
-
-    fn record_self_refusal(
-        &self,
-        target: &AttachTarget,
-        reason: &str,
-        report: &mut AttachTickReport,
-    ) {
-        let card = format!("{}:{}", target.project_id, target.card_key);
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.self_refusals.insert(card.clone(), reason.to_string());
-            guard
-                .run_self_refusals
-                .insert(target.run.clone(), reason.to_string());
-        }
-        report.skipped.push((card, reason.to_string()));
     }
 
     async fn attach_target(self: &Arc<Self>, target: AttachTarget, report: &mut AttachTickReport) {
@@ -1726,7 +1592,17 @@ impl AfAttachSupervisor {
         {
             Ok(path) => path,
             Err(_) => {
-                self.record_self_refusal(&target, "provider_not_locked", report);
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard
+                        .self_refusals
+                        .insert(card_composite.clone(), "provider_not_locked".to_string());
+                    guard
+                        .run_self_refusals
+                        .insert(target.run.clone(), "provider_not_locked".to_string());
+                }
+                report
+                    .skipped
+                    .push((card_composite, "provider_not_locked".to_string()));
                 return;
             }
         };
@@ -1744,7 +1620,15 @@ impl AfAttachSupervisor {
         ) {
             Ok(argv) => argv,
             Err(reason) => {
-                self.record_self_refusal(&target, reason, report);
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard
+                        .self_refusals
+                        .insert(card_composite.clone(), reason.to_string());
+                    guard
+                        .run_self_refusals
+                        .insert(target.run.clone(), reason.to_string());
+                }
+                report.skipped.push((card_composite, reason.to_string()));
                 return;
             }
         };
@@ -1968,8 +1852,6 @@ impl AfAttachSupervisor {
                 guard.live_children.insert(
                     target.run.clone(),
                     LiveSupervisor {
-                        project_id: target.project_id.clone(),
-                        provider: target.provider,
                         term_tx: Some(term_tx),
                         watcher,
                     },

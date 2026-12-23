@@ -22,8 +22,7 @@ rmdir "$st/calls.lock"
 
 read_file() {
   if [ -f "$1" ]; then
-    val=""
-    IFS= read -r val < "$1" || :
+    val=$(cat "$1")
     if [ -n "$val" ]; then
       printf '%s' "$val"
     else
@@ -51,8 +50,6 @@ card_state_of() {
     printf CANCELLED
   elif [ "$desired" = done ]; then
     printf READY_TO_MERGE
-  elif [ "$(read_file "$d/waiting_kind" "")" = human ]; then
-    printf NEEDS_YOU
   elif [ -d "$d/lock" ]; then
     printf WORKING
   else
@@ -104,7 +101,7 @@ card_json() {
 
 all_runs() {
   for d in "$st/runs"/*; do
-    [ -d "$d" ] && printf '%s\n' "${d##*/}"
+    [ -d "$d" ] && basename "$d"
   done
 }
 
@@ -115,33 +112,6 @@ join_json() {
     "$1" "$r"
     sep=","
   done
-}
-
-all_projects() {
-  printf 'fake\n'
-  for d in "$st/projects"/*; do
-    [ -d "$d" ] && [ "${d##*/}" != fake ] && printf '%s\n' "${d##*/}"
-  done
-}
-
-project_json() {
-  pd="$st/projects/$1"
-  if [ -f "$pd/unreadable" ]; then
-    printf '{"id":"%s","path":"%s","error":"cannot read"}' "$1" "$st"
-    return
-  fi
-  runs=""
-  for d in $(all_runs); do
-    owner=fake
-    [ -f "$st/runs/$d/project" ] && IFS= read -r owner < "$st/runs/$d/project"
-    [ "$owner" = "$1" ] && runs="$runs $d"
-  done
-  capacity=""
-  if [ -f "$pd/max_live_runs" ]; then
-    capacity=$(printf ',"capacity":{"max_live_runs":%s}' "$(cat "$pd/max_live_runs")")
-  fi
-  printf '{"id":"%s","path":"%s","board":{"runs":[%s],"cards":[%s]%s}}' \
-    "$1" "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")" "$capacity"
 }
 
 refuse_scope() {
@@ -253,8 +223,9 @@ case "$cmd" in
     done
     if [ "$all" -eq 1 ]; then
       [ -f "$st/status_delay" ] && sleep "$(cat "$st/status_delay")"
-      printf '{"schema":"af-board/1","projects":[%s],"global":{}}\n' \
-        "$(join_json project_json "$(all_projects)")"
+      runs=$(all_runs)
+      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}],"global":{}}\n' \
+        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
       exit 0
     fi
     if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then

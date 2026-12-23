@@ -1,6 +1,5 @@
 mod home;
 
-use crate::orchestration::fair_limits::AdmissionPermit;
 use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
@@ -241,12 +240,11 @@ pub struct PmAdmission {
     pub request_id: String,
     pub provider: String,
     pub model: String,
-    pub reserve: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PmAdmissionVerdict {
-    Admitted(Option<AdmissionPermit>),
+    Admitted,
     Deferred { reason: String },
     Rejected { code: String, message: String },
 }
@@ -1329,7 +1327,7 @@ impl PmShared {
         }
         let owned_paths = scope.normalized_owned_paths;
 
-        let permit = match self
+        match self
             .turn
             .backend
             .admit(PmAdmission {
@@ -1337,18 +1335,17 @@ impl PmShared {
                 request_id: request_id.clone(),
                 provider: provider.clone(),
                 model: model.clone(),
-                reserve: true,
             })
             .await
         {
-            PmAdmissionVerdict::Admitted(permit) => permit,
+            PmAdmissionVerdict::Admitted => {}
             PmAdmissionVerdict::Deferred { reason } => {
                 return Err(PmToolError::new("admission_deferred", reason));
             }
             PmAdmissionVerdict::Rejected { code, message } => {
                 return Err(PmToolError::new(code, message));
             }
-        };
+        }
         signals.disjoint_owned_paths = true;
         signals.frozen_untouched = true;
         signals.capacity_available = true;
@@ -1384,9 +1381,6 @@ impl PmShared {
             })
             .await;
         if let Err(err) = created {
-            if let Some(permit) = permit {
-                permit.release();
-            }
             return Err(if err.code == "request_id_reused" {
                 self.duplicate_request_error(&request_id).await
             } else {
@@ -1402,9 +1396,6 @@ impl PmShared {
         let claimed = match claimed {
             Ok(slice) => slice,
             Err(err) => {
-                if let Some(permit) = permit {
-                    permit.release();
-                }
                 self.settle_unstarted(&slice_id, SliceState::Approved).await;
                 if err.code != "stage4_approval_required" {
                     return Err(err);
@@ -1419,9 +1410,6 @@ impl PmShared {
         };
         let decision = decide(&signals);
         if let Err(err) = self.record_decision(&decision).await {
-            if let Some(permit) = permit {
-                permit.release();
-            }
             self.settle_unstarted(&slice_id, SliceState::Submitting)
                 .await;
             return Err(err);
@@ -1433,15 +1421,10 @@ impl PmShared {
         }
 
         if let Err(err) = self.db(move |db| db.recheck_estop_epoch(estop_epoch)).await {
-            if let Some(permit) = permit {
-                permit.release();
-            }
             self.settle_unstarted(&slice_id, SliceState::Submitting)
                 .await;
             return Err(err);
         }
-
-        let _permit = permit;
 
         let started = self
             .turn
@@ -1715,10 +1698,9 @@ impl PmShared {
                     request_id: format!("plan:{}", slice.slice_ref),
                     provider: slice.provider.clone(),
                     model: slice.model.clone(),
-                    reserve: false,
                 })
                 .await;
-            capacity_available &= matches!(verdict, PmAdmissionVerdict::Admitted(_));
+            capacity_available &= verdict == PmAdmissionVerdict::Admitted;
         }
         let decision = decide(&EscalationSignals {
             code_change: true,
@@ -2039,7 +2021,7 @@ mod tests {
                 if let Some(barrier) = barrier {
                     barrier.wait().await;
                 }
-                PmAdmissionVerdict::Admitted(None)
+                PmAdmissionVerdict::Admitted
             })
         }
 

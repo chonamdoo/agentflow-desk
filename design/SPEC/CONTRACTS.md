@@ -678,8 +678,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
                              "until": "<RFC 3339>"|null, "count": 5|null, "inbox_id": "af:…"|null } ] }
   ```
 
-  `reason`: `not_started`(이 서버에 루프가 없다), `host_not_normal`, `host_id_unavailable`, `attach_state_unavailable`. `blocked[].code`: `no_scope`, `unsupported`, `needs_interactive_session`, `provider_not_locked`, `backed_off`(되풀이 제한. `until`과 `count`가 있다), `stalled`(정체 상한. `count`가 있다), `at_capacity`(호스트 실행 자리가 찼다), `capacity_unknown`(한 번도 읽지 못한 프로젝트가 있어 실행 자리를 셀 수 없다). 클라이언트는 모르는 값을 "붙이지 못함"으로 보인다. WS 전용 프레임은 없다.
-- **호스트 실행 자리 (B, `ADR-0002` §2.3).** 호스트는 워커를 붙이기 직전에 이 호스트의 모든 프로젝트를 합쳐 자리를 센다. 상한은 전역 8, 프로바이더마다 6, 프로젝트마다 `max_live_runs`(§16.7, 없으면 2, `0`은 상한 없음)다. 워커가 붙은 run만 센다. 사람의 답, 재시도 시각, CI를 기다리는 run은 워커가 끝나면 자리를 비우고, 다시 `IDLE`이 되면 자리를 다시 확인받는다. 자리가 부족하면 붙은 워커가 적은 프로젝트, 그다음 마지막 배정이 오래된 프로젝트가 먼저 받는다. board를 읽지 못한 프로젝트는 마지막으로 본 워커 수와 이 서버가 띄운 워커 수로 센다. 한 번도 읽지 못했으면 새 워커를 붙이지 않는다. 이미 붙은 워커는 상한을 낮춰도 멈추지 않는다. PM의 슬라이스 시작도 `af start` 전에 같은 판정을 받고 거부되면 `admission_deferred`다. `AFDESK_B_OFF=1`이면 꺼진다. 게이트, 중단, 조정은 이 값을 읽지 않는다.
+  `reason`: `not_started`(이 서버에 루프가 없다), `host_not_normal`, `host_id_unavailable`, `attach_state_unavailable`. `blocked[].code`: `no_scope`, `unsupported`, `needs_interactive_session`, `provider_not_locked`, `backed_off`(되풀이 제한. `until`과 `count`가 있다), `stalled`(정체 상한. `count`가 있다). 클라이언트는 모르는 값을 "붙이지 못함"으로 보인다. WS 전용 프레임은 없다.
 - **"다시 붙이기" (`POST /api/af/attach/retry`).** 본문 `{"project","card"}`. 그 카드의 되풀이 제한과 정체 멈춤을 서버 메모리에서 지우고 루프를 깨운다. 다음 바퀴가 평소 규칙과 게이트로 붙인다. `af`를 부르지 않고 원장, 제어 원장, 서버 DB에 쓰지 않으며 `af-calls.jsonl`에 남지 않는다. 그래서 §7.2 변환표와 §7.5 P1의 조작에 들지 않는다. 응답 200 `{"ok":true,"cleared":[…]}`(`"backoff"`, `"stalled"` 가운데 지운 것. 없으면 빈 배열). `project`나 `card`가 없으면 400 `invalid_request`, boot-hold면 409 `host_boot_hold`, 루프가 없거나 돌지 않으면 409 `attach_loop_not_running`.
 
 ### 7.4 세션 입출력
@@ -1095,7 +1094,7 @@ af merge --run <run> --observed
 
 ### 16.7 동시 실행 상한 (M2)
 
-프로젝트마다의 `max_live_runs`. 원본은 전체 제어 원장의 가장 최근 `project.config{id, max_live_runs}`이고 `af project set`이 적는다(사람만). **없으면 2**다(DESIGN §0.5 UD5(b)). `0`은 상한 없음이다. 이 값은 능력 보조(DESIGN §3.6의 B)이므로 안전의 코드 경로는 읽지 않는다. 시작을 거절하는 곳은 아래 한 곳이고, 호스트는 워커를 붙이는 차례를 정할 때만 읽는다(§7.3 호스트 실행 자리).
+프로젝트마다의 `max_live_runs`. 원본은 전체 제어 원장의 가장 최근 `project.config{id, max_live_runs}`이고 `af project set`이 적는다(사람만). **없으면 2**다(DESIGN §0.5 UD5(b)). `0`은 상한 없음이다. 이 값은 능력 보조(DESIGN §3.6의 B)이므로 안전의 코드 경로는 읽지 않는다. 읽는 곳은 아래 한 곳이다.
 
 `af start`는 **`--request-id`가 있든 없든** §3.4의 7단계에서 그 저장소의 살아 있는 run 가운데 `waiting.kind`(§19)가 `human`·`provider_backoff`·`ci`가 **아닌** 것을 세어, 상한 이상이면 journal을 되돌리고 2(`at_capacity`)로 끝난다. `start.requested`가 있으면 남는다(카드는 `QUEUED`).
 
@@ -4229,10 +4228,6 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
-
-### 2026-12-22 · #2579 호스트 실행 자리 계산을 실제 시작 경로에 적용
-
-`§7.3`에 호스트 실행 자리 규칙과 `attach.blocked[].code` 두 값(`at_capacity`, `capacity_unknown`)을 더했다. 이전에는 PM 시작만 자리를 확인했고, 사람의 답을 기다리는 run이 자리를 차지했으며, 읽지 못한 프로젝트의 워커가 계산에서 빠졌다. 모델을 먼저 고쳤다(`swarm_board_model` 17b: 답을 받은 run의 재입장, 실행 수 모름, 변이 `answered_skips_admission`·`unknown_counts_as_zero`). `§16.7`의 "읽는 곳은 아래 한 곳"은 호스트가 워커를 붙이는 차례에도 이 값을 읽는다는 문장으로 바꿨다. 닿는 패키지: `af-desk-server`, `desk-protocol`, `app/apps/web`.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

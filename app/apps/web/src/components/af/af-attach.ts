@@ -102,10 +102,6 @@ export function formatAttachBlockedReason(blocked: AfAttachBlocked, now?: number
       return "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.";
     case "provider_not_locked":
       return "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.";
-    case "at_capacity":
-      return "실행 자리가 모두 차서 기다리는 중입니다. 자리가 나면 자동으로 붙습니다.";
-    case "capacity_unknown":
-      return "상태를 읽지 못한 프로젝트가 있어 실행 자리를 셀 수 없습니다. 그 프로젝트를 읽을 수 있게 되면 자동으로 붙습니다.";
     case "backed_off": {
       const parts = ["빠른 종료가 반복되어 잠시 쉬는 중입니다"];
       if (blocked.count !== null) parts.push(`${blocked.count}회`);
