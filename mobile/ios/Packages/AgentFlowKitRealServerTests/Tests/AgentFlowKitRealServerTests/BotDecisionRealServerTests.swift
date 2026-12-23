@@ -1,0 +1,56 @@
+#if os(macOS)
+@testable import AgentFlowData
+import AgentFlowDomain
+@testable import AgentFlowFeatures
+import XCTest
+
+@MainActor
+final class BotDecisionRealServerTests: XCTestCase {
+    func testConfirmingOneDecisionKeepsWhatWasAddedAfterTheScreenLoaded() async throws {
+        try await LiveDesk.run { desk in
+            let phone = try await desk.pair(.standard)
+            let stale = try await desk.pair(.readonly, shownAs: .standard)
+            let client = LiveBotDashboardMemoryClient(api: phone.api, profileStore: phone.profiles)
+            let botId = try await desk.makeBot("decision-bot")
+            let preview = try await client.previewDashboard(
+                botId: botId, goal: "봄 모집",
+                milestones: [BotDashboardMilestone(milestoneId: "m1", title: "문구", status: .inProgress)]
+            )
+            _ = try await client.confirmDashboard(botId: botId, input: BotDashboardConfirmInput(previewSha256: preview.previewSha256))
+            func item(_ title: String) -> [String: Any] {
+                ["title": title, "reason": "회의", "status": "open", "evidenceLinks": [String]()]
+            }
+            func stored() async throws -> [String] {
+                try await client.fetchDashboard(botId: botId).decisionItems.map { "\($0.title) \($0.status.rawValue)" }.sorted()
+            }
+            func screen(_ phone: PairedPhone) async -> (BotDashboardMemoryViewModel, LiveBotDashboardMemoryClient) {
+                let client = LiveBotDashboardMemoryClient(api: phone.api, profileStore: phone.profiles)
+                let model = BotDashboardMemoryViewModel()
+                await model.loadAll(
+                    botId: botId, hostId: phone.profile.id, canMutate: true, mutationDisabledReason: nil, client: client
+                )
+                return (model, client)
+            }
+
+            try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": [item("가격"), item("날짜")]])
+            let (model, _) = await screen(phone)
+            let (refused, refusedClient) = await screen(stale)
+            let price = try XCTUnwrap(model.dashboard?.decisionItems.first { $0.title == "가격" })
+            let refusedResult = await refused.updateDecisionStatus(item: price, status: .resolved, client: refusedClient)
+            XCTAssertFalse(refusedResult)
+            let untouched = try await stored()
+            XCTAssertEqual(untouched, ["가격 open", "날짜 open"])
+
+            let saved = try await client.fetchDashboard(botId: botId).decisionItems.map { existing -> [String: Any] in
+                item(existing.title).merging(["itemId": existing.itemId]) { _, new in new }
+            }
+            try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": saved + [item("장소")]])
+            XCTAssertEqual(model.dashboard?.decisionItems.count, 2)
+            let confirmed = await model.updateDecisionStatus(item: price, status: .resolved, client: client)
+            XCTAssertTrue(confirmed)
+            let after = try await stored()
+            XCTAssertEqual(after, ["가격 resolved", "날짜 open", "장소 open"])
+        }
+    }
+}
+#endif
