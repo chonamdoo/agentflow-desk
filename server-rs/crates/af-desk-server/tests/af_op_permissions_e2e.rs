@@ -718,7 +718,7 @@ async fn a_dash_leading_task_is_the_same_text_for_every_provider() {
             if let Some(code) = refusal {
                 assert!(status.is_client_error(), "{provider:?}: {response}");
                 assert_eq!(response["error"]["code"], code, "{provider:?}: {response}");
-                assert!(!log.contains("[start]"), "{provider:?}: {log}");
+                assert!(!log.contains(REQUEST_ID), "{provider:?}: {log}");
             } else {
                 assert_eq!(status, StatusCode::OK, "{provider:?}: {response}");
                 assert!(
