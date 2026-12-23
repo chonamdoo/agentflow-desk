@@ -3031,7 +3031,10 @@ async fn execute_single_room_bot_cli(
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
-        Ok(cli) => cli,
+        Ok(cli) => {
+            cli.with_project_ci_env(&runtime.db, bot["projectId"].as_str())
+                .await
+        }
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure::new(
                 err,
@@ -3806,6 +3809,9 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
+    let cli = cli
+        .with_project_ci_env(&runtime.db, bot["projectId"].as_str())
+        .await;
     let Ok((account_env, account_auth_generation)) =
         resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
@@ -5865,6 +5871,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         db.create_provider_account(&json!({
@@ -5987,6 +5994,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
@@ -6189,6 +6197,7 @@ mod tests {
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();

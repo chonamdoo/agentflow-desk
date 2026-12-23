@@ -283,6 +283,7 @@ SERVER_TEST_TARGETS=(
   "agy_pm_sandbox_e2e"
   "dc3_grounding_wiring_e2e"
   "dc4_session_turn_origin"
+  "project_agent_ci_env_e2e"
   "dc4_decision_metrics_e2e"
   "conversation_recall_cr1_e2e"
   "policy_shadow_e2e"

@@ -295,6 +295,7 @@ pub struct ProviderCli {
     pub cwd: PathBuf,
     pub(crate) sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
     pub(crate) clear_inherited_env: bool,
+    pub(crate) project_ci_env: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_exec_env: Option<TestProviderExecEnv>,
 }
@@ -364,9 +365,27 @@ impl ProviderCli {
             cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
             sandbox_host,
             clear_inherited_env,
+            project_ci_env: false,
             #[cfg(any(test, feature = "test-support"))]
             test_exec_env,
         })
+    }
+
+    pub(crate) async fn with_project_ci_env(
+        mut self,
+        db: &Arc<af_desk_db::DeskDb>,
+        project_id: Option<&str>,
+    ) -> Self {
+        if let Some(id) = project_id.map(str::to_string) {
+            let db = Arc::clone(db);
+            self.project_ci_env = tokio::task::spawn_blocking(move || {
+                db.get_project(&id)
+                    .is_ok_and(|project| project.agent_ci_env)
+            })
+            .await
+            .unwrap_or(false);
+        }
+        self
     }
 
     pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
@@ -404,6 +423,17 @@ impl ProviderCli {
             }
         }
         crate::vault::scrub_child_command_env(&mut cmd);
+        if self.project_ci_env
+            && !cmd
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == "CI" && value.is_some())
+        {
+            let inherited = (!used_test_exec_env)
+                .then(|| std::env::var_os("CI"))
+                .flatten();
+            cmd.env("CI", inherited.unwrap_or_else(|| "true".into()));
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3580,6 +3610,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -3814,6 +3845,7 @@ done
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
@@ -4130,6 +4162,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             cwd: dir.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: true,
+            project_ci_env: false,
             test_exec_env: Some(TestProviderExecEnv {
                 bin_dir: dir.clone(),
                 home_dir: dir.clone(),
@@ -4353,6 +4386,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             cwd,
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         }
     }
