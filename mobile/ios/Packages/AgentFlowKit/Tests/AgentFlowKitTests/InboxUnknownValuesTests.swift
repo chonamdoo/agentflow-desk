@@ -48,7 +48,7 @@ final class InboxUnknownValuesTests: XCTestCase {
         XCTAssertEqual(projects.map(\.id), ["p"])
         XCTAssertEqual(projects.first?.sessions.map(\.id).sorted(), ["asked", "working"])
 
-        let groups = ConversationGroup.groups(projects, notifications: items)
+        let groups = ConversationGroup.groups(projects, notifications: items, approvals: approvals)
         let screen = HostedScreen(ScrollView { ConversationGroupsView(groups: groups) { _ in } }, width: 360)
         defer { screen.close() }
         screen.settle()
