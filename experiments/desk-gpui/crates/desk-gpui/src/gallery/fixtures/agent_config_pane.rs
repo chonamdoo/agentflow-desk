@@ -5,7 +5,7 @@ use super::{gallery_entries, sv};
 use crate::agent_config_pane::{AgentConfigPane, AgentConfigSnapshotData, AgentConfigTab};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
-const SOURCES: &[&str] = &["agent_config_pane.rs"];
+const SOURCES: &[&str] = &["agent_config_pane.rs", "agent_config_pane/mcp_edit.rs"];
 const LONG_ERROR_MSG: &str = "https://cli.internal.example.com/agents/config/sync/manifest.json 동기화 중 응답이 시간 초과되어 현재 CLI 설정과 병합하지 못했습니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AgentConfig, SOURCES;
