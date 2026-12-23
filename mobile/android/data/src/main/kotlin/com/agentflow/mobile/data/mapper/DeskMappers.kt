@@ -235,6 +235,10 @@ object DeskMappers {
         attachmentSha256s = dto.attachmentSha256s.toImmutableList(),
         threadId = dto.threadId?.takeIf { it.isNotBlank() },
         payloadSha256 = dto.payloadSha256,
+        wireJson = dto.wire?.toString(),
+        unlistedChannelName = dto.kind.trim().takeIf { name ->
+            name.isNotEmpty() && ExternalConnectorKind.entries.none { it.wire.equals(name, ignoreCase = true) }
+        },
     )
 
     fun mapBrowserCapability(capabilities: List<BotCapabilityDto>): BotBrowserCapabilityState {

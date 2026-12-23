@@ -176,7 +176,9 @@ object InboxApprovalGuardRealServerJourneyRunner {
             val ledger = phone.ledger
             val otherDevice = device("dev-1192-other").approvals
 
-            val vm = InboxViewModel(ResolveApprovalUseCase(phone.approvals), phone.feed, ledger, hosts, SessionExpiry())
+            val vm = InboxViewModel(
+                ResolveApprovalUseCase(phone.approvals), phone.feed, ledger, hosts, SessionExpiry(), sendsNothing(phone.approvals),
+            )
             fun pump(what: String, done: () -> Boolean) {
                 repeat(400) {
                     scheduler.runCurrent()
