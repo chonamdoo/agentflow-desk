@@ -1603,7 +1603,7 @@ pub fn parse_natural_language_schedule(
     let timezone = timezone_label_for_offset(tz_offset_minutes);
 
     if let Some((delta_minutes, cleaned_suffix)) =
-        parse_relative_delay(text, &lower).filter(|_| !schedule_text::repeats_before_delay(text))
+        parse_relative_delay(text, &lower).filter(|_| schedule_text::daily_after_delay(text))
     {
         let offset = resolve_timezone_offset(None, tz_offset_minutes);
         let target_ms = now_ms.saturating_add(delta_minutes.saturating_mul(60_000));
@@ -4984,8 +4984,13 @@ mod tests {
         assert_eq!(interval["scheduleMode"], "custom");
         assert_eq!(interval["cron"], "*/30 * * * *");
 
-        let relative =
+        let once =
             parse_natural_language_schedule("1분 뒤에 딥드릴로 경쟁 제품 비교 조사", 540, now)
+                .expect_err("a single delayed run cannot be saved");
+        assert!(once.contains("한 번만"), "{once}");
+
+        let relative =
+            parse_natural_language_schedule("1분 뒤에 매일 딥드릴로 경쟁 제품 비교 조사", 540, now)
                 .expect("parse relative");
         assert_eq!(relative["scheduleMode"], "daily");
         assert_eq!(relative["timeOfDay"], "00:11");
@@ -5189,6 +5194,31 @@ mod tests {
             ("12월 25일(금) 9시 인사", "한 번만"),
             ("내일 월요일 9시 회의", "한 번만"),
             ("내일(금) 9시 회의", "한 번만"),
+            ("30분 뒤에 알려 줘", "한 번만"),
+            ("30분뒤 알려 줘", "한 번만"),
+            ("2시간 후 확인", "한 번만"),
+            ("두 시간 후 확인", "한 번만"),
+            ("일곱 시간 후 확인", "한 번만"),
+            ("한 시간 뒤에 알려 줘", "한 번만"),
+            ("1시간 30분 뒤 점검", "한 번만"),
+            ("반 시간 뒤 확인", "한 번만"),
+            ("30초 뒤 확인", "한 번만"),
+            ("9시 배포 30분 후 확인", "한 번만"),
+            ("잠시 후 알려 줘", "한 번만"),
+            ("조금 있다가 알려 줘", "한 번만"),
+            ("이따 3시에 알려 줘", "한 번만"),
+            ("이따가 회의 알려 줘", "한 번만"),
+            ("나중에 알려 줘", "한 번만"),
+            ("나중에 다시 알려 줘", "한 번만"),
+            ("곧 알려 줘", "한 번만"),
+            ("in 30 minutes check the server", "한 번만"),
+            ("check the server in an hour", "한 번만"),
+            ("in half an hour check the server", "한 번만"),
+            ("30 minutes from now check the server", "한 번만"),
+            ("after 2 hours check the server", "한 번만"),
+            ("remind me later", "한 번만"),
+            ("30분 뒤에 매주 월요일 9시 보고", "시작하는 날"),
+            ("30분 뒤 매시간 확인", "시작하는 날"),
         ];
         for (text, reason) in cases {
             match parse_natural_language_schedule(text, 540, now) {
@@ -5237,6 +5267,17 @@ mod tests {
                 "0 9 * * *",
             ),
             ("매일 9시 2주마다 바뀌는 당번 알려 줘", "daily", "0 9 * * *"),
+            ("9시 3일 뒤 만료되는 계정 확인", "daily", "0 9 * * *"),
+            ("9시 나중에 읽을 글 정리", "daily", "0 9 * * *"),
+            ("매일 9시 이따 할 일 정리", "daily", "0 9 * * *"),
+            ("매일 30분 후 알림 설정 점검", "daily", "0 9 * * *"),
+            ("9시 곧 만료될 인증서 확인", "daily", "0 9 * * *"),
+            ("9시에 한 일 후속 정리", "daily", "0 9 * * *"),
+            (
+                "check invoices due in 3 days every monday 9am",
+                "weekly",
+                "0 9 * * 1",
+            ),
             (
                 "매일 9시 3개월마다 갱신하는 인증서 확인",
                 "daily",

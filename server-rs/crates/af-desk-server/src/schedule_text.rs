@@ -141,6 +141,7 @@ struct DateMention {
     edge: Edge,
     month_day: Option<(u32, u32)>,
     today: bool,
+    delayed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,6 +418,154 @@ fn weekday_after_date(sentence: &Sentence, index: usize) -> Option<Edge> {
     date_edge(letters.as_str()).filter(|_| ends)
 }
 
+fn after_edge(word: &str) -> Option<Edge> {
+    match word {
+        "뒤" | "후" | "뒤에" | "후에" | "뒤엔" | "후엔" | "뒤에는" | "후에는" => {
+            Some(Edge::At)
+        }
+        "뒤부터" | "후부터" => Some(Edge::From),
+        _ => None,
+    }
+}
+
+fn after_quantity(word: &str) -> Option<(&str, &'static [&'static str])> {
+    const UNITS: &[&str] = &["초", "분", "시간", "주일", "개월", "주", "달", "년", "일"];
+    const NAMES: &[&str] = &[
+        "열한", "열두", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "몇",
+        "반", "일",
+    ];
+    if let Some((_, rest)) = leading_number(word) {
+        return Some((rest, UNITS));
+    }
+    NAMES
+        .iter()
+        .find_map(|name| word.strip_prefix(name))
+        .map(|rest| (rest, &UNITS[..8]))
+}
+
+fn korean_delay(sentence: &Sentence, start: usize) -> Option<(usize, Edge)> {
+    let mut at = start;
+    loop {
+        let word = sentence.word(at);
+        let days = ["하루", "이틀", "사흘", "나흘", "열흘", "보름"]
+            .iter()
+            .find_map(|name| word.strip_prefix(name));
+        let (tail, used) = match days {
+            Some(tail) => (tail, 1),
+            None => {
+                let (rest, units) = after_quantity(word)?;
+                let (unit, used) = if rest.is_empty() {
+                    (sentence.word(at + 1), 2)
+                } else {
+                    (rest, 1)
+                };
+                let tail = units.iter().find_map(|name| unit.strip_prefix(name))?;
+                (tail, used)
+            }
+        };
+        at += used;
+        if let Some(edge) = after_edge(tail) {
+            return Some((at - start, edge));
+        }
+        if !tail.is_empty() && tail != "반" {
+            return None;
+        }
+        if sentence.word(at) == "반" {
+            at += 1;
+        }
+        if let Some(edge) = after_edge(sentence.word(at)) {
+            return Some((at + 1 - start, edge));
+        }
+    }
+}
+
+fn says_when_to_act(sentence: &Sentence, index: usize) -> bool {
+    let index = index + usize::from(sentence.word(index) == "다시");
+    let word = sentence.word(index);
+    word.is_empty()
+        || ["알려", "보내", "실행", "돌려", "해줘"]
+            .iter()
+            .any(|verb| word.starts_with(verb))
+        || sentence.time_follows(index)
+}
+
+fn vague_delay(sentence: &Sentence, start: usize) -> Option<(usize, Edge)> {
+    let word = sentence.word(start);
+    let next = sentence.word(start + 1);
+    if matches!(word, "이따" | "이따가") {
+        return Some((1, Edge::At));
+    }
+    if matches!(word, "나중에" | "곧") {
+        return says_when_to_act(sentence, start + 1).then_some((1, Edge::Plain));
+    }
+    let rest = ["잠시", "잠깐", "조금", "좀", "한참", "얼마"]
+        .iter()
+        .find_map(|head| word.strip_prefix(head))?;
+    if !rest.is_empty() {
+        return after_edge(rest).map(|edge| (1, edge));
+    }
+    if matches!(next, "있다" | "있다가" | "이따" | "이따가") {
+        return Some((2, Edge::At));
+    }
+    after_edge(next).map(|edge| (2, edge))
+}
+
+fn english_duration(word: &str) -> bool {
+    english_time_unit(word)
+        || matches!(
+            word,
+            "second"
+                | "seconds"
+                | "day"
+                | "days"
+                | "week"
+                | "weeks"
+                | "month"
+                | "months"
+                | "year"
+                | "years"
+        )
+}
+
+fn english_delay(sentence: &Sentence, start: usize) -> Option<(usize, Edge)> {
+    let word = sentence.word(start);
+    let next = sentence.word(start + 1);
+    if matches!(word, "in" | "after") {
+        let edge = if word == "in" { Edge::At } else { Edge::Plain };
+        let mut at = start + 1;
+        if sentence.word(at) == "half" {
+            at += 1;
+        }
+        let amount = sentence.word(at);
+        if leading_number(amount)
+            .is_some_and(|(_, rest)| matches!(rest, "m" | "min" | "mins" | "h" | "hr" | "hrs"))
+        {
+            return Some((at + 1 - start, edge));
+        }
+        if counted(amount).is_some() || matches!(amount, "a" | "an") {
+            at += 1;
+        } else if at == start + 1 {
+            return None;
+        }
+        return english_duration(sentence.word(at)).then_some((at + 1 - start, edge));
+    }
+    if counted(word).is_some() && english_duration(next) {
+        if sentence.word(start + 2) == "later" {
+            return Some((3, Edge::At));
+        }
+        if sentence.word(start + 2) == "from" && sentence.word(start + 3) == "now" {
+            return Some((4, Edge::At));
+        }
+    }
+    (word == "later" && (next.is_empty() || next == "today")).then_some((1, Edge::Plain))
+}
+
+fn delay_at(sentence: &Sentence, start: usize) -> Option<(usize, Edge)> {
+    korean_delay(sentence, start)
+        .or_else(|| vague_delay(sentence, start))
+        .or_else(|| english_delay(sentence, start))
+}
+
 fn date_at(sentence: &Sentence, start: usize) -> Option<DateMention> {
     let word = sentence.word(start);
     let next = sentence.word(start + 1);
@@ -426,7 +575,14 @@ fn date_at(sentence: &Sentence, start: usize) -> Option<DateMention> {
         edge,
         month_day: None,
         today: false,
+        delayed: false,
     };
+    if let Some((len, edge)) = delay_at(sentence, start) {
+        let modifies = sentence.word(start + len).ends_with('는');
+        let mut found = mention(start + len, if modifies { Edge::Content } else { edge });
+        found.delayed = true;
+        return Some(found);
+    }
     for base in [
         "내일모레",
         "내일",
@@ -491,41 +647,13 @@ fn date_at(sentence: &Sentence, start: usize) -> Option<DateMention> {
         if (1..=31).contains(&number)
             && let Some(tail) = rest.strip_prefix('일')
         {
-            if matches!(next, "뒤" | "후" | "뒤에" | "후에") && tail.is_empty() {
-                let edge = if next.ends_with('에') {
-                    Edge::At
-                } else {
-                    Edge::Plain
-                };
-                return Some(mention(start + 2, edge));
-            }
-            if matches!(tail, "뒤" | "후" | "뒤에" | "후에") {
-                return Some(mention(start + 1, Edge::At));
-            }
             return date_edge(tail).map(|edge| mention(start + 1, edge));
-        }
-        if matches!(rest, "분" | "시간" | "주" | "주일" | "달" | "개월" | "년")
-            && matches!(next, "뒤" | "후" | "뒤에" | "후에")
-        {
-            return Some(mention(start + 2, Edge::Plain));
         }
         if let Some(found) = numeric_date(word) {
             let mut dated = mention(start + 1, Edge::Plain);
             dated.month_day = Some(found);
             return Some(dated);
         }
-    }
-    if word == "일주일" && matches!(next, "뒤" | "후" | "뒤에" | "후에") {
-        return Some(mention(start + 2, Edge::Plain));
-    }
-    if word == "in"
-        && (counted(next).is_some() || next == "a")
-        && matches!(
-            sentence.word(start + 2),
-            "day" | "days" | "week" | "weeks" | "month" | "months"
-        )
-    {
-        return Some(mention(start + 3, Edge::Plain));
     }
     let english = match (english_month(word), english_month(next)) {
         (Some(month), _) => ordinal_day(next).map(|day| (month, day)),
@@ -593,6 +721,7 @@ fn relative_week(sentence: &Sentence, start: usize) -> Option<DateMention> {
         edge,
         month_day: None,
         today: false,
+        delayed: false,
     })
 }
 
@@ -1457,7 +1586,12 @@ pub(crate) fn read_repeat(text: &str) -> Result<Repeat, Unreadable> {
         return Err(blocker.reason);
     }
     let yearly = markers.iter().any(|marker| marker.kind == Kind::Year);
+    let repeating = lead.is_some() || interval.is_some();
     for date in &dates {
+        let opens_cycle = date.start == 0 && markers.iter().any(|marker| marker.start == date.end);
+        if date.delayed && date.edge != Edge::Content && repeating && opens_cycle {
+            return Err(Unreadable::Bounded);
+        }
         if !is_when(&sentence, date) || yearly && date.month_day.is_some() {
             continue;
         }
@@ -1532,34 +1666,17 @@ fn weak_repeat(sentence: &Sentence, markers: &[Marker]) -> Repeat {
     }
 }
 
-pub(crate) fn repeats_before_delay(text: &str) -> bool {
+pub(crate) fn daily_after_delay(text: &str) -> bool {
     let sentence = Sentence::read(text);
-    let delay = (0..sentence.words.len()).find(|index| {
-        let word = sentence.word(*index);
-        if word == "in"
-            && counted(sentence.word(index + 1)).is_some()
-            && english_time_unit(sentence.word(index + 2))
-        {
-            return true;
-        }
-        ["분", "시간"].iter().any(|unit| {
-            word.find(unit).is_some_and(|pos| {
-                let tail = &word[pos + unit.len()..];
-                let after = if tail.is_empty() {
-                    sentence.word(index + 1)
-                } else {
-                    tail
-                };
-                after.starts_with('뒤') || after.starts_with('후')
-            })
-        })
-    });
     let dates = dates(&sentence);
-    delay.is_some_and(|delay| {
-        markers(&sentence, &dates)
-            .iter()
-            .any(|marker| marker.strong && marker.kind != Kind::Interval && marker.start < delay)
-    })
+    let Some(delay) = dates.iter().find(|date| date.delayed) else {
+        return false;
+    };
+    let daily = markers(&sentence, &dates)
+        .iter()
+        .find(|marker| marker.strong)
+        .is_some_and(|marker| marker.kind == Kind::Daily && marker.start >= delay.end);
+    daily && !sentence.numbered_time_before(sentence.words.len())
 }
 
 pub(crate) fn is_schedule_word(word: &str) -> bool {
