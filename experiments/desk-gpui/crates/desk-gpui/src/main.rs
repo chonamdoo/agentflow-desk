@@ -6830,7 +6830,7 @@ impl DeskApp {
             return false;
         }
         let pane = self.thread_pane.read(cx);
-        if pane.session_archived {
+        if pane.session_archived || !self.inbox_pane.read(cx).connection.is_live() {
             return false;
         }
         let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
@@ -6908,7 +6908,7 @@ impl DeskApp {
                 pane.session_id
                     .clone()
                     .or_else(|| self.active_session_id.clone()),
-                pane.session_archived,
+                pane.session_archived || !self.inbox_pane.read(cx).connection.is_live(),
             )
         };
         let targets = SharedQuestionRespondTargets {
@@ -7058,8 +7058,12 @@ impl DeskApp {
     fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
         let connected = self.surface_state.connection.connected;
         let generation = self.backend.connection_generation();
+        let server = connected
+            .then(|| self.backend.draft_connection_scope(generation))
+            .flatten();
         let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
             let before = pane.connection.notice();
+            pane.connection.see_server(server);
             let round = pane.sync_connection(connected, generation);
             let notice = pane.connection.notice();
             if before != notice {
@@ -11025,8 +11029,12 @@ impl DeskApp {
                 }
             }
             BackendMsg::InboxRechecked { round, result } => {
+                let server = self
+                    .backend
+                    .draft_connection_scope(self.backend.connection_generation());
                 let changed = self.inbox_pane.update(cx, |pane, cx| {
                     cx.notify();
+                    pane.connection.see_server(server);
                     pane.finish_recheck(round, result)
                 });
                 if changed {

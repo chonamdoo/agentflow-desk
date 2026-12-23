@@ -76,20 +76,23 @@ fn how_a_request_ended_is_told_apart() {
             "승인됨",
         ),
         (
-            "resolved",
-            json!({ "kind": "approval", "decision": "deny" }),
+            "dismissed",
+            json!({ "kind": "approval", "decision": "deny", "decidedBy": "owner" }),
             "거절됨",
         ),
+        ("dismissed", json!({ "decision": "decline" }), "거절됨"),
+        ("dismissed", json!({ "kind": "cancel" }), "취소됨"),
         (
             "resolved",
             json!({ "approved": false, "decision": "changes_requested" }),
             "거절됨",
         ),
         (
-            "resolved",
+            "dismissed",
             json!({ "kind": "expired", "reason": "turn_cancelled" }),
-            "시간 지남",
+            "실행이 멈춰 닫힘",
         ),
+        ("dismissed", json!({ "kind": "expired" }), "시간 지남"),
         (
             "resolved",
             json!({ "kind": "answer", "answers": {} }),
@@ -104,6 +107,65 @@ fn how_a_request_ended_is_told_apart() {
         assert_eq!(outcome("card-one", &records), wanted);
         assert_eq!(outcome("two", &records), "목록에서 사라짐");
     }
+}
+
+#[test]
+fn how_a_bot_request_ended_is_told_apart() {
+    let states: Vec<BotApprovalState> = serde_json::from_value(json!([
+        { "approvalId": "yes", "status": "approved" },
+        { "approvalId": "sent", "status": "consumed" },
+        { "approvalId": "no", "status": "denied" },
+        { "approvalId": "void", "status": "void" },
+        { "approvalId": "late", "status": "pending" }
+    ]))
+    .expect("server states");
+    for (key, wanted) in [
+        ("yes", "승인됨"),
+        ("sent", "승인됨"),
+        ("no", "거절됨"),
+        ("void", "취소됨"),
+        ("late", "시간 지남"),
+        ("needs_you:run-1", "목록에서 사라짐"),
+    ] {
+        assert_eq!(bot_outcome(key, &states), wanted, "{key}");
+    }
+}
+
+fn before(key: &str, bot: bool) -> Waiting {
+    Waiting {
+        key: key.to_string(),
+        title: key.to_string(),
+        bot,
+    }
+}
+
+#[test]
+fn an_unread_bot_list_only_holds_back_the_bot_requests() {
+    let mut connection = lost();
+    connection.waiting = vec![before("request", false), before("bot", true)];
+    let round = connection.sync(true, 1).expect("check");
+    assert!(connection.awaits(round));
+    assert_eq!(connection.take_checked(false), [before("request", false)]);
+    assert!(connection.is_live());
+    assert!(connection.bots_need_check());
+    assert!(!connection.awaits(round + 1));
+    let again = connection.check_again().expect("only the bot list");
+    assert!(connection.is_live() && connection.awaits(again));
+    assert_eq!(connection.take_checked(true), [before("bot", true)]);
+    assert!(!connection.bots_need_check());
+    assert_eq!(connection.check_again(), None);
+}
+
+#[test]
+fn another_server_does_not_end_the_requests_of_the_first() {
+    let mut connection = InboxConnection::default();
+    connection.see_server(Some(Arc::from("first")));
+    connection.waiting = vec![before("request", false)];
+    connection.see_server(None);
+    connection.see_server(Some(Arc::from("first")));
+    assert_eq!(connection.waiting.len(), 1);
+    connection.see_server(Some(Arc::from("second")));
+    assert!(connection.waiting.is_empty());
 }
 
 #[test]

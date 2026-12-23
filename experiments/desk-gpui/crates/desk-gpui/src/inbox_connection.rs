@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use desk_protocol::bot_approval_states::BotApprovalState;
 use desk_protocol::{BotApprovalCard, InboxItem, InboxItemStatus};
 use gpui::{Context, Div, div, prelude::*, px, rgb};
 use serde_json::Value;
@@ -12,7 +15,14 @@ const LOST: &str = "연결이 끊겼어요. 현재 승인 상태를 다시 확�
 const CHECKING: &str = "현재 승인 상태를 다시 확인하고 있어요.";
 const CHECK_FAILED: &str = "현재 승인 상태를 확인하지 못했어요. 다시 확인하세요.";
 const RECHECK: &str = "다시 연결하고 확인";
+const GONE: &str = "목록에서 사라짐";
 const TOLD_LIMIT: usize = 3;
+const RUN_ENDED: [&str; 4] = [
+    "turn_cancelled",
+    "estop_active",
+    "process_exited",
+    "server_restarted",
+];
 
 pub const NEEDS_CHECK: StatusBadgeSpec = StatusBadgeSpec {
     glyph: "!",
@@ -33,6 +43,7 @@ enum Phase {
 struct Waiting {
     key: String,
     title: String,
+    bot: bool,
 }
 
 #[derive(Debug, Default)]
@@ -41,12 +52,17 @@ pub struct InboxConnection {
     was_connected: bool,
     generation: u64,
     round: u64,
+    server: Option<Arc<str>>,
+    bots_unread: bool,
     waiting: Vec<Waiting>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboxRecheck {
-    Read(Vec<InboxItem>),
+    Read {
+        records: Vec<InboxItem>,
+        bots: Option<Vec<BotApprovalState>>,
+    },
     Failed,
 }
 
@@ -66,6 +82,46 @@ impl InboxConnection {
             Phase::Checking => Some(CHECKING),
             Phase::CheckFailed => Some(CHECK_FAILED),
         }
+    }
+
+    pub fn bots_need_check(&self) -> bool {
+        !self.is_live() || self.bots_unread
+    }
+
+    pub fn see_server(&mut self, server: Option<Arc<str>>) {
+        let Some(server) = server else {
+            return;
+        };
+        if self.server.as_ref().is_some_and(|before| *before != server) {
+            self.waiting.clear();
+        }
+        self.server = Some(server);
+    }
+
+    fn check_again(&mut self) -> Option<u64> {
+        match self.phase {
+            Phase::CheckFailed => Some(self.start_check()),
+            Phase::Live if self.bots_unread => {
+                self.round += 1;
+                Some(self.round)
+            }
+            _ => None,
+        }
+    }
+
+    fn awaits(&self, round: u64) -> bool {
+        round == self.round
+            && (self.phase == Phase::Checking || (self.is_live() && self.bots_unread))
+    }
+
+    fn take_checked(&mut self, bots_read: bool) -> Vec<Waiting> {
+        self.phase = Phase::Live;
+        self.bots_unread = !bots_read;
+        let (checked, left) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|before| bots_read || !before.bot);
+        self.waiting = left;
+        checked
     }
 
     fn start_check(&mut self) -> u64 {
@@ -95,11 +151,16 @@ impl InboxPane {
         self.gate_blocked || !self.connection.is_live()
     }
 
+    pub fn bot_actions_blocked(&self) -> bool {
+        self.gate_blocked || self.connection.bots_need_check()
+    }
+
     pub fn sync_connection(&mut self, connected: bool, generation: u64) -> Option<u64> {
         let was_live = self.connection.is_live();
         let check = self.connection.sync(connected, generation);
         if was_live && !self.connection.is_live() {
             self.busy_item_id = None;
+            self.bot_action_busy = false;
             self.status_notice = None;
             self.connection.waiting = waiting(&self.open_items, &self.bot_approvals);
         }
@@ -107,16 +168,19 @@ impl InboxPane {
     }
 
     pub fn recheck_again(&mut self) -> Option<u64> {
-        (self.connection.phase == Phase::CheckFailed).then(|| self.connection.start_check())
+        self.connection.check_again()
     }
 
     pub fn finish_recheck(&mut self, round: u64, result: InboxRecheck) -> bool {
-        if round != self.connection.round || self.connection.phase != Phase::Checking {
+        if !self.connection.awaits(round) {
             return false;
         }
-        let InboxRecheck::Read(records) = result else {
-            self.connection.phase = Phase::CheckFailed;
-            return true;
+        let first = !self.connection.is_live();
+        let InboxRecheck::Read { records, bots } = result else {
+            if first {
+                self.connection.phase = Phase::CheckFailed;
+            }
+            return first;
         };
         let settled = |id: &str| {
             records
@@ -128,15 +192,28 @@ impl InboxPane {
             self.selected_item_id = None;
         }
         let still = waiting(&self.open_items, &self.bot_approvals);
-        let ended: Vec<String> = std::mem::take(&mut self.connection.waiting)
+        let ended: Vec<String> = self
+            .connection
+            .take_checked(bots.is_some())
             .into_iter()
             .filter(|before| !still.iter().any(|now| now.key == before.key))
-            .map(|before| format!("‘{}’ {}", before.title, outcome(&before.key, &records)))
+            .map(|before| {
+                let how = if before.bot {
+                    bot_outcome(&before.key, bots.as_deref().unwrap_or_default())
+                } else {
+                    outcome(&before.key, &records)
+                };
+                format!("‘{}’ {how}", before.title)
+            })
             .collect();
-        self.connection.phase = Phase::Live;
-        self.error_message = None;
-        self.bot_action_error = None;
-        self.status_notice = tell(&ended);
+        let told = tell(&ended);
+        if first {
+            self.error_message = None;
+            self.bot_action_error = None;
+            self.status_notice = told;
+        } else if told.is_some() {
+            self.status_notice = told;
+        }
         true
     }
 
@@ -146,6 +223,14 @@ impl InboxPane {
         }
         self.busy_item_id = Some(item.id.clone());
         (self.on_decide)(item.clone(), approve);
+        true
+    }
+
+    pub fn begin_bot_action(&mut self) -> bool {
+        if self.bot_actions_blocked() || self.bot_action_busy {
+            return false;
+        }
+        self.bot_action_busy = true;
         true
     }
 
@@ -166,6 +251,7 @@ fn waiting(items: &[InboxItemView], cards: &[BotApprovalCard]) -> Vec<Waiting> {
         .map(|item| Waiting {
             key: item.id.clone(),
             title: item.title.clone(),
+            bot: false,
         });
     let cards = cards.iter().map(|card| Waiting {
         key: if card.approval_id.is_empty() {
@@ -174,6 +260,7 @@ fn waiting(items: &[InboxItemView], cards: &[BotApprovalCard]) -> Vec<Waiting> {
             card.approval_id.clone()
         },
         title: card.bot_name.clone(),
+        bot: true,
     });
     items.chain(cards).collect()
 }
@@ -183,11 +270,8 @@ fn outcome(key: &str, records: &[InboxItem]) -> &'static str {
         .iter()
         .find(|record| record.id == key || record.item_id.as_deref() == Some(key))
     else {
-        return "목록에서 사라짐";
+        return GONE;
     };
-    if record.status == InboxItemStatus::Dismissed {
-        return "숨김";
-    }
     let resolution = record.resolution.as_ref();
     let text = |name: &str| {
         resolution
@@ -198,6 +282,11 @@ fn outcome(key: &str, records: &[InboxItem]) -> &'static str {
         .and_then(|value| value.get("approved"))
         .and_then(Value::as_bool);
     match (text("kind"), text("decision"), approved) {
+        (Some("expired"), _, _)
+            if text("reason").is_some_and(|reason| RUN_ENDED.contains(&reason)) =>
+        {
+            "실행이 멈춰 닫힘"
+        }
         (Some("expired"), _, _) => "시간 지남",
         (Some("answer"), _, _) => "답변함",
         (Some("cancel"), _, _) => "취소됨",
@@ -205,7 +294,19 @@ fn outcome(key: &str, records: &[InboxItem]) -> &'static str {
             "승인됨"
         }
         (_, Some("deny" | "decline" | "changes_requested"), _) | (_, None, Some(false)) => "거절됨",
+        _ if record.status == InboxItemStatus::Dismissed => "숨김",
         _ => "처리됨",
+    }
+}
+
+fn bot_outcome(key: &str, states: &[BotApprovalState]) -> &'static str {
+    let state = states.iter().find(|state| state.approval_id == key);
+    match state.map(|state| state.status.as_str()) {
+        Some("approved" | "consumed") => "승인됨",
+        Some("denied") => "거절됨",
+        Some("void") => "취소됨",
+        Some("pending" | "expired") => "시간 지남",
+        _ => GONE,
     }
 }
 
@@ -227,10 +328,17 @@ fn tell(ended: &[String]) -> Option<String> {
 pub fn render_recheck(
     id: impl Into<gpui::ElementId>,
     pane: &InboxPane,
+    for_bot: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> Option<Div> {
-    let notice = pane.connection.notice()?;
+    let connection = &pane.connection;
+    let bots_only = for_bot && connection.is_live() && connection.bots_need_check();
+    let notice = if bots_only {
+        CHECK_FAILED
+    } else {
+        connection.notice()?
+    };
     let (action_bg, action_fg) = primary_action_style(palette, true);
     Some(
         div()
@@ -255,7 +363,7 @@ pub fn render_recheck(
                     .text_color(rgb(palette.fg2))
                     .child(notice),
             )
-            .when(pane.connection.can_recheck(), |row| {
+            .when(bots_only || connection.can_recheck(), |row| {
                 row.child(
                     div()
                         .id(id)

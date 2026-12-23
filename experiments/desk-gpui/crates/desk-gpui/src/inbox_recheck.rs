@@ -30,13 +30,22 @@ impl BackendController {
                 let (snapshot, records, cards) = tokio::join!(
                     refresh_connection_snapshot(&client, &rt_slot, &ui_tx, scope),
                     client.list_inbox(),
-                    client.list_bot_approvals(),
+                    client.read_bot_approvals(),
                 );
-                if let (true, Ok(records), Ok(cards)) = (snapshot, records, cards) {
-                    let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
-                    result = InboxRecheck::Read(records);
-                    break;
-                }
+                let (true, Ok(records)) = (snapshot, records) else {
+                    continue;
+                };
+                let bots = match cards {
+                    Ok(read) => {
+                        let _ = tx
+                            .send(BackendMsg::BotApprovalCardsLoaded(read.cards))
+                            .await;
+                        Some(read.states)
+                    }
+                    Err(_) => None,
+                };
+                result = InboxRecheck::Read { records, bots };
+                break;
             }
             let _ = tx.send(BackendMsg::InboxRechecked { round, result }).await;
         });

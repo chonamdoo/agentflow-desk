@@ -1239,7 +1239,7 @@ fn render_inbox_detail(
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U))
-                .children(render_recheck("inbox-detail-recheck", pane, palette, cx))
+                .children(render_recheck("inbox-detail-recheck", pane, false, palette, cx))
                 .when(attach_retry_target.is_some(), |d| {
                     d.child(
                         div()
@@ -1928,12 +1928,12 @@ fn render_bot_approval_inbox_card(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let gate_blocked = pane.actions_blocked() || pane.bot_action_busy;
+    let gate_blocked = pane.bot_actions_blocked() || pane.bot_action_busy;
     let controls_disabled = gate_blocked;
     let (question_options, selected_option, can_primary_submit) = bot_approval_primary_submit_state(
         &pane.selected_bot_question_options,
         &card,
-        pane.actions_blocked(),
+        pane.bot_actions_blocked(),
         pane.bot_action_busy,
     );
     let has_question_options = !question_options.is_empty();
@@ -1961,10 +1961,10 @@ fn render_bot_approval_inbox_card(
     let on_decide_approve = pane.on_decide_bot_approval.clone();
     let on_answer_question = pane.on_answer_bot_question.clone();
     let on_decide_deny = pane.on_decide_bot_approval.clone();
-    let (badge_glyph, badge_text, badge_tone) = if pane.connection.is_live() {
-        bot_approval_badge_spec(&card)
-    } else {
+    let (badge_glyph, badge_text, badge_tone) = if pane.connection.bots_need_check() {
         (NEEDS_CHECK.glyph, NEEDS_CHECK.label, NEEDS_CHECK.tone)
+    } else {
+        bot_approval_badge_spec(&card)
     };
 
     let mut card_el = amber_rimmed_card(palette)
@@ -2139,7 +2139,13 @@ fn render_bot_approval_inbox_card(
     }
 
     card_el
-        .children(render_recheck(("inbox-bot-recheck", ix), pane, palette, cx))
+        .children(render_recheck(
+            ("inbox-bot-recheck", ix),
+            pane,
+            true,
+            palette,
+            cx,
+        ))
         .child(
             div()
                 .w_full()
@@ -2178,16 +2184,17 @@ fn render_bot_approval_inbox_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .whitespace_nowrap()
-                                .on_click(move |_, _, _| {
-                                    if !can_primary_submit {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !can_primary_submit || !this.begin_bot_action() {
                                         return;
                                     }
+                                    cx.notify();
                                     if let Some(chosen) = selected_option.clone() {
                                         (on_answer_question)(answer_card.clone(), chosen);
                                     } else if !has_question_options {
                                         (on_decide_approve)(approve_card.clone(), true);
                                     }
-                                })
+                                }))
                                 .child(if pane.bot_action_busy {
                                     "처리 중…"
                                 } else if has_question_options {
@@ -2221,12 +2228,13 @@ fn render_bot_approval_inbox_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(danger_fg)
                                 .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    if !gate_blocked {
+                                .when(!gate_blocked, |s| s.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.begin_bot_action() {
+                                        cx.notify();
                                         (on_decide_deny)(deny_card.clone(), false);
                                     }
-                                })
+                                }))
                                 .child("거절"),
                         ),
                 )
@@ -2236,7 +2244,7 @@ fn render_bot_approval_inbox_card(
                         .text_color(rgb(palette.fg4))
                         .child(if pane.bot_action_busy {
                             "응답을 전달하고 있습니다…"
-                        } else if !pane.connection.is_live() {
+                        } else if pane.connection.bots_need_check() {
                             NEEDS_CHECK.label
                         } else if pane.gate_blocked {
                             "현재 호스트 상태에서는 결정을 보낼 수 없습니다."

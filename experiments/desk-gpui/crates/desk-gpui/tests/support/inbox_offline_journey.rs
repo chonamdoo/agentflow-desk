@@ -24,6 +24,7 @@ pub(super) async fn verify(screen: &mut Screen<'_>) -> Result<(), String> {
 
     nothing_leaves_while_the_inbox_is_disconnected(screen, &relay, &probe).await?;
     what_ended_meanwhile_is_told(screen, &relay).await?;
+    questions_that_ended_meanwhile_are_told(screen, &relay).await?;
     reconnecting_by_hand_reads_again(screen, &relay, &probe).await?;
     the_same_request_in_the_conversation_is_blocked_too(screen, &relay).await?;
 
@@ -106,11 +107,15 @@ async fn what_ended_meanwhile_is_told(
 ) -> Result<(), String> {
     let ended = [
         ("ended-approved", "먼저 승인된 요청"),
-        ("ended-expired", "시간이 지난 요청"),
+        ("ended-declined", "먼저 거절된 요청"),
         ("ended-hidden", "먼저 숨긴 요청"),
     ];
     let left = ("ended-left", "아직 남은 요청");
     only(screen, &[ended[0], ended[1], ended[2], left]).await?;
+    screen.sql(&format!(
+        "UPDATE inbox_items SET kind = 'triage' WHERE id = '{}';",
+        ended[1].0
+    ))?;
     select(screen, ended[0].0)?;
     relay.set_cut(true);
     pane(screen, "the inbox is blocked", InboxPane::actions_blocked).await?;
@@ -119,11 +124,11 @@ async fn what_ended_meanwhile_is_told(
         &format!("/api/inbox/{}/resolve", ended[0].0),
         &json!({ "approved": true }),
     )?;
-    screen.sql(&format!(
-        "UPDATE inbox_items SET status = 'resolved', resolution = '{{\"kind\":\"expired\"}}' \
-         WHERE id = '{}';",
-        ended[1].0
-    ))?;
+    post(
+        screen,
+        &format!("/api/automations/triage/{}/decline", ended[1].0),
+        &json!({}),
+    )?;
     post(
         screen,
         "/api/inbox/dismiss",
@@ -144,7 +149,7 @@ async fn what_ended_meanwhile_is_told(
         .map_err(|e| e.to_string())?;
     for wanted in [
         "‘먼저 승인된 요청’ 승인됨",
-        "‘시간이 지난 요청’ 시간 지남",
+        "‘먼저 거절된 요청’ 거절됨",
         "‘먼저 숨긴 요청’ 숨김",
     ] {
         ensure(
@@ -160,6 +165,96 @@ async fn what_ended_meanwhile_is_told(
         ended.iter().all(|(id, _)| sent(relay, id) == 0),
         "the app answered a request that had ended",
     )
+}
+
+async fn questions_that_ended_meanwhile_are_told(
+    screen: &mut Screen<'_>,
+    relay: &Relay,
+) -> Result<(), String> {
+    only(screen, &[]).await?;
+    let stopped = question(screen, "멈출 대화").await?;
+    let cancelled = question(screen, "취소할 대화").await?;
+    let (first, second) = (stopped.clone(), cancelled.clone());
+    screen.backend.refresh_snapshot();
+    pane(screen, "both questions are listed", move |pane| {
+        [&first, &second].iter().all(|wanted| {
+            pane.open_items
+                .iter()
+                .any(|item| item.id == wanted["id"].as_str().unwrap_or_default())
+        })
+    })
+    .await?;
+    screen
+        .select(stopped["sessionId"].as_str().unwrap_or_default())
+        .await?;
+    question_in_conversation(screen, true).await?;
+    relay.set_cut(true);
+    pane(screen, "the inbox is blocked", InboxPane::actions_blocked).await?;
+    question_in_conversation(screen, false).await?;
+    let text = |item: &Value, name: &str| item[name].as_str().unwrap_or_default().to_string();
+    post(
+        screen,
+        &format!("/api/sessions/{}/interrupt", text(&stopped, "sessionId")),
+        &json!({}),
+    )?;
+    post(
+        screen,
+        &format!("/api/sessions/{}/respond", text(&cancelled, "sessionId")),
+        &json!({ "requestId": text(&cancelled, "requestId"), "response": { "kind": "cancel" } }),
+    )?;
+    for (item, kind) in [(&stopped, "expired"), (&cancelled, "cancel")] {
+        let ended = settled(screen, &text(item, "id")).await?;
+        ensure(
+            ended["status"] == "dismissed" && ended["resolution"]["kind"] == kind,
+            &format!("the server ended the question another way: {ended}"),
+        )?;
+    }
+    relay.set_cut(false);
+    live(screen).await?;
+    let told = screen
+        .app
+        .read_with(screen.cx, |app, cx| {
+            app.inbox_pane.read(cx).status_notice.clone()
+        })
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    for (item, how) in [(&stopped, "실행이 멈춰 닫힘"), (&cancelled, "취소됨")] {
+        let wanted = format!("‘{}’ {how}", text(item, "title"));
+        ensure(
+            told.contains(&wanted),
+            &format!("{wanted} was not told: {told}"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn question_in_conversation(screen: &mut Screen<'_>, open: bool) -> Result<(), String> {
+    let (app, window) = (screen.app, screen.window);
+    let label = format!("the question in the conversation can be answered: {open}");
+    wait_for(screen.cx, &label, LIMIT, |cx| {
+        draw_window(window, cx)?;
+        app.read_with(cx, |app, cx| {
+            app.has_live_answerable_thread_question(cx) == open
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+async fn question(screen: &mut Screen<'_>, title: &str) -> Result<Value, String> {
+    let sid = screen.session(title)?;
+    send_session_message(screen.base_url, &sid, "SCENARIO:CANCEL 확인할 질문")?;
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let open = records(screen)?
+            .into_iter()
+            .find(|item| item["sessionId"] == sid.as_str() && item["status"] == "open");
+        if let Some(open) = open {
+            return Ok(open);
+        }
+        ensure(Instant::now() < deadline, "the question was not asked")?;
+        screen.rest(SETTLE).await;
+    }
 }
 
 async fn reconnecting_by_hand_reads_again(
@@ -420,21 +515,36 @@ fn post(screen: &Screen<'_>, path: &str, body: &Value) -> Result<(), String> {
     ensure(status == 200, &format!("{path} HTTP {status}: {answer}"))
 }
 
-fn record(screen: &Screen<'_>, id: &str) -> Result<Value, String> {
+fn records(screen: &Screen<'_>) -> Result<Vec<Value>, String> {
     let (status, items) = http_json(screen.base_url, "GET", "/api/inbox", HOST_TOKEN, None);
     items
         .as_array()
         .filter(|_| status == 200)
-        .and_then(|items| items.iter().find(|item| item["id"] == id))
         .cloned()
-        .ok_or_else(|| format!("{id} is not on the server: HTTP {status}"))
+        .ok_or_else(|| format!("GET /api/inbox HTTP {status}: {items}"))
+}
+
+fn record(screen: &Screen<'_>, id: &str) -> Result<Value, String> {
+    records(screen)?
+        .into_iter()
+        .find(|item| item["id"] == id)
+        .ok_or_else(|| format!("{id} is not on the server"))
 }
 
 async fn saved(screen: &mut Screen<'_>, id: &str) -> Result<Value, String> {
+    let found = settled(screen, id).await?;
+    ensure(
+        found["status"] == "resolved",
+        &format!("the answer was not saved: {found}"),
+    )?;
+    Ok(found)
+}
+
+async fn settled(screen: &mut Screen<'_>, id: &str) -> Result<Value, String> {
     let deadline = Instant::now() + LIMIT;
     loop {
         let found = record(screen, id)?;
-        if found["status"] == "resolved" {
+        if found["status"] != "open" {
             return Ok(found);
         }
         ensure(Instant::now() < deadline, "the answer was not saved")?;

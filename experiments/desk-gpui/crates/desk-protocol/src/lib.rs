@@ -17,6 +17,7 @@ pub mod approval_outcomes;
 pub mod auth;
 pub mod automations;
 pub mod bindings;
+pub mod bot_approval_states;
 pub mod bot_guard;
 pub mod bot_pages;
 pub mod bots;
