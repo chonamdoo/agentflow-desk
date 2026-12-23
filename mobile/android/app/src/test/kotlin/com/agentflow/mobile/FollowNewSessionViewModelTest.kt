@@ -24,6 +24,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -114,17 +115,21 @@ class FollowNewSessionViewModelTest {
     }
 
     @Test
-    fun textTypedWhileWaitingStaysInTheOldConversation() = runTest(testDispatcher) {
+    fun theDraftAndAttachmentAddedWhileWaitingStayInTheOldConversation() = runTest(testDispatcher) {
         val desk = Desk()
         val vm = sending(desk)
+        val later = ChatAttachmentDraft("late", "다음 자료.txt", "text/plain", "7J6Q66OM", 6)
         vm.editInput("다음에 할 말")
+        vm.addAttachment(later)
         answered(desk, "s2")
         vm.openSession("s2")
         runCurrent()
         assertEquals("", vm.state.value.inputText)
+        assertTrue(vm.state.value.attachments.isEmpty())
         vm.openSession("s1")
         runCurrent()
         assertEquals("다음에 할 말", vm.state.value.inputText)
+        assertEquals(listOf(later), vm.state.value.attachments)
         leave(vm)
     }
 
