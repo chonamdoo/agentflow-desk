@@ -194,6 +194,40 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.keyboard.press("Escape");
     await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
     await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const pm = (await api("GET", "/snapshot")).sessions.find(
+      (s: { role: string }) => s.role === "pm",
+    );
+    for (let extra = 0; extra < 12; extra += 1)
+      await api("POST", `/sessions/${pm.id}/side-chat`, {});
+    await page.setViewportSize({ width: 390, height: 667 });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await openAnswerMenu();
+    const menu = page.getByRole("menu");
+    const clearOfEdges = async () => {
+      await expect
+        .poll(async () => {
+          const rect = await menu.boundingBox();
+          return !!rect && rect.y >= 12 && rect.y + rect.height <= 667 - 12;
+        })
+        .toBe(true);
+    };
+    await clearOfEdges();
+    await page.getByRole("menuitem", { name: "모두 보기" }).click();
+    const listed = menu
+      .locator('[data-slot="dropdown-menu-group"]')
+      .filter({ hasText: "물어본 대화" })
+      .last()
+      .getByRole("menuitem");
+    await expect.poll(() => listed.count()).toBeGreaterThan(12);
+    await clearOfEdges();
+    for (const name of ["이 답변으로 이어 묻기", "대화 번호"]) {
+      const item = page.getByRole("menuitem", { name });
+      await item.scrollIntoViewIfNeeded();
+      await expect(item).toBeInViewport({ ratio: 1 });
+    }
+    await page.screenshot({ path: info.outputPath("side-many-low.png"), animations: "disabled" });
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

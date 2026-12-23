@@ -15,6 +15,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSession } from "@/lib/queries";
 import { quoteText } from "@/lib/quote";
 import { useSessionActions } from "@/lib/session-actions";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { useSideChatEntry } from "@/lib/side-chat";
 import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -56,6 +57,7 @@ export function AnswerMenu({
       <DropdownMenuContent
         align="start"
         className="w-auto min-w-56"
+        collisionPadding={shellMetrics.subscriptions.viewportInset}
         onCloseAutoFocus={(event) => {
           if (!quoted.current) return;
           quoted.current = false;
