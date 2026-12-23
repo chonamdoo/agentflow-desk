@@ -1368,7 +1368,11 @@ async fn project_scoped_mobile_cannot_leak_projects_snapshot_transcripts_prs_qa_
                     Some(&json!({})),
                 )
                 .await;
-                assert_eq!(st_m, StatusCode::NOT_FOUND, "{label}: {body_m}");
+                assert_eq!(st_m, StatusCode::FORBIDDEN, "{label}: {body_m}");
+                assert_eq!(
+                    body_m["error"]["code"], "project_forbidden",
+                    "{label}: {body_m}"
+                );
                 assert_eq!(st_m, st_mu);
                 assert_eq!(body_m, body_mu, "{label}: merge existence oracle");
             }
