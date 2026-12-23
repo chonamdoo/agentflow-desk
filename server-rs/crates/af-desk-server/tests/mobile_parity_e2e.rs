@@ -1429,13 +1429,26 @@ async fn phone_without_biometrics_cannot_approve_high_risk_bot_actions() {
         assert_eq!(st, StatusCode::OK, "{class}: {denied}");
         assert_eq!(rig.row(&aid)["status"], "denied");
 
-        for (route, status) in [("approve", "approved"), ("execute", "consumed")] {
+        let executed = if class == "destructive" {
+            "approved"
+        } else {
+            "consumed"
+        };
+        for (route, status) in [("approve", "approved"), ("execute", executed)] {
             let aid = rig.ask(class).await;
             let (st, body) = rig
                 .decide(TEST_TOKEN, &rig.bot, &aid, route, json!({}))
                 .await;
             assert_eq!(st, StatusCode::OK, "owner {class} {route}: {body}");
             assert_eq!(body["status"], status, "owner {class} {route}");
+            if class == "destructive" {
+                let before = rig.presses();
+                let first = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+                assert_eq!(first["status"], "executed", "owner {route}: {first}");
+                let second = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+                assert_eq!(second["status"], "denied", "owner {route}: {second}");
+                assert_eq!(rig.presses(), before + 1, "owner {route}");
+            }
         }
     }
 
@@ -1472,9 +1485,10 @@ async fn phone_without_biometrics_cannot_approve_high_risk_bot_actions() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{dispatched}");
+    let before = rig.presses();
     let retry = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
     assert_eq!(retry["status"], "executed", "{retry}");
-    assert_eq!(rig.presses(), 1);
+    assert_eq!(rig.presses(), before + 1);
 
     rig.h.stop().await;
 }

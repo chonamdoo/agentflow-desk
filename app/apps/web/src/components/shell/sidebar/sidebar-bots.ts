@@ -14,6 +14,7 @@ interface SidebarBotRoom {
   readonly roomId: string;
   readonly name: string;
   readonly memberCount: number;
+  readonly turnOwner?: string | null;
   readonly activeChainStatus:
     | "idle"
     | "running"
@@ -26,6 +27,23 @@ interface SidebarBotRoom {
 interface SidebarBotsData {
   readonly bots: readonly BotApiSummaryRow[];
   readonly rooms: readonly SidebarBotRoom[];
+}
+
+type SidebarBotStatus = "working" | "needs" | "paused" | "stopped" | "idle";
+
+export function sidebarBotStatus(
+  bot: Pick<BotApiSummaryRow, "botId" | "state">,
+  rooms: readonly SidebarBotRoom[],
+  waitingBotIds: readonly string[],
+  answering: string,
+): SidebarBotStatus {
+  if (bot.state === "paused") return "paused";
+  if (bot.state === "estopped") return "stopped";
+  if (waitingBotIds.includes(bot.botId)) return "needs";
+  const answers =
+    answering.split("\0").includes(bot.botId) ||
+    rooms.some((room) => room.activeChainStatus === "running" && room.turnOwner === bot.botId);
+  return answers ? "working" : "idle";
 }
 
 async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
