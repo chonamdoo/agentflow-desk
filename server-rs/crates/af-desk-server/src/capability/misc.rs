@@ -235,6 +235,10 @@ fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
     lsp_bridge_state_for_turn(probe.data_dir, probe.settings, runtime_disabled)
 }
 
+fn factory_regression_watch(_probe: &ProbeCtx<'_>) -> State {
+    crate::factory::loop_task::post_merge_watch::capability_state()
+}
+
 pub(crate) const AF_INCIDENT_PUBLISH_STATE: State = State::Unavailable(Reason::Disabled);
 
 fn af_incident_publish_state(_probe: &ProbeCtx<'_>) -> State {
@@ -257,6 +261,11 @@ pub(super) const ROWS: &[Row] = &[
             ),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::FactoryRegressionWatch,
+        routes: &[],
+        state: factory_regression_watch,
     },
     Row {
         capability: Capability::ImagesRemoteFetch,
