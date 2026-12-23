@@ -67,14 +67,27 @@ struct BotPageWatch: ViewModifier {
     }
 
     private func recheck() async {
-        guard let client, let current = shown else { return }
+        guard let client else { return }
+        await viewModel.recheckPageBundle(pageId: pageId, onUnauthorized: onUnauthorized) { botId in
+            try await client.fetchPageBundle(botId: botId, pageId: pageId)
+        }
+    }
+}
+
+extension BotDashboardMemoryViewModel {
+    func recheckPageBundle(
+        pageId: String,
+        onUnauthorized: (@MainActor () -> Void)?,
+        fetch: @MainActor (String) async throws -> BotPageBundleResponse
+    ) async {
+        guard let current = selectedPageBundle, current.page.pageId == pageId else { return }
         do {
-            let latest = try await client.fetchPageBundle(botId: current.page.botId, pageId: pageId)
-            viewModel.refreshPageBundle(latest)
+            let latest = try await fetch(current.page.botId)
+            refreshPageBundle(latest)
         } catch {
-            guard Self.closesOpenPage(error), shown != nil else { return }
+            guard BotPageWatch.closesOpenPage(error), selectedPageBundle?.page.pageId == pageId else { return }
             if case DomainError.unauthorized = error { onUnauthorized?() }
-            viewModel.hidePageBundle(pageId: pageId, reason: BotDashboardMemoryPolicy.userFacingError(error))
+            hidePageBundle(pageId: pageId, reason: BotDashboardMemoryPolicy.userFacingError(error))
         }
     }
 }
