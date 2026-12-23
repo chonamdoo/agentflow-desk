@@ -20,6 +20,8 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::providers::agy::process_agy_auth_records;
+use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
@@ -32,6 +34,7 @@ use crate::providers::codex::{
 use crate::providers::live_progress::{
     LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
 };
+use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -369,9 +372,43 @@ impl ProviderCli {
         })
     }
 
+    fn guarded_program(&self, spec: &ProcessSpec) -> Command {
+        let mut args = spec.args.clone();
+        let mut wrapper = None;
+        if let Some(data_dir) = self.sandbox_host.data_dir.as_deref()
+            && spec.login_guard != LoginDirGuard::Unguarded
+        {
+            let dirs = LoginDirs::for_turn(data_dir, &spec.env);
+            let run = LoginDenyRun {
+                dirs: &dirs,
+                env: &spec.env,
+                env_remove: &spec.env_remove,
+                inherits_env: !self.clear_inherited_env,
+                cwd: &self.cwd,
+            };
+            let denied_by_cli = matches!(
+                spec.login_guard,
+                LoginDirGuard::Cli(provider)
+                    if provider.descriptor().login_dir_rule.closes(&mut args, &run)
+            );
+            if !denied_by_cli {
+                wrapper = dirs.wrapper_command();
+            }
+        }
+        let mut cmd = match wrapper {
+            Some((program, wrapper_args)) => {
+                let mut cmd = Command::new(program);
+                cmd.args(wrapper_args).arg(&self.binary);
+                cmd
+            }
+            None => Command::new(&self.binary),
+        };
+        cmd.args(args);
+        cmd
+    }
+
     pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(&spec.args);
+        let mut cmd = self.guarded_program(spec);
         #[cfg(any(test, feature = "test-support"))]
         let strip_prefixes: &[String] = match self.test_exec_env.as_ref() {
             Some(exec_env) => {
@@ -532,6 +569,28 @@ pub(crate) async fn run_turn_with_live_progress_and_control<F>(
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     exec_control: TurnExecutionControl,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_auth_records(
+        cli,
+        transport,
+        handles,
+        exec_control,
+        process_agy_auth_records(),
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_auth_records<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
+    auth_records: &AgyProvenanceUsageCache,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -641,6 +700,7 @@ where
                     live_progress,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
+                    auth_records,
                 },
                 on_progress,
             )
@@ -1079,14 +1139,14 @@ pub fn classify_one_shot_session_not_found_code(
     if !resume_requested || !matches!(base_code, "cli_error" | "cli_exit_nonzero") {
         return None;
     }
-    let matched = match provider {
-        SupportedProvider::Claude => {
+    let matched = match provider.stream_dialect() {
+        Some(StreamDialect::ClaudeStreamJson) => {
             matches_claude_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Codex => {
+        Some(StreamDialect::CodexJsonl) => {
             matches_codex_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Agy => false,
+        None => false,
     };
     matched.then(|| ProviderError::SessionNotFound {
         provider: provider.id(),
@@ -3587,6 +3647,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -3821,6 +3882,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let output = run_one_shot(
             &cli,
@@ -4160,6 +4222,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -4364,6 +4427,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         }
     }
 

@@ -289,6 +289,7 @@ mod tests {
                     .map(|(name, value)| (name.to_string(), value.to_string()))
                     .collect(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: StartupTimeout::Standard,
