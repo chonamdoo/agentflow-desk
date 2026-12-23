@@ -22,12 +22,15 @@ struct SessionQuestionResponseRequestDTO: Encodable, Sendable {
 }
 
 extension DtoMapper {
-    static func mapSessionUserQuestions(_ entries: [SessionItemDTO]) -> [SessionUserQuestion] {
+    static func mapSessionUserQuestions(
+        _ entries: [SessionItemDTO],
+        messageId: (SessionItemDTO) -> String?
+    ) -> [SessionUserQuestion] {
         var precedingMessageId: String?
         var result: [SessionUserQuestion] = []
         for entry in entries {
-            if let message = mapSessionItem(entry) {
-                precedingMessageId = message.id
+            if let id = messageId(entry) {
+                precedingMessageId = id
             } else if let question = mapSessionUserQuestion(entry, precedingMessageId: precedingMessageId) {
                 result.append(question)
             }

@@ -2013,7 +2013,7 @@ extension DtoMapper {
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems)
+            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
         )
     }
 
@@ -2131,7 +2131,7 @@ extension DtoMapper {
         }
     }
 
-    static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
+    private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
