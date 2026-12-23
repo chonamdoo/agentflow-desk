@@ -544,6 +544,10 @@ async fn handle_project_autonomy_put(
         .factory_supervisor()
         .map(|sup| sup.clock_now())
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let held_notices = match ctx.state.factory_supervisor() {
+        Some(sup) if !requires_autonomous_gate => Some(sup.hold_worker_notices(&project_id).await),
+        _ => None,
+    };
     let res = run_db(ctx.db, move |db| {
         db.set_project_factory_mode_and_sampling_at(
             &project_id,
@@ -557,10 +561,13 @@ async fn handle_project_autonomy_put(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                if requires_autonomous_gate {
-                    sup.notify_project(&pid_notify);
-                } else if let Err(err) = sup.retire_manual_project(&pid_notify).await {
-                    eprintln!("factory worker notices stay open for {pid_notify}: {err}");
+                match held_notices {
+                    Some(held) => {
+                        if let Err(err) = sup.retire_manual_project(&pid_notify, held).await {
+                            eprintln!("factory worker notices stay open for {pid_notify}: {err}");
+                        }
+                    }
+                    None => sup.notify_project(&pid_notify),
                 }
             }
             project_response(aliases, ctx, StatusCode::OK, v)

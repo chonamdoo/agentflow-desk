@@ -34,6 +34,13 @@ pub fn unrecorded_run_notice(provider: SupportedProvider, blocked: Option<&str>)
             "자동 권한 설정이 없어요. 터미널에서 이어 가거나, 중단한 뒤 다시 시도해 주세요."
                 .to_string()
         }
+        Some("missing_worktree") => {
+            "작업 폴더가 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string()
+        }
+        Some("other_host") => "다른 컴퓨터의 작업이에요. 그 컴퓨터에서 확인해 주세요.".to_string(),
+        Some("no_host") => {
+            "실행한 컴퓨터 기록이 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string()
+        }
         Some("provider_not_locked") => {
             format!("{name} 실행 파일을 다시 등록해 주세요: af tools resolve")
         }

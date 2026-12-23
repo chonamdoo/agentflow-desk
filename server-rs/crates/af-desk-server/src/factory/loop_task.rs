@@ -28,7 +28,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::HostMode;
@@ -2235,21 +2235,29 @@ impl FactorySupervisor {
             .map_err(|err| err.to_string())?
             .autonomy_mode;
         let factory_on = parse_autonomy_mode(&current_mode).is_autonomous_factory();
-        let worker_refusal = if !factory_on {
-            None
-        } else if loop_state.effective_pause_reason(&limits).is_some() {
-            persisted_worker_refusal(&existing_loop_obj)
+        if !factory_on {
+            return Ok(progress.into_report(
+                project_id,
+                LoopPhase::Stopped,
+                Some(StopReason::ManualOrAssisted),
+                worker,
+            ));
+        }
+        let judge = || waiting_worker_refusal(&core_items, &latest_project, &settings, &limits);
+        let worker_refusal = if loop_state.effective_pause_reason(&limits).is_some() {
+            persisted_worker_refusal(&existing_loop_obj).and_then(|_| judge())
         } else {
-            waiting_worker_refusal(&core_items, &latest_project, &settings)
+            judge()
         };
         let mut worker_notices: Vec<WorkerNotice> = worker_refusal
             .iter()
             .map(|refusal| worker_refusal_notice(&latest_project, refusal))
             .collect();
         let mut unobserved_notices = HashSet::new();
-        for row in items.iter().filter(|row| {
-            factory_on && row.state.provider.is_none() && row.state.live_build_run().is_some()
-        }) {
+        for row in items
+            .iter()
+            .filter(|row| row.state.provider.is_none() && row.state.live_build_run().is_some())
+        {
             match board_snapshot
                 .as_ref()
                 .and_then(|board| board_run_of(board, &row.state))
@@ -3266,6 +3274,11 @@ impl FactorySupervisor {
                 .into_iter()
                 .find(|card| card.run == run.run.as_str())
                 .map(|card| card.code)
+                .or_else(|| {
+                    attach
+                        .skipped_run_code(run.run.as_str())
+                        .map(ToString::to_string)
+                })
         });
         let text = unrecorded_run_notice(provider, blocked.as_deref());
         Some(WorkerNotice {
@@ -3330,9 +3343,15 @@ impl FactorySupervisor {
         Ok(json!(open))
     }
 
-    pub async fn retire_manual_project(&self, project_id: &str) -> Result<(), String> {
-        let notice_lock = self.notice_lock(project_id);
-        let _notice_guard = notice_lock.lock().await;
+    pub async fn hold_worker_notices(&self, project_id: &str) -> OwnedMutexGuard<()> {
+        self.notice_lock(project_id).lock_owned().await
+    }
+
+    pub async fn retire_manual_project(
+        &self,
+        project_id: &str,
+        _held: OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
         self.stop_project_task(project_id);
         self.close_worker_notices(project_id).await
     }
@@ -3347,10 +3366,6 @@ impl FactorySupervisor {
                     .get("workerNotices")
                     .and_then(Value::as_object)
                     .is_some_and(|open| !open.is_empty())
-                    || row
-                        .loop_data
-                        .get("workerRefusal")
-                        .is_some_and(|refusal| !refusal.is_null())
             })
         else {
             return Ok(());
@@ -3363,8 +3378,11 @@ impl FactorySupervisor {
             )
             .await?;
         let pid = project_id.to_string();
+        let patch = Value::Object(fields);
         run_db(&self.db, move |db| {
-            db.merge_factory_loop_state(&pid, &row.state, &Value::Object(fields))
+            db.merge_factory_loop_state_checking_resume(
+                &pid, 0, &row.state, &patch, &row.state, &patch,
+            )
         })
         .await
         .map_err(|err| err.to_string())?;
@@ -4899,17 +4917,17 @@ fn waiting_worker_refusal(
     items: &[ItemState],
     project: &ProjectRecord,
     settings: &Value,
+    limits: &FactoryLimits,
 ) -> Option<FactoryWorkerRefusal> {
     items
         .iter()
-        .filter(|item| {
-            matches!(
-                item.data,
-                StageData::Queued {
-                    resume_required: false,
-                    ..
-                } | StageData::Building { run: None, .. }
-            )
+        .filter(|item| match item.data {
+            StageData::Queued {
+                resume_required: false,
+                ..
+            } => !limits.spec_approval || item.is_spec_approved(),
+            StageData::Building { run: None, .. } => !item.is_spec_blocking_build(),
+            _ => false,
         })
         .find_map(|item| select_item_worker(item, project, settings).err())
 }
@@ -6938,9 +6956,10 @@ mod tests {
         project_id: String,
         at: Timestamp,
     ) -> Result<(), String> {
+        let held = supervisor.hold_worker_notices(&project_id).await;
         db.set_project_factory_mode_at(&project_id, "manual", None, at)
             .map_err(|err| err.to_string())?;
-        supervisor.retire_manual_project(&project_id).await
+        supervisor.retire_manual_project(&project_id, held).await
     }
 
     struct GatedInbox {
