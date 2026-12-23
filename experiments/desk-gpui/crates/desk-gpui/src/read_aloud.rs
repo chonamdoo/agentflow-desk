@@ -353,6 +353,16 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_seen_for_the_first_time_is_read_the_same_way() {
+        let known = snapshot("completed");
+        let mut unseen = snapshot("completed");
+        unseen.session.provider = "provider-not-known-yet".into();
+        assert_eq!(last_completed_root_turn(&unseen), Some("new"));
+        assert!(finished_turn(&unseen).is_some());
+        assert_eq!(finished_turn(&unseen), finished_turn(&known));
+    }
+
+    #[test]
     fn markdown_becomes_words_a_person_can_hear() {
         let text = "## 결과\n- **빌드** `통과` [링크](https://example.com/a)\n\n```sh\nrm -rf x\n```\n| a | b |\n1. 다음 <b>단계</b> ![그림](x.png) 3 < 5";
         assert_eq!(
