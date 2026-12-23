@@ -3,12 +3,14 @@ use std::sync::Arc;
 use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
 use af_desk_db::direct_api_binding::BotRuntimeSelection;
 use af_desk_db::migrate::DbError;
+use af_desk_db::workflow_routine_webhook::MAX_WEBHOOK_PAYLOAD_BYTES;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, DeskDb, OutboundSendPreviewData,
     PairedChannelRecord, ProjectionReader, WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord,
     WebhookBotWakeStore, WebhookDeliveryWakeInput,
 };
+use af_redact::SecretVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -60,6 +62,7 @@ pub(crate) enum ChannelHandoff {
     Queued(Vec<String>),
     Duplicate,
     NotRun(&'static str),
+    NotSaved(&'static str),
     Refused(&'static str, &'static str),
     Waiting(&'static str),
     RateLimited(u64),
@@ -76,7 +79,7 @@ impl ChannelHandoff {
                 return json!({ "outcome": "queued", "reason": null, "bots": bots });
             }
             Self::Duplicate => ("duplicate", None),
-            Self::NotRun(reason) => ("not_run", Some(*reason)),
+            Self::NotRun(reason) | Self::NotSaved(reason) => ("not_run", Some(*reason)),
             Self::Refused(code, _) => ("refused", Some(*code)),
             Self::Waiting(reason) => ("waiting", Some(*reason)),
             Self::RateLimited(_) => ("waiting", Some("webhook_rate_limited")),
@@ -316,7 +319,14 @@ impl FreshDelivery {
     fn new(target: ChannelTarget, message: &ChannelMessage) -> Self {
         let account = target.account.as_deref();
         let sender_id = &message.sender.sender_id;
-        let body = json!([account, message.channel_id, sender_id, message.raw_text]).to_string();
+        let body = json!([
+            account,
+            message.channel_id,
+            sender_id,
+            message.raw_text,
+            message.message_id,
+        ])
+        .to_string();
         let delivery_id = message.message_id.as_ref().map(|id| {
             sha256_lower_hex(
                 json!([account, message.channel_id, id])
@@ -371,6 +381,24 @@ fn bots_by_connector(deliveries: &[FreshDelivery]) -> Vec<(String, Vec<String>)>
     groups
 }
 
+fn reason_not_saved(message: &ChannelMessage, payload_json: &str) -> Option<&'static str> {
+    if payload_json.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return Some("webhook_payload_too_large");
+    }
+    let verdict = match &message.ask {
+        ChannelAsk::Talk { text } => af_redact::inspect_text_for_persistence(&channel_prompt(
+            &message.sender.sender_id,
+            text,
+        )),
+        ChannelAsk::BoardStatus { .. } => af_redact::inspect_json_for_persistence(payload_json),
+    };
+    match verdict {
+        SecretVerdict::Clean => None,
+        SecretVerdict::Sensitive { .. } => Some("secret_detected"),
+        SecretVerdict::Indeterminate { .. } => Some("secret_inspection_indeterminate"),
+    }
+}
+
 pub(crate) fn hand_channel_message_to_bots(
     db: &DeskDb,
     limiter: &WebhookRateLimiter,
@@ -391,6 +419,9 @@ pub(crate) fn hand_channel_message_to_bots(
         channel_id: message.channel_id.clone(),
         ask: message.ask.clone(),
     })?;
+    if let Some(reason) = reason_not_saved(message, &payload_json) {
+        return Ok(ChannelHandoff::NotSaved(reason));
+    }
     let now_ms = now_millis();
     let mut fresh = Vec::new();
     for target in targets {

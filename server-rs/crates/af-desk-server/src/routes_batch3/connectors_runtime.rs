@@ -2007,7 +2007,12 @@ fn allowlist_entries<'a>(allowlist: &'a Value, key: &str) -> Vec<&'a str> {
     allowlist
         .get(key)
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2016,6 +2021,7 @@ struct TelegramHandover {
     queued: u64,
     duplicates: u64,
     skipped: u64,
+    not_saved: Option<&'static str>,
     waiting: Option<Value>,
 }
 
@@ -2078,6 +2084,7 @@ async fn hand_over_telegram_updates(
         queued: 0,
         duplicates: 0,
         skipped: 0,
+        not_saved: None,
         waiting: None,
     };
     for (update_id, update) in updates {
@@ -2091,6 +2098,10 @@ async fn hand_over_telegram_updates(
             }
             Ok(ChannelHandoff::Queued(_)) => done.queued += 1,
             Ok(ChannelHandoff::Duplicate) => done.duplicates += 1,
+            Ok(ChannelHandoff::NotSaved(reason)) => {
+                done.skipped += 1;
+                done.not_saved = Some(reason);
+            }
             Ok(_) => done.skipped += 1,
             Err(_) => {
                 done.waiting.get_or_insert_with(|| json!("delivery_failed"));
@@ -2155,14 +2166,17 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
             .or_else(|| item.get("id"))
             .and_then(Value::as_str);
 
-        let sender_ok = allowed_senders.is_empty()
-            || sender.is_none()
-            || sender.is_some_and(|s| allowed_senders.contains(&s));
-        let channel_ok = allowed_channels.is_empty()
-            || channel.is_none()
-            || channel.is_some_and(|c| allowed_channels.contains(&c));
+        let sender_id = json_id(item.pointer("/message/from/id"));
+        let chat_id = json_id(item.pointer("/message/chat/id"));
+        let admits = |allowed: &[&str], found: [Option<&str>; 2]| {
+            allowed.is_empty()
+                || found.iter().all(Option::is_none)
+                || found.iter().flatten().any(|id| allowed.contains(id))
+        };
 
-        if sender_ok && channel_ok {
+        if admits(&allowed_senders, [sender, sender_id.as_deref()])
+            && admits(&allowed_channels, [channel, chat_id.as_deref()])
+        {
             fetched += 1;
         } else {
             rejected += 1;
@@ -2224,6 +2238,7 @@ pub async fn handle_connector_sync(
                     "queued": 0,
                     "duplicates": 0,
                     "skipped": 0,
+                    "notSaved": null,
                     "waiting": "connector_paused",
                 },
             }),
@@ -2391,6 +2406,7 @@ pub async fn handle_connector_sync(
     let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
     let mut delivery = None;
+    let mut not_saved = None;
     if rec.kind == "telegram" {
         let account = telegram_account(&secrets);
         let offset = telegram_offset(&rec, account.as_deref());
@@ -2402,10 +2418,14 @@ pub async fn handle_connector_sync(
                 cursor.insert("offset".to_string(), json!(offset));
             }
         }
+        not_saved = handed
+            .not_saved
+            .map(|reason| format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})"));
         delivery = Some(json!({
             "queued": handed.queued,
             "duplicates": handed.duplicates,
             "skipped": handed.skipped,
+            "notSaved": handed.not_saved,
             "waiting": handed.waiting,
         }));
     }
@@ -2413,7 +2433,7 @@ pub async fn handle_connector_sync(
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
         state: Some("connected".to_string()),
-        last_error: Some(None),
+        last_error: Some(not_saved),
         last_inbound_at: Some(now_iso),
         cursor_json: Some(next_cursor.clone()),
         event_kind: Some("connector.synced"),

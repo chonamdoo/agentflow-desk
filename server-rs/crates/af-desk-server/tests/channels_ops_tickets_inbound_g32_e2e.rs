@@ -6193,6 +6193,75 @@ async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
 }
 
 #[tokio::test]
+async fn channel_text_that_cannot_be_saved_says_why_instead_of_vanishing() {
+    let fx = ChannelFixture::start("ch-unsaved").await;
+    let p = fx.h.port();
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_fake_channel_provider("claude", &fake);
+    fx.h.server.set_test_provider_bin(Some(fake));
+    create_channel_bot(p, "bot-channel", "claude").await;
+    bind_channel_bot(p, "bot-channel", true).await;
+    let last_error = || {
+        let connector =
+            fx.h.db()
+                .get_connector_runtime_record("telegram")
+                .expect("read connector")
+                .expect("connector");
+        assert_eq!(connector.state, "connected");
+        connector.last_error
+    };
+
+    let key = format!("ghp_{}", "1234567890abcdef1234567890abcdef1234");
+    let refused = [
+        (
+            r#"It said {"ok":true} just now, why?"#.to_string(),
+            "secret_inspection_indeterminate",
+        ),
+        (
+            "{hello there".to_string(),
+            "secret_inspection_indeterminate",
+        ),
+        (format!("my key is {key}"), "secret_detected"),
+    ];
+    for (n, (text, reason)) in (0_i64..).zip(&refused) {
+        let id = (90 + n).to_string();
+        let (st, _, direct) = fx.inbound(CHANNEL_OWNER, Some(&id), text).await;
+        assert_eq!(st, StatusCode::OK, "{direct}");
+        assert_eq!(direct["delivery"]["outcome"], "not_run", "{direct}");
+        assert_eq!(direct["delivery"]["reason"], *reason, "{direct}");
+        fx.messenger.push_text(600 + n, CHANNEL_OWNER, 90 + n, text);
+        let synced = fx.sync().await;
+        assert_eq!(synced["delivery"]["skipped"], 1, "{synced}");
+        assert_eq!(synced["delivery"]["notSaved"], *reason, "{synced}");
+        assert_eq!(synced["cursor"]["offset"], 601 + n, "{synced}");
+        let shown = last_error().expect("the owner is told");
+        assert!(shown.contains(reason), "{shown}");
+        assert!(!shown.contains(text.as_str()), "{shown}");
+    }
+    let too_long = "a".repeat(262_144);
+    for _ in 0..11 {
+        let (st, _, long) = fx.inbound(CHANNEL_OWNER, Some("95"), &too_long).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(long["delivery"]["reason"], "webhook_payload_too_large");
+    }
+    assert!(fx.jobs().is_empty());
+
+    fx.messenger
+        .push_text(603, CHANNEL_OWNER, 96, r#"{"ok":true}"#);
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    assert!(synced["delivery"]["notSaved"].is_null(), "{synced}");
+    assert_eq!(last_error(), None);
+    let card = wait_for_reply_card(&fx.h).await;
+    assert_eq!(
+        card["sendPreview"]["bodyPreview"], "reply from claude",
+        "{card}"
+    );
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
 async fn channel_text_for_an_unseen_provider_waits_instead_of_being_lost() {
     let fx = ChannelFixture::start_with_bot("ch-unseen").await;
     fx.h.db()
@@ -6414,6 +6483,11 @@ async fn channel_text_obeys_the_connector_and_the_bot_allowlists_on_both_paths()
                 .push_text(update_id, CHANNEL_OWNER, 81, "hello");
             let synced = fx.sync().await;
             assert_eq!(synced["delivery"]["skipped"], 1, "{rule}: {synced}");
+            assert_eq!(
+                synced["rejectedCount"],
+                i32::from(on_connector),
+                "{rule}: {synced}"
+            );
             update_id += 1;
         }
     }
@@ -6429,6 +6503,19 @@ async fn channel_text_obeys_the_connector_and_the_bot_allowlists_on_both_paths()
         .push_text(update_id, CHANNEL_OWNER, 82, "hello");
     let synced = fx.sync().await;
     assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    assert_eq!(synced["fetchedCount"], 1, "{synced}");
+
+    set_connector_allowlist(json!({
+        "allowlistedSenders": [CHANNEL_OWNER.to_string()],
+        "allowlistedChannels": [],
+    }))
+    .await;
+    fx.messenger
+        .push_text(update_id + 1, CHANNEL_OWNER, 83, "hello");
+    let by_number = fx.sync().await;
+    assert_eq!(by_number["delivery"]["queued"], 1, "{by_number}");
+    assert_eq!(by_number["fetchedCount"], 1, "{by_number}");
+    assert_eq!(by_number["rejectedCount"], 0, "{by_number}");
     fx.h.shutdown().await;
 }
 
@@ -6485,7 +6572,11 @@ async fn the_same_channel_message_runs_once_and_never_gains_owner_rights() {
         no_id_again["delivery"]["outcome"], "duplicate",
         "{no_id_again}"
     );
-    fx.wait_runs(3).await;
+    fx.messenger
+        .push_text(72, CHANNEL_OWNER, 33, "without an id");
+    let numbered = fx.sync().await;
+    assert_eq!(numbered["delivery"]["queued"], 1, "{numbered}");
+    fx.wait_runs(4).await;
     for (_, taint, ceiling) in fx.jobs() {
         assert_eq!(taint, 1);
         assert!(ceiling <= 1);
