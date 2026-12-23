@@ -20,8 +20,9 @@ test("a provider's models are loaded again from settings, and a failure is told"
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
     await page.request.patch(`${server.url}/api/settings`, {
       headers,
-      data: { appearance: { language: "ko" } },
+      data: { appearance: { language: "ko", theme: "system" } },
     });
+    await page.emulateMedia({ colorScheme: "light" });
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/providers`);
     const refresh = page.getByRole("button", { name: /^Claude.* 모델 다시 불러오기$/ });
@@ -31,8 +32,11 @@ test("a provider's models are loaded again from settings, and a failure is told"
     await expect(listed.getByText("Fable 5.2", { exact: true })).toBeVisible();
 
     withClaudeDiscovery(base, environment, "Fable 5.2 새 이름");
+    await page.route("**/api/snapshot*", (route) => route.fulfill({ status: 503, body: "{}" }));
     await refresh.click();
     await expect(listed.getByText("Fable 5.2 새 이름", { exact: true })).toBeVisible();
+    await page.unroute("**/api/snapshot*");
+    await expect(refresh).toBeEnabled();
     await refresh.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath("models.png") });
 
@@ -43,6 +47,13 @@ test("a provider's models are loaded again from settings, and a failure is told"
     );
     await refresh.click();
     await expect(page.getByText(/모델 목록을 다시 불러오지 못했어요$/)).toBeVisible();
+    const reason = page.locator("[data-sonner-toast] [data-description]").first();
+    const lightness = () =>
+      reason.evaluate((el) => Number(getComputedStyle(el).color.match(/\d+/)?.[0]));
+    expect(await lightness()).toBeLessThan(128);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveClass(/dark/);
+    await expect.poll(lightness).toBeGreaterThan(200);
     await expect(
       page.getByText("불러온 모델이 없어요. 다시 불러오기를 눌러 보세요."),
     ).toBeVisible();

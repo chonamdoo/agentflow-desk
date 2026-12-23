@@ -3,7 +3,6 @@ import {
   isSideChatSession,
   type Session,
   type SessionChecks,
-  type SessionStatus,
   type StartedBy,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
@@ -16,7 +15,7 @@ import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
-import { agoLocalized, duration } from "@/lib/format";
+import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
@@ -32,19 +31,6 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
     </div>
   );
 }
-
-const STATUS_KEYS: Record<SessionStatus, MessageKey> = {
-  created: "details.status.created",
-  queued: "details.status.queued",
-  starting: "details.status.starting",
-  running: "details.status.running",
-  waiting: "details.status.waiting",
-  idle: "details.status.idle",
-  interrupted: "details.status.interrupted",
-  completed: "details.status.completed",
-  failed: "details.status.failed",
-  stopped: "details.status.stopped",
-};
 
 const STARTED_BY_KEYS: Record<StartedBy["kind"], MessageKey> = {
   user: "details.startedBy.user",
@@ -105,7 +91,7 @@ function localizedForkOriginText(
 }
 
 function ChecksRow({ checks }: { checks: SessionChecks }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const seen = new Map<string, number>();
   const untilPassText = checks.untilPass
     ? checks.maxRounds === 1
@@ -126,7 +112,7 @@ function ChecksRow({ checks }: { checks: SessionChecks }) {
               </code>
               {c.timeoutSec !== undefined && (
                 <span className="shrink-0 text-2xs text-muted-foreground">
-                  {t("details.checks.limit", { duration: duration(c.timeoutSec * 1000) })}
+                  {t("details.checks.limit", { duration: duration(c.timeoutSec * 1000, lang) })}
                 </span>
               )}
             </li>
@@ -180,7 +166,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     [],
   );
-  const statusText = t(STATUS_KEYS[session.status]);
+  const statusText = t(`details.status.${session.status}`);
 
   return (
     <div
@@ -319,7 +305,7 @@ export function DetailsPanel({ session }: { session: Session }) {
                   <StatusDot status={sc.status} />
                   <span className="min-w-0 flex-1 truncate">{sc.title ?? sc.purpose}</span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
-                    {agoLocalized(sc.updatedAt, lang)}
+                    {ago(sc.updatedAt, lang)}
                   </span>
                 </button>
               </li>
@@ -343,7 +329,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         </summary>
         <div className="space-y-4 border-t border-[var(--line,var(--border))] px-3.5 py-3">
           <Row label={t("details.field.startedBy")}>
-            {t(STARTED_BY_KEYS[session.startedBy.kind])} · {agoLocalized(session.createdAt, lang)}
+            {t(STARTED_BY_KEYS[session.startedBy.kind])} · {ago(session.createdAt, lang)}
           </Row>
           <LoadedConfig session={session} />
           <div className="flex items-center justify-between gap-3 text-[13px]">
