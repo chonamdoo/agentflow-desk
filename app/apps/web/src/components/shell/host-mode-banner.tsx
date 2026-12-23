@@ -173,7 +173,7 @@ function BootHoldNote({ canResume }: { canResume: boolean | undefined }) {
       >
         {t(folded ? "hostHold.unfold" : "hostHold.fold")}
       </button>
-      {canResume && !outside && (
+      {canResume && (
         <button
           type="button"
           data-testid="host-mode-resume-button"

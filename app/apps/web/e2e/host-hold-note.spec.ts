@@ -45,7 +45,8 @@ test("the stopped note folds to one line and says why it can't start again", asy
     await page.unroute("**/api/host/resume");
     await restart.click();
     await expect(note).toContainText("이 서버는 앱에서 다시 시작할 수 없어요");
-    await expect(restart).toHaveCount(0);
+    await expect(restart).toBeVisible();
+    await expect(restart).toBeEnabled();
     await page.screenshot({ path: info.outputPath("outside-narrow.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.screenshot({ path: info.outputPath("outside.png") });
