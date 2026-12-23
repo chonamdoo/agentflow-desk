@@ -1,4 +1,4 @@
-import type { AutonomyLevel } from "@codeden/contracts";
+import type { Automation, AutonomyLevel } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronLeft, Save, Workflow } from "lucide-react";
@@ -32,6 +32,18 @@ export function serializeAutomationDraft(draft: AutomationDraft): string {
   return JSON.stringify(draft);
 }
 
+function loadAutomation(automation: Automation) {
+  const draft = draftFromAutomation(automation);
+  return {
+    draft,
+    loaded: {
+      id: automation.id,
+      updatedAt: automation.updatedAt,
+      text: serializeAutomationDraft(draft),
+    },
+  };
+}
+
 /**
  * Automation detail (§10): the same editor as New automation, always editable for automations
  * stored in CodeDen; file-based ones are read-only with "Duplicate to edit". Export, duplicate
@@ -60,19 +72,23 @@ export function AutomationPage({
     setPrecheckError(null);
     setDraft(next);
   };
-  const loadedRef = useRef<{ id: string; version: string; text: string } | null>(null);
+  const loadedRef = useRef<ReturnType<typeof loadAutomation>["loaded"] | null>(null);
   useEffect(() => {
     if (!item) return;
-    const version = `${automationId}:${item.automation.updatedAt}`;
     const loaded = loadedRef.current;
-    if (loaded?.version === version) return;
-    const unsaved =
-      loaded?.id === automationId && draft && serializeAutomationDraft(draft) !== loaded.text;
-    if (unsaved) return;
-    const next = draftFromAutomation(item.automation);
-    loadedRef.current = { id: automationId, version, text: serializeAutomationDraft(next) };
-    setDraft(next);
+    if (loaded?.id === automationId) {
+      if (item.automation.updatedAt <= loaded.updatedAt) return;
+      if (draft && serializeAutomationDraft(draft) !== loaded.text) return;
+    }
+    const next = loadAutomation(item.automation);
+    loadedRef.current = next.loaded;
+    setDraft(next.draft);
   }, [item, automationId, draft]);
+  const revert = (automation: Automation) => {
+    const next = loadAutomation(automation);
+    loadedRef.current = next.loaded;
+    setDraft(next.draft);
+  };
 
   const save = useMutation({
     mutationFn: async (d: AutomationDraft) => {
@@ -83,9 +99,15 @@ export function AutomationPage({
       });
       return client.automations.update(automationId, req);
     },
-    onSuccess: (_saved, sent) => {
+    onSuccess: (saved, sent) => {
       setPrecheckError(null);
-      if (loadedRef.current) loadedRef.current.text = serializeAutomationDraft(sent);
+      const next = loadAutomation(saved.automation);
+      loadedRef.current = next.loaded;
+      setDraft((current) =>
+        current && serializeAutomationDraft(current) !== serializeAutomationDraft(sent)
+          ? current
+          : next.draft,
+      );
       toast.success("Automation saved");
       void queryClient.invalidateQueries({ queryKey: automationKeys.all });
     },
@@ -151,7 +173,7 @@ export function AutomationPage({
                     size="sm"
                     variant="ghost"
                     className="btn ghost sm"
-                    onClick={() => setDraft(draftFromAutomation(a))}
+                    onClick={() => revert(a)}
                   >
                     Revert
                   </Button>
