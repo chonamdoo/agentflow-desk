@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,10 @@ use crate::features::af_cli::access;
 use crate::routes_wave0::json_error_opts;
 
 const PROJECT_ADD: &str = "/af/project-add";
+const DEFAULT_PLACE: &str = "AgentFlow";
 const MAX_NAME_BYTES: usize = 255;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MACOS_WITHOUT_DEVELOPER_TOOLS: [&str; 2] = ["xcrun: error:", "xcode-select:"];
 const REGISTRATION_FILES: [&str; 2] = ["project.json", "project-pending.json"];
 const INIT: [&str; 5] = [
     "-c",
@@ -87,7 +90,7 @@ pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(body) => body,
         Err(refusal) => return *refusal,
     };
-    match prepare(&body, ctx.data_dir).await {
+    match prepare(&body).await {
         Ok(folder) => register(folder, ctx).await,
         Err((status, code, message)) => {
             json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp)
@@ -95,14 +98,14 @@ pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-async fn prepare(body: &Value, data_dir: &Path) -> Result<NewFolder, Failure> {
-    let folder = NewFolder::create(target_dir(body, data_dir)?)?;
+async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
+    let folder = NewFolder::create(target_dir(body)?)?;
     run_git(&folder.path, &INIT, &[]).await?;
     run_git(&folder.path, &FIRST_COMMIT, &FIRST_COMMIT_AUTHOR).await?;
     Ok(folder)
 }
 
-fn target_dir(body: &Value, data_dir: &Path) -> Result<PathBuf, Failure> {
+fn target_dir(body: &Value) -> Result<PathBuf, Failure> {
     let name = project_name(body).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -120,9 +123,39 @@ fn target_dir(body: &Value, data_dir: &Path) -> Result<PathBuf, Failure> {
                 "프로젝트를 둘 폴더는 절대 경로로 적어 주세요.".to_string(),
             )
         })?;
-    Ok(parent
-        .map_or_else(|| data_dir.join("projects"), PathBuf::from)
-        .join(name))
+    let parent = match parent {
+        Some(dir) => PathBuf::from(dir),
+        None => default_place(std::env::var_os("HOME"))?,
+    };
+    Ok(parent.join(name))
+}
+
+fn default_place(home: Option<OsString>) -> Result<PathBuf, Failure> {
+    let place = home
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "project_folder_unavailable",
+                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 프로젝트를 둘 폴더를 정해 주세요."
+                    .to_string(),
+            )
+        })?
+        .join(DEFAULT_PLACE);
+    match fs::symlink_metadata(&place) {
+        Ok(found) if !found.is_dir() => Err((
+            StatusCode::BAD_REQUEST,
+            "project_folder_unavailable",
+            format!(
+                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 프로젝트를 둘 폴더를 정해 주세요.",
+                place.display()
+            ),
+        )),
+        Ok(_) => Ok(place),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(place),
+        Err(err) => Err(unavailable(&place, &err)),
+    }
 }
 
 fn project_name(body: &Value) -> Option<&str> {
@@ -148,6 +181,15 @@ fn unavailable(path: &Path, err: &std::io::Error) -> Failure {
     )
 }
 
+fn git_not_found() -> Failure {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git_not_found",
+        "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
+            .to_string(),
+    )
+}
+
 async fn run_git(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<(), Failure> {
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
@@ -165,17 +207,16 @@ async fn run_git(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<(
     let reason = match tokio::time::timeout(GIT_TIMEOUT, output).await {
         Ok(Ok(out)) if out.status.success() => return Ok(()),
         Ok(Ok(out)) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "git_not_found",
-                "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
-                    .to_string(),
-            ));
-        }
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return Err(git_not_found()),
         Ok(Err(err)) => err.to_string(),
         Err(_) => format!("{}초 안에 끝나지 않았어요", GIT_TIMEOUT.as_secs()),
     };
+    if MACOS_WITHOUT_DEVELOPER_TOOLS
+        .iter()
+        .any(|sign| reason.starts_with(sign))
+    {
+        return Err(git_not_found());
+    }
     Err((
         StatusCode::BAD_GATEWAY,
         "git_init_failed",
@@ -216,4 +257,27 @@ fn may_be_registered(reply: &[u8], folder: &Path) -> bool {
         || REGISTRATION_FILES
             .iter()
             .any(|file| records.join(file).exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_usable_home_the_place_must_be_chosen() {
+        for home in [None, Some(""), Some("relative/home")] {
+            let refused = default_place(home.map(OsString::from)).expect_err("no home");
+            assert_eq!(
+                (refused.0, refused.1),
+                (StatusCode::BAD_REQUEST, "project_folder_unavailable"),
+                "{home:?}"
+            );
+        }
+        let home = std::env::temp_dir().join("af-home-that-does-not-exist");
+        assert_eq!(
+            default_place(Some(home.clone().into_os_string())).expect("place"),
+            home.join(DEFAULT_PLACE)
+        );
+        assert!(!home.exists());
+    }
 }
