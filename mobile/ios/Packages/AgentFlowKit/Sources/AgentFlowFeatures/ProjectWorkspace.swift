@@ -40,6 +40,7 @@ struct ProjectWorkspace: View {
     var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
     @Binding var page: ProjectPage
+    var refresh = 0
     @State private var action = WorkspaceAction()
     @State private var managing = false
     @State private var name = ""
@@ -57,10 +58,7 @@ struct ProjectWorkspace: View {
                 managing = false
             }
             if page == .overview {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    pendingCount("열린 이슈")
-                    pendingCount("열린 PR")
-                }
+                ProjectOpenCounts(project: project, connection: connection, openList: { page = .tasks }, refresh: refresh)
             }
             if page.tab == .overview {
                 Button {
@@ -165,20 +163,6 @@ struct ProjectWorkspace: View {
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .sheet(isPresented: $editingEnvironment) { EnvironmentEditor(project: project, store: store, connection: connection) }
-    }
-
-    private func pendingCount(_ title: String) -> some View {
-        let palette = AgentFlowPalette.resolved(for: scheme)
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
-            Text("—").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-        }
-        .padding(AgentFlowSpace.u4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue("미확인")
     }
 
     @ViewBuilder private var projectActions: some View {
@@ -478,12 +462,14 @@ private struct EnvironmentEditor: View {
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
-    @State private var models: [ComposerModel] = []
-    @State private var model: ComposerModel?
-    @State private var effort: String?
+    @State private var form = ProjectDefaultModelForm()
     @State private var action = WorkspaceAction()
-    @State private var loading = true
-    @State private var reset = false
+
+    private var source: ProjectDefaultModelSource {
+        ProjectDefaultModelSource(
+            request: WorkspaceRequest(connection.state), projectID: project.id, conversation: project.sessions.first?.id
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -491,25 +477,10 @@ private struct EnvironmentEditor: View {
                 Section("새 세션 기본값") {
                     Text(project.name)
                     Text("현재: \(project.defaultProvider.map { providers.name(for: $0) } ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
-                    Toggle("작업 공간 기본값 사용", isOn: $reset)
-                    if !reset {
-                        if loading { ProgressView() }
-                        else if models.isEmpty { Text("이 프로젝트 대화에서 사용할 수 있는 모델 목록이 없습니다.") }
-                        else {
-                            Picker("모델", selection: $model) {
-                                Text("모델 선택").tag(Optional<ComposerModel>.none)
-                                ForEach(models, id: \.self) { item in
-                                    Text("\(item.providerLabel ?? item.provider) · \(item.label)").tag(Optional(item))
-                                }
-                            }
-                            .onChange(of: model) { _, _ in effort = nil }
-                            if let model, !model.efforts.isEmpty {
-                                Picker("추론 강도", selection: $effort) {
-                                    Text("기본값").tag(Optional<String>.none)
-                                    ForEach(model.efforts, id: \.self) { Text($0).tag(Optional($0)) }
-                                }
-                            }
-                        }
+                    Toggle("작업 공간 기본값 사용", isOn: $form.reset)
+                    if !form.reset {
+                        if form.loading { ProgressView() }
+                        else { ProjectDefaultModelRows(catalog: form.catalog, choice: $form.choice, effort: $form.effort) }
                     }
                 }
                 if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
@@ -521,24 +492,25 @@ private struct EnvironmentEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("저장") {
                         let id = project.id
-                        let choice = reset ? nil : model
-                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: reset ? nil : effort)
+                        let choice = form.reset ? nil : form.choice
+                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: form.reset ? nil : form.effort)
                         action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load); dismiss() }
-                    }.disabled(!connection.state.canEditWorkspace || action.busy || (!reset && model == nil))
+                    }.disabled(!connection.state.canEditWorkspace || action.busy || !form.canSave(for: source))
                 }
             }
             .interactiveDismissDisabled(action.busy)
-            .task(id: WorkspaceRequest(connection.state)) {
-                let request = WorkspaceRequest(connection.state)
-                defer { if request.accepts(connection) { loading = false } }
-                guard let session = project.sessions.first, let client = connection.state.workspace else { return }
+            .task(id: source) {
+                let reading = source
+                form.begin(reading)
+                action.failure = nil
+                guard let client = connection.state.workspace else { return form.finish(nil, for: reading) }
                 do {
-                    let available = try await client.models(session.id)
-                    guard request.accepts(connection) else { return }
-                    var seen = Set<[String]>()
-                    models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
+                    let loaded = try await client.projectModelCatalog(conversation: reading.conversation)
+                    guard reading.request.accepts(connection) else { return }
+                    form.finish(loaded, for: reading)
                 } catch {
-                    guard request.accepts(connection, error: error) else { return }
+                    guard reading.request.accepts(connection, error: error) else { return }
+                    form.finish(nil, for: reading)
                     action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
                 }
             }

@@ -172,6 +172,10 @@ final class HostedScreen {
         return elements().compactMap { ($0 as AnyObject).accessibilityLabel?() }
     }
 
+    func shows(_ text: String) -> Bool {
+        texts().contains(text)
+    }
+
     func identifiers() -> [String] {
         elements().compactMap { ($0 as AnyObject).accessibilityIdentifier?() }.filter { !$0.isEmpty }
     }

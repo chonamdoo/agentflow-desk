@@ -34,6 +34,7 @@ public struct EvidenceListView: View {
     @State private var searchQuery = ""
     @State private var archiveNotice: String?
     @State private var attachStops = AttachStopState()
+    @State private var refreshes = 0
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -349,7 +350,8 @@ public struct EvidenceListView: View {
                                         open: onOpenSession,
                                         onAttachMaterialToHome: onAttachMaterialToHome,
                                         onNewSession: onNewSession,
-                                        page: $page
+                                        page: $page,
+                                        refresh: refreshes
                                     )
                                     .id(project.id)
                                 }
@@ -478,6 +480,7 @@ public struct EvidenceListView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
+                refreshes += 1
                 board.send(.load)
                 projects?.send(.load)
                 onRefreshRequests()
