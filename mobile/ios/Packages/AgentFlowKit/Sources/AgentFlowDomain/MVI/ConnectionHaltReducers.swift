@@ -59,7 +59,10 @@ public struct ConnectionState: Sendable, Equatable {
     public var pushRegistration: PushRegistrationStatus
     public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
-    public var errorMessage: String?
+    public var errorMessage: String? {
+        didSet { errorIsExpiredLink = false }
+    }
+    public fileprivate(set) var errorIsExpiredLink = false
     public var requiresRepair: Bool
     public var isSigningOut: Bool
 
@@ -514,7 +517,8 @@ public struct ConnectionReducer: MviReducer {
             next.isCheckingHealth = false
             next.isSigningOut = false
             next.health = nil
-            next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
+            next.errorMessage = ExpiredLinkCopy.reconnectScreenMessage
+            next.errorIsExpiredLink = true
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):

@@ -4,6 +4,7 @@ import AgentFlowDomain
 import SwiftUI
 
 public struct ProjectSessionView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     private let sessionId: String
@@ -154,7 +155,7 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                if let errorMessage = state.errorMessage {
+                if let errorMessage = state.errorMessage, expiredLink == nil {
                     RefusalNoticeBanner(title: "대화를 불러오지 못했습니다", detail: errorMessage)
                     if state.messages.isEmpty {
                         Button("다시 시도") {
@@ -400,6 +401,7 @@ public struct ProjectSessionView: View {
             }
         } else if message.isError {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
+                .environment(\.hidesRefusalNotices, false)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
@@ -472,6 +474,8 @@ public struct ProjectSessionView: View {
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                     : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
             VStack(spacing: 0) {
+                ExpiredLinkLine()
+                    .padding(.horizontal, AgentFlowSpace.u4)
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
                     .font(AgentFlowFont.xxs)

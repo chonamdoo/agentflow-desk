@@ -87,6 +87,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .expiredLink(from: stores.connection.state) { router.isPairingPresented = true }
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
@@ -365,6 +366,7 @@ public struct RootView: View {
                 }
             )
             .presentationCornerRadius(AgentFlowRadius.xl2)
+            .environment(\.hidesRefusalNotices, false)
         }
         .task {
             stores.onQaPushNavigation = { payload in
@@ -458,25 +460,6 @@ public struct RootView: View {
     private var topShellBanner: some View {
         if hasTopShellBanner {
             VStack(spacing: 0) {
-                if stores.connection.state.requiresRepair {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("세션 인증이 만료되었습니다")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
-                                .font(AgentFlowFont.xxxs)
-                                .opacity(0.85)
-                        }
-                        Spacer(minLength: 0)
-                        Button("다시 연결") {
-                            router.isPairingPresented = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2)
-                    .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
-                }
                 HostModeBannerView(
                     state: stores.hostMode.state,
                     onResume: { stores.hostMode.send(.resume) },
@@ -490,8 +473,7 @@ public struct RootView: View {
     }
 
     private var hasTopShellBanner: Bool {
-        stores.connection.state.requiresRepair
-            || stores.hostMode.state.showsBootHoldBanner
+        stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
     }
@@ -505,8 +487,13 @@ public struct RootView: View {
         }
     }
 
-    @ViewBuilder
     private func destination(_ route: AppRoute) -> some View {
+        routeContent(route)
+            .modifier(ExpiredLinkTopInset(isShown: route.showsExpiredLinkAtTop))
+    }
+
+    @ViewBuilder
+    private func routeContent(_ route: AppRoute) -> some View {
         switch route {
         case .approval(let id):
             ApprovalDetailView(

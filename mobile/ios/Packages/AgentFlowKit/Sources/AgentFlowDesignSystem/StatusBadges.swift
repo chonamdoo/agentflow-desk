@@ -205,6 +205,7 @@ public struct ExitCodeBadge: View {
 
 public struct RefusalNoticeBanner: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.hidesRefusalNotices) private var isHidden
     private let title: String
     private let detail: String
     private let onDismiss: (() -> Void)?
@@ -216,8 +217,14 @@ public struct RefusalNoticeBanner: View {
     }
 
     public var body: some View {
+        if !isHidden {
+            notice
+        }
+    }
+
+    private var notice: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
+        return HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
             Image(systemName: "exclamationmark.triangle")
                 .foregroundStyle(palette.failed)
                 .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))

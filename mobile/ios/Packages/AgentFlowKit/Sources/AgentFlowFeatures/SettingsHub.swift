@@ -232,6 +232,7 @@ struct SettingsHub: View {
             )
                 .navigationBarBackButtonHidden(false)
                 .toolbar { SettingsCloseAction(close: router.closeSettings) }
+                .modifier(ExpiredLinkTopInset())
                 .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
                 .onKeyPress(.escape) {
                     page = nil

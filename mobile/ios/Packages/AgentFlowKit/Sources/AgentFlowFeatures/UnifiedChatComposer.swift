@@ -238,6 +238,7 @@ struct ComposerCandidateList: View {
 }
 
 struct UnifiedChatComposer: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
     private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
@@ -390,6 +391,10 @@ struct UnifiedChatComposer: View {
     }
 
     private var canEditDraft: Bool { !isInputDisabled && !isSending }
+    private var maySend: Bool { Self.allowsSend(canSend: canSend, isLinkExpired: expiredLink != nil) }
+    nonisolated static func allowsSend(canSend: Bool, isLinkExpired: Bool) -> Bool { canSend && !isLinkExpired }
+    nonisolated static func locksInput(isInputDisabled: Bool, isLinkExpired: Bool) -> Bool { isInputDisabled && !isLinkExpired }
+    private var inputLocked: Bool { Self.locksInput(isInputDisabled: isInputDisabled, isLinkExpired: expiredLink != nil) }
     private var canUseVoice: Bool { canEditDraft }
 
     private var mentionOptions: ComposerMentionOptions {
@@ -448,6 +453,8 @@ struct UnifiedChatComposer: View {
             } else if !candidates.isEmpty {
                 ComposerCandidateList(title: candidateTitle, items: candidates)
             }
+
+            ExpiredLinkLine()
 
             VStack(alignment: .leading, spacing: hasFiles ? contentInset : AgentFlowSpace.u1) {
 
@@ -737,7 +744,7 @@ struct UnifiedChatComposer: View {
                 prompt: prompt,
                 text: $text,
                 isFocused: isFocused,
-                isInputDisabled: isInputDisabled,
+                isInputDisabled: inputLocked,
                 cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
                 textFieldIdentifier: textFieldIdentifier,
                 foregroundColor: ink,
@@ -760,7 +767,7 @@ struct UnifiedChatComposer: View {
                 .onChange(of: text) { _, updated in
                     voiceController.handleManualEdit(updatedText: updated)
                 }
-                .composerDisabled(isInputDisabled)
+                .composerDisabled(inputLocked)
                 .modifier(ComposerTypography(metrics: textMetrics))
                 .foregroundStyle(ink)
                 .frame(
@@ -1072,19 +1079,19 @@ struct UnifiedChatComposer: View {
             Button {
                 submitWithVoiceStop()
             } label: {
-                ComposerCircleFace(fill: canSend ? palette.action : palette.s2) {
+                ComposerCircleFace(fill: maySend ? palette.action : palette.s2) {
                     if isSending {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(canSend ? palette.actionInk : palette.fg3)
+                            .tint(maySend ? palette.actionInk : palette.fg3)
                     } else {
                         ShellActionSymbol("arrow.up", weight: .semibold)
-                            .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
+                            .foregroundStyle(maySend ? palette.actionInk : palette.fg3)
                     }
                 }
             }
             .buttonStyle(TactilePillButtonStyle())
-            .composerDisabled(!canSend)
+            .composerDisabled(!maySend)
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -1132,7 +1139,7 @@ struct UnifiedChatComposer: View {
     }
 
     private func submitFinalDictation() {
-        guard canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
+        guard maySend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
               voiceController.consumeSend(currentText: text, destination: voiceDestination) else { return }
         onSubmit()
     }
@@ -1143,7 +1150,7 @@ struct UnifiedChatComposer: View {
             if !isRunning && !isStopping { voiceController.finishDictation(send: true) }
             return
         }
-        guard canSend else { return }
+        guard maySend else { return }
         voiceController.stopListening()
         onSubmit()
     }

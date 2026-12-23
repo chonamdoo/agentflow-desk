@@ -249,6 +249,7 @@ public struct QaRequestListView: View {
 
 /// Mobile QA approval sheet (`m-qaapprove`). Hides approval controls for `mobile:readonly`.
 public struct QaApprovalSheetView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let request: QaRequest
     private let qa: QaStore
@@ -297,13 +298,15 @@ public struct QaApprovalSheetView: View {
                         )
                     }
 
+                    ExpiredLinkLine(beforeReconnect: onClose)
+
                     if state.canApprove(latest) {
                         VStack(spacing: AgentFlowSpace.u2) {
                             Button(state.isSubmitting ? "승인 요청 중…" : "승인하고 실행") {
                                 qa.send(.approve(latest))
                             }
                             .buttonStyle(AchromaticPrimaryButtonStyle())
-                            .disabled(state.isSubmitting)
+                            .disabled(state.isSubmitting || expiredLink != nil)
                             .accessibilityIdentifier("qa-approve-button")
 
                             if state.canDiscard(latest) {
@@ -311,7 +314,7 @@ public struct QaApprovalSheetView: View {
                                     qa.send(.discard(latest))
                                 }
                                 .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .disabled(state.isSubmitting)
+                                .disabled(state.isSubmitting || expiredLink != nil)
                                 .accessibilityIdentifier("qa-sheet-discard-button")
                             }
 

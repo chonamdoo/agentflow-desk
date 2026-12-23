@@ -35,6 +35,7 @@ struct WorkspaceMenuButton: View {
 }
 
 struct HomeTopChrome: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     var title: String = "AgentFlow"
     let pillState: HomeConnectionPillState
@@ -84,23 +85,31 @@ struct HomeTopChrome: View {
                     .accessibilityIdentifier("home-header-title")
             }
 
-            Button(action: onTapPill) {
-                ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
-                    .foregroundStyle(palette.fg)
+            Button {
+                if let expiredLink {
+                    expiredLink.reconnect()
+                } else {
+                    onTapPill()
+                }
+            } label: {
+                ShellActionSymbol(expiredLink != nil ? "wifi.slash" : estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
+                    .foregroundStyle(expiredLink == nil ? palette.fg : palette.fg2)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     .background(palette.s2, in: Circle())
                     .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     .overlay {
-                        Circle()
-                            .fill(estopActive ? palette.failed : pillTint)
-                            .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
-                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
-                            .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
+                        if expiredLink == nil {
+                            Circle()
+                                .fill(estopActive ? palette.failed : pillTint)
+                                .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
+                                .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
+                                .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
+                        }
                     }
                     .contentShape(Circle())
             }
             .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(pillState.accessibilityLabel)
+            .accessibilityLabel(expiredLink == nil ? pillState.accessibilityLabel : ExpiredLinkCopy.accessibilityLabel)
             .accessibilityIdentifier("home-status-pill")
         }
         .padding(.horizontal, AgentFlowSpace.u3)

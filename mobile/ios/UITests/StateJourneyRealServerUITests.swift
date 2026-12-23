@@ -234,7 +234,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.terminate()
         app.launch()
 
-        let expiredBanner = app.staticTexts["세션 인증이 만료되었습니다"].firstMatch
+        let expiredBanner = app.staticTexts["연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요."].firstMatch
         let homeDrawer = app.buttons["home-drawer-button"].firstMatch
         XCTAssertTrue(
             expiredBanner.waitForExistence(timeout: 12),
@@ -242,7 +242,13 @@ final class StateJourneyRealServerUITests: XCTestCase {
         )
         XCTAssertTrue(homeDrawer.waitForExistence(timeout: 10))
         XCTAssertTrue(homeDrawer.isHittable)
-        XCTAssertLessThanOrEqual(expiredBanner.frame.maxY, homeDrawer.frame.minY)
+        XCTAssertGreaterThanOrEqual(expiredBanner.frame.minY, homeDrawer.frame.maxY)
+        let expiredComposer = app.descendants(matching: .any)["home-composer-field"].firstMatch
+        XCTAssertTrue(expiredComposer.waitForExistence(timeout: 10))
+        XCTAssertLessThanOrEqual(expiredBanner.frame.maxY, expiredComposer.frame.minY)
+        XCTAssertFalse(app.buttons["home-composer-send"].firstMatch.isEnabled)
+        XCTAssertEqual(app.staticTexts.matching(identifier: "expired-link-message").count, 1)
+        XCTAssertTrue(app.buttons["home-status-pill"].firstMatch.label == "연결 만료, 다시 연결")
 
         app.openBotsFromHomeDrawer()
 

@@ -155,8 +155,8 @@ public struct PairingFlowView: View {
                     .frame(minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                     .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                if let error = connection.state.errorMessage {
-                    RefusalNoticeBanner(title: "주소를 읽지 못했습니다", detail: error)
+                if let card = PairingErrorCard(state: connection.state, failureTitle: "주소를 읽지 못했습니다") {
+                    RefusalNoticeBanner(title: card.title, detail: card.detail)
                 }
                 InlineNotice(
                     tone: .failed,
@@ -197,8 +197,8 @@ public struct PairingFlowView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
-                if let error = connection.state.errorMessage {
-                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
+                if let card = PairingErrorCard(state: connection.state, failureTitle: "연결 정보를 확인해 주세요") {
+                    RefusalNoticeBanner(title: card.title, detail: card.detail)
                 }
                 InlineNotice(
                     tone: .failed,

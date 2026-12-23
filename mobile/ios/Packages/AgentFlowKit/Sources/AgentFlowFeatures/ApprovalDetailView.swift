@@ -3,6 +3,7 @@ import AgentFlowDomain
 import SwiftUI
 
 public struct ApprovalDetailView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
     private let approvalId: String
@@ -47,7 +48,7 @@ public struct ApprovalDetailView: View {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
-                } else {
+                } else if expiredLink == nil {
                     if let message = state.errorMessage {
                         InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "요청을 불러오지 못했습니다", detail: message)
                     } else {
@@ -248,7 +249,7 @@ public struct ApprovalDetailView: View {
                     }
                 }
             )
-            .disabled(sendGateBlocked || approveBlocked)
+            .disabled(sendGateBlocked || approveBlocked || expiredLink != nil)
         case .deny:
             Button {
                 denial = approval
@@ -257,7 +258,7 @@ public struct ApprovalDetailView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
+            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive) || expiredLink != nil)
             .accessibilityIdentifier("deny-open")
         }
     }
@@ -280,7 +281,7 @@ public struct ApprovalDetailView: View {
 
     private func canConfirm(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
-        return sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
+        return expiredLink == nil && sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
             && original.orderedActionButtons.contains(.approve) && !original.isExpired(at: Date())
             && (state.approvals.first(where: { $0.id == approvalId }).map(original.isIdentical) ?? false) && !state.isLoading
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil

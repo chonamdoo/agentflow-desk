@@ -152,6 +152,7 @@ public struct ThreadsView: View {
                             action: onPair
                         )
                     } else {
+                        ExpiredLinkLine()
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: "list.bullet")
                                 .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
@@ -529,6 +530,7 @@ public struct ReadOnlyMcpRowPresentation: Identifiable, Sendable, Equatable {
 }
 
 public struct BotLiveRunView: View {
+    @Environment(\.expiredLink) private var expiredLink
     public static let mcpReadOnlyNoticeText = "MCP 연결은 데스크톱에서 바꿀 수 있습니다."
 
     public static func mcpErrorBannerTitle(source: McpFailureSource?) -> String {
@@ -1109,7 +1111,7 @@ public struct BotLiveRunView: View {
                 if let promptError {
                     RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: promptError)
                 }
-                if let banner = Self.historyErrorBanner(error: chatMessagesError) {
+                if let banner = Self.historyErrorBanner(error: expiredLink == nil ? chatMessagesError : nil) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         RefusalNoticeBanner(title: banner.title, detail: banner.detail)
                         if let onRefreshMessages {
@@ -1183,10 +1185,11 @@ public struct BotLiveRunView: View {
                                 onToggleResultChecklistItem?(block.id, itemId, checked, activeConversationId)
                             } : nil,
                             onSubmitForReview: { values in
-                                guard !isChecklist, !viewModel.isSubmissionHeld(activity, onHost: hostId) else { return }
+                                guard !isChecklist, expiredLink == nil, !viewModel.isSubmissionHeld(activity, onHost: hostId) else { return }
                                 onSubmitForm(block.id, values)
                             }
                         )
+                        .disabled(!isChecklist && expiredLink != nil)
                         if !isChecklist {
                             if isSending {
                                 InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
@@ -1389,6 +1392,7 @@ public struct BotLiveRunView: View {
             VStack(spacing: AgentFlowSpace.u2) {
                 if let attachmentError {
                     RefusalNoticeBanner(title: "첨부할 수 없습니다", detail: attachmentError)
+                        .environment(\.hidesRefusalNotices, false)
                         .padding(.horizontal, AgentFlowSpace.u4)
                 }
                 if let attachedMaterial {
@@ -1569,6 +1573,7 @@ public struct BotLiveRunView: View {
                 onOpenSettings: onOpenSettings,
                 onUnauthorized: onUnauthorized
             )
+            .modifier(ExpiredLinkTopInset(beforeReconnect: { workspaceSheetPresentation = nil }))
         }
         .sheet(item: $evidencePageSummary) { page in
             let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
@@ -2781,6 +2786,7 @@ public enum WorkingCardMapper {
 
 /// App-authored inline QA draft or result card inside a bot thread (`m-qabot` & `m-qabotres`).
 public struct BotThreadQaCardView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let request: QaRequest
     private let canMutate: Bool
@@ -2886,13 +2892,13 @@ public struct BotThreadQaCardView: View {
                     if let onApprove {
                         Button(isSubmitting ? "승인 요청 중…" : "승인하고 실행", action: onApprove)
                             .buttonStyle(AchromaticPrimaryButtonStyle())
-                            .disabled(isSubmitting)
+                            .disabled(isSubmitting || expiredLink != nil)
                             .accessibilityIdentifier("bot-qa-approve-\(request.requestId)")
                     }
                     if let onDiscard {
                         Button("초안 버리기", action: onDiscard)
                             .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .disabled(isSubmitting)
+                            .disabled(isSubmitting || expiredLink != nil)
                             .accessibilityIdentifier("bot-qa-discard-\(request.requestId)")
                     }
                 }
