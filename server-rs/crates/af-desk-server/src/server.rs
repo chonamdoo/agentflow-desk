@@ -2178,6 +2178,27 @@ pub async fn spawn_server_with_isolated_discovery(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_isolated_server_with_attach_config(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    af_attach_config: AfAttachConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: Some(af_attach_config),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
 pub async fn spawn_server_without_af_projector(
     config: Config,
     resume_handler: Option<ResumeHandler>,
