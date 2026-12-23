@@ -328,7 +328,12 @@ internal fun WorkspaceScreen(
                                     item { SectionLabel("변경 사항 · PR") }
                                     val evidence = snapshot.evidence.filter { it.projectId == project.projectId }
                                     if (evidence.isEmpty()) item { Text("등록된 변경 증거가 없습니다") }
-                                    items(evidence, key = { "run:${it.runId}" }) { run -> SettingsRow(run.title, onClick = { onEvidence(run.runId) }) }
+                                    items(evidence, key = { "run:${it.runId}" }) { run ->
+                                        Column {
+                                            SettingsRow(run.title, onClick = { onEvidence(run.runId) })
+                                            run.stopReason?.let { AttachStopReasonText(it) }
+                                        }
+                                    }
                                 }
                             }
                             ProjectTab.RECORDS -> item {
