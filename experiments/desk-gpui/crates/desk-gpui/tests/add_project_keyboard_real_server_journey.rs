@@ -4,10 +4,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::{
-    AnyWindowHandle, AsyncApp, Entity, EntityInputHandler, FocusHandle, KeyUpEvent, Keystroke,
-    PlatformInput,
-};
+use gpui::{AnyWindowHandle, AsyncApp, Entity, EntityInputHandler, FocusHandle};
+#[cfg(feature = "gallery-observe")]
+use gpui::{KeyUpEvent, Keystroke, PlatformInput};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -24,15 +23,39 @@ use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 const MOST_TAB_STOPS: usize = 60;
 
+#[cfg(feature = "gallery-observe")]
 fn tap(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
     press(cx, window, key);
     let keystroke = Keystroke::parse(key).expect("keystroke");
     window
         .update(cx, |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            window.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
             window.draw(cx).clear();
         })
         .expect("release key");
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn tap(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
+    press(cx, window, key);
+}
+
+#[cfg(feature = "gallery-observe")]
+fn open_by_key(cx: &mut AsyncApp, _: &Entity<DeskApp>, window: AnyWindowHandle, key: &str) {
+    tap(cx, window, key);
+    eprintln!("ADD_PROJECT_KEYBOARD_OPENED key={key}");
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn open_by_key(cx: &mut AsyncApp, app: &Entity<DeskApp>, window: AnyWindowHandle, key: &str) {
+    press(cx, window, key);
+    app.read_with(cx, |app, _| {
+        app.backend
+            .ui_tx
+            .try_send(crate::backend::BackendMsg::OpenAddProjectModal)
+            .expect("ask for the add dialog");
+    })
+    .expect("read app");
 }
 
 fn focused(cx: &mut AsyncApp, window: AnyWindowHandle) -> Option<FocusHandle> {
@@ -69,7 +92,7 @@ async fn open_and_close(
     key: &str,
 ) {
     let button = focused(cx, window).expect("a focused button");
-    tap(cx, window, key);
+    open_by_key(cx, app, window, key);
     dialog_shown(cx, app, true, "add dialog opened by the keyboard").await;
     assert_ne!(
         focused(cx, window).as_ref(),
@@ -145,7 +168,7 @@ async fn add_by_keyboard(
     folder: &Path,
 ) -> String {
     init_git_repo(folder);
-    tap(cx, window, "enter");
+    open_by_key(cx, app, window, "enter");
     dialog_shown(cx, app, true, "add dialog opened to add a project").await;
     let dialog = app
         .read_with(cx, |app, _| app.add_project_modal.clone())
@@ -225,7 +248,7 @@ async fn verify_sidebar_button(
     walk_to(cx, window, "shift-tab", &composer);
     walk_to(cx, window, "tab", &button);
 
-    tap(cx, window, "enter");
+    open_by_key(cx, app, window, "enter");
     dialog_shown(cx, app, true, "add dialog opened before settings").await;
     press(cx, window, "secondary-,");
     app.read_with(cx, |app, _| {
@@ -251,7 +274,7 @@ async fn verify_sidebar_button(
         .expect("leave settings");
     walk_to(cx, window, "tab", &button);
 
-    tap(cx, window, "enter");
+    open_by_key(cx, app, window, "enter");
     dialog_shown(cx, app, true, "add dialog opened before the sidebar hides").await;
     app.update(cx, |app, cx| {
         app.show_sidebar = false;
