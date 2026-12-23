@@ -30,6 +30,7 @@ import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
 import { WorkBoardPanel } from "../src/components/bots/work-board-panel";
 import { BotsPage } from "../src/routes/bots";
+import { useLocaleStore } from "../src/stores/locale";
 
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
@@ -609,7 +610,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
     const estopBanner = screen.getByTestId("stop-reason-estop").textContent;
-    expect(estopBanner).toContain("전체 봇 멈춤 상태입니다.");
+    expect(estopBanner).toContain("All bots are stopped.");
     expect(estopBanner).not.toContain("epoch");
     expect((screen.getByTestId("first-chat-accept-btn") as HTMLButtonElement).disabled).toBe(true);
 
@@ -1150,6 +1151,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         ],
         nextCursor: null,
       });
+      useLocaleStore.setState({ language: "ko" });
       render(<WorkBoardPanel projection={proj} />);
       const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
       expect(sealedRow.textContent).toContain("봇 작업 · 완료");

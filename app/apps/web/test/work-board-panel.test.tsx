@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  type StopReason,
   type WorkBoardRow,
   type WorkBoardSnapshot,
   WorkBoardSnapshotSchema,
 } from "@codeden/contracts";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyWorkBoardSnapshot,
   createEmptyWorkBoardProjection,
@@ -17,6 +18,7 @@ import {
   useWorkBoardSnapshot,
   WorkBoardPanel,
 } from "../src/components/bots/work-board-panel";
+import { useLocaleStore } from "../src/stores/locale";
 
 function makeBotRow(
   overrides: Partial<Extract<WorkBoardRow, { truth: "bot" }>> = {},
@@ -85,6 +87,10 @@ function HookHarness() {
     </div>
   );
 }
+
+beforeEach(() => {
+  useLocaleStore.setState({ language: "ko" });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -254,6 +260,62 @@ describe("work board projection merge and panel", () => {
         .getByTestId("work-board-row-bot:wb-8")
         .querySelector('[data-testid="stop-reason-estop"]'),
     ).toBeTruthy();
+  });
+
+  it("follows the language setting for the board, its rows, stop notices and errors", async () => {
+    const stops: readonly StopReason[] = [
+      { kind: "estop", estopEpoch: 3 },
+      { kind: "human_hold", mode: "held" },
+      { kind: "human_hold", mode: "paused" },
+      { kind: "capability_unavailable", capability: "browser" },
+      { kind: "provider_backoff", retryAt: 5_060, autoResumeEligible: true },
+      { kind: "provider_backoff", retryAt: null, autoResumeEligible: false },
+    ];
+    const states = [
+      ["needs_you", "WAITING_APPROVAL"],
+      ["in_progress", "RUNNING"],
+      ["planned", "QUEUED"],
+      ["closed", "FAILED"],
+      ["in_progress", "FUTURE_STATE"],
+      ["in_progress", "VERIFYING"],
+    ] as const;
+    const rows = states.map(([bucket, botRunState], index) =>
+      makeBotRow({
+        rowId: `bot:l-${index}`,
+        runId: `l-${index}`,
+        bucket,
+        botRunState,
+        updatedAt: 5_000 - index,
+        stopReason: stops[index] ?? null,
+      }),
+    );
+    let failing = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      failing
+        ? Response.json({ error: { code: "internal_error", message: "x" } }, { status: 500 })
+        : Response.json(makeSnapshot({ rows, nextCursor: "next" })),
+    );
+    render(<HookHarness />);
+    const alert = await screen.findByTestId("work-board-error");
+    expect(alert.textContent).toContain("서버에서 작업 보드를 읽지 못했습니다");
+    act(() => useLocaleStore.setState({ language: "en" }));
+    expect(alert.textContent).toContain("The server couldn't read the work board.");
+
+    failing = false;
+    fireEvent.click(screen.getByTestId("work-board-retry"));
+    await screen.findByTestId("work-board-row-bot:l-0");
+    fireEvent.change(screen.getByLabelText("Search work"), { target: { value: "alpha" } });
+    await screen.findByTestId("work-board-search-note");
+    const board = screen.getByTestId("work-board-collapsible");
+    expect(board.textContent).not.toMatch(/[가-힣]/);
+    expect(board.innerHTML).not.toMatch(/[가-힣]/);
+    expect(screen.getByTestId("work-board-row-bot:l-0").textContent).toContain(
+      "Bot work · Waiting for approval",
+    );
+    expect(screen.getByTestId("work-board-row-bot:l-4").textContent).toContain("can retry in 60 s");
+    act(() => useLocaleStore.setState({ language: "ko" }));
+    expect(board.textContent).not.toMatch(/bots\.|\{\w+\}/);
+    expect(screen.getByTestId("work-board-row-bot:l-4").textContent).toContain("60초 후");
   });
 
   it("never claims zero work before the board has loaded", () => {

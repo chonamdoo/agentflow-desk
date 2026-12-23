@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { CARD_STATE_SPEC } from "@/components/ui/badge";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
   applyWorkBoardSnapshot,
   createEmptyWorkBoardProjection,
@@ -44,15 +45,12 @@ export interface WorkBoardPanelProps {
 const WORK_BOARD_MAX_ROWS = 1_000;
 const WORK_BOARD_SEARCH_WINDOW = 2_000;
 
-const BUCKET_META: ReadonlyArray<{
-  readonly id: WorkBoardBucket;
-  readonly label: string;
-}> = [
-  { id: "needs_you", label: "확인 필요" },
-  { id: "in_progress", label: "진행 중" },
-  { id: "planned", label: "예정" },
-  { id: "closed", label: "종료" },
-  { id: "automations", label: "자동화" },
+const BUCKETS: readonly WorkBoardBucket[] = [
+  "needs_you",
+  "in_progress",
+  "planned",
+  "closed",
+  "automations",
 ];
 
 const BOT_RUN_STATE_ORDER: readonly BotRunState[] = [
@@ -72,33 +70,24 @@ const BOT_RUN_STATE_ORDER: readonly BotRunState[] = [
   "ESTOPPED",
 ];
 
-const UNKNOWN_STATE_LABEL = "알 수 없는 상태";
-const RUN_STATE_LABELS: Partial<Record<BotRunState, string>> = {
-  WAITING_APPROVAL: "승인 대기",
-  WAITING_HUMAN_WALL: "사람 조치 대기",
-  QUIET_SKIP: "건너뜀",
-  DONE: "완료",
-  FAILED: "실패",
-  CANCELLED: "취소됨",
-  ESTOPPED: "전체 정지로 중단됨",
-};
+type Translator = ReturnType<typeof useI18n>;
 
-function runStateLabel(state: BotRunState): string {
-  return RUN_STATE_LABELS[state] ?? BOT_RUN_STATES[state].labelKo;
-}
-
-function rowBadge(row: WorkBoardRow): { readonly label: string; readonly tone: ToneKey } {
+function rowBadge(
+  row: WorkBoardRow,
+  { t, lang }: Translator,
+): { readonly label: string; readonly tone: ToneKey } {
   if (row.truth === "af") {
     const card = Object.entries(CARD_STATE_SPEC).find(([state]) => state === row.cardState)?.[1];
+    const cardLabel = lang === "ko" ? card?.labelKo : card?.labelEn;
     return {
-      label: `프로젝트 작업 · ${card?.labelKo ?? UNKNOWN_STATE_LABEL}`,
+      label: t("bots.board.projectWork", { state: cardLabel ?? t("bots.board.state.unknown") }),
       tone: card?.tone ?? "idle",
     };
   }
   const state = BOT_RUN_STATE_ORDER.find((known) => known === row.botRunState);
   const stateTone = state && state !== "DONE" ? BOT_RUN_STATES[state].tone : "idle";
   return {
-    label: `봇 작업 · ${state ? runStateLabel(state) : UNKNOWN_STATE_LABEL}`,
+    label: t("bots.board.botWork", { state: t(`bots.board.state.${state ?? "unknown"}`) }),
     tone: row.deliverableSealed ? "done" : stateTone,
   };
 }
@@ -119,11 +108,13 @@ function renderTruthRow(
   row: WorkBoardRow,
   asOf: number,
   botName: string | undefined,
+  translator: Translator,
   onSelectBot?: (botId: string) => void,
 ) {
-  const ageLabel = formatRelativeAgeFromAsOf(row.updatedAt, asOf);
+  const { t, lang } = translator;
+  const ageLabel = formatRelativeAgeFromAsOf(row.updatedAt, asOf, lang);
   const humanAuthority = isHumanAuthorityRow(row);
-  const badge = rowBadge(row);
+  const badge = rowBadge(row, translator);
   const endedByEstop = row.bucket === "closed" && row.stopReason?.kind === "estop";
   return (
     <article
@@ -135,7 +126,7 @@ function renderTruthRow(
         data-testid={`work-board-authority-${row.rowId}`}
         className={`nb ${humanAuthority ? "human" : "auto"}`}
       >
-        {humanAuthority ? "사람 확인" : "자동 실행"}
+        {t(humanAuthority ? "bots.board.human" : "bots.board.auto")}
       </span>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
@@ -169,7 +160,7 @@ function renderTruthRow(
             onClick={() => onSelectBot(row.botId as string)}
             className="shrink-0 px-[var(--s2u)] font-medium text-[var(--brand-accent)] hover:underline max-md:min-h-11"
           >
-            봇 보기
+            {t("bots.board.viewBot")}
           </button>
         ) : null}
       </div>
@@ -196,6 +187,8 @@ export function WorkBoardPanel({
   onLoadMore,
   onSelectBot,
 }: WorkBoardPanelProps) {
+  const translator = useI18n();
+  const { t, lang } = translator;
   const q = filter.search.trim().toLowerCase();
   const visibleRows = projection.rows.filter(
     (row) =>
@@ -218,22 +211,22 @@ export function WorkBoardPanel({
     }
     return projection.nextCursor ? `${loadedCount}+` : String(loadedCount);
   };
-  const tabLabel = (label: string, count: string | null) =>
-    count === null ? label : `${label} (${count})`;
+  const tabLabel = (bucket: WorkBoardBucket | "all", count: string | null) => {
+    const label = t(`bots.board.bucket.${bucket}`);
+    return count === null ? label : `${label} (${count})`;
+  };
   const emptyBucketText = (bucket: WorkBoardBucket) => {
-    if (!filterReady) return loading ? "불러오는 중..." : "불러오지 못했습니다.";
+    if (!filterReady) return t(loading ? "bots.board.loadingShort" : "bots.board.loadFailed");
     const total = boardTotals[bucket] ?? 0;
-    if (total > 0) {
-      return `아직 불러오지 않은 작업이 ${total}개 있습니다. 위 탭을 누르면 볼 수 있습니다.`;
-    }
-    return projection.nextCursor ? "불러온 작업 중에는 없습니다." : "표시할 항목이 없습니다.";
+    if (total > 0) return t("bots.board.notLoaded", { count: total });
+    return t(projection.nextCursor ? "bots.board.noneLoaded" : "bots.board.noItems");
   };
   const grouped = projectWorkBoardBuckets(visibleRows);
-  const buckets = BUCKET_META.filter(
-    (meta) => meta.id !== "automations" || grouped.automations.length > 0,
+  const buckets = BUCKETS.filter(
+    (bucket) => bucket !== "automations" || grouped.automations.length > 0,
   );
   const bucketsToShow = filter.bucket
-    ? buckets.filter((meta) => meta.id === filter.bucket)
+    ? buckets.filter((bucket) => bucket === filter.bucket)
     : buckets;
 
   const runStateCounts = new Map<string, number>();
@@ -245,24 +238,24 @@ export function WorkBoardPanel({
 
   return (
     <section
-      aria-label="작업 보드"
+      aria-label={t("bots.board.title")}
       data-testid="work-board-panel"
       className={`flex flex-col gap-3 p-3.5 ${AF_SURFACE_CARD}`}
     >
       <header className="flex flex-wrap items-center justify-end gap-2">
         <input
           type="search"
-          aria-label="작업 검색"
+          aria-label={t("bots.board.search")}
           value={filter.search}
           onChange={(e) => onFilterChange?.({ ...filter, search: e.target.value })}
-          placeholder="작업 검색..."
+          placeholder={t("bots.board.searchPlaceholder")}
           className={`${AF_INPUT_CLASS} max-w-[200px] max-md:min-h-11`}
         />
       </header>
 
       {q ? (
         <p data-testid="work-board-search-note" className="text-xs text-muted-foreground">
-          최근 작업 {WORK_BOARD_SEARCH_WINDOW.toLocaleString("ko-KR")}개 안에서 찾습니다.
+          {t("bots.board.searchNote", { count: WORK_BOARD_SEARCH_WINDOW.toLocaleString(lang) })}
         </p>
       ) : null}
 
@@ -280,7 +273,7 @@ export function WorkBoardPanel({
               onClick={onRetry}
               className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[length:var(--t-2xs)] max-md:min-h-11`}
             >
-              다시 시도
+              {t("bots.board.retry")}
             </button>
           ) : null}
         </div>
@@ -292,7 +285,7 @@ export function WorkBoardPanel({
           data-testid="work-board-loading"
           className="py-4 text-center text-xs text-muted-foreground"
         >
-          작업 보드를 불러오는 중...
+          {t("bots.board.loading")}
         </p>
       ) : null}
 
@@ -301,7 +294,7 @@ export function WorkBoardPanel({
           data-testid="work-board-empty"
           className="py-4 text-center text-xs text-muted-foreground"
         >
-          표시할 작업이 없습니다.
+          {t("bots.board.empty")}
         </p>
       ) : null}
 
@@ -314,39 +307,39 @@ export function WorkBoardPanel({
               data-testid="work-board-tab-all"
               onClick={() => onFilterChange?.({ ...filter, bucket: null })}
             >
-              {tabLabel("전체", countLabel(visibleRows.length, null))}
+              {tabLabel("all", countLabel(visibleRows.length, null))}
             </BotFilterButton>
-            {buckets.map((meta) => (
+            {buckets.map((bucket) => (
               <BotFilterButton
-                key={meta.id}
-                active={filter.bucket === meta.id}
+                key={bucket}
+                active={filter.bucket === bucket}
                 className="max-md:min-h-11"
-                data-testid={`work-board-tab-${meta.id}`}
-                onClick={() => onFilterChange?.({ ...filter, bucket: meta.id })}
+                data-testid={`work-board-tab-${bucket}`}
+                onClick={() => onFilterChange?.({ ...filter, bucket })}
               >
-                {tabLabel(meta.label, countLabel(grouped[meta.id].length, meta.id))}
+                {tabLabel(bucket, countLabel(grouped[bucket].length, bucket))}
               </BotFilterButton>
             ))}
           </div>
 
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            {bucketsToShow.map((meta) => {
-              const items = grouped[meta.id];
+            {bucketsToShow.map((bucket) => {
+              const items = grouped[bucket];
               return (
                 <div
-                  key={meta.id}
-                  data-testid={`work-board-bucket-${meta.id}`}
+                  key={bucket}
+                  data-testid={`work-board-bucket-${bucket}`}
                   className="lane flex flex-col gap-2"
                 >
                   <h4 className="items-center justify-between">
-                    <span>{meta.label}</span>
+                    <span>{t(`bots.board.bucket.${bucket}`)}</span>
                     <span className="font-mono tabular-nums">
-                      {countLabel(items.length, meta.id)}
+                      {countLabel(items.length, bucket)}
                     </span>
                   </h4>
                   {items.length === 0 ? (
                     <p className="py-3 text-center text-[length:var(--t-2xs)] text-muted-foreground">
-                      {emptyBucketText(meta.id)}
+                      {emptyBucketText(bucket)}
                     </p>
                   ) : (
                     <div className="flex flex-col gap-2.5">
@@ -355,6 +348,7 @@ export function WorkBoardPanel({
                           row,
                           projection.asOf,
                           row.botId ? botNames.get(row.botId) : undefined,
+                          translator,
                           onSelectBot,
                         ),
                       )}
@@ -372,14 +366,14 @@ export function WorkBoardPanel({
           >
             <summary className="flex min-h-11 cursor-pointer select-none items-center gap-1.5 font-semibold text-muted-foreground hover:text-foreground">
               <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 group-open:rotate-90" />
-              14개 실행 상태별 건수 보기
+              {t("bots.board.stateCounts")}
             </summary>
             <div className="mt-2.5 overflow-x-auto">
               <table className="dt">
                 <thead>
                   <tr>
-                    <th>상태</th>
-                    <th className="num">불러온 건수</th>
+                    <th>{t("bots.board.stateColumn")}</th>
+                    <th className="num">{t("bots.board.countColumn")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -394,7 +388,7 @@ export function WorkBoardPanel({
                               className="size-2 shrink-0 rounded-full"
                               style={{ background: TONE_VARS[meta.tone] }}
                             />
-                            <span>{runStateLabel(state)}</span>
+                            <span>{t(`bots.board.state.${state}`)}</span>
                           </span>
                         </td>
                         <td className="num">{count}</td>
@@ -413,15 +407,16 @@ export function WorkBoardPanel({
           data-testid="work-board-limit-note"
           className="text-center text-xs text-muted-foreground"
         >
-          최근 작업 {WORK_BOARD_MAX_ROWS.toLocaleString("ko-KR")}개까지만 보여줍니다.
+          {t("bots.board.limitNote", { count: WORK_BOARD_MAX_ROWS.toLocaleString(lang) })}
         </p>
       ) : null}
 
       {projection.nextCursor && onLoadMore ? (
         <div className="flex flex-col items-center gap-1.5 pt-1">
           <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
-            {q || filter.bucket ? "조건에 맞는 " : ""}최근 작업 {projection.rows.length}개를
-            불러왔습니다.
+            {t(q || filter.bucket ? "bots.board.loadedMatchingNote" : "bots.board.loadedNote", {
+              count: projection.rows.length,
+            })}
           </p>
           <button
             type="button"
@@ -430,7 +425,7 @@ export function WorkBoardPanel({
             onClick={() => onLoadMore(projection.nextCursor as string)}
             className={`${AF_BTN_SECONDARY} px-3 py-1 text-[length:var(--t-2xs)] disabled:opacity-60 max-md:min-h-11`}
           >
-            {loading ? "불러오는 중..." : "더 보기"}
+            {t(loading ? "bots.board.loadingShort" : "bots.board.more")}
           </button>
         </div>
       ) : null}
@@ -446,6 +441,7 @@ export function CollapsibleWorkBoard({
   defaultOpen = false,
   ...panelProps
 }: CollapsibleWorkBoardProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const { projection, loading = false, error = null } = panelProps;
   const ready = isBoardReady(projection, loading, error);
@@ -466,27 +462,29 @@ export function CollapsibleWorkBoard({
           ) : (
             <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           )}
-          <span className="font-semibold text-foreground">작업 보드</span>
+          <span className="font-semibold text-foreground">{t("bots.board.title")}</span>
           {ready ? (
             <>
               <ToneBadge tone="running" glyph="working" className="text-foreground">
-                진행 중 {projection.workingCount}
+                {t("bots.board.bucket.in_progress")} {projection.workingCount}
               </ToneBadge>
               <ToneBadge tone="needs" glyph="alert" className="text-foreground">
-                확인 필요 {projection.needsYouCount}
+                {t("bots.board.bucket.needs_you")} {projection.needsYouCount}
               </ToneBadge>
             </>
           ) : !error && !open ? (
-            <span className="text-[length:var(--t-2xs)] text-muted-foreground">불러오는 중...</span>
+            <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+              {t("bots.board.loadingShort")}
+            </span>
           ) : null}
           {error && !open ? (
             <span className="text-[length:var(--t-2xs)] font-medium text-destructive">
-              불러오기 실패
+              {t("bots.board.loadFailedShort")}
             </span>
           ) : null}
         </span>
         <span className="text-[length:var(--t-2xs)] text-muted-foreground">
-          {open ? "접기" : "펼치기"}
+          {t(open ? "bots.board.collapse" : "bots.board.expand")}
         </span>
       </button>
       {open ? (
@@ -515,55 +513,45 @@ const WORK_BOARD_PAGE_SIZE = 50;
 const WORK_BOARD_MAX_LIMIT = 200;
 const WORK_BOARD_TIMEOUT_MS = 20_000;
 const WORK_BOARD_SEARCH_DELAY_MS = 300;
-const WORK_BOARD_ERROR_MESSAGES: Readonly<Record<string, string>> = {
-  unauthorized: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
-  sign_in_required: "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.",
-  forbidden: "이 기기에는 작업 보드를 볼 권한이 없습니다.",
-  forbidden_origin: "이 기기에는 작업 보드를 볼 권한이 없습니다.",
-  cursor_stale: "작업 보드가 바뀌어 목록을 다시 불러와야 합니다.",
-  invalid_view: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
-  invalid_bucket: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
-  invalid_limit: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
-  invalid_cursor: "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.",
-  internal_error: "서버에서 작업 보드를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.",
+const WORK_BOARD_ERROR_KEYS: Readonly<Record<string, MessageKey>> = {
+  unauthorized: "bots.board.error.signIn",
+  sign_in_required: "bots.board.error.signIn",
+  forbidden: "bots.board.error.forbidden",
+  forbidden_origin: "bots.board.error.forbidden",
+  cursor_stale: "bots.board.error.changed",
+  invalid_view: "bots.board.error.request",
+  invalid_bucket: "bots.board.error.request",
+  invalid_limit: "bots.board.error.request",
+  invalid_cursor: "bots.board.error.request",
+  invalid_response: "bots.board.error.response",
+  internal_error: "bots.board.error.server",
 };
 
 function isKoreanOnlyMessage(message: string): boolean {
   return /[가-힣]/.test(message) && !/[A-Za-z]/.test(message);
 }
 
-function describeWorkBoardError(err: unknown): string {
+function workBoardErrorKey(err: unknown): MessageKey {
   if (err instanceof BotApiError) {
-    if (err.code && WORK_BOARD_ERROR_MESSAGES[err.code]) {
-      return WORK_BOARD_ERROR_MESSAGES[err.code] as string;
-    }
-    if (err.status === 401) {
-      return "로그인이 만료됐습니다. 서버에 다시 연결해 주세요.";
-    }
-    if (err.status === 403) {
-      return "이 기기에는 작업 보드를 볼 권한이 없습니다.";
-    }
-    if (err.status === 409) {
-      return "작업 보드가 바뀌어 목록을 다시 불러와야 합니다.";
-    }
-    if (err.status === 400) {
-      return "작업 보드 요청 형식이 올바르지 않습니다. 다시 시도해 주세요.";
-    }
-    if (err.status >= 500) {
-      return "서버에서 작업 보드를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.";
-    }
-    return "작업 보드를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    const known = err.code ? WORK_BOARD_ERROR_KEYS[err.code] : undefined;
+    if (known) return known;
+    if (err.status === 401) return "bots.board.error.signIn";
+    if (err.status === 403) return "bots.board.error.forbidden";
+    if (err.status === 409) return "bots.board.error.changed";
+    if (err.status === 400) return "bots.board.error.request";
+    if (err.status >= 500) return "bots.board.error.server";
+    return "bots.board.error.refused";
   }
-  if (err instanceof Error && err.name === "TimeoutError") {
-    return "서버 응답이 늦어 작업 보드를 불러오지 못했습니다.";
-  }
-  if (err instanceof Error && err.name === "AbortError") {
-    return "요청이 취소됐습니다. 다시 시도해 주세요.";
-  }
+  if (err instanceof Error && err.name === "TimeoutError") return "bots.board.error.timeout";
+  if (err instanceof Error && err.name === "AbortError") return "bots.board.error.cancelled";
+  return "bots.board.error.offline";
+}
+
+function describeWorkBoardError(err: unknown, t: Translator["t"]): string {
   if (err instanceof Error && err.name === "Error" && isKoreanOnlyMessage(err.message)) {
     return err.message;
   }
-  return "서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.";
+  return t(workBoardErrorKey(err));
 }
 
 function isSameFilter(a: WorkBoardFilter, b: WorkBoardFilter): boolean {
@@ -571,13 +559,14 @@ function isSameFilter(a: WorkBoardFilter, b: WorkBoardFilter): boolean {
 }
 
 export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
+  const { t } = useI18n();
   const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
     createEmptyWorkBoardProjection(),
   );
   const [filter, setFilter] = useState(WORK_BOARD_NO_FILTER);
   const [loadedFilter, setLoadedFilter] = useState(WORK_BOARD_NO_FILTER);
   const [requesting, setRequesting] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ readonly cause: unknown } | null>(null);
   const queueRef = useRef({
     filter: WORK_BOARD_NO_FILTER,
     searchTimer: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -616,7 +605,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
         queue.moreFailed = false;
         setProjection(queue.projection);
         setLoadedFilter(requested);
-        setError(null);
+        setFailure(null);
       } catch (err) {
         if (queue.filter !== requested) continue;
         if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
@@ -625,7 +614,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
           continue;
         }
         queue.moreFailed = cursor !== null;
-        setError(describeWorkBoardError(err));
+        setFailure({ cause: err });
       }
       setRequesting(queue.more);
     }
@@ -650,7 +639,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
         queue.rowLimit = WORK_BOARD_PAGE_SIZE;
         queue.more = false;
         queue.moreFailed = false;
-        setError(null);
+        setFailure(null);
         void refresh();
       };
       if (search === queue.filter.search) load();
@@ -662,14 +651,14 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const loadMore = useCallback(() => {
     queueRef.current.more = true;
     setRequesting(true);
-    setError(null);
+    setFailure(null);
     return drain();
   }, [drain]);
 
   const retry = useCallback(() => {
     if (queueRef.current.moreFailed) return loadMore();
     setRequesting(true);
-    setError(null);
+    setFailure(null);
     return refresh();
   }, [loadMore, refresh]);
 
@@ -687,6 +676,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   );
 
   const filterReady = isSameFilter(filter, loadedFilter);
+  const error = failure ? describeWorkBoardError(failure.cause, t) : null;
   return {
     projection,
     snapshot,

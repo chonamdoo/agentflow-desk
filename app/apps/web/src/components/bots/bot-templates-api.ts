@@ -416,7 +416,7 @@ export async function fetchWorkBoardSnapshot(params?: {
     return WorkBoardSnapshotSchema.parse(payload);
   } catch (err) {
     console.error("[bot-templates-api] work board snapshot schema mismatch", err);
-    throw new Error("작업 보드 응답 형식이 올바르지 않습니다.");
+    throw new BotApiError("invalid_response", { status: res.status, code: "invalid_response" });
   }
 }
 

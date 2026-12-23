@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -22,7 +24,16 @@ test.beforeEach(async ({ page }) => {
     data: {},
   });
   expect(res.status()).toBeLessThan(300);
+  await setLanguage(page, "ko");
 });
+
+async function setLanguage(page: Page, language: "ko" | "en"): Promise<void> {
+  const res = await page.request.patch(`${server.url}/api/settings`, {
+    headers: auth(),
+    data: { appearance: { language } },
+  });
+  expect(res.status(), await res.text()).toBe(200);
+}
 
 async function createBot(page: Page, displayName: string, slug: string): Promise<string> {
   const res = await page.request.post(`${server.url}/api/bots`, {
@@ -78,6 +89,15 @@ test("work board collapsible panel shows a created bot run and persists after re
   await expect(toggleAfterReload).toContainText("진행 중 1");
   await toggleAfterReload.click();
   await expect(page.getByTestId("work-board-row-bot:wb-e2e-run-1")).toBeVisible();
+
+  await setLanguage(page, "en");
+  await page.reload();
+  await expect(toggleAfterReload).toContainText("In progress 1");
+  await toggleAfterReload.click();
+  await expect(page.getByTestId("work-board-row-bot:wb-e2e-run-1")).toContainText(
+    "Bot work · Running",
+  );
+  await expect(page.getByTestId("work-board-collapsible")).not.toContainText(/[가-힣]/);
 });
 
 test("work board retries a failed load, pages without duplicates and fits both themes", async ({
@@ -88,14 +108,25 @@ test("work board retries a failed load, pages without duplicates and fits both t
     await createRun(page, botId, `wb-page-${index}`, "RUNNING");
   }
 
-  const snapshotUrl = "**/api/bots/board?view=snapshot*";
-  await page.route(snapshotUrl, (route) => route.abort());
+  let failedLoads = 0;
+  page.on("requestfailed", (request) => {
+    if (request.url().includes("view=snapshot")) failedLoads += 1;
+  });
   await page.goto(`${server.url}/bots`);
+  await expect(page.getByTestId("work-board-toggle")).toContainText("진행 중");
+  await page.locator('a[href="/inbox"]').first().click();
+  await expect(page).toHaveURL(`${server.url}/inbox`);
+  await page.context().setOffline(true);
+  await page.goBack();
   await page.getByTestId("work-board-toggle").click();
   await expect(page.getByTestId("work-board-error")).toContainText("서버에 연결하지 못했습니다");
   await expect(page.getByTestId("work-board-collapsible")).not.toContainText("0");
-  await page.unroute(snapshotUrl);
+  const beforeRetry = failedLoads;
   await page.getByTestId("work-board-retry").click();
+  await expect.poll(() => failedLoads).toBeGreaterThan(beforeRetry);
+  await expect(page.getByTestId("work-board-error")).toBeVisible();
+  await page.context().setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByTestId("work-board-error")).toHaveCount(0);
 
   const rows = page.locator('[data-testid^="work-board-row-bot:"]');
@@ -217,16 +248,20 @@ test("work board recovers without losing a run when the server refuses a stale c
   await expect(page.getByTestId("work-board-row-bot:wb-stale-0")).toHaveCount(0);
 
   let refused = false;
-  await page.route("**/api/bots/board?view=snapshot*", async (route) => {
-    if (!route.request().url().includes("cursor=")) {
-      await (refused ? route.continue() : route.abort());
-      return;
-    }
-    const response = await route.fetch();
-    refused = response.status() === 409;
-    await route.fulfill({ response });
+  page.on("response", (response) => {
+    if (response.url().includes("cursor=") && response.status() === 409) refused = true;
   });
-  await createRun(page, botId, "wb-stale-new", "RUNNING");
+  const db = new DatabaseSync(join(server.home, "agentflow.db"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.prepare(
+      `INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at)
+       SELECT 'wb-stale-new', bot_id, domain, 'chain-stale-new', root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at + 1000
+       FROM bot_runs WHERE run_id = 'wb-stale-50'`,
+    ).run();
+  } finally {
+    db.close();
+  }
   await expect(page.getByTestId("work-board-row-bot:wb-stale-new")).toHaveCount(0);
   await page.getByTestId("work-board-load-more").click();
   await expect(page.getByTestId("work-board-row-bot:wb-stale-new")).toBeVisible();
