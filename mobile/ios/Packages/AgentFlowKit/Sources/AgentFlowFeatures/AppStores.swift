@@ -1171,6 +1171,13 @@ public final class AppStores {
         )
         self.halt = haltStore
 
+        let accountFailover = Self.makeAccountFailoverStore(
+            accountFailoverRepo: accountFailoverRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        )
+        self.accountFailover = accountFailover
+
         self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, send in
             let scope = HostScope(currentHost)
             let dispatch = scope.limit(send)
@@ -1251,7 +1258,10 @@ public final class AppStores {
                             attachments: input.attachments,
                             account: input.account
                         )
-                        let result = try await projectRepo.sendHomeProjectRequest(requestInput)
+                        let result = try await projectRepo.sendHomeProjectRequest(requestInput) {
+                            guard let account = input.account else { return }
+                            await MainActor.run { accountFailover.send(.newChatAccountUsed(account)) }
+                        }
                         let resolvedName: String = switch result {
                         case .delivered(_, _, let projectId, _):
                             projectsStore.state.projects.first(where: { $0.id == projectId })?.name ?? fallbackTargetName
@@ -1518,12 +1528,6 @@ public final class AppStores {
                 }
             }
         }
-
-        self.accountFailover = Self.makeAccountFailoverStore(
-            accountFailoverRepo: accountFailoverRepo,
-            currentHost: currentHost,
-            notifyIfUnauthorized: notifyIfUnauthorized
-        )
 
         qa.send(.restoreResumeAnchor)
 

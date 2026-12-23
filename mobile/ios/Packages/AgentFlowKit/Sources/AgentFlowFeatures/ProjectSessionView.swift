@@ -144,7 +144,10 @@ public struct ProjectSessionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if state.sessionId == sessionId, state.isUnavailable {
-                    ConversationUnavailableNotice { store.send(.forceRefresh) }
+                    ConversationUnavailableNotice {
+                        store.send(.forceRefresh)
+                        workItemsRefreshToken &+= 1
+                    }
                 } else if let workTasks, let workTaskBoard, let assignedTask {
                     AssignedWorkTask(ui: workTasks, board: workTaskBoard, task: assignedTask, resumeBlockedReason: resumeBlockedReason,
                                      blockedReason: questionBlockedReason(state, isConnected: isConnected),

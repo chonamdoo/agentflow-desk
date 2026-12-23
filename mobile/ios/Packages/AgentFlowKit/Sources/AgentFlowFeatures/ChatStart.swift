@@ -44,9 +44,14 @@ struct ChatStart {
         }
         if let latest = HomeRecentSessionResolver.latestNonArchived(
             in: projects, selectedProjectId: lastProject?.id, skippingWorkTasks: true
-        ) {
+        ) ?? HomeRecentSessionResolver.latestNonArchived(in: projects, selectedProjectId: nil, skippingWorkTasks: true) {
             return ChatStart(project: latest.project, session: latest.session)
         }
         return (lastProject ?? projects.first).map { ChatStart(project: $0, session: nil) }
+    }
+
+    static func waitsForSend(_ project: ProjectSummary?, _ state: OrchestratorState) -> Bool {
+        guard state.isSending, project?.id != state.selectedProjectId else { return false }
+        return project.flatMap { resolve([$0], last: nil)?.session } == nil
     }
 }

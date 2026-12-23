@@ -66,6 +66,7 @@ public struct RootView: View {
     @State private var drawerPresented = false
     @State private var drawerSearching = false
     @State private var switchingProject = false
+    @State private var showingStatusMenu = false
     private let lastChats = LastChatStore()
     @State private var keyboardVisible = false
     @AppStorage("desk.appearance") private var appearance = "system"
@@ -186,7 +187,7 @@ public struct RootView: View {
     }
 
     private func openOverallChat() {
-        guard !stores.orchestrator.state.isSending else { return }
+        guard !ChatStart.waitsForSend(nil, stores.orchestrator.state) else { return }
         stores.orchestrator.send(.dismissProjectRequestCard)
         stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
         router.showChat(.overall)
@@ -225,17 +226,26 @@ public struct RootView: View {
         switch chatStatus.action {
         case .pair: router.isPairingPresented = true
         case .openConfirmations: router.selectedTab = .confirmations
-        case .openSettings: router.push(.deviceSettings)
+        case .openSettings: showingStatusMenu = true
         }
     }
 
-    private func workspaceDrawer(currentProjectId: String?, onTarget: @escaping (ProjectSummary) -> Void) -> WorkspaceDrawer {
+    private func newChatWaits(_ project: ProjectSummary) -> Bool {
+        stores.orchestrator.state.isSending && project.id != stores.orchestrator.state.selectedProjectId
+    }
+
+    private func workspaceDrawer(
+        currentProjectId: String?,
+        waits: @escaping (ProjectSummary) -> Bool = { _ in false },
+        onTarget: @escaping (ProjectSummary) -> Void
+    ) -> WorkspaceDrawer {
         WorkspaceDrawer(
             quickAccessPresented: $drawerPresented,
             searching: $drawerSearching,
             onTarget: onTarget,
             orchestrator: stores.orchestrator,
             currentProjectId: currentProjectId,
+            waits: waits,
             connection: stores.connection,
             projects: stores.projects,
             appUpdates: stores.appUpdates,
@@ -364,7 +374,7 @@ public struct RootView: View {
                     chatHeader(title: titles.title, subtitle: titles.subtitle, canSwitch: true)
                         .background(palette.bg)
                 }
-                .modifier(workspaceDrawer(currentProjectId: projectId, onTarget: startNewChat))
+                .modifier(workspaceDrawer(currentProjectId: projectId, waits: newChatWaits, onTarget: startNewChat))
                 #if os(iOS)
                 .toolbar(.hidden, for: .navigationBar)
                 #endif
@@ -378,7 +388,7 @@ public struct RootView: View {
                 chatHeader(title: "AgentFlow", subtitle: nil, canSwitch: false)
                     .background(palette.homeCanvas)
             }
-            .modifier(workspaceDrawer(currentProjectId: nil, onTarget: startNewChat))
+            .modifier(workspaceDrawer(currentProjectId: nil, waits: newChatWaits, onTarget: startNewChat))
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             #endif
@@ -400,8 +410,9 @@ public struct RootView: View {
             unreadCount: stores.notifications.state.unreadCount,
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
-            newChatAccounts: newChatAccounts,
+            newChatSelection: newChatSelection,
             onTarget: { router.chat = $0 == nil ? .overall : .newChat },
+            onSwitchProject: switchProject,
             onOpenCard: open,
             onOpenConfirmations: { router.selectedTab = .confirmations },
             onOpenProjects: openProjects,
@@ -426,9 +437,8 @@ public struct RootView: View {
         )
     }
 
-    private var newChatAccounts: [AccountFailoverProvider: String] {
-        let settings = stores.accountFailover.state.settingsSlice
-        return stores.connection.state.canEditWorkspace && settings.allowConversationAccountSwitch ? settings.selectedNewChatAccounts : [:]
+    private var newChatSelection: NewChatSelection {
+        stores.connection.state.canEditWorkspace ? NewChatSelection(stores.accountFailover.state.settingsSlice) : .empty
     }
 
     private func openBots() {
@@ -448,6 +458,8 @@ public struct RootView: View {
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
             notifications: stores.notifications.state.items,
+            approvals: stores.inbox.state.approvals,
+            onRefreshRequests: { stores.reloadConversationRequests() },
             onOpen: open,
             onOpenSession: { session, project in
                 router.push(
@@ -559,9 +571,13 @@ public struct RootView: View {
                 allTitle: HomeStartCopy.overallChat,
                 allDetail: HomeStartCopy.overallChatDetail,
                 allSelected: router.chat == .overall,
+                waits: { ChatStart.waitsForSend($0, stores.orchestrator.state) },
                 choose: switchProject
             )
         }
+        .modifier(ChatStatusMenu(
+            isPresented: $showingStatusMenu, router: router, connection: stores.connection, appUpdates: stores.appUpdates
+        ))
         .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
             router.reconcileProjects(Set(ids))
         }
@@ -576,6 +592,9 @@ public struct RootView: View {
                 generation: stores.connection.state.pairedGeneration
             )
         })
+        .environment(\.materialAttachWaits) { [orchestrator = stores.orchestrator] projectId in
+            orchestrator.state.isSending && projectId != orchestrator.state.selectedProjectId
+        }
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
         #if canImport(UIKit)
@@ -621,6 +640,7 @@ public struct RootView: View {
         .onChange(of: router.linkNavigationEpoch) { _, _ in
             drawerPresented = false
             switchingProject = false
+            showingStatusMenu = false
             #if canImport(UIKit)
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
@@ -862,24 +882,13 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                selectedNewChatAccounts: newChatAccounts,
+                newChatSelection: newChatSelection,
+                onNewChatAccountUsed: { stores.accountFailover.send(.newChatAccountUsed($0)) },
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
-                    if router.homePath.last == .newProjectSession(projectId: projectId, projectName: projectName), router.selectedTab == .home {
-                        router.showChat(.session(
-                            projectId: projectId, sessionId: created.id, projectName: projectName, title: created.title
-                        ))
-                        return
-                    }
-                    router.replace(
-                        .newProjectSession(projectId: projectId, projectName: projectName),
-                        with: .projectSession(
-                            projectId: projectId,
-                            sessionId: created.id,
-                            projectName: projectName,
-                            initialTitle: created.title
-                        )
+                    router.openCreatedSession(
+                        created.id, title: created.title, projectId: projectId, projectName: projectName
                     )
                 },
                 onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in

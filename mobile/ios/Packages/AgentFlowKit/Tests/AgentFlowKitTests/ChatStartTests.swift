@@ -13,7 +13,7 @@ private struct QuietRealtimeClient: RoomRealtimeClient {
 
 @MainActor
 final class ChatStartTests: XCTestCase {
-    private let request = "POST /api/orchestration/home/project-request"
+    let request = "POST /api/orchestration/home/project-request"
 
     override func setUp() async throws {
         UserDefaults.standard.removeObject(forKey: LastChatStore.key)
@@ -56,7 +56,7 @@ final class ChatStartTests: XCTestCase {
         XCTAssertEqual(resolved(projects, "a", "old"), ["a", "a2"])
         XCTAssertEqual(resolved(projects, "gone", "x"), ["b", "b1"])
         XCTAssertEqual(resolved(projects, nil), ["b", "b1"])
-        XCTAssertEqual(resolved(projects, "empty"), ["empty", nil])
+        XCTAssertEqual(resolved(projects, "empty"), ["b", "b1"])
         XCTAssertEqual(resolved([project("empty")], nil), ["empty", nil])
         XCTAssertNil(ChatStart.resolve([], last: LastChat(projectId: "a", sessionId: "a1")))
     }
@@ -74,6 +74,14 @@ final class ChatStartTests: XCTestCase {
             XCTAssertEqual(resolved(projects, "a"), ["a", "a1"])
             XCTAssertEqual(resolved(projects, nil), ["a", "a1"])
         }
+    }
+
+    func testAProjectWithoutALiveChatFallsBackToTheNewestChat() {
+        let onlyArchived = project("a", [session("old", in: "a", at: 90, archived: true)])
+        let projects = [onlyArchived, project("b", [session("b1", in: "b", at: 30)])]
+        XCTAssertEqual(resolved(projects, "a", "old"), ["b", "b1"])
+        XCTAssertEqual(resolved(projects, "a", "gone"), ["b", "b1"])
+        XCTAssertEqual(resolved([onlyArchived], "a", "old"), ["a", nil])
     }
 
     func testEachComputerKeepsItsOwnLastChat() throws {
@@ -101,15 +109,23 @@ final class ChatStartTests: XCTestCase {
         XCTAssertEqual(router.chat, .unopened)
     }
 
-    private func openApp(_ snapshot: String) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
+    func openApp(
+        _ snapshot: String,
+        provider: String? = nil,
+        alsoPaired other: RemoteHostProfile? = nil
+    ) async throws -> (desk: ScreenActionDesk, stores: AppStores, router: AppRouter, screen: HostedScreen) {
         let desk = try await ScreenActionDesk()
+        if let other {
+            try await desk.profiles.saveProfile(other, bearerToken: "other-token")
+            _ = try await desk.profiles.selectProfile(id: desk.profile.id)
+        }
         desk.server.reply("GET /api/snapshot", snapshot)
         desk.server.reply("GET /api/health", #"{"ok":true}"#)
         desk.server.reply("GET /api/mobile/devices", #"{"devices":[]}"#)
         for id in ["a1", "a2", "b1", "pm-1"] {
             desk.server.reply(
                 "GET /api/sessions/\(id)",
-                #"{"session":{"id":"\#(id)","projectId":"\#(id == "b1" ? "b" : "a")","title":"대화 \#(id)","status":"idle","role":"agent"},"items":[]}"#
+                #"{"session":{"id":"\#(id)","projectId":"\#(id == "b1" ? "b" : "a")","title":"대화 \#(id)","status":"idle","role":"agent"\#(provider.map { #","provider":"\#($0)""# } ?? "")},"items":[]}"#
             )
         }
         resetDependencies()
@@ -129,7 +145,7 @@ final class ChatStartTests: XCTestCase {
     {"id":"b1","projectId":"b","title":"대화 b1","status":"idle","updatedAt":"2026-12-03T00:00:00.000Z"}]}
     """#
 
-    private func root(_ router: AppRouter) -> String? {
+    func root(_ router: AppRouter) -> String? {
         guard case .session(_, let id, _, _) = router.chat else { return nil }
         return id
     }
@@ -207,12 +223,112 @@ final class ChatStartTests: XCTestCase {
         XCTAssertEqual(HomeStartCopy.subtitle(stores.orchestrator.state), "총괄에게 요청")
     }
 
+    func testPickingAProjectFromTheTitleOfTheOverallChatOpensItsNewestChat() async throws {
+        let (_, stores, router, screen) = try await openApp(snapshot)
+        defer { screen.close() }
+        await waitForScreen("마지막 대화") { root(router) != nil }
+        router.showChat(.overall)
+        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+        await waitForScreen("전체 대화 제목") {
+            screen.settle()
+            return screen.identifiers().contains("home-composer-field")
+        }
+        XCTAssertTrue(screen.press("home-project-target"))
+        await waitForScreen("프로젝트 고르기") {
+            screen.settle()
+            return screen.identifiers().contains("project-choice-a")
+        }
+        XCTAssertTrue(screen.press("project-choice-a"))
+        await waitForScreen("고른 프로젝트의 최신 대화") { root(router) == "a2" }
+        XCTAssertEqual(LastChatStore().chat(on: "https://desk.tail.ts.net"), LastChat(projectId: "a", sessionId: "a2"))
+    }
+
+    func testTheStatusPillOfAChatOpensTheStatusMenu() async throws {
+        let (_, stores, router, screen) = try await openApp(snapshot)
+        defer { screen.close() }
+        await waitForScreen("마지막 대화") {
+            screen.settle()
+            return stores.projectSession.state.session != nil && screen.identifiers().contains("home-status-pill")
+        }
+        XCTAssertTrue(screen.press("home-status-pill"))
+        await waitForScreen("상태 메뉴") {
+            screen.settle()
+            let ids = screen.identifiers()
+            return ids.contains("device-menu-app-updates") && ids.contains("device-menu-connections")
+        }
+        XCTAssertEqual(router.homePath, [])
+    }
+
+    func testEachStatusMenuChoiceOpensItsScreen() {
+        let router = AppRouter()
+        ChatStatusMenuAction.updates.open(router)
+        ChatStatusMenuAction.settings.open(router)
+        ChatStatusMenuAction.connections.open(router)
+        XCTAssertEqual(router.homePath, [.appUpdates, .deviceSettings, .connectionSettings])
+        XCTAssertFalse(router.isPairingPresented)
+        ChatStatusMenuAction.pair.open(router)
+        XCTAssertTrue(router.isPairingPresented)
+    }
+
+    func testAChatMadeInTheProjectsTabBecomesTheChatTabsChat() {
+        let router = AppRouter()
+        router.showChat(.session(projectId: "a", sessionId: "a1", projectName: "a", title: "옛 대화"))
+        router.selectedTab = .projects
+        router.push(.newProjectSession(projectId: "b", projectName: "b"))
+        router.openCreatedSession("b9", title: "새 대화", projectId: "b", projectName: "b")
+        XCTAssertEqual(router.chat, .session(projectId: "b", sessionId: "b9", projectName: "b", title: "새 대화"))
+        XCTAssertEqual(router.selectedTab, .projects)
+        XCTAssertEqual(router.projectsPath, [.projectSession(projectId: "b", sessionId: "b9", projectName: "b", initialTitle: "새 대화")])
+    }
+
+    func testAChatOfAnUnknownProviderOpensAndShowsItsName() async throws {
+        for provider in ["nova-cli", "local-llm"] {
+            LastChatStore().remember(LastChat(projectId: "a", sessionId: "a1"), on: "https://desk.tail.ts.net")
+            let listed = snapshot.replacingOccurrences(of: #""status":"idle","#, with: #""status":"idle","provider":"\#(provider)","#)
+            let (_, stores, router, screen) = try await openApp(listed, provider: provider)
+            defer { screen.close() }
+            await waitForScreen("\(provider) 이름") {
+                screen.settle()
+                return stores.projectSession.state.session?.provider == provider && screen.texts().contains(provider)
+            }
+            XCTAssertEqual(root(router), "a1")
+        }
+    }
+
+    func testTheFirstMessageForAnUnknownProviderCarriesNoAccount() async throws {
+        for provider in ["nova-cli", "local-llm"] {
+            LastChatStore().remember(LastChat(projectId: "a", sessionId: nil), on: "https://desk.tail.ts.net")
+            let listed = #"{"projects":[{"id":"a","name":"독서 모임","path":"/a","defaultProvider":"\#(provider)"}],"sessions":[]}"#
+            let (desk, stores, router, screen) = try await openApp(listed)
+            defer { screen.close() }
+            await waitForScreen("\(provider) 새 대화") { router.chat == .newChat && stores.orchestrator.state.selectedProjectId == "a" }
+            desk.server.reply(
+                "POST /api/orchestration/projects/a/pm",
+                #"{"session":{"id":"pm-1","projectId":"a","title":"독서 모임 PM","status":"idle","role":"pm","provider":"\#(provider)"}}"#
+            )
+            desk.server.reply("POST /api/sessions/pm-1/messages", #"{"sessionId":"pm-1","status":"sent"}"#)
+            stores.orchestrator.send(.updateComposer("명단을 정리해 줘"))
+            stores.orchestrator.send(.updateAttachments([
+                ChatAttachmentDraft(id: "f1", name: "명단.txt", mimeType: "text/plain", dataBase64: "YWJj", sizeBytes: 3)
+            ]))
+            stores.orchestrator.send(.submitPrompt)
+            await waitForScreen("\(provider) 전달") { root(router) == "pm-1" }
+            let opened = desk.server.requests("POST /api/orchestration/projects/a/pm")
+            XCTAssertEqual(opened.count, 1, provider)
+            XCTAssertFalse(opened.first?.body.contains("accountId") == true, provider)
+            XCTAssertFalse(opened.first?.body.contains("provider") == true, provider)
+        }
+    }
+
     func testThePickedAccountIsUsedOnlyWhenItFitsTheProject() {
         let picked: [AccountFailoverProvider: String] = [.codex: "cx2"]
         XCTAssertEqual(NewChatAccount.resolve(defaultProvider: "codex", selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
         XCTAssertEqual(NewChatAccount.resolve(defaultProvider: nil, selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
         XCTAssertNil(NewChatAccount.resolve(defaultProvider: "claude", selected: picked))
         XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [.codex: "cx2", .claude: "cl2"]))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "nova-cli", selected: picked))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "local-llm", selected: picked))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [:]))
     }
 
     func testAComputerWithoutProjectsPointsToTheProjectsTab() async throws {

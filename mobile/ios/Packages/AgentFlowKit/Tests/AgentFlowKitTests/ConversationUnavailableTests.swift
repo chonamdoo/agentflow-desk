@@ -9,6 +9,7 @@ import XCTest
 @MainActor
 final class ConversationUnavailableTests: XCTestCase {
     private let session = "GET /api/sessions/s-pm"
+    private let workItems = "GET /api/sessions/s-pm/work-items"
     private let opened = #"{"session":{"id":"s-pm","projectId":"p","title":"봄 모집 준비","status":"idle","role":"pm","updatedAt":"2026-12-02T00:00:00.000Z"},"items":[{"sessionId":"s-pm","turnId":"t1","position":1,"item":{"id":"m-1","kind":"assistant_message","text":"저장된 내용"}}]}"#
 
     override func tearDown() async throws {
@@ -20,7 +21,8 @@ final class ConversationUnavailableTests: XCTestCase {
         HostedScreen(
             ProjectSessionView(
                 sessionId: "s-pm", projectName: "독서 모임", initialTitle: "대화", store: store,
-                realtimeClient: nil, sessionScope: .standard, hostId: "desk"
+                realtimeClient: nil, sessionScope: .standard, hostId: "desk",
+                workItemsRepository: LiveSessionWorkItemsRepository(api: desk.api, profileStore: desk.profiles)
             ),
             colorScheme: .light, width: 320
         )
@@ -58,7 +60,12 @@ final class ConversationUnavailableTests: XCTestCase {
             XCTAssertFalse(composers(screen).isEmpty, code)
 
             desk.server.reply(session, opened)
-            store.send(.forceRefresh)
+            let workItemReads = desk.server.requests(workItems).count
+            XCTAssertTrue(screen.press("conversation-unavailable-retry"), code)
+            await waitForScreen("\(code) 다시 확인") {
+                screen.settle()
+                return screen.element("conversation-unavailable") == nil && desk.server.requests(workItems).count > workItemReads
+            }
             await conversationAppeared(store, on: screen)
             XCTAssertFalse(store.state.isUnavailable, code)
             XCTAssertEqual(store.state.composerText, "쓰던 글", code)
@@ -74,7 +81,7 @@ final class ConversationUnavailableTests: XCTestCase {
         await conversationAppeared(store, on: screen)
         desk.server.reply(session, status: 403, #"{"error":{"code":"token_revoked","message":"denied"}}"#)
         store.send(.forceRefresh)
-        await waitForScreen("다시 연결 안내") { store.state.errorMessage != nil }
+        await waitForScreen("다시 연결 안내") { store.state.errorMessage?.contains("기기를 다시 연결해 주세요") == true }
         XCTAssertFalse(store.state.isUnavailable)
         XCTAssertEqual(store.state.session?.title, "봄 모집 준비")
     }

@@ -154,6 +154,8 @@ public enum HomeStartCopy {
     static let newChat = "새 대화"
     static let overallChat = "전체 프로젝트"
     static let overallChatDetail = "총괄에게 요청"
+    static let waitsForSend = "보내는 중이에요. 다 보내면 고를 수 있어요."
+    static let materialWaitsForSend = "보내는 중이에요. 다 보내면 이 자료로 요청을 쓸 수 있어요."
 
     static func subtitle(_ state: OrchestratorState) -> String {
         state.selectedProjectId == nil && !state.needsTargetReselection ? overallChatDetail : newChat

@@ -1813,6 +1813,14 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
+    @MainActor
+    func testProjectComposerSaysWhatToTypeInIt() async {
+        let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { _, _ in }
+        let screen = HostedScreen(ProjectSessionView(sessionId: "s1", projectName: "앱", initialTitle: "대화", store: store))
+        defer { screen.close() }
+        await waitForScreen("프로젝트 대화 안내 글") { screen.labels().contains("메시지 또는 작업을 입력하세요…") }
+    }
+
     private static func inspectHostedActionFrames<Content: View>(
         rootView: Content,
         size: CGSize
