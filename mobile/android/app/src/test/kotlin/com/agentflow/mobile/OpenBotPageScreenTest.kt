@@ -1,0 +1,149 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotPageSummary
+import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.OpenBotPageGuard
+import com.agentflow.mobile.ui.screens.PageClock
+import com.agentflow.mobile.ui.screens.pageTimeLeftMs
+import com.agentflow.mobile.viewmodel.BotParityViewModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
+class OpenBotPageScreenTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private class Owner : LifecycleOwner {
+        val registry = LifecycleRegistry.createUnsafe(this)
+        override val lifecycle: Lifecycle get() = registry
+    }
+
+    private val owner = Owner()
+    private val expired = mutableListOf<String>()
+    private var shownAgain = 0
+    private var now = PageClock(1_000_000L, 5_000L)
+
+    private fun page(expiresAt: Long?) = BotPageSummary(
+        pageId = "p1", botId = "b1", title = "주간 보고", sourceKind = "page_blocks_v1", currentVersion = 1L,
+        visibility = "private", expiresAt = expiresAt, revokedAt = null, createdAt = 1L, updatedAt = 1L,
+    )
+
+    private fun move(state: Lifecycle.State) {
+        compose.runOnIdle { owner.registry.currentState = state }
+        compose.waitForIdle()
+    }
+
+    private fun wait16Seconds() {
+        compose.mainClock.advanceTimeBy(16_000L)
+        compose.waitForIdle()
+    }
+
+    private fun guard(expiresAt: Long?) {
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                OpenBotPageGuard(page(expiresAt), { expired += it }, { shownAgain++ }) { now }
+            }
+        }
+        move(Lifecycle.State.RESUMED)
+    }
+
+    @Test
+    fun timeLeftUsesWhicheverClockMovedFurther() {
+        val opened = PageClock(1_000L, 100L)
+        assertEquals(9_000L, pageTimeLeftMs(11_000L, opened, PageClock(2_000L, 1_100L)))
+        assertEquals(1_000L, pageTimeLeftMs(11_000L, opened, PageClock(10_000L, 200L)))
+        assertTrue(pageTimeLeftMs(11_000L, opened, PageClock(500L, 20_000L)) <= 0)
+    }
+
+    @Test
+    fun aPageWithTimeLeftStaysAndOneThatRanOutCloses() {
+        guard(expiresAt = 1_030_000L)
+        wait16Seconds()
+        assertEquals(emptyList<String>(), expired)
+        now = PageClock(900_000L, 36_000L)
+        wait16Seconds()
+        assertEquals(listOf("p1"), expired)
+    }
+
+    @Test
+    fun comingBackChecksTheServerAndTheClockAtOnce() {
+        guard(expiresAt = 1_030_000L)
+        assertEquals(0, shownAgain)
+        move(Lifecycle.State.CREATED)
+        now = PageClock(1_060_000L, 65_000L)
+        move(Lifecycle.State.RESUMED)
+        assertEquals(1, shownAgain)
+        assertEquals(listOf("p1"), expired)
+    }
+
+    @Test
+    fun aPageWithoutAnEndNeverExpires() {
+        guard(expiresAt = null)
+        now = PageClock(9_000_000L, 9_000_000L)
+        wait16Seconds()
+        assertEquals(emptyList<String>(), expired)
+    }
+
+    @Test
+    fun theOpenViewerClosesWhenThePageIsRevoked() {
+        val desk = BotPageDesk()
+        val viewModel = BotParityViewModel(desk, desk)
+        compose.setContent {
+            val state by viewModel.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    BotParitySection(
+                        state = state,
+                        onRefresh = viewModel::refreshAll,
+                        onOpenPage = viewModel::openPageBundle,
+                        onClosePage = viewModel::closePageBundle,
+                        onRevokePage = viewModel::revokePage,
+                        onConfirmDashboard = {},
+                        onPageExpired = viewModel::expireOpenPage,
+                        onRecheckPage = viewModel::recheckOpenPage,
+                        onEditMemoryDraft = {},
+                        onSaveMemoryDraft = {},
+                        onApproveMemory = {},
+                        onForgetMemory = {},
+                        onToggleChecklistItem = { _, _, _ -> },
+                    )
+                }
+            }
+        }
+        compose.runOnIdle { viewModel.bind(botPageHost, "b1") }
+        compose.onNodeWithText("자료").performClick()
+        compose.onNodeWithText("열기").performScrollTo().performClick()
+        compose.onNodeWithText("처음 본문").assertExists()
+
+        compose.runOnIdle {
+            desk.revoke()
+            desk.changed()
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("처음 본문").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("철회된 자료라 화면에서 지웠습니다.").assertExists()
+    }
+}

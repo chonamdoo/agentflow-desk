@@ -58,6 +58,8 @@ fun BotParitySection(
     onClosePage: () -> Unit,
     onRevokePage: (String) -> Unit,
     onConfirmDashboard: (String) -> Unit,
+    onPageExpired: (String) -> Unit = {},
+    onRecheckPage: () -> Unit = {},
     onEditMemoryDraft: (BotMemoryDraft?) -> Unit,
     onSaveMemoryDraft: () -> Unit,
     onApproveMemory: (BotMemoryNote) -> Unit,
@@ -106,6 +108,7 @@ fun BotParitySection(
         }
         if (state.selectedPageBundle != null) {
             val bundle = state.selectedPageBundle
+            OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage)
             AlertDialog(
                 onDismissRequest = onClosePage,
                 title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },

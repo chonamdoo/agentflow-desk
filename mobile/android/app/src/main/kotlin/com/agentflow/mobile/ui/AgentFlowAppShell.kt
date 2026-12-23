@@ -1398,6 +1398,8 @@ fun AgentFlowAppShell(
                                     onRefresh = botParityViewModel::refreshAll,
                                     onOpenPage = botParityViewModel::openPageBundle,
                                     onClosePage = botParityViewModel::closePageBundle,
+                                    onPageExpired = botParityViewModel::expireOpenPage,
+                                    onRecheckPage = botParityViewModel::recheckOpenPage,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
