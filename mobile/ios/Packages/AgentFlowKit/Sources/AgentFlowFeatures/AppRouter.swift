@@ -20,7 +20,6 @@ public enum AppRoute: Hashable, Sendable {
     case qaList
     case qaDetail(afRun: String, requestId: String, platform: QaPlatform?, attempt: Int?)
     case hostModeResume
-    case stopHandoff(runId: String, exitCode: Int?)
     case notifications
     case settings
     case workflowSettings

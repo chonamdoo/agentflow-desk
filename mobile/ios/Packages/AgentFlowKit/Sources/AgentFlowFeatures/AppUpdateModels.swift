@@ -577,6 +577,7 @@ public enum AppUpdateIntent: Sendable, Equatable {
 public enum AppUpdateEffect: Sendable, Equatable {
     case fetchRelease(installed: InstalledAppIdentity, generation: Int)
     case persistAlertsEnabled(Bool)
+    case persistDeferredVersion(String?)
 }
 
 public struct AppUpdateReducer: MviReducer {
@@ -656,12 +657,12 @@ public struct AppUpdateReducer: MviReducer {
                     }
                     next.phase = .available(snapshot)
                 } else {
-                    next.deferredVersion = nil
                     next.releaseNotesExpanded = false
                     next.guideSheetPresented = false
                     next.phase = .current(snapshot)
                 }
-                return ReduceResult(state: next)
+                let forgotten = next.deferredVersion != state.deferredVersion
+                return ReduceResult(state: next, effects: forgotten ? [.persistDeferredVersion(next.deferredVersion)] : [])
             }
 
         case .toggleReleaseNotes:
@@ -692,7 +693,7 @@ public struct AppUpdateReducer: MviReducer {
                 next.deferredVersion = releaseKey
                 next.guideSheetPresented = false
             }
-            return ReduceResult(state: next)
+            return ReduceResult(state: next, effects: [.persistDeferredVersion(next.deferredVersion)])
 
         case .setAlertsEnabled(let enabled):
             next.alertsEnabled = enabled
@@ -728,6 +729,16 @@ public enum AppUpdatePreferences {
 
     public static func saveAlertsEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: alertsEnabledKey)
+    }
+
+    public static let deferredVersionKey = "app.updates.deferredVersion"
+
+    public static func loadDeferredVersion(defaults: UserDefaults = .standard) -> String? {
+        defaults.object(forKey: deferredVersionKey) as? String
+    }
+
+    public static func saveDeferredVersion(_ releaseKey: String?, defaults: UserDefaults = .standard) {
+        defaults.set(releaseKey, forKey: deferredVersionKey)
     }
 }
 
@@ -768,7 +779,8 @@ public enum AppUpdateStoreFactory {
             initialState: AppUpdateState(
                 installed: installed,
                 phase: initialPhase,
-                alertsEnabled: alertsEnabled
+                alertsEnabled: alertsEnabled,
+                deferredVersion: AppUpdatePreferences.loadDeferredVersion(defaults: defaults)
             ),
             reducer: AppUpdateReducer()
         ) { effect, dispatch in
@@ -780,6 +792,8 @@ public enum AppUpdateStoreFactory {
                 }
             case .persistAlertsEnabled(let enabled):
                 AppUpdatePreferences.saveAlertsEnabled(enabled, defaults: defaults)
+            case .persistDeferredVersion(let releaseKey):
+                AppUpdatePreferences.saveDeferredVersion(releaseKey, defaults: defaults)
             }
         }
     }
