@@ -23,12 +23,18 @@ object WorkActionMapper {
         AfActionRef(
             index = index,
             op = op,
-            label = PrimaryUiLabels.actionOpLabelKo(op, action.filledText("label") ?: action.filledText("decision")),
+            label = label(action) ?: return@mapIndexedNotNull null,
             actionKey = key,
             question = action.filledText("question"),
             choices = (action["choices"] as? JsonArray).orEmpty().mapNotNull(::choice),
             takesText = action.filledText("input") == TEXT_INPUT,
         )
+    }
+
+    fun label(element: JsonElement): String? {
+        val action = element as? JsonObject ?: return null
+        val op = action.filledText("op") ?: return null
+        return PrimaryUiLabels.actionOpLabelKo(op, action.filledText("label") ?: action.filledText("decision"))
     }
 
     fun actionKey(action: JsonObject): String? {

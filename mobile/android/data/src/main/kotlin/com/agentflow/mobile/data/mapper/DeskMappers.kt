@@ -513,7 +513,7 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     waitingKind = kind,
                     retryAtEpochMs = retryAt,
-                    kindTag = run.actions.firstOrNull()?.let { PrimaryUiLabels.actionOpLabelKo(it.op, it.label ?: it.decision) },
+                    kindTag = run.actions.firstOrNull()?.let(WorkActionMapper::label),
                     source = "작업",
                     projectId = project.id,
                     runId = run.run,

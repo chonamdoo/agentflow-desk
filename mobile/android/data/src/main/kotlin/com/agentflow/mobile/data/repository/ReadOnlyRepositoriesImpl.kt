@@ -69,7 +69,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-private fun HostConnectionRepository.requireHost() {
+internal fun HostConnectionRepository.requireHost() {
     if (activeProfile.value == null) throw HostNotConnectedException()
 }
 
