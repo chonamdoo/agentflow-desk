@@ -2,6 +2,7 @@ pub mod bot_approvals;
 pub mod bot_backups_onboarding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
+pub(crate) mod bot_local_import;
 pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;
