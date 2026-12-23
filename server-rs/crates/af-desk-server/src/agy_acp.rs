@@ -6336,7 +6336,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("af-acp-ci-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let log = dir.join("ci.log");
-        let script = dir.join("agy");
+        let script = dir.join("brand-new-llm");
         std::fs::write(
             &script,
             format!(
