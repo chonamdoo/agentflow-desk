@@ -158,7 +158,7 @@ pub(super) async fn run(
     speak(cx, &win, DRAFT, "0", Action::Draft).await?;
     drafted(cx, &win, DRAFT).await?;
     with_pane(cx, &win, |pane, _| pane.composer.clear())?;
-    open(cx, &win, BackendMsg::SelectBot(second)).await?;
+    open(cx, &win, BackendMsg::SelectBot(second.clone())).await?;
     drafted(cx, &win, "").await?;
     record(cx, &win, BUSY, "1").await?;
     with_pane(cx, &win, |pane, cx| {
@@ -180,6 +180,35 @@ pub(super) async fn run(
     }
     with_pane(cx, &win, |pane, cx| pane.set_estop(false, cx))?;
     drafted(cx, &win, "").await?;
+    record(cx, &win, LATE, "1").await?;
+    with_pane(cx, &win, |pane, cx| {
+        dictation::dictate(pane, Action::Send, cx);
+        pane.pause_target = Some(second.clone());
+        cx.notify();
+    })?;
+    if with_pane(cx, &win, |pane, _| pane.voice().is_some())? {
+        return Err("the stop bot question kept the microphone open".to_owned());
+    }
+    with_pane(cx, &win, |pane, cx| {
+        pane.pause_target = None;
+        cx.notify();
+    })?;
+    drafted(cx, &win, "").await?;
+    record(cx, &win, LATE, "1").await?;
+    win.handle
+        .update(cx, |_, window, cx| {
+            let pane = win.app.read(cx).bots_pane.clone();
+            pane.update(cx, |pane, cx| {
+                let bot = pane.active_bot().cloned().ok_or("no bot on screen")?;
+                dictation::dictate(pane, Action::Send, cx);
+                pane.edit_profile(&bot, window, cx);
+                Ok::<_, String>(())
+            })
+        })
+        .map_err(|e| e.to_string())??;
+    if with_pane(cx, &win, |pane, _| pane.voice().is_some())? {
+        return Err("editing the bot picture kept the microphone open".to_owned());
+    }
 
     win.handle
         .update(cx, |_, window, _| window.remove_window())

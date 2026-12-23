@@ -2759,7 +2759,7 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 
 pub struct BotsPane {
     profile: Option<bot_profile::Profile>,
-    pause_target: Option<String>,
+    pub(crate) pause_target: Option<String>,
     pause_focus: crate::ui_components::decision::DecisionFocus,
     pub focus_handle: FocusHandle,
     pub(crate) room_retry_focus: FocusHandle,
@@ -8432,7 +8432,7 @@ impl BotsPane {
         }
     }
 
-    fn active_bot(&self) -> Option<&BotListItemView> {
+    pub(crate) fn active_bot(&self) -> Option<&BotListItemView> {
         let id = self.selection.selected_bot_id()?;
         self.bots.iter().find(|b| b.bot_id == id)
     }

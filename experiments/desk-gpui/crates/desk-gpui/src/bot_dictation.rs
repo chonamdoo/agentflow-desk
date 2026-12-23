@@ -21,7 +21,7 @@ impl BotsPane {
     pub(crate) fn sync_dictation_place(&mut self, app: &crate::DeskApp) {
         let now = place(
             app.center_mode,
-            app.root_modal_open(),
+            app.root_modal_open() || self.own_modal_open(),
             self.composer_owner(),
         );
         if self
@@ -31,6 +31,10 @@ impl BotsPane {
         {
             self.dictation = None;
         }
+    }
+
+    fn own_modal_open(&self) -> bool {
+        self.pause_target.is_some() || self.profile.is_some()
     }
 
     pub(super) fn drop_closed_dictation(&mut self) {
@@ -101,7 +105,7 @@ impl DictationHost for BotsPane {
         let app = owner.read(cx);
         place(
             app.center_mode,
-            app.root_modal_open(),
+            app.root_modal_open() || self.own_modal_open(),
             self.composer_owner(),
         )
     }
@@ -121,7 +125,9 @@ impl DictationHost for BotsPane {
     }
 
     fn voice_kept(&self) -> bool {
-        !self.is_composer_closed() && !(self.search_open && self.search_focused)
+        !self.is_composer_closed()
+            && !self.own_modal_open()
+            && !(self.search_open && self.search_focused)
     }
 
     fn can_send_voice(&self) -> bool {
@@ -136,6 +142,7 @@ impl DictationHost for BotsPane {
         self.close_model_picker(cx);
         self.close_room_reply_picker(cx);
         self.close_composer_tools();
+        self.context_panel_for = None;
     }
 
     fn send_voice(&mut self, cx: &mut Context<Self>) {
