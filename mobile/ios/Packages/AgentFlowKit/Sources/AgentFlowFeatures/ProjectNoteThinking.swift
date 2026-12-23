@@ -121,12 +121,19 @@ final class ProjectNoteThinking {
             do {
                 let sessionId = try await client.startThinking(prompt)
                 await notes.clear(ifStill: text, from: editor, to: client)
+                guard Self.isSameComputer(editor, connection) else { return }
                 opened(sessionId)
             } catch {
                 failures[slot] = Self.message(for: error)
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                if case DomainError.unauthorized = error, Self.isSameComputer(editor, connection) {
+                    connection.send(.sessionUnauthorized)
+                }
             }
         }
+    }
+
+    private static func isSameComputer(_ editor: ProjectNotes.Editor, _ connection: ConnectionStore) -> Bool {
+        editor.scope.profile == DirectoryScope(connection.state).profile
     }
 
     private static func message(for error: Error) -> String {

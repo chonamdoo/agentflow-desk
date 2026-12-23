@@ -380,6 +380,41 @@ final class ProjectNoteThinkTests: XCTestCase {
         XCTAssertEqual(phone.desk.server.requests(create), [])
     }
 
+    func testAnAnswerThatArrivesAfterChangingTheComputerOpensNothing() async throws {
+        let phone = try await phone()
+        phone.desk.server.hold(held)
+        start("아이디어", on: phone) { _ in XCTFail("다른 컴퓨터에서 앞 컴퓨터의 대화를 열었습니다") }
+        await waitForScreen("요청이 서버에 닿음") { phone.desk.server.waiting(self.held) == 1 }
+        let other = try ScreenActionDesk.host("other")
+        phone.connection.send(.pairingSucceeded(other, attemptId: phone.connection.state.pairingAttemptId))
+        XCTAssertEqual(phone.connection.state.activeProfile?.id, other.id)
+        phone.notes.select(DirectoryScope(phone.connection.state))
+        phone.desk.server.release(held)
+        await waitForScreen("시작이 끝남") { !phone.notes.thinking.isSending(phone.editor) }
+        try await Task.sleep(for: .milliseconds(100))
+
+        let kept = await restarted(phone)
+        XCTAssertEqual(kept, "")
+    }
+
+    func testThinkingAndThePastListWorkWithAnyProvider() async throws {
+        let phone = try await phone()
+        let providers = ["claude", "codex", "agy", "local-llm"]
+        let listed = try await directory(providers.map { Self.row($0, provider: $0) }, on: phone)
+        XCTAssertEqual(Set(listed.thinkSessions.map(\.id)), Set(providers))
+        for provider in providers {
+            phone.desk.server.reply(create, #"{"status":"started","sessionId":"think-\#(provider)","provider":"\#(provider)"}"#)
+            var opened: [String] = []
+            start("생각 \(provider)", on: phone) { opened.append($0) }
+            await waitForScreen("\(provider) 대화가 열림") {
+                opened == ["think-\(provider)"] && !phone.notes.thinking.isSending(phone.editor)
+            }
+        }
+        let sent = phone.desk.server.requests(create).map(\.body)
+        XCTAssertEqual(sent.count, providers.count)
+        XCTAssertFalse(sent.contains { $0.contains("\"provider\"") || $0.contains("\"model\"") })
+    }
+
     func testTheConversationRouteStaysUntilTheConnectionChanges() {
         let router = AppRouter()
         router.selectedTab = .projects
