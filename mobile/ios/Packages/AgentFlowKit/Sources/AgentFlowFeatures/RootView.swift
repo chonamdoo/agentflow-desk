@@ -328,7 +328,7 @@ public struct RootView: View {
         return view
     }
 
-    private func workTasks(projectId: String, projectName: String) -> WorkTasksUi? {
+    func workTasks(projectId: String, projectName: String) -> WorkTasksUi? {
         let connection = stores.connection.state
         guard stores.projects.state.serverCapabilities.supportsWorkTasks,
               let profile = connection.activeProfile, let workspace = connection.workspace else { return nil }
@@ -838,6 +838,7 @@ public struct RootView: View {
              .workTask(let projectId, let sessionId, let projectName, let initialTitle):
             let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
+                .id(sessionId)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
                         ConversationTitle(

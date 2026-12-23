@@ -663,6 +663,7 @@ final class WorkTasksTests: XCTestCase {
         let (_, stores, router, screen) = try await openApp(capability: "available")
         defer { screen.close() }
         await waitForScreen("PM 대화") { stores.projectSession.state.session?.id == "s-pm" }
+        XCTAssertEqual(stores.projects.state.projects.first?.sessions.map(\.id), ["s-pm"])
         router.receive(AppLink(target: .session(id: "s-copy", projectName: "")))
         router.openPendingAppLink(connection: stores.connection.state, bots: [], projects: stores.projects.state.projects)
         XCTAssertEqual(
@@ -670,6 +671,90 @@ final class WorkTasksTests: XCTestCase {
             [.projectSession(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", initialTitle: "모집 문구")]
         )
         await appeared("assigned-work-task", on: screen)
+    }
+
+    func testAHiddenTaskConversationOpensFromItsNotifications() async throws {
+        let (desk, stores, router, screen) = try await openApp(capability: "available")
+        defer { screen.close() }
+        await waitForScreen("PM 대화") { stores.projectSession.state.session?.id == "s-pm" }
+        XCTAssertEqual(stores.projects.state.projects.first?.sessions.map(\.id), ["s-pm"])
+        let tap = try XCTUnwrap(NotificationTap.parse(
+            identifier: AppLink.workRequestIdentifier("wreq-1"), userInfo: ["sessionId": "s-copy", "projectId": "p"]
+        ))
+        router.handleNotificationTap(tap)
+        router.openPendingAppLink(connection: stores.connection.state, bots: [], projects: stores.projects.state.projects)
+        XCTAssertEqual(
+            router.homePath, [.workTask(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", title: "나눈 작업")]
+        )
+        await waitForScreen("알림에서 연 작업 대화") { stores.projectSession.state.session?.id == "s-copy" }
+        await appeared("assigned-work-task", on: screen)
+
+        router.pop()
+        let row = NotificationItem(
+            id: "wreq-2", title: "시안을 골라 주세요", kind: .needsYou, isError: false, createdAt: nil,
+            isApproval: false, needsYou: true, sessionId: "s-poster", projectId: "p"
+        )
+        router.openNotification(row, bots: [], projects: stores.projects.state.projects)
+        XCTAssertEqual(
+            router.homePath,
+            [.workTask(projectId: "p", sessionId: "s-poster", projectName: "독서 모임", title: "시안을 골라 주세요")]
+        )
+        await waitForScreen("알림 목록에서 연 작업 대화") { stores.projectSession.state.session?.id == "s-poster" }
+        await appeared("assigned-work-task", on: screen)
+        XCTAssertFalse(desk.server.requests("GET /api/sessions/s-poster").isEmpty)
+    }
+
+    func testAHiddenTaskConversationOpensFromItsPmConversation() async throws {
+        let (_, stores, router, screen) = try await openApp(capability: "available")
+        defer { screen.close() }
+        await appeared("work-tasks-strip", on: screen)
+        XCTAssertEqual(stores.projects.state.projects.first?.sessions.map(\.id), ["s-pm"])
+        await waitForScreen("작업 목록") { stores.workTasks.board != nil }
+        let ui = try XCTUnwrap(RootView(router: router, stores: stores).workTasks(projectId: "p", projectName: "독서 모임"))
+        let list = HostedScreen(
+            WorkTaskList(
+                ui: ui, board: try XCTUnwrap(stores.workTasks.board), currentSessionId: "s-pm", canWrite: true, close: {}
+            ),
+            width: 320
+        )
+        defer { list.close() }
+        XCTAssertTrue(list.press("work-task-t-copy"))
+        XCTAssertEqual(
+            router.homePath, [.workTask(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", title: "모집 문구")]
+        )
+        await waitForScreen("목록에서 연 작업 대화") { stores.projectSession.state.session?.id == "s-copy" }
+        await appeared("assigned-work-task", on: screen)
+        XCTAssertTrue(list.press("work-task-t-poster"))
+        XCTAssertEqual(
+            router.homePath, [.workTask(projectId: "p", sessionId: "s-poster", projectName: "독서 모임", title: "포스터 시안")]
+        )
+        await waitForScreen("다른 작업 대화") {
+            screen.settle()
+            return stores.projectSession.state.session?.id == "s-poster"
+        }
+    }
+
+    func testAHiddenTaskConversationOpensForAnyProvider() throws {
+        for provider in ["claude", "codex", "agy", "local-llm"] {
+            let sessions = [sessionJSON("s-pm", "봄 모집 준비"), sessionJSON("s-copy", "모집 문구")].map {
+                $0.replacingOccurrences(of: #""status":"idle""#, with: #""status":"idle","provider":"\#(provider)""#)
+            }
+            XCTAssertTrue(sessions.allSatisfy { $0.contains(provider) }, provider)
+            let project = try mapped(sessions)
+            XCTAssertEqual(project.sessions.map(\.id), ["s-pm"], provider)
+            XCTAssertEqual(project.taskSessions?.map(\.id), ["s-copy"], provider)
+            let router = AppRouter()
+            let row = NotificationItem(
+                id: "n-1", title: "소식", kind: .needsYou, isError: false, createdAt: nil,
+                isApproval: false, needsYou: true, sessionId: "s-copy", projectId: "p"
+            )
+            router.openNotification(row, bots: [], projects: [project])
+            XCTAssertEqual(
+                router.homePath,
+                [.projectSession(projectId: "p", sessionId: "s-copy", projectName: "독서 모임", initialTitle: "모집 문구")],
+                provider
+            )
+        }
     }
 
     func testTheTaskStripLeavesWithAConversationThePhoneMayNoLongerSee() async throws {
