@@ -5,13 +5,17 @@ import {
   FileText,
   Lock,
   RotateCcw,
-  Send,
   ShieldAlert,
   Square,
 } from "lucide-react";
 import { type ChangeEvent, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n";
-import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "../composer/composer-frame";
+import {
+  ComposerAttachButton,
+  ComposerFrame,
+  ComposerSubmitButton,
+  ComposerToolbar,
+} from "../composer/composer-frame";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -739,24 +743,23 @@ export function StudioSessionView({
               {session.status === "running" && (
                 <Button
                   type="button"
-                  size="sm"
-                  variant="destructive"
+                  size="icon-sm"
+                  variant="secondary"
+                  data-composer-stop=""
+                  className="rounded-full"
+                  aria-label={t("thread.stop")}
                   disabled={!canStop}
                   onClick={() => onStopSession?.(session.id)}
                 >
-                  <Square className="size-3" />
-                  중지
+                  <Square className="size-3 fill-current" />
                 </Button>
               )}
-              <Button
-                type="button"
-                size="sm"
-                disabled={!canSend || draft.trim().length === 0}
-                onClick={handleSend}
-              >
-                <Send className="size-3.5" />
-                전송
-              </Button>
+              {(session.status !== "running" || draft.trim().length > 0) && (
+                <ComposerSubmitButton
+                  disabled={!canSend || draft.trim().length === 0}
+                  onClick={handleSend}
+                />
+              )}
             </div>
           </ComposerToolbar>
         </ComposerFrame>

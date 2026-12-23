@@ -1,9 +1,4 @@
-import {
-  type InboxItem,
-  type InboxItemKind,
-  InboxSettlement,
-  isKnownInboxItemKind,
-} from "@codeden/contracts";
+import { type InboxItem, type InboxItemKind, isKnownInboxItemKind } from "@codeden/contracts";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
@@ -32,6 +27,7 @@ import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reduce
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
+import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function planBefore(transcript: TranscriptState, itemId: string): string | undefined {
@@ -88,11 +84,6 @@ function MirroredRequest({ item }: { item: InboxItem }) {
       {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
     </div>
   );
-}
-
-function settledNote(item: InboxItem): string | null {
-  const parsed = InboxSettlement.safeParse(item.resolution);
-  return parsed.success ? parsed.data.note : null;
 }
 
 export function inboxEntryId(itemId: string): string {
@@ -426,14 +417,7 @@ export function InboxEntry({
               <InboxActions item={item} />
             </div>
           )}
-          {resolved && (
-            <p className="text-2xs font-medium text-[var(--done,var(--status-done))]">
-              {t("inbox.resolved", {
-                ago: item.resolvedAt ? ago(item.resolvedAt, lang) : "",
-              }).trim()}
-              {settledNote(item) && ` · ${settledNote(item)}`}
-            </p>
-          )}
+          {resolved && <SettledLine item={item} />}
         </div>
       )}
     </article>
