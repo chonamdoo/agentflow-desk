@@ -7,7 +7,6 @@ SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 SERVER_CRATE="server-rs/crates/$SERVER_PKG"
 MERGED_BIN="all"
-MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
@@ -111,6 +110,8 @@ SERVER_PKGS=()
 SERVER_TARGETS=()
 SERVER_EXPR=""
 MERGED_NAMES=" "
+SUITE_PKGS=" "
+OTHER_SUITES=""
 OTHER_PKGS=()
 OTHER_EXPR=""
 NESTED_EXPR=""
@@ -138,10 +139,11 @@ add_server_target() {
   esac
 }
 
-load_merged() {
-  local names gated guarded name file
+load_suite() {
+  local pkg="$1" crate="server-rs/crates/$1" names guarded name file
+  local merged="server-rs/crates/$1/tests/suite/$MERGED_BIN.rs"
   local -a sources=()
-  [ -f "$MERGED_FILE" ] || die "합친 시험 목록이 없습니다: $MERGED_FILE"
+  [ -f "$merged" ] || die "합친 시험 목록이 없습니다: $merged"
   names="$(awk '
     function bad() { print "FAIL: " FILENAME ":" NR ": " $0 > "/dev/stderr"; failed = 1; exit 1 }
     /^$/ { if (path != "") bad(); next }
@@ -165,17 +167,30 @@ load_merged() {
     }
     { bad() }
     END { if (failed || path != "") exit 1 }
-  ' "$MERGED_FILE")" || die "$MERGED_FILE 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
+  ' "$merged")" || die "$merged 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
 
   for name in $names; do
-    file="$SERVER_CRATE/tests/$name.rs"
-    [ -f "$file" ] || die "$MERGED_FILE 가 없는 시험 파일을 가리킵니다: $file"
+    file="$crate/tests/$name.rs"
+    [ -f "$file" ] || die "$merged 가 없는 시험 파일을 가리킵니다: $file"
     sources+=("$file")
-    MERGED_NAMES="$MERGED_NAMES$name "
+    MERGED_NAMES="$MERGED_NAMES$pkg/$name "
   done
 
-  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$SERVER_CRATE"/tests/*/*.rs || true)"
-  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $MERGED_FILE 에서 빼세요: $guarded"
+  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$crate"/tests/*/*.rs || true)"
+  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $merged 에서 빼세요: $guarded"
+  SUITE_PKGS="$SUITE_PKGS$pkg "
+}
+
+load_package_suite() {
+  [ -f "server-rs/crates/$1/tests/suite/$MERGED_BIN.rs" ] || return 0
+  case "$SUITE_PKGS" in *" $1 "*) return 0 ;; esac
+  load_suite "$1"
+  OTHER_SUITES=1
+}
+
+load_merged() {
+  local gated name file
+  load_suite "$SERVER_PKG"
 
   gated=" $(awk '
     function flush() { if (in_test && gated) print name; name = ""; gated = 0 }
@@ -191,7 +206,7 @@ load_merged() {
     name="${file##*/}"
     name="${name%.rs}"
     case "$MERGED_NAMES$gated" in
-      *" $name "*) ;;
+      *" $SERVER_PKG/$name "* | *" $name "*) ;;
       *) add_server_target "$name" ;;
     esac
   done
@@ -202,6 +217,7 @@ add_line() {
   local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=() separate=() extra=()
   local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
   checked_name "$pkg"
+  [ "$pkg" = "$SERVER_PKG" ] || load_package_suite "$pkg"
   case "$spec" in
     flags:*) spec="${spec#flags:}" ;;
     *) die "SSOT 줄의 형식을 모릅니다: $pkg $spec" ;;
@@ -223,16 +239,13 @@ add_line() {
           i=$((i + 1))
           checked_name "${flags[$i]:-}"
           cargo_flags+=("$flag" "${flags[$i]}")
-          if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
-            case "$MERGED_NAMES" in
-              *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
-              *)
-                separate+=("${flags[$i]}")
-                kinds+=("(kind(test) & binary(=${flags[$i]}))")
-                ;;
-            esac
+          if [ "$flag" = "--test" ] && [[ "$MERGED_NAMES" == *" $pkg/${flags[$i]} "* ]]; then
+            merged+=("${flags[$i]}")
           else
             kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
+            if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
+              separate+=("${flags[$i]}")
+            fi
           fi
           ;;
         --features)
@@ -319,10 +332,30 @@ load_nested() {
   NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
 }
 
+select_other_targets() {
+  local metadata="$WORK_DIR/cargo.json" names name
+  [ -s "$metadata" ] \
+    || cargo metadata --format-version 1 --locked --manifest-path "$MANIFEST" > "$metadata" \
+    || return 1
+  names="$(jq -r --arg packages " ${OTHER_PKGS[*]} " --arg merged "$MERGED_NAMES" '
+    [.packages[] | .name as $pkg | select($packages | contains(" \($pkg) ")) | .targets[]
+      | select(.kind == ["test"] and ((.["required-features"] // []) | length) == 0)
+      | .name as $name | select($merged | contains(" \($pkg)/\($name) ") | not) | $name] | unique[]
+  ' "$metadata")" || return 1
+  [ -n "$names" ] || return 1
+  SELECT+=(--lib --bins)
+  for name in $names; do
+    SELECT+=(--test "$name")
+  done
+}
+
 group_select() {
   case "$1" in
     server) SELECT=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}") ;;
-    *) SELECT=("${OTHER_PKGS[@]}") ;;
+    *)
+      SELECT=("${OTHER_PKGS[@]}")
+      [ -z "$OTHER_SUITES" ] || select_other_targets || return 1
+      ;;
   esac
 }
 
@@ -337,7 +370,7 @@ group_expr() {
 nextest_group() {
   local group="$1" action="$2"
   shift 2
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
@@ -346,13 +379,13 @@ nextest_names() {
   nextest_group "$group" list --message-format oneline --color never > "$raw" \
     || die "cargo nextest list 가 실패했습니다 ($group)."
   [ -s "$raw" ] || die "nextest 가 고른 시험이 0건입니다 ($group)."
-  awk -v server="$SERVER_PKG" -v suite="$MERGED_BIN" '{
+  awk -v suites="$SUITE_PKGS" -v suite="$MERGED_BIN" '{
     id = $1
     name = substr($0, length(id) + 2)
     at = index(id, "::")
     pkg = at ? substr(id, 1, at - 1) : id
     target = at ? substr(id, at + 2) : "lib"
-    if (pkg == server && target == suite) {
+    if (target == suite && index(suites, " " pkg " ")) {
       at = index(name, "::")
       if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
       target = substr(name, 1, at - 1)
@@ -520,7 +553,7 @@ use_plain_server_bin() {
 
 build_group() {
   local group="$1" built="$WORK_DIR/$1.binaries.json"
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest list --locked --manifest-path "$MANIFEST" "${SELECT[@]}" \
     --list-type binaries-only --message-format json > "$built" || return 1
   [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
@@ -671,7 +704,7 @@ job_gate() {
       ;;
     server)
       case "$STATE_server_build" in
-        ok) if first_runs_done; then GATE=start; fi ;;
+        ok) case "$STATE_server_warm" in ok | fail) GATE=start ;; esac ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
@@ -767,6 +800,37 @@ work_tree_hash() (
   "${safe_git[@]}" write-tree
 )
 
+prune_objects() (
+  trap - EXIT INT TERM HUP
+  target="$1"
+  errors="$2"
+  dir="$target/debug/deps"
+  [ "$target" = "$TARGET_DIR" ] || [ ! -L "$target" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$target/debug" ] || return 0
+  rc=0
+  find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete 2> "$errors" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -s "$errors" ]; then
+    echo "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $dir" >&2
+    sed -n '1,3p' "$errors" >&2
+  fi
+)
+
+prune_old_objects() {
+  local target pid index=0 matched failed
+  local -a pids=()
+  for target in "$TARGET_DIR" "$PLAIN_TARGET_DIR" "$NESTED_TARGET_DIR"; do
+    prune_objects "$target" "$WORK_DIR/unpruned.$index" > "$WORK_DIR/pruned.$index" &
+    pids+=("$!")
+    index=$((index + 1))
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+  matched="$(cat "$WORK_DIR"/pruned.* | wc -l)"
+  failed="$(cat /dev/null "$WORK_DIR"/unpruned.* 2>/dev/null | wc -l)" || true
+  echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
+}
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   resolve_threads
@@ -774,6 +838,7 @@ run_all() {
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
   echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
+  prune_old_objects
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
