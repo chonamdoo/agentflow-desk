@@ -2604,3 +2604,61 @@ async fn a_keystore_locked_after_the_vault_was_read_refuses_remembered_connector
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a_refused_remembered_save_says_what_to_fix_without_showing_the_key_setting() {
+    let root = temp_root("refusal-reasons");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let slack = json!({
+        "id": "slack-reason",
+        "kind": "slack",
+        "label": "Slack",
+        "persistenceMode": "remember",
+        "secrets": { "botToken": "synthetic-reason-token" }
+    });
+    let post = || {
+        http_req(
+            srv.port(),
+            Method::POST,
+            "/api/connectors",
+            Some(slack.clone()),
+        )
+    };
+    let (status, _, saved) = post().await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    ks.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    srv.replace_test_vault(Arc::new(ServerVault::with_backends(
+        Some(data_dir.clone()),
+        ks.clone(),
+        Arc::new(MapEnvLookup::from_pairs([(
+            "AFDESK_VAULT_KEY",
+            "synthetic-wrong-key-value-7Q",
+        )])),
+    )));
+    let (status, _, refused) = post().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("서버를 다시 켜고 저장해 주세요"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+
+    ks.set_read_failure(None);
+    reopen_vault(&srv, &data_dir, &ks);
+    let vault_file = data_dir.join(VAULT_FILE_NAME);
+    fs::rename(&vault_file, root.join("moved-vault")).expect("move the file away");
+    fs::create_dir(&vault_file).expect("put a folder in its place");
+    let (status, _, refused) = post().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(VAULT_FILE_NAME), "{refused}");
+    assert!(message.contains("다시 저장해 주세요"), "{refused}");
+    assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

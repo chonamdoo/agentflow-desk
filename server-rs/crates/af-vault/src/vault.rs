@@ -535,7 +535,8 @@ impl SecretVault {
 
 fn unreadable_file(error: VaultError) -> VaultError {
     match error {
-        VaultError::IoFailure(_) | VaultError::InvalidEnvKey(_) => error,
+        VaultError::IoFailure(detail) => VaultError::VaultFileUnreadable(detail),
+        VaultError::InvalidEnvKey(_) => VaultError::VaultFileKeyInvalid,
         VaultError::ProtectedStorageUnavailable(_) => VaultError::VaultFileLocked,
         _ => VaultError::VaultFileDamaged,
     }

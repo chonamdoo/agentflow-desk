@@ -385,7 +385,7 @@ fn symlinked_vault_file_is_refused_fail_closed() {
     ));
     assert!(matches!(
         vault.set_secret("mcp.sym.key", "synthetic-val", PersistenceMode::Remember),
-        Err(VaultError::IoFailure(_))
+        Err(VaultError::VaultFileUnreadable(_))
     ));
     assert_eq!(fs::read_to_string(&decoy).expect("read decoy"), "decoy");
 
@@ -632,6 +632,57 @@ fn a_keystore_locked_after_the_file_was_read_refuses_only_remembered_saves() {
             .expect("memory only");
         assert_eq!(fs::read(&path).expect("read vault file"), on_disk);
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bad_key_setting_or_unreadable_file_is_refused_with_the_next_step_and_no_key_value() {
+    let dir = temp_dir("refusal-reasons");
+    let path = dir.join(VAULT_FILE_NAME);
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let open = |env: MapEnvLookup| {
+        SecretVault::new_with_backends(Some(dir.clone()), keystore.clone(), Arc::new(env))
+    };
+    save_known_secrets(&open(MapEnvLookup::empty()));
+    let on_disk = fs::read(&path).expect("read vault file");
+    let save = |vault: &SecretVault| {
+        vault.set_secret("mcp.new.token", "new-value", PersistenceMode::Remember)
+    };
+
+    keystore.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    let bad_value = "synthetic-wrong-key-value-7Q";
+    let misconfigured = open(MapEnvLookup::from_pairs([(
+        AFDESK_VAULT_KEY_ENV,
+        bad_value,
+    )]));
+    let refused = save(&misconfigured).expect_err("an unusable key setting");
+    assert_eq!(refused, VaultError::VaultFileKeyInvalid);
+    let shown = format!("{refused} {refused:?}");
+    assert!(shown.contains(AFDESK_VAULT_KEY_ENV), "{shown}");
+    assert!(shown.contains("서버를 다시 켜고 저장해 주세요"), "{shown}");
+    for part in ["synthetic-wrong", "key-value", "7Q"] {
+        assert!(!shown.contains(part), "{shown}");
+    }
+    assert_eq!(fs::read(&path).expect("read vault file"), on_disk);
+
+    keystore.set_read_failure(None);
+    let vault = open(MapEnvLookup::empty());
+    vault.check_remember_available().expect("readable");
+    let aside = dir.join("aside");
+    fs::rename(&path, &aside).expect("move the file away");
+    fs::create_dir(&path).expect("put a folder in its place");
+    let refused = save(&vault).expect_err("a file that cannot be read");
+    assert!(
+        matches!(refused, VaultError::VaultFileUnreadable(_)),
+        "{refused:?}"
+    );
+    let shown = refused.to_string();
+    assert!(shown.contains(VAULT_FILE_NAME), "{shown}");
+    assert!(shown.contains("다시 저장해 주세요"), "{shown}");
+    assert!(!shown.contains("new-value"), "{shown}");
+    fs::remove_dir(&path).expect("remove the folder");
+    fs::rename(&aside, &path).expect("put the file back");
+    save(&vault).expect("saved without a restart");
     let _ = fs::remove_dir_all(&dir);
 }
 
