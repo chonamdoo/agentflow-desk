@@ -727,10 +727,12 @@ impl Batch2State {
             "biometricKeyRegistered": bounded_biometric_key.is_some(),
             "biometricPublicKey": bounded_biometric_key,
         });
-        if let (Some(nid), Some(obj)) = (bound_node_id.as_ref(), device_record.as_object_mut()) {
-            obj.insert("nodeId".to_string(), json!(nid));
-            obj.insert("projectIds".to_string(), json!(allowed_project_ids));
-            obj.insert("platforms".to_string(), json!(allowed_platforms));
+        if bound_node_id.is_some() || !allowed_project_ids.is_empty() {
+            device_record["projectIds"] = json!(allowed_project_ids);
+        }
+        if let Some(nid) = &bound_node_id {
+            device_record["nodeId"] = json!(nid);
+            device_record["platforms"] = json!(allowed_platforms);
         }
 
         persist(&device_record).map_err(PairExchangeTxError::Persist)?;
