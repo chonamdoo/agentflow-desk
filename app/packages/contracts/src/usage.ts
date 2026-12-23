@@ -296,6 +296,18 @@ export const SubagentCost = z.object({
 });
 export type SubagentCost = z.infer<typeof SubagentCost>;
 
+export const SessionIdleCompaction = z.object({
+  owner: z.literal("user"),
+  source: z.literal("user_idle_setting"),
+  minUsedPercent: z.int().min(40).max(90),
+  minUsedTokens: z.int().nonnegative().nullable(),
+  cacheLifetimeMs: z.int().positive().nullable(),
+  wouldTrigger: z.boolean().nullable(),
+  blockedReason: z.string().min(1).nullable(),
+  idleCompactCount: z.int().nonnegative(),
+});
+export type SessionIdleCompaction = z.infer<typeof SessionIdleCompaction>;
+
 export const SessionCompactionPolicy = z.object({
   owner: CompactionOwner,
   source: CompactionSource,
@@ -312,6 +324,7 @@ export const SessionCompactionPolicy = z.object({
   deskCompactCount: z.int().nonnegative().optional(),
   providerCompactCount: z.int().nonnegative().optional(),
   countStatus: CompactionCountStatus.nullable().optional(),
+  idle: SessionIdleCompaction.nullable().optional(),
 });
 export type SessionCompactionPolicy = z.infer<typeof SessionCompactionPolicy>;
 
@@ -823,27 +836,13 @@ export const BudgetStatus = z.object({
   spentUsd: z.number().nonnegative(),
   percent: z.number().nonnegative(),
   state: z.enum(["ok", "warning", "exceeded"]),
+  costStatus: UsageCostStatus.optional(),
 });
 export type BudgetStatus = z.infer<typeof BudgetStatus>;
 
 /** `GET /api/usage/budgets`. */
 export const BudgetsResponse = z.object({ budgets: z.array(BudgetStatus) });
 export type BudgetsResponse = z.infer<typeof BudgetsResponse>;
-
-/** `GET /api/usage/projects/:id`: the project home spend card. */
-export const ProjectSpend = z.object({
-  projectId: Id,
-  todayUsd: z.number().nonnegative(),
-  last7Usd: z.number().nonnegative(),
-  monthUsd: z.number().nonnegative(),
-  estimated: z.boolean(),
-  /** Last 14 local days, oldest first. */
-  dailyUsd: z.array(z.number().nonnegative()),
-  topModel: z.string().nullable(),
-  budgets: z.array(BudgetStatus),
-  billing: z.record(ProviderId, BillingMode),
-});
-export type ProjectSpend = z.infer<typeof ProjectSpend>;
 
 export const AfRunUsageRow = z.object({
   afRun: z.string(),

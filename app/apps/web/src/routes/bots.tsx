@@ -188,7 +188,6 @@ export async function dispatchBotMessageOrFallback(
       readonly error: string;
       readonly code?: string;
       readonly statusCode?: number;
-      readonly fromChat: boolean;
     }
 > {
   const chatResult = await postBotMessage(botId, {
@@ -216,7 +215,6 @@ export async function dispatchBotMessageOrFallback(
       statusCode: chatResult.fallbackToRuns
         ? (chatResult.statusCode ?? 501)
         : chatResult.statusCode,
-      fromChat: true,
     };
   }
   const runResult = await postBotRun(botId, {
@@ -228,7 +226,6 @@ export async function dispatchBotMessageOrFallback(
       kind: "error",
       error: runResult.error,
       statusCode: runResult.statusCode,
-      fromChat: false,
     };
   }
   return { kind: "run", result: runResult };
@@ -1673,8 +1670,7 @@ function ScopedBotsPage({
                     rt.routineId === routineId
                       ? {
                           ...rt,
-                          precheckStatus: result.paused ? "paused" : "ok",
-                          lastTickResult: result.state,
+                          paused: result.paused,
                         }
                       : rt,
                   ),
