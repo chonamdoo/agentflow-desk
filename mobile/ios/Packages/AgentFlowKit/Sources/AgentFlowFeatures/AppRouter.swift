@@ -142,6 +142,21 @@ public final class AppRouter {
         selectedTab = .home
     }
 
+    func openCreatedSession(_ sessionId: String, title: String, projectId: String, projectName: String) {
+        let form = AppRoute.newProjectSession(projectId: projectId, projectName: projectName)
+        let created = ChatRoot.session(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title)
+        if homePath.last == form, selectedTab == .home {
+            showChat(created)
+            return
+        }
+        replace(form, with: .projectSession(
+            projectId: projectId, sessionId: sessionId, projectName: projectName, initialTitle: title
+        ))
+        if openedSession?.sessionId == sessionId {
+            chat = created
+        }
+    }
+
     func leavePreviousComputer() {
         projectDetailId = nil
         chat = .unopened
