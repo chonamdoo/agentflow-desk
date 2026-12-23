@@ -33,8 +33,7 @@ internal class Speaker {
     fun speak(text: String) {
         if (!ready || listening || text.isBlank()) return
         spokenChunks(text, TextToSpeech.getMaxSpeechInputLength()).forEachIndexed { index, chunk ->
-            val queue = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            engine?.speak(chunk, queue, null, "agentflow-read-aloud-$index")
+            engine?.speak(chunk, TextToSpeech.QUEUE_ADD, null, "agentflow-read-aloud-$index")
         }
     }
 

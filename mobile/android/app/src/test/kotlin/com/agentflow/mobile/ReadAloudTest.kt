@@ -12,20 +12,22 @@ import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.FinishedAnswers
 import com.agentflow.mobile.ui.LocalSpeaker
 import com.agentflow.mobile.ui.ReadFinishedAnswers
 import com.agentflow.mobile.ui.Speaker
 import com.agentflow.mobile.ui.SpokenAnswer
-import com.agentflow.mobile.ui.botAnswer
+import com.agentflow.mobile.ui.botAnswers
 import com.agentflow.mobile.ui.components.AndroidSpeechBackend
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.VoiceInputController
 import com.agentflow.mobile.ui.components.isListening
-import com.agentflow.mobile.ui.projectAnswer
+import com.agentflow.mobile.ui.projectAnswers
 import com.agentflow.mobile.ui.speechText
 import com.agentflow.mobile.ui.spokenChunks
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -47,54 +49,116 @@ class ReadAloudTest {
     private val old = SpokenAnswer("a1", "전에 받은 답")
     private val new = SpokenAnswer("a2", "새 답")
 
-    private fun FinishedAnswers.at(epoch: Int, answer: SpokenAnswer?, active: Boolean = false, stopped: Boolean = false) =
-        next(loaded = true, loadEpoch = epoch, active = active, stopped = stopped, answer = answer)
+    private fun FinishedAnswers.at(epoch: Int, vararg answers: SpokenAnswer, stopped: Boolean = false) =
+        next(loaded = true, loadEpoch = epoch, stopped = stopped, answers = answers.toList())
 
-    private fun opened(answer: SpokenAnswer? = old) = FinishedAnswers().apply {
-        next(loaded = false, loadEpoch = 0, active = false, stopped = false, answer = null)
-        at(1, answer)
+    private fun opened() = FinishedAnswers().apply {
+        next(loaded = false, loadEpoch = 0, stopped = false, answers = emptyList())
+        at(1, old)
     }
+
+    private val none = emptyList<SpokenAnswer>()
 
     @Test
     fun aNewAnswerIsReadOnce() {
         val answers = opened()
-        assertNull(answers.at(1, null, active = true))
-        assertNull(answers.at(1, new, active = true))
-        assertEquals(new, answers.at(1, new))
-        assertNull(answers.at(1, new))
+        assertEquals(none, answers.at(1, old))
+        assertEquals(listOf(new), answers.at(1, old, new))
+        assertEquals(none, answers.at(1, old, new))
     }
 
     @Test
     fun answersThatWereAlreadyThereStaySilent() {
         val answers = opened()
-        assertNull(answers.at(1, old))
-        assertNull(answers.at(2, new))
-        assertNull(answers.at(2, new))
+        assertEquals(none, answers.at(1, old))
+        assertEquals(none, answers.at(2, old, new))
+        assertEquals(none, answers.at(2, old, new))
     }
 
     @Test
     fun aScreenShownBeforeItsFreshLoadIgnoresWhatWasKept() {
         val answers = FinishedAnswers()
-        assertNull(answers.at(4, old))
-        assertNull(answers.at(4, new))
-        assertNull(answers.at(5, SpokenAnswer("a3", "자리를 비운 사이")))
+        assertEquals(none, answers.at(4, old))
+        assertEquals(none, answers.at(4, old, new))
+        assertEquals(none, answers.at(5, old, new, SpokenAnswer("a3", "자리를 비운 사이")))
     }
 
     @Test
     fun aTurnStillRunningWhenTheChatComesBackIsReadWhenItEnds() {
         val answers = opened()
-        assertNull(answers.at(2, null, active = true))
-        assertEquals(new, answers.at(2, new))
+        assertEquals(none, answers.at(2, old))
+        assertEquals(listOf(new), answers.at(2, old, new))
     }
 
     @Test
     fun aStoppedTurnIsNotReadAndTheNextOneIs() {
         val answers = opened()
-        assertNull(answers.at(1, null, active = true, stopped = true))
-        assertNull(answers.at(1, new))
-        assertNull(answers.at(1, null, active = true))
+        assertEquals(none, answers.at(1, old, stopped = true))
+        assertEquals(none, answers.at(1, old, new))
         val next = SpokenAnswer("a3", "다음 답")
-        assertEquals(next, answers.at(1, next))
+        assertEquals(listOf(next), answers.at(1, old, new, next))
+    }
+
+    @Test
+    fun answersThatFinishWhileTheNextMessageWaitsAreReadInOrder() {
+        val screen = FinishedAnswers()
+        fun read(epoch: Int, vararg messages: ProjectSessionMessage) =
+            screen.next(true, epoch, false, projectAnswers(messages.toList())).map { it.id }
+        val q1 = project("q1", BotChatRole.USER)
+        val q2 = project("q2", BotChatRole.USER)
+        val a1 = project("a1", BotChatRole.ASSISTANT)
+        val a2 = project("a2", BotChatRole.ASSISTANT)
+        read(0)
+        read(1, q1)
+        assertEquals(emptyList<String>(), read(1, q1, q2))
+        assertEquals(listOf("a1"), read(1, q1, q2, a1))
+        assertEquals(listOf("a2"), read(1, q1, q2, a1, a2))
+        val a3 = project("a3", BotChatRole.ASSISTANT)
+        val a4 = project("a4", BotChatRole.ASSISTANT)
+        assertEquals(listOf("a3", "a4"), read(1, q1, q2, a1, a2, a3, a4))
+    }
+
+    @Test
+    fun aBotAnswerIsReadWhileTheNextOneIsStillBeingWritten() {
+        val q1 = bot("q1", BotChatRole.USER, BotMessagePhase.DONE)
+        val q2 = bot("q2", BotChatRole.USER, BotMessagePhase.DONE)
+        val writing = bot("a2", BotChatRole.ASSISTANT, BotMessagePhase.PENDING)
+        val first = bot("a1", BotChatRole.ASSISTANT, BotMessagePhase.PASS1)
+        assertEquals(emptyList<String>(), botAnswers(listOf(q1, first, q2, writing)).map { it.id })
+        val done = first.copy(phase = BotMessagePhase.DONE)
+        assertEquals(listOf("a1"), botAnswers(listOf(q1, done, q2, writing)).map { it.id })
+        val unfinished = first.copy(phase = BotMessagePhase.UNKNOWN, isFinal = false)
+        assertEquals(emptyList<String>(), botAnswers(listOf(q1, unfinished)).map { it.id })
+    }
+
+    @Test
+    fun twoNewAnswersAreQueuedOneAfterTheOther() {
+        val (speaker, engine) = readySpeaker()
+        reader(speaker)
+        compose.runOnIdle { answers = listOf(old, new, SpokenAnswer("a3", "그다음 답")) }
+        compose.waitForIdle()
+        assertEquals(listOf("새 답", "그다음 답"), engine.spokenTextList)
+        assertEquals(TextToSpeech.QUEUE_ADD, engine.queueMode)
+    }
+
+    @Test
+    fun comparisonsSurviveWhileTagsAreDropped() {
+        assertEquals(
+            "지연이 < 100ms예요. 둘째 문장이에요. 처리량은 > 50이에요.",
+            speechText("지연이 < 100ms예요.\n둘째 문장이에요. 처리량은 > 50이에요."),
+        )
+        assertEquals("a < b이고 c -> d예요. a <b && c> d", speechText("`a < b`이고 `c -> d`예요. a <b && c> d"))
+        assertEquals("목록은 List<String>이에요.", speechText("목록은 `List<String>`이에요."))
+        assertEquals("줄 바꿈 링크", speechText("<!-- 메모 -->줄<br/>바꿈 <a href=\"https://example.com\">링크</a>"))
+    }
+
+    @Test
+    fun thinkingWithoutAnOpeningTagOrWithAnOpenFenceIsNotSpoken() {
+        assertEquals("답이에요.", speechText("따져 봄. 더 따져 봄.</think>답이에요."))
+        assertEquals("답이에요.", speechText("<think>\n```\nrm x\n</think>\n답이에요."))
+        assertEquals("답이에요.", speechText("```\nrm x\n</thinking>답이에요."))
+        assertEquals("앞 답이에요.", speechText("앞 <think>따져 봄</think> 답이에요."))
+        assertEquals("예시예요. 끝이에요.", speechText("예시예요.\n```\n</think>\n```\n끝이에요."))
     }
 
     private fun project(id: String, role: BotChatRole, error: Boolean = false) =
@@ -106,12 +170,13 @@ class ReadAloudTest {
     @Test
     fun failedAnswersAndOpenQuestionsHaveNothingToRead() {
         val asked = project("q", BotChatRole.USER)
-        val answer = project("a", BotChatRole.ASSISTANT)
-        assertEquals("a", projectAnswer(listOf(asked, answer))?.id)
-        assertNull(projectAnswer(listOf(asked, answer, project("q2", BotChatRole.USER))))
-        assertNull(projectAnswer(listOf(asked, answer, project("e", BotChatRole.SYSTEM, error = true))))
-        assertEquals("a", botAnswer(listOf(bot("a", BotChatRole.ASSISTANT, BotMessagePhase.DONE)))?.id)
-        assertNull(botAnswer(listOf(bot("a", BotChatRole.ASSISTANT, BotMessagePhase.FAILED))))
+        val error = project("e", BotChatRole.SYSTEM, error = true)
+        val question = project("uq", BotChatRole.ASSISTANT)
+            .copy(userQuestion = SessionUserQuestion("r1", "in_progress", persistentListOf()))
+        assertEquals(emptyList<String>(), projectAnswers(listOf(asked, error)).map { it.id })
+        assertEquals(emptyList<String>(), projectAnswers(listOf(asked, question)).map { it.id })
+        assertEquals(listOf("a"), projectAnswers(listOf(asked, project("a", BotChatRole.ASSISTANT), question)).map { it.id })
+        assertEquals(emptyList<String>(), botAnswers(listOf(bot("a", BotChatRole.ASSISTANT, BotMessagePhase.FAILED))).map { it.id })
     }
 
     @Test
@@ -141,20 +206,20 @@ class ReadAloudTest {
     }
 
     private var epoch by mutableStateOf(0)
-    private var answer by mutableStateOf<SpokenAnswer?>(null)
+    private var answers by mutableStateOf(emptyList<SpokenAnswer>())
     private var conversation by mutableStateOf("c1")
     private var prefs by mutableStateOf(DevicePrefsState(readAloud = true))
 
     private fun reader(speaker: Speaker) {
         compose.setContent {
             ReadFinishedAnswers(
-                screen = "s", conversation = conversation, loaded = epoch > 0, loadEpoch = epoch, active = false,
-                stopped = false, answer = answer, prefs = prefs, speaker = speaker,
+                screen = "s", conversation = conversation, loaded = epoch > 0, loadEpoch = epoch,
+                stopped = false, answers = answers, prefs = prefs, speaker = speaker,
             )
         }
         compose.runOnIdle {
             epoch = 1
-            answer = old
+            answers = listOf(old)
         }
         compose.waitForIdle()
     }
@@ -164,7 +229,7 @@ class ReadAloudTest {
         val (speaker, engine) = readySpeaker()
         reader(speaker)
         assertNull(engine.lastSpokenText)
-        compose.runOnIdle { answer = new }
+        compose.runOnIdle { answers = listOf(old, new) }
         compose.waitForIdle()
         assertEquals("새 답", engine.lastSpokenText)
 
@@ -173,7 +238,7 @@ class ReadAloudTest {
         assertTrue(engine.isStopped)
 
         compose.runOnIdle { prefs = DevicePrefsState(readAloud = false) }
-        compose.runOnIdle { answer = SpokenAnswer("a3", "꺼진 뒤의 답") }
+        compose.runOnIdle { answers = listOf(old, new, SpokenAnswer("a3", "꺼진 뒤의 답")) }
         compose.waitForIdle()
         assertEquals("새 답", engine.lastSpokenText)
     }
