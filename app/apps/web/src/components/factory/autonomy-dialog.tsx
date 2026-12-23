@@ -38,10 +38,10 @@ export function ExperimentalBadge({ className }: { className?: string }) {
 function Requirement({ ok, children }: { ok: boolean; children: ReactNode }) {
   return (
     <li className="flex items-start gap-2 text-xs" data-ok={ok}>
-      <span className="mk mt-px size-4 shrink-0" data-r={ok ? "ok" : "no"}>
-        {ok ? <Check className="size-3" aria-hidden /> : <X className="size-3" aria-hidden />}
+      <span className="mk shrink-0" data-r={ok ? "ok" : "no"}>
+        {ok ? <Check className="size-4" aria-hidden /> : <X className="size-4" aria-hidden />}
       </span>
-      <span className="min-w-0">{children}</span>
+      <span className="min-w-0 pt-1">{children}</span>
     </li>
   );
 }
@@ -94,7 +94,12 @@ export function AutonomyDialog({
     mutationFn: () =>
       client.factory.setMode(project.id, {
         mode,
-        ...(factory ? { limits, ...(tuning ? { tuning } : {}) } : {}),
+        ...(factory
+          ? {
+              limits: mode === "dark_factory" ? { ...limits, specApproval: false } : limits,
+              ...(tuning ? { tuning } : {}),
+            }
+          : {}),
       }),
     onMutate: () => project.autonomyMode,
     onSuccess: (res, _, previousMode) => {

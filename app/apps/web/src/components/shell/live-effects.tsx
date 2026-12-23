@@ -1,6 +1,7 @@
 import {
   type InboxItem,
   isAgentEnvelope,
+  isBotEnvelope,
   type Snapshot,
   type UiLanguage,
 } from "@codeden/contracts";
@@ -19,10 +20,11 @@ import {
 } from "@/lib/attention/updates";
 import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
-import { onLiveEvent } from "@/lib/realtime";
+import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
+import { SIDEBAR_BOTS_QUERY_KEY } from "./sidebar/sidebar-bots";
 import { useAttention } from "./use-attention";
 
 const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
@@ -76,7 +78,12 @@ export function LiveEffects() {
   useAttention();
 
   useEffect(() => {
-    return onLiveEvent((env) => {
+    const refreshBots = () => {
+      void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+    };
+    const offBot = onBotEvent(refreshBots);
+    const offLive = onLiveEvent((env) => {
+      if (isBotEnvelope(env)) refreshBots();
       if (
         isAgentEnvelope(env) &&
         env.payload.type === "turn.failed" &&
@@ -124,6 +131,10 @@ export function LiveEffects() {
         platform.notify(view.title, { body: view.description, tag: batch.id, onClick: open });
       }
     });
+    return () => {
+      offBot();
+      offLive();
+    };
   }, [queryClient, navigate, grouper]);
 
   // Read the final message aloud when any session's turn completes (§11.3).
