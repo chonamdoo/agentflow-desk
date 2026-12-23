@@ -168,6 +168,7 @@ async fn regression_watch_failure_pauses_once_starts_nothing_and_survives_restar
             "since": "2025-12-05T00:00:00Z",
             "until": "2025-12-05T02:00:00Z",
             "humanReason": null,
+            "deploymentRecord": null,
             "revert": null
         })
     );

@@ -401,6 +401,58 @@ async fn regression_deploy_reads_only_what_is_set_and_turned_on() {
     env.finish().await;
 }
 
+#[tokio::test]
+async fn regression_deploy_says_when_the_named_environments_have_no_deployment_record() {
+    let num = 2_122;
+    let env = watching_env("deploy-no-record", limits(&["production"], None)).await;
+    merge_with_green_ci(&env, num).await;
+    env.pass().await;
+    assert_eq!(result(&env, num), WatchResult::Watching);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["deploymentRecord"], Value::Null);
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(&env, num), WatchResult::Unknown);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["deploymentRecord"], json!("none"));
+    assert_eq!(drafts(&env), Vec::new());
+    assert_eq!(loop_field(&env, "pausedReason"), Value::Null);
+
+    merge_with_green_ci(&env, num + 1).await;
+    env.gh
+        .deployment_data
+        .set_list_error(Some(PortError::TimedOut("gh api".into())));
+    env.pass().await;
+    env.clock.advance(DEFAULT_WATCH_SECONDS);
+    env.pass().await;
+    assert_eq!(result(&env, num + 1), WatchResult::Unknown);
+    let shown = listed_post_merge(&env, num + 1).await;
+    assert_eq!(shown["deploymentRecord"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn regression_deploy_health_still_fails_when_there_is_no_deployment_record() {
+    let num = 2_124;
+    let both = limits(&["production"], Some(SHOP));
+    let (env, health) = health_env("deploy-no-record-health", both).await;
+    revertable(&env, num);
+    merge_with_green_ci(&env, num).await;
+    health.set_answer(Some(503));
+    for _ in 0..3 {
+        env.pass().await;
+        env.clock.advance(60);
+    }
+    assert_eq!(result(&env, num), WatchResult::Failed);
+    let shown = listed_post_merge(&env, num).await;
+    assert_eq!(shown["source"], json!("health"));
+    assert_eq!(shown["deploymentRecord"], json!("none"));
+    env.pass().await;
+    assert_eq!(reason(&env, num), Some(HumanReason::PreviousNotGreen));
+    assert_eq!(drafts(&env), Vec::new());
+    env.finish().await;
+}
+
 async fn read_settings(env: &BuildEnv) -> Value {
     let snapshot = get(env, "/api/snapshot").await;
     snapshot["projects"]

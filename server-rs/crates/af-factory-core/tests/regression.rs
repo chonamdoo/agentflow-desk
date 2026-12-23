@@ -6,8 +6,8 @@ use af_factory_core::{
     REVERT_LOOKUP_LIMIT, RevertCheck, RevertComparison, RevertCreation, RevertFacts,
     RevertPrRecord, SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile,
     TreeListing, WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
-    check_revert_conditions, compare_revert, decide_watch, desired_inbox, judge_ci,
-    judge_deployments, next, plan,
+    check_revert_conditions, compare_revert, decide_watch, desired_inbox, has_no_deployment_record,
+    judge_ci, judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;
@@ -166,6 +166,31 @@ fn regression_deployment_judges_each_state() {
             "{state}"
         );
     }
+}
+
+#[test]
+fn regression_deployment_record_is_missing_only_when_the_list_was_read_and_has_none() {
+    let named = ["staging".to_string(), "production".to_string()];
+    let elsewhere = [deployment(1, 10, "preview", &["success"])];
+    let one = [deployment(1, 10, "production", &["success"])];
+    assert!(has_no_deployment_record(&named, Some(&[])));
+    assert!(has_no_deployment_record(&named, Some(&elsewhere)));
+    assert!(!has_no_deployment_record(&named, Some(&one)));
+    assert!(!has_no_deployment_record(&named, None));
+    assert!(!has_no_deployment_record(&[], Some(&[])));
+}
+
+#[test]
+fn regression_record_saved_without_the_deployment_field_reads_as_not_missing() {
+    let saved = serde_json::json!({
+        "result": "unknown",
+        "failedSignals": [],
+        "since": SINCE,
+        "until": UNTIL,
+    });
+    let record: PostMergeRecord = serde_json::from_value(saved.clone()).expect("record");
+    assert!(!record.outcome.no_deployment_record);
+    assert_eq!(serde_json::to_value(&record).expect("json"), saved);
 }
 
 #[test]
@@ -1364,6 +1389,7 @@ fn failed_record() -> PostMergeRecord {
         outcome: WatchOutcome {
             result: WatchResult::Failed,
             failed_signals: vec![SignalSource::Deployment, SignalSource::Health],
+            no_deployment_record: false,
         },
         since: SINCE,
         until: UNTIL,
@@ -1476,6 +1502,7 @@ fn outcome(result: WatchResult, failed_signals: &[SignalSource]) -> WatchOutcome
     WatchOutcome {
         result,
         failed_signals: failed_signals.to_vec(),
+        no_deployment_record: false,
     }
 }
 

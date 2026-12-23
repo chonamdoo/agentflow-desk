@@ -97,6 +97,8 @@ pub struct WatchOutcome {
     pub result: WatchResult,
     #[serde(default)]
     pub failed_signals: Vec<SignalSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_deployment_record: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +173,7 @@ impl PostMergeRecord {
             outcome: WatchOutcome {
                 result: WatchResult::Watching,
                 failed_signals: Vec::new(),
+                no_deployment_record: false,
             },
             since,
             until,
@@ -451,6 +454,18 @@ pub fn judge_deployments(
     combine_verdicts(&verdicts)
 }
 
+pub fn has_no_deployment_record(
+    environments: &[String],
+    deployments: Option<&[Deployment]>,
+) -> bool {
+    !environments.is_empty()
+        && deployments.is_some_and(|listed| {
+            environments
+                .iter()
+                .all(|environment| newest_deployment(environment, listed).is_none())
+        })
+}
+
 impl HealthProgress {
     pub fn start(url: impl Into<String>) -> Self {
         Self {
@@ -533,6 +548,7 @@ pub fn decide_watch(readings: &SignalReadings, until: Timestamp) -> WatchOutcome
             .filter(|(_, reading)| reading.verdict == SignalVerdict::Fail)
             .map(|(source, _)| source)
             .collect(),
+        no_deployment_record: false,
     }
 }
 

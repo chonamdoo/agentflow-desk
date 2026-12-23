@@ -9,7 +9,8 @@ use af_factory_core::{
     FactoryLimits, HEALTH_MIN_INTERVAL_SECONDS, HumanReason, InboxKind, InboxPriority, ItemEvent,
     ItemState, PauseReason, PostMergeRecord, PrRef, RevertCheck, SignalReading, SignalReadings,
     SignalSource, SignalVerdict, StageData, Timestamp, WatchOutcome, WatchResult, decide_watch,
-    desired_inbox, judge_ci, judge_deployments, next as next_factory_item_state,
+    desired_inbox, has_no_deployment_record, judge_ci, judge_deployments,
+    next as next_factory_item_state,
 };
 
 use super::{
@@ -425,6 +426,7 @@ impl FactorySupervisor {
             return Ok(WatchOutcome {
                 result: WatchResult::Unknown,
                 failed_signals: Vec::new(),
+                no_deployment_record: false,
             });
         }
         let read_at = Some(ctx.now);
@@ -463,7 +465,10 @@ impl FactorySupervisor {
                 },
             }),
         };
-        Ok(decide_watch(&readings, record.until))
+        let mut outcome = decide_watch(&readings, record.until);
+        outcome.no_deployment_record = outcome.result != WatchResult::Watching
+            && has_no_deployment_record(&watch.environments, deployments.as_deref());
+        Ok(outcome)
     }
 
     async fn confirm_failure(
