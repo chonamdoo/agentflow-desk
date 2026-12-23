@@ -1626,7 +1626,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
+async fn a_phone_reads_its_plans_and_decides_only_those_of_its_projects() {
     let fx = Fx::start("phone").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
@@ -1654,11 +1654,13 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
         );
     }
     let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    let watcher = fx.phone("mobile:readonly", &desk.project_id).await;
+    let read_only = (StatusCode::FORBIDDEN, Some("forbidden"));
     let owner_only = (StatusCode::FORBIDDEN, Some("owner_required"));
     let unseen = (StatusCode::NOT_FOUND, Some("project_not_found"));
     for (token, decision, answers) in [
-        (&phone, "approve", &[owner_only][..]),
-        (&phone, "reject", &[owner_only]),
+        (&watcher, "approve", &[read_only][..]),
+        (&watcher, "reject", &[read_only]),
         (&stranger, "approve", &[owner_only, unseen]),
         (&stranger, "reject", &[owner_only, unseen]),
     ] {
@@ -1687,6 +1689,15 @@ async fn a_phone_reads_its_plans_but_only_the_owner_decides_them() {
     assert!(hidden.get("workTasks").is_none(), "{hidden}");
     fx.hides(&stranger, Method::GET, &desk.tasks_path(), &desk.pm, None)
         .await;
+    let (status, approved) = fx
+        .call_as(
+            &phone,
+            Method::POST,
+            &format!("{batches}/{plan_id}/approve"),
+            Some(json!({ "planSha": plan["data"]["plan_sha"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
 }
 
 #[tokio::test]
