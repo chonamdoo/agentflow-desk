@@ -285,6 +285,35 @@ pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
     found
 }
 
+fn web_template_testids_in_text(text: &str) -> Vec<String> {
+    const OPEN: &str = "data-testid={`";
+    text.match_indices(OPEN)
+        .filter_map(|(at, _)| {
+            let rest = &text[at + OPEN.len()..];
+            let end = rest.bytes().position(|b| !is_selector_byte(b))?;
+            (end > 0 && rest[end..].starts_with("${")).then(|| format!("{}*", &rest[..end]))
+        })
+        .collect()
+}
+
+fn web_forwarded_testids_in_text(text: &str) -> Vec<String> {
+    if !text.contains("data-testid={testId}") {
+        return Vec::new();
+    }
+    extract_quoted_after(text, "testId=", false, "", false, is_selector_byte)
+}
+
+fn collect_web_indirect_testids(repo_root: &Path) -> BTreeSet<String> {
+    let web_root = repo_root.join("app").join("apps").join("web").join("src");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&web_root, "tsx") {
+        let text = read_text_lossy(&path);
+        found.extend(web_template_testids_in_text(&text));
+        found.extend(web_forwarded_testids_in_text(&text));
+    }
+    found
+}
+
 pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
     let gpui_root = repo_root
         .join("experiments")
@@ -775,6 +804,8 @@ pub fn verify_feature_map_with_base(
     live_sets.insert("android-tag", collect_android_tags(repo_root));
     live_sets.insert("api", collect_api_routes(repo_root));
 
+    let indirect_testids = collect_web_indirect_testids(repo_root);
+
     let mut unique_by_kind: BTreeMap<&str, BTreeSet<String>> =
         ALL_KINDS.iter().map(|k| (*k, BTreeSet::new())).collect();
     let mut missing = Vec::new();
@@ -786,7 +817,8 @@ pub fn verify_feature_map_with_base(
         }
         let exists = live_sets
             .get(token.kind.as_str())
-            .is_some_and(|set| set.contains(&token.value));
+            .is_some_and(|set| set.contains(&token.value))
+            || (token.kind == "testid" && indirect_testids.contains(&token.value));
         if !exists {
             let key = (token.kind.clone(), token.value.clone());
             if seen_missing.insert(key) {

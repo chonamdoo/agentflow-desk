@@ -12,6 +12,8 @@ const NEW_ACTION_SOURCE: &str =
     "export const N = () => <Button data-testid=\"probe-new-action\" />;\n";
 const NEW_ACTION_MAP: &str = "`testid:probe-new-action`\n";
 const CLEAN_BASELINE: &str = "probe-legacy-action\n";
+const INDIRECT_SOURCE: &str = "function Pick({ testId }: { testId: string }) { return <div data-testid={testId} />; }\nexport const F = () => <Pick testId=\"probe-forwarded\" />;\nexport const T = ({ id }: { id: string }) => <div data-testid={`probe-row-${id}`} />;\n";
+const UNFORWARDED_SOURCE: &str = "export const U = () => <Panel testId=\"probe-unforwarded\" />;\n";
 
 struct Fixture {
     root: PathBuf,
@@ -190,6 +192,57 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
     let mapped = fx.run(&[]);
     assert!(mapped.status.success(), "stderr: {}", stderr_of(&mapped));
     assert!(stdout_of(&mapped).contains("PASS [web-controls]: testids=5 user_action=3"));
+}
+
+fn missing_values(out: &Output) -> Vec<String> {
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+    parsed["missing"]
+        .as_array()
+        .expect("missing")
+        .iter()
+        .map(|m| m["value"].as_str().expect("value").to_string())
+        .collect()
+}
+
+#[test]
+fn template_and_forwarded_testids_are_found() {
+    let fx = Fixture::new(
+        INDIRECT_SOURCE,
+        "`testid:probe-forwarded` `testid:probe-row-*`\n",
+        CLEAN_BASELINE,
+    );
+    let out = fx.run(&["--format", "json"]);
+    assert_eq!(missing_values(&out), Vec::<String>::new());
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+}
+
+#[test]
+fn absent_template_and_forwarded_testids_still_fail() {
+    let fx = Fixture::new(
+        INDIRECT_SOURCE,
+        "`testid:probe-forwarded-gone` `testid:probe-gone-*` `testid:probe-*` `testid:probe-row-7`\n",
+        CLEAN_BASELINE,
+    );
+    let out = fx.run(&["--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        missing_values(&out),
+        [
+            "probe-forwarded-gone",
+            "probe-gone-*",
+            "probe-*",
+            "probe-row-7"
+        ]
+    );
+
+    fx.rewrite(
+        UNFORWARDED_SOURCE,
+        "`testid:probe-unforwarded`\n",
+        CLEAN_BASELINE,
+    );
+    let unforwarded = fx.run(&["--format", "json"]);
+    assert_eq!(unforwarded.status.code(), Some(1));
+    assert_eq!(missing_values(&unforwarded), ["probe-unforwarded"]);
 }
 
 #[test]
