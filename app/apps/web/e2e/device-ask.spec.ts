@@ -1,11 +1,32 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
+
+const BOT_REPLY = "봇이 확인했어요.";
 
 let server: E2eServer;
 
 test.beforeAll(async () => {
   test.setTimeout(120_000);
-  server = await startE2eServer({ pinPath: true });
+  server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      const bin = join(base, "fake-bot-cli.mjs");
+      const events = [
+        { type: "thread.started", thread_id: "thread-1" },
+        { type: "item.completed", item: { id: "m1", type: "agent_message", text: BOT_REPLY } },
+        { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
+      ];
+      const lines = events.map((event) => `${JSON.stringify(event)}\n`).join("");
+      writeFileSync(
+        bin,
+        `#!${process.execPath}\nif (process.argv.includes("exec")) process.stdout.write(${JSON.stringify(lines)});\n`,
+        { mode: 0o755 },
+      );
+      return { ...env, AFDESK_TEST_PROVIDER_BIN: bin };
+    },
+  });
 });
 
 test.afterAll(async () => {
@@ -77,12 +98,14 @@ async function openAsk(page: Page) {
   return ask;
 }
 
-test("asks a paired phone once and keeps the answer on this screen only", async ({ page }) => {
+test("asks a paired phone once and sends an answer to the bot only when its button is pressed", async ({
+  page,
+}) => {
   test.setTimeout(120_000);
   await page.goto(server.launchUrl);
   await api("POST", "/setup/complete", {});
   await api("PATCH", "/settings", { appearance: { language: "ko" } });
-  await api("POST", "/bots", {
+  const { bot } = await api<{ bot: { botId: string } }>("POST", "/bots", {
     displayName: "비서",
     slug: "aide",
     role: "engineer",
@@ -143,6 +166,22 @@ test("asks a paired phone once and keeps the answer on this screen only", async 
     contact: { displayName: "김하늘", phone: "010-0000-0000" },
   });
   await expect(page.getByTestId("device-ask-answer-contact_selected")).toContainText("김하늘");
+
+  const chat = async () =>
+    JSON.stringify(await api("GET", `/bots/${encodeURIComponent(bot.botId)}/messages?limit=50`));
+  expect(await chat()).not.toContain("휴대폰에서 받은");
+  await expect(answer).toContainText("AI 회사로 전달되고 대화 기록에 남아요.");
+  await answer.getByRole("button", { name: "이 대화에 넣기" }).click();
+  await expect(answer).toContainText("대화에 넣었어요.");
+  await expect(answer.getByRole("button", { name: "이 대화에 넣기" })).toHaveCount(0);
+  const sent = await chat();
+  expect(sent.split("휴대폰에서 받은 일정이에요.")).toHaveLength(2);
+  expect(sent).toContain("10:00");
+  expect(sent).not.toContain("김하늘");
+  expect(sent).not.toContain("010-0000-0000");
+  await expect(async () => expect((await chat()).split(BOT_REPLY)).toHaveLength(2)).toPass({
+    timeout: 20_000,
+  });
 
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await ask.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);

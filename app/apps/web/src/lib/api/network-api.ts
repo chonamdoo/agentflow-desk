@@ -6,6 +6,10 @@ import {
   DeviceDiscoveryRequestSchema,
   type DeviceDiscoveryResponse,
   DeviceDiscoveryResponseSchema,
+  type DeviceInsertRequest,
+  DeviceInsertRequestSchema,
+  type DeviceInsertResponse,
+  DeviceInsertResponseSchema,
   type DevicePermissionRequest,
   DevicePermissionRequestSchema,
   type DevicePermissionResponse,
@@ -54,6 +58,7 @@ export interface NetworkApi {
   ): Promise<DeviceDiscoveryResponse>;
   setDeviceQueryPermission(input: DevicePermissionRequest): Promise<DevicePermissionResponse>;
   askDevice(input: DeviceQueryRequest, signal?: AbortSignal): Promise<DeviceQueryResponse>;
+  insertDeviceAnswer(input: DeviceInsertRequest): Promise<DeviceInsertResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -156,6 +161,12 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
         DeviceQueryRequestSchema.parse(input),
         (v) => DeviceQueryResponseSchema.parse(v),
         signal ? { signal } : {},
+      ),
+    insertDeviceAnswer: (input) =>
+      http.post(
+        "/personal-connections/device/insert",
+        DeviceInsertRequestSchema.parse(input),
+        (v) => DeviceInsertResponseSchema.parse(v),
       ),
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
@@ -321,6 +332,10 @@ export function mockNetworkApi(): NetworkApi {
     async askDevice(input) {
       DeviceQueryRequestSchema.parse(input);
       throw new ApiRequestError(503, "source_unavailable", "Selected device is offline");
+    },
+    async insertDeviceAnswer(input) {
+      DeviceInsertRequestSchema.parse(input);
+      throw new ApiRequestError(409, "permission_changed", "No answer to insert");
     },
     async setEnabled(enabled) {
       if (enabled && !status.passwordSet) {
