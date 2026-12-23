@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.AttachedQuoteDraft
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallContract
@@ -191,6 +192,7 @@ data class ProjectSessionUiState(
     val queueNoticeMessage: String? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -3229,6 +3231,7 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
+            completionChecks = detail.completionChecks,
             isLoading = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,

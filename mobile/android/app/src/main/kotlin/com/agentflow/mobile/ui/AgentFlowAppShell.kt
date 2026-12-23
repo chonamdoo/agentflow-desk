@@ -1060,6 +1060,7 @@ fun AgentFlowAppShell(
                             null
                         },
                         parityState = sessionParityState,
+                        showsCompletionChecks = snapshot?.completionChecksAvailable == true,
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
                                 sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)

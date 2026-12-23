@@ -161,6 +161,7 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    showsCompletionChecks: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -168,6 +169,9 @@ fun ProjectSessionScreen(
     val session = state.session
     val isInaccessible = state.errorMessage != null &&
         isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
+    val transcript = remember(state.messages, state.completionChecks, showsCompletionChecks) {
+        sessionTranscriptRows(state.messages, if (showsCompletionChecks) state.completionChecks else emptyList())
+    }
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -396,7 +400,9 @@ fun ProjectSessionScreen(
                     }
                 }
             }
-            items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+            items(transcript.size, key = { transcript[it].key }) { row ->
+                transcript[row].check?.let { CompletionCheckCard(it) }
+                val index = transcript[row].messageIndex ?: return@items
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
                     val requestId = userQuestion.requestId
