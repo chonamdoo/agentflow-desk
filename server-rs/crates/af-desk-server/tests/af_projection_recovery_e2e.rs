@@ -1714,7 +1714,7 @@ async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_a
                 "add",
                 "-q",
                 "-b",
-                run,
+                &format!("int-{run}"),
                 &path.display().to_string(),
             ],
         );

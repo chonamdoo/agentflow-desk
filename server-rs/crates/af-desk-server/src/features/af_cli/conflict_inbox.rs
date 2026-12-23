@@ -399,6 +399,7 @@ mod tests {
 
         fn start_run(&mut self, run: &str) {
             let path = self.worktree(run).display().to_string();
+            let branch = format!("int-{run}");
             git(
                 &self.repo(),
                 &[
@@ -406,12 +407,18 @@ mod tests {
                     "add",
                     "-q",
                     "-b",
-                    run,
+                    &branch,
                     "--no-track",
                     &path,
                     "main",
                 ],
             );
+            self.runs.push((run.to_string(), "WORKING".to_string()));
+        }
+
+        fn reuse_worktree(&mut self, run: &str, branch: &str) {
+            let path = self.worktree(run).display().to_string();
+            git(&self.repo(), &["worktree", "add", "-q", &path, branch]);
             self.runs.push((run.to_string(), "WORKING".to_string()));
         }
 
@@ -676,6 +683,42 @@ mod tests {
         fx.edit("run-b", SHARED);
         inbox.refresh(&fx.board());
         assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+    }
+
+    #[test]
+    fn commits_already_on_a_reused_worktree_still_make_a_conflict() {
+        let mut fx = Fixture::new(&["run-b"]);
+        let repo = fx.repo();
+        git(&repo, &["checkout", "-q", "-b", "feature-a"]);
+        fs::write(repo.join(SHARED), "pub fn feature() {}\n").expect("edit feature");
+        git(&repo, &["commit", "-q", "-am", "feature work"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        fx.reuse_worktree("run-a", "feature-a");
+        fx.edit("run-b", SHARED);
+        let inbox = ConflictInbox::new(watch::channel(0).0);
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+    }
+
+    #[test]
+    fn a_worker_that_changes_branches_does_not_hide_its_commits() {
+        let fx = Fixture::new(&["run-a", "run-b"]);
+        for run in ["run-a", "run-b"] {
+            fx.edit(run, SHARED);
+            git(&fx.worktree(run), &["commit", "-q", "-am", run]);
+        }
+        let worktree = fx.worktree("run-a");
+        for step in [
+            vec!["checkout", "-q", "-b", "my-own-branch"],
+            vec!["checkout", "-q", "int-run-a"],
+            vec!["branch", "-m", "renamed-by-the-worker"],
+            vec!["reflog", "expire", "--expire=now", "--all"],
+        ] {
+            git(&worktree, &step);
+            let inbox = ConflictInbox::new(watch::channel(0).0);
+            inbox.refresh(&fx.board());
+            assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")], "{step:?}");
+        }
     }
 
     #[test]

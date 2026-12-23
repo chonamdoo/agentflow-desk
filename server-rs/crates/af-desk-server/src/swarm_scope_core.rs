@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{BufRead as _, Read as _};
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
@@ -1157,18 +1157,41 @@ fn optional_git_lines(
     }
 }
 
+fn created_oid_of_first_log_line(line: &str) -> Option<String> {
+    let mut fields = line.split(' ');
+    let previous = fields.next().filter(|oid| !oid.is_empty())?;
+    let created = fields.next()?;
+    previous
+        .bytes()
+        .all(|byte| byte == b'0')
+        .then(|| created.to_string())
+}
+
+fn run_branch_created_at(
+    worktree: &Path,
+    run_id: &str,
+    timeout: Duration,
+) -> Result<Option<String>, ScopeGitError> {
+    let log_name = format!("logs/refs/heads/int-{run_id}");
+    let Some(log) =
+        optional_git_lines(worktree, "rev-parse", &["--git-path", &log_name], timeout)?.pop()
+    else {
+        return Ok(None);
+    };
+    let first = fs::File::open(worktree.join(log))
+        .ok()
+        .and_then(|file| std::io::BufReader::new(file).lines().next())
+        .and_then(Result::ok);
+    Ok(first.as_deref().and_then(created_oid_of_first_log_line))
+}
+
 pub fn resolve_run_fork_points_with_timeout(
     worktree: &Path,
+    run_id: &str,
     project_head: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, ScopeGitError> {
-    let created_at = optional_git_lines(
-        worktree,
-        "reflog",
-        &["show", "--format=%H", "HEAD"],
-        timeout,
-    )?
-    .pop();
+    let created_at = run_branch_created_at(worktree, run_id, timeout)?;
     let remote_default = optional_git_lines(
         worktree,
         "rev-parse",

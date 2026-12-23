@@ -282,10 +282,18 @@ fn is_os_metadata_file(path: &str) -> bool {
     OS_METADATA_FILES.contains(&name)
 }
 
-fn scan_run_changes(worktree: &Path, project_head: &str) -> Result<BTreeSet<String>, String> {
-    let forks =
-        resolve_run_fork_points_with_timeout(worktree, project_head, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?;
+fn scan_run_changes(
+    worktree: &Path,
+    run_id: &str,
+    project_head: &str,
+) -> Result<BTreeSet<String>, String> {
+    let forks = resolve_run_fork_points_with_timeout(
+        worktree,
+        run_id,
+        project_head,
+        DEFAULT_STERILE_GIT_TIMEOUT,
+    )
+    .map_err(|err| err.to_string())?;
     let mut changed: Option<BTreeSet<String>> = None;
     for fork in &forks {
         let paths: BTreeSet<String> =
@@ -323,7 +331,7 @@ pub fn measure_run_path_conflicts(
     let mut runs = Vec::with_capacity(worktrees.len());
     let mut unmeasured = BTreeSet::new();
     for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
-        match scan_run_changes(worktree, &project_head) {
+        match scan_run_changes(worktree, run_id, &project_head) {
             Ok(paths) => runs.push(ActiveRunScopeSnapshot {
                 run_id: run_id.clone(),
                 slice_id: None,
