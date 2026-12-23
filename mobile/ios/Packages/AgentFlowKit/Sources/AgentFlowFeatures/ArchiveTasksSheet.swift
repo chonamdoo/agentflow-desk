@@ -10,12 +10,13 @@ final class SessionArchiving {
     struct Prompt: Identifiable, Equatable {
         enum Question: Equatable {
             case open([WorkTask])
-            case unread(String)
+            case unread
             case notStopped(count: Int, tasks: [WorkTask])
         }
 
         let id: String
         let question: Question
+        var failure: WorkTasksFailure?
 
         var tasks: [WorkTask] {
             switch question {
@@ -39,7 +40,7 @@ final class SessionArchiving {
         var detail: String {
             switch question {
             case .open: "작업을 어떻게 할지 골라 주세요."
-            case .unread(let reason): "끝나지 않은 작업이 있는지 알 수 없어요. \(reason)"
+            case .unread: "끝나지 않은 작업이 있는지 알 수 없어요. 작업을 어떻게 할지 골라 주세요."
             case .notStopped(_, let tasks):
                 !tasks.isEmpty && tasks.allSatisfy(\.startIsUnknown)
                     ? "시작됐는지 확인하지 못한 작업이에요. 그래서 대화를 아직 보관하지 않았어요."
@@ -64,7 +65,7 @@ final class SessionArchiving {
     }
 
     private enum Step: Sendable {
-        case ask(Prompt.Question)
+        case ask(Prompt.Question, WorkTasksFailure?)
         case archived(SessionArchiveOutcome)
     }
 
@@ -81,20 +82,18 @@ final class SessionArchiving {
         let asked = prompt
         action.runResult(connection, operation: { client -> Step in
             if choice == nil, readsWorkTasks, let question = try await Self.question(about: session.id, client) {
-                return .ask(question)
+                return question
             }
             switch try await client.archive(session, stoppingWorkTasks: choice == .stop) {
             case .archived(let outcome):
                 return .archived(outcome)
             case .notStopped(let count):
-                let board = try? await client.workTasks(sessionId: session.id)
-                let left = board?.tasks.filter { $0.isUnfinished && $0.status != .paused } ?? []
-                return .ask(.notStopped(count: count, tasks: left))
+                return try await Self.notStopped(count, sessionId: session.id, client)
             }
         }, success: { [weak self] step in
             switch step {
-            case .ask(let question):
-                self?.prompt = Prompt(id: session.id, question: question)
+            case .ask(let question, let failure):
+                self?.prompt = Prompt(id: session.id, question: question, failure: failure)
             case .archived(let outcome):
                 self?.prompt = nil
                 success(outcome, choice.flatMap { asked?.note(after: $0) })
@@ -102,14 +101,44 @@ final class SessionArchiving {
         })
     }
 
-    private nonisolated static func question(about sessionId: String, _ client: WorkspaceClient) async throws -> Prompt.Question? {
+    func reread(
+        _ session: ProjectSessionSummary,
+        connection: ConnectionStore,
+        success: @escaping @MainActor (_ outcome: SessionArchiveOutcome, _ tasksNote: String?) -> Void
+    ) {
+        guard case .notStopped(let count, _)? = prompt?.question else {
+            archive(session, choice: nil, readsWorkTasks: true, connection: connection, success: success)
+            return
+        }
+        action.runResult(connection, operation: { client -> Step in
+            try await Self.notStopped(count, sessionId: session.id, client)
+        }, success: { [weak self] step in
+            if case .ask(let question, let failure) = step {
+                self?.prompt = Prompt(id: session.id, question: question, failure: failure)
+            }
+        })
+    }
+
+    private nonisolated static func question(about sessionId: String, _ client: WorkspaceClient) async throws -> Step? {
+        let read = try await unfinished(sessionId, client)
+        if read.failure != nil { return .ask(.unread, read.failure) }
+        return read.tasks.isEmpty ? nil : .ask(.open(read.tasks), nil)
+    }
+
+    private nonisolated static func notStopped(_ count: Int, sessionId: String, _ client: WorkspaceClient) async throws -> Step {
+        let read = try await unfinished(sessionId, client)
+        return .ask(.notStopped(count: count, tasks: read.tasks.filter { $0.status != .paused }), read.failure)
+    }
+
+    private nonisolated static func unfinished(
+        _ sessionId: String, _ client: WorkspaceClient
+    ) async throws -> (tasks: [WorkTask], failure: WorkTasksFailure?) {
         do {
-            let open = try await client.workTasks(sessionId: sessionId)?.tasks.filter(\.isUnfinished) ?? []
-            return open.isEmpty ? nil : .open(open)
+            return (try await client.workTasks(sessionId: sessionId)?.tasks.filter(\.isUnfinished) ?? [], nil)
         } catch {
             if error is CancellationError { throw error }
             if case DomainError.unauthorized = error { throw error }
-            return .unread(UserFacingCopy.errorMessageKo(error))
+            return ([], WorkTasksFailure(error))
         }
     }
 }
@@ -120,6 +149,7 @@ struct ArchiveTasksSheet: View {
     let busy: Bool
     let failure: String?
     let choose: (OpenTasksChoice) -> Void
+    let reread: () -> Void
     let close: () -> Void
 
     var body: some View {
@@ -134,6 +164,10 @@ struct ArchiveTasksSheet: View {
                 Text(prompt.detail)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg2)
+                if let failure = prompt.failure {
+                    WorkTasksUnavailable(failure: failure, reload: reread)
+                        .disabled(busy)
+                }
                 ForEach(prompt.tasks) { row($0, palette) }
                 if let failure { RefusalNoticeBanner(title: "보관하지 못했어요", detail: failure) }
                 VStack(spacing: AgentFlowSpace.u2) {

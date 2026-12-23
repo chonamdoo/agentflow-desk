@@ -329,7 +329,7 @@ struct SessionActions: View {
             .sheet(item: $archiving.prompt) { prompt in
                 ArchiveTasksSheet(
                     prompt: prompt, busy: action.busy, failure: action.failure,
-                    choose: archive, close: { archiving.prompt = nil }
+                    choose: archive, reread: rereadTasks, close: { archiving.prompt = nil }
                 )
             }
             if let archiveNotice {
@@ -351,6 +351,13 @@ struct SessionActions: View {
     private func archive(_ choice: OpenTasksChoice?) {
         archiveNotice = nil
         archiving.archive(session, choice: choice, readsWorkTasks: readsWorkTasks, connection: connection) { outcome, tasksNote in
+            archivedLocally = true
+            finish(outcome, tasksNote: tasksNote)
+        }
+    }
+
+    private func rereadTasks() {
+        archiving.reread(session, connection: connection) { outcome, tasksNote in
             archivedLocally = true
             finish(outcome, tasksNote: tasksNote)
         }

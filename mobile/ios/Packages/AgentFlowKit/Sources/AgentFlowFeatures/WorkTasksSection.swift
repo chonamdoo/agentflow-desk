@@ -3,6 +3,22 @@ import AgentFlowDomain
 import Observation
 import SwiftUI
 
+enum WorkTasksFailure: Equatable {
+    case refused
+    case failed(String)
+
+    init(_ error: any Error) {
+        let failure = error as? DomainError
+        if failure?.isPermissionRefusal == true {
+            self = .refused
+        } else if case .transportFailure = failure {
+            self = .failed("연결이 끊겼습니다. 다시 불러오세요.")
+        } else {
+            self = .failed(UserFacingCopy.errorMessageKo(error))
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class WorkTasksModel {
@@ -23,6 +39,10 @@ final class WorkTasksModel {
     private(set) var answeredRequestId: String?
     private(set) var answerError: String?
     private(set) var plans: [WorkPlan] = []
+
+    var readFailure: WorkTasksFailure? {
+        isRefused ? .refused : loadError.map(WorkTasksFailure.failed)
+    }
 
     private(set) var binding: Binding?
     @ObservationIgnored private var repository: (any WorkTasksRepository)?
@@ -137,16 +157,12 @@ final class WorkTasksModel {
     }
 
     private func failed(_ error: any Error) {
-        let failure = error as? DomainError
-        if failure?.isPermissionRefusal == true {
+        switch WorkTasksFailure(error) {
+        case .refused:
             clear()
             isRefused = true
-            return
-        }
-        if case .transportFailure = failure {
-            loadError = "연결이 끊겼습니다. 다시 불러오세요."
-        } else {
-            loadError = UserFacingCopy.errorMessageKo(error)
+        case .failed(let message):
+            loadError = message
         }
     }
 
@@ -249,19 +265,29 @@ private struct WorkTaskDot: View {
 }
 
 struct WorkTasksUnavailable: View {
-    let model: WorkTasksModel
+    let failure: WorkTasksFailure?
+    let reload: () -> Void
+
+    init(failure: WorkTasksFailure?, reload: @escaping () -> Void) {
+        self.failure = failure
+        self.reload = reload
+    }
+
+    init(model: WorkTasksModel) {
+        self.init(failure: model.readFailure, reload: { model.refresh() })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            if model.isRefused {
+            if failure == .refused {
                 InlineNotice(title: "작업을 볼 수 없어요", detail: "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요.")
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("work-tasks-refused")
-            } else if let message = model.loadError {
+            } else if case .failed(let message)? = failure {
                 InlineNotice(title: "작업을 불러오지 못했어요", detail: message)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("work-tasks-failed")
-                Button("다시 불러오기") { model.refresh() }
+                Button("다시 불러오기", action: reload)
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .accessibilityIdentifier("work-tasks-retry")
             }
