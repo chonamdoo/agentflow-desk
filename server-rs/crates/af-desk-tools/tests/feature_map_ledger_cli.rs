@@ -496,9 +496,21 @@ fn real_repo_warn_mode_verifies_ledger_and_hidden_surfaces() {
         "expected >= 8 §10 promise rows: {}",
         parsed["ledger"]
     );
-    assert!(
-        parsed["ledger"]["hiddenRowsChecked"].as_u64().unwrap_or(0) >= 20,
-        "expected >= 20 hidden rows (11 web + 8 mac + 1 mobile): {}",
+    let feature_map = fs::read_to_string(root.join("docs/qa/desk-feature-map.md"))
+        .expect("read docs/qa/desk-feature-map.md");
+    let listed_hidden_rows = feature_map
+        .lines()
+        .skip_while(|line| !line.starts_with("## 10."))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter_map(|line| line.trim().strip_suffix('|')?.rsplit('|').next())
+        .filter(|status| status.trim().starts_with("`hidden`"))
+        .count() as u64;
+    assert!(listed_hidden_rows > 0, "no hidden rows listed in §10");
+    assert_eq!(
+        parsed["ledger"]["hiddenRowsChecked"].as_u64(),
+        Some(listed_hidden_rows),
+        "every hidden row listed in §10 must be checked: {}",
         parsed["ledger"]
     );
     let hidden_violations: Vec<&Value> = parsed["ledger"]["violations"]

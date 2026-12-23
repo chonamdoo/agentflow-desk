@@ -1689,9 +1689,16 @@ fn gallery_gate_tracks_af_policy_dirty_baseline_invalidation_and_bounded_cache_k
         .filter(|name| name.ends_with(".json"))
         .collect();
     assert_eq!(cache_files.len(), 1, "cache_files={cache_files:?}");
+    let gate_source = fs::read_to_string(repo_root().join("tools/gallery-gate.sh"))
+        .expect("read tools/gallery-gate.sh");
+    let cache_salt = gate_source
+        .lines()
+        .find_map(|line| line.strip_prefix("CACHE_SCHEMA_SALT=\"")?.strip_suffix('"'))
+        .expect("CACHE_SCHEMA_SALT");
+    let cache_prefix = format!("{cache_salt}-");
     assert!(
-        cache_files[0].starts_with("tree-v3-")
-            && cache_files[0].len() == "tree-v3-".len() + 64 + ".json".len(),
+        cache_files[0].starts_with(&cache_prefix)
+            && cache_files[0].len() == cache_prefix.len() + 64 + ".json".len(),
         "cache filename must be fixed-length sha256 (< 255 bytes): {}",
         cache_files[0]
     );
