@@ -62,7 +62,7 @@ try {
   const added = ids.filter(id => !base.has(id));
   const setup = added.filter(id => id.startsWith("setup-"));
   const flows = added.filter(id => !id.startsWith("setup-"));
-  assert.equal(base.size, 323);
+  assert.equal(base.size, 325);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(new Set(ids), new Set([...base, ...added]));
   assert.deepEqual(new Set(setup), new Set(Object.keys(setupStates).map(s => "setup-" + s)));
@@ -109,6 +109,11 @@ try {
           const track = el.getBoundingClientRect(), knob = el.firstElementChild.getBoundingClientRect();
           return [Math.round(track.width), Math.round(track.height), Math.round(knob.top + knob.bottom - track.top - track.bottom)];
         })).then((sizes) => sizes.filter((value, index) => value !== [44, 26, 0][index % 3])), [], label + " switch shape");
+        assert.deepEqual(await frame.locator("button.afg-tog:visible").evaluateAll((switches) => switches.map((el) => {
+          const box = el.getBoundingClientRect(), track = el.firstElementChild.getBoundingClientRect();
+          const knob = getComputedStyle(el.firstElementChild, "::after");
+          return [track.width, track.height, track.top + track.bottom - box.top - box.bottom, parseFloat(knob.width), parseFloat(knob.height)].map(Math.round).join();
+        }).filter((shape) => shape !== "40,24,0,18,18")), [], label + " switch shape");
         byKind[step ? "setup" : routes.has(id) ? "base" : "flow"]++;
         assert.deepEqual(await frame.locator("body").evaluate(() => [innerWidth,innerHeight]), [width,height], label);
       }
@@ -119,11 +124,11 @@ try {
   }));
   assert.deepEqual(errors, []);
   const total = key => counts.reduce((sum, part) => sum + part[key], 0);
-  assert.equal(total("base"), 1970);
+  assert.equal(total("base"), 1994);
   assert.equal(total("setup"), 78);
   assert.equal(total("flow"), 24);
   const count = total("base") + total("setup") + total("flow");
-  assert.equal(count, 2072);
+  assert.equal(count, 2096);
   console.log(count, "light and dark gallery routes passed");
 } finally {
   await browser.close();
