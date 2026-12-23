@@ -51,6 +51,33 @@ class WorkspaceRecordsTest {
         assertEquals(1, folder.root.listFiles()?.size)
     }
 
+    private fun reopened() = WorkspaceNotes(folder.root, { it.reversed() }, { it.reversed() })
+
+    @Test
+    fun aMemoSurvivesARestartAndAnErasedMemoStaysEmpty() = runBlocking {
+        val slot = noteSlot(host, "atlas")
+        notes.access(slot, "draft", "") {}
+        assertEquals("draft", reopened().access(slot, null, null) {})
+
+        reopened().access(slot, "", "draft") {}
+        assertTrue(runCatching { notes.access(slot, "late", "draft") {} }.exceptionOrNull() is IOException)
+        assertEquals("", reopened().access(slot, null, null) {})
+    }
+
+    @Test
+    fun anUnreadableMemoIsReportedAndNeverOverwritten() = runBlocking {
+        val slot = noteSlot(host, "atlas")
+        notes.access(slot, "draft", "") {}
+        val file = folder.root.resolve(slot)
+        file.writeText("damaged")
+
+        assertTrue(runCatching { notes.access(slot, null, null) {} }.exceptionOrNull() is IOException)
+        listOf("new", "").forEach { text ->
+            assertTrue(runCatching { notes.access(slot, text, "") {} }.exceptionOrNull() is IOException)
+        }
+        assertEquals("damaged", file.readText())
+    }
+
     @Test
     fun onlyTheSelectedSessionCanSupplyGitAndCommandEvents() = runBlocking {
         MockWebServer().use { server ->

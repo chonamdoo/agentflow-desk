@@ -30,9 +30,14 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.NoteState
+import com.agentflow.mobile.viewmodel.ProjectNoteEditor
 import com.agentflow.mobile.viewmodel.ThinkMemoViewModel
+import com.agentflow.mobile.viewmodel.ThinkSlot
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -49,11 +54,16 @@ class ThinkMemoScreenTest {
 
     private class Notes : Workspace {
         var stored = ""
+        var writing: CompletableDeferred<Unit>? = null
 
         private fun <T> unused(): Result<T> = Result.failure(IllegalStateException("unused"))
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> {
             val change = query as ProjectQuery.Note
-            change.text?.let { stored = it }
+            change.text?.let {
+                writing?.await()
+                if (stored != change.expected) return Result.failure(IllegalStateException("메모가 바뀌었습니다."))
+                stored = it
+            }
             return Result.success(ProjectRecord.Note(stored))
         }
         override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = unused<String>()
@@ -85,14 +95,23 @@ class ThinkMemoScreenTest {
     private var refreshed = 0
     private var recent by mutableStateOf(emptyList<ThinkSessionRow>())
 
+    private fun computer(scope: MobileScope = MobileScope.MOBILE_STANDARD) = HostProfile(
+        id = "h",
+        displayName = "컴퓨터",
+        baseUrl = "http://127.0.0.1:1",
+        scope = scope.wire,
+        transportKind = TailscaleTransportKind.LAN_FALLBACK,
+    )
+
+    private fun loadedEditor() = ProjectNoteEditor(CoroutineScope(Dispatchers.Unconfined)) { change ->
+        notes.record(computer(), "p", change)
+    }.apply { load() }
+
+    private fun send(editor: ProjectNoteEditor) =
+        ThinkMemoViewModel(starts).start(ThinkSlot(computer(), "p"), editor, { refreshed++ }, { opened += it })
+
     private fun show(scope: MobileScope = MobileScope.MOBILE_STANDARD) {
-        val host = HostProfile(
-            id = "h",
-            displayName = "컴퓨터",
-            baseUrl = "http://127.0.0.1:1",
-            scope = scope.wire,
-            transportKind = TailscaleTransportKind.LAN_FALLBACK,
-        )
+        val host = computer(scope)
         val workspace = WorkspaceViewModel(notes, DevicePrefs(RuntimeEnvironment.getApplication()))
         val think = ThinkMemoViewModel(starts)
         compose.setContent {
@@ -237,6 +256,51 @@ class ThinkMemoScreenTest {
         assertEquals("", notes.stored)
         compose.onNodeWithTag("project-note-erase").assertIsNotEnabled()
         assertEquals(emptyList<String>(), starts.sent)
+    }
+
+    @Test
+    fun erasingWhileASaveIsRunningErasesAfterIt() {
+        val editor = loadedEditor()
+        editor.edit("지울 글")
+        val writing = CompletableDeferred<Unit>()
+        notes.writing = writing
+        editor.save()
+        editor.erase()
+        assertEquals("", notes.stored)
+        writing.complete(Unit)
+
+        assertEquals("", notes.stored)
+        assertEquals(NoteState(original = "", text = ""), editor.state.value)
+    }
+
+    @Test
+    fun theSentMemoIsErasedWhileNewerWordsStay() {
+        val editor = loadedEditor()
+        editor.edit("보낸 글")
+        send(editor)
+        assertEquals("보낸 글", notes.stored)
+        editor.edit("새로 쓴 글")
+        starts.answer.complete(ThinkStart.Started("s1"))
+
+        assertEquals(listOf("s1"), opened)
+        assertEquals("", notes.stored)
+        assertEquals(NoteState(original = "", text = "새로 쓴 글"), editor.state.value)
+    }
+
+    @Test
+    fun aNewerSavedMemoIsNotErasedAfterSending() {
+        val editor = loadedEditor()
+        editor.edit("보낸 글")
+        send(editor)
+        editor.edit("새로 저장한 글")
+        val writing = CompletableDeferred<Unit>()
+        notes.writing = writing
+        editor.save()
+        starts.answer.complete(ThinkStart.Started("s1"))
+        writing.complete(Unit)
+
+        assertEquals("새로 저장한 글", notes.stored)
+        assertEquals("새로 저장한 글", editor.state.value.text)
     }
 
     @Test
