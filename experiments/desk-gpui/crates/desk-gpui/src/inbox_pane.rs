@@ -1,3 +1,7 @@
+#[path = "inbox_connection.rs"]
+pub mod inbox_connection;
+
+use self::inbox_connection::{InboxConnection, NEEDS_CHECK, render_recheck};
 use crate::theme::{component_size, dim, opacity};
 use crate::ui_components::{
     render_fill_column_sm, render_fill_row_clip, render_row_between_clamped,
@@ -148,6 +152,7 @@ pub type DismissHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type JumpSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type BotApprovalDecideHandler = Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>;
 pub type BotQuestionAnswerHandler = Arc<dyn Fn(BotApprovalCard, String) + Send + Sync>;
+pub type RecheckHandler = Arc<dyn Fn() + Send + Sync>;
 pub type AttachRetryHandler = Arc<dyn Fn(String, AfAttachRetryRequest) + Send + Sync>;
 
 #[derive(Debug, Default)]
@@ -210,6 +215,7 @@ pub struct InboxPane {
     pub bot_action_busy: bool,
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
+    pub connection: InboxConnection,
     scroll_handle: ScrollHandle,
     pub(crate) detail_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
@@ -219,6 +225,7 @@ pub struct InboxPane {
     on_answer_bot_question: BotQuestionAnswerHandler,
     on_respond_question: SessionQuestionRespondHandler,
     on_attach_retry: AttachRetryHandler,
+    on_recheck: RecheckHandler,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -248,6 +255,7 @@ impl InboxPane {
             bot_action_busy: false,
             busy_item_id: None,
             gate_blocked: false,
+            connection: InboxConnection::default(),
             scroll_handle: ScrollHandle::new(),
             detail_scroll_handle: ScrollHandle::new(),
             on_decide,
@@ -257,8 +265,14 @@ impl InboxPane {
             on_answer_bot_question: Arc::new(|_, _| {}),
             on_respond_question: Arc::new(|_, _, _, _| Ok(())),
             on_attach_retry: Arc::new(|_, _| {}),
+            on_recheck: Arc::new(|| {}),
             layout_probe: None,
         }
+    }
+
+    pub fn with_recheck_handler(mut self, handler: RecheckHandler) -> Self {
+        self.on_recheck = handler;
+        self
     }
 
     pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
@@ -318,7 +332,7 @@ impl InboxPane {
     }
 
     pub(crate) fn has_selected_answerable_question_card(&self) -> bool {
-        if self.gate_blocked {
+        if self.actions_blocked() {
             return false;
         }
         let Some(item) = self.selected_detail_item() else {
@@ -383,7 +397,8 @@ impl InboxPane {
 
     pub fn trigger_attach_retry(&mut self, item: &InboxItemView) -> bool {
         let other_busy = self.busy_item_id.as_deref() == Some(item.id.as_str());
-        let Some(target) = self.attach_retry.begin(item, self.gate_blocked, other_busy) else {
+        let blocked = self.actions_blocked();
+        let Some(target) = self.attach_retry.begin(item, blocked, other_busy) else {
             return false;
         };
         self.error_message = None;
@@ -999,11 +1014,11 @@ fn render_inbox_detail(
     let is_malformed_question = pane.is_malformed_question(&item) && question_meta.is_none();
     let is_session_question = question_meta.is_some() || is_malformed_question;
     let attach_retry_target = pane.attach_retry_target_for(&item);
-    let can_attach_retry =
-        is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
+    let blocked = pane.actions_blocked();
+    let can_attach_retry = is_open && attach_retry_target.is_some() && !is_busy && !blocked;
     let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
-    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
+        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !blocked;
+    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let (action_bg, action_fg) = primary_action_style(palette, true);
@@ -1132,6 +1147,9 @@ fn render_inbox_detail(
                                         .items_center()
                                         .gap(px(space::legacy::PX5))
                                         .child(status_badge(palette, kind_spec))
+                                        .when(!pane.connection.is_live(), |d| {
+                                            d.child(status_badge(palette, NEEDS_CHECK))
+                                        })
                                         .when(af_managed, |d| {
                                             d.child(render_managed_readonly_chip(palette))
                                         }),
@@ -1186,7 +1204,7 @@ fn render_inbox_detail(
                         surface: "inbox-detail",
                         expected_session_id: None,
                         transcript_item: None,
-                        gate_blocked: pane.gate_blocked,
+                        gate_blocked: blocked,
                         body_max_height_px: None,
                         palette,
                         draft_store: |p| &p.question_drafts,
@@ -1221,6 +1239,7 @@ fn render_inbox_detail(
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U))
+                .children(render_recheck("inbox-detail-recheck", pane, false, palette, cx))
                 .when(attach_retry_target.is_some(), |d| {
                     d.child(
                         div()
@@ -1279,8 +1298,7 @@ fn render_inbox_detail(
                             .text_color(action_fg)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.busy_item_id = Some(item_for_approve.id.clone());
-                                (this.on_decide)(item_for_approve.clone(), true);
+                                this.decide(&item_for_approve, true);
                                 cx.notify();
                             }))
                             .child(icon_svg(IconName::Check, 13.0, Hsla::from(action_fg)))
@@ -1306,8 +1324,7 @@ fn render_inbox_detail(
                             .text_color(danger_fg)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.busy_item_id = Some(item_for_deny.id.clone());
-                                (this.on_decide)(item_for_deny.clone(), false);
+                                this.decide(&item_for_deny, false);
                                 cx.notify();
                             }))
                             .child(icon_svg(IconName::Close, 12.0, Hsla::from(danger_fg)))
@@ -1358,8 +1375,7 @@ fn render_inbox_detail(
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(id_for_dismiss.clone());
-                                        (this.on_dismiss)(id_for_dismiss.clone());
+                                        this.dismiss(&id_for_dismiss);
                                         cx.notify();
                                     }))
                                     .child("숨기기"),
@@ -1367,7 +1383,9 @@ fn render_inbox_detail(
                         }),
                 )
                 .child(div().text_size(px(type_scale::XS2)).text_color(rgb(palette.fg4)).child(
-                    if is_busy {
+                    if !pane.connection.is_live() {
+                        "내용과 변경 미리보기는 그대로 읽을 수 있어요."
+                    } else if is_busy {
                         "요청을 처리하고 있습니다…"
                     } else if attach_retry_target.is_some() {
                         "자동 검증으로 기록된 항목입니다. 다시 붙이기로 워커 연결 제한을 해제할 수 있습니다."
@@ -1452,11 +1470,11 @@ fn render_inbox_row(
     let is_malformed_question = pane.is_malformed_question(&item) && !has_question_meta;
     let is_session_question = has_question_meta || is_malformed_question;
     let attach_retry_target = pane.attach_retry_target_for(&item);
-    let can_attach_retry =
-        is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
+    let blocked = pane.actions_blocked();
+    let can_attach_retry = is_open && attach_retry_target.is_some() && !is_busy && !blocked;
     let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
-    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
+        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !blocked;
+    let can_dismiss = is_open && item.can_dismiss() && !is_busy && !blocked;
     let session_id = item.session_id.clone();
 
     let kind_spec = inbox_kind_spec(&item.kind);
@@ -1657,39 +1675,33 @@ fn render_inbox_row(
                                                     .child("대화"),
                                             )
                                         })
-                                        .when(
-                                            has_question_meta && !is_busy && !pane.gate_blocked,
-                                            |d| {
-                                                d.child(
-                                                    div()
-                                                        .id(("inbox-question-open", ix))
-                                                        .flex_shrink_0()
-                                                        .whitespace_nowrap()
-                                                        .px(px(space::S2_5U))
-                                                        .py(px(space::S0_5U))
-                                                        .rounded(px(radius::SM))
-                                                        .bg(action_bg)
-                                                        .text_color(action_fg)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .shadow(palette.lift_1())
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.selected_item_id = Some(
-                                                                    item_for_open_question.clone(),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(if is_selected {
-                                                            "답변 중"
-                                                        } else {
-                                                            "답변하기"
-                                                        }),
-                                                )
-                                            },
-                                        )
+                                        .when(has_question_meta && !is_busy && !blocked, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-question-open", ix))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .px(px(space::S2_5U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(action_bg)
+                                                    .text_color(action_fg)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .shadow(palette.lift_1())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.selected_item_id =
+                                                            Some(item_for_open_question.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if is_selected {
+                                                        "답변 중"
+                                                    } else {
+                                                        "답변하기"
+                                                    }),
+                                            )
+                                        })
                                         .when(can_decide, |d| {
                                             d.child(
                                                 div()
@@ -1706,12 +1718,7 @@ fn render_inbox_row(
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.busy_item_id =
-                                                            Some(item_for_approve.id.clone());
-                                                        (this.on_decide)(
-                                                            item_for_approve.clone(),
-                                                            true,
-                                                        );
+                                                        this.decide(&item_for_approve, true);
                                                         cx.notify();
                                                     }))
                                                     .child("승인"),
@@ -1732,12 +1739,7 @@ fn render_inbox_row(
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.busy_item_id =
-                                                            Some(item_for_deny.id.clone());
-                                                        (this.on_decide)(
-                                                            item_for_deny.clone(),
-                                                            false,
-                                                        );
+                                                        this.decide(&item_for_deny, false);
                                                         cx.notify();
                                                     }))
                                                     .child("거절"),
@@ -1760,9 +1762,7 @@ fn render_inbox_row(
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.busy_item_id =
-                                                            Some(id_for_dismiss.clone());
-                                                        (this.on_dismiss)(id_for_dismiss.clone());
+                                                        this.dismiss(&id_for_dismiss);
                                                         cx.notify();
                                                     }))
                                                     .child("숨기기"),
@@ -1803,6 +1803,9 @@ fn render_inbox_row(
                                 .overflow_hidden()
                                 .child(status_badge(palette, kind_spec))
                                 .child(status_badge(palette, prio_spec))
+                                .when(!pane.connection.is_live(), |d| {
+                                    d.child(status_badge(palette, NEEDS_CHECK))
+                                })
                                 .when(af_managed, |d| {
                                     d.child(render_managed_readonly_chip(palette))
                                 }),
@@ -1925,12 +1928,12 @@ fn render_bot_approval_inbox_card(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let gate_blocked = pane.gate_blocked || pane.bot_action_busy;
+    let gate_blocked = pane.bot_actions_blocked() || pane.bot_action_busy;
     let controls_disabled = gate_blocked;
     let (question_options, selected_option, can_primary_submit) = bot_approval_primary_submit_state(
         &pane.selected_bot_question_options,
         &card,
-        pane.gate_blocked,
+        pane.bot_actions_blocked(),
         pane.bot_action_busy,
     );
     let has_question_options = !question_options.is_empty();
@@ -1958,7 +1961,11 @@ fn render_bot_approval_inbox_card(
     let on_decide_approve = pane.on_decide_bot_approval.clone();
     let on_answer_question = pane.on_answer_bot_question.clone();
     let on_decide_deny = pane.on_decide_bot_approval.clone();
-    let (badge_glyph, badge_text, badge_tone) = bot_approval_badge_spec(&card);
+    let (badge_glyph, badge_text, badge_tone) = if pane.connection.bots_need_check() {
+        (NEEDS_CHECK.glyph, NEEDS_CHECK.label, NEEDS_CHECK.tone)
+    } else {
+        bot_approval_badge_spec(&card)
+    };
 
     let mut card_el = amber_rimmed_card(palette)
         .id(("inbox-bot-approval", ix))
@@ -2131,111 +2138,123 @@ fn render_bot_approval_inbox_card(
         card_el = card_el.child(context_panel);
     }
 
-    card_el.child(
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .pt(px(space::S1U))
-            .border_t_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .id(("inbox-bot-approve", ix))
-                            .h(px(component_size::INLINE_ACTION_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .when(can_primary_submit, |s| {
-                                s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
-                            })
-                            .when(!can_primary_submit, |s| s.cursor_default())
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .on_click(move |_, _, _| {
-                                if !can_primary_submit {
-                                    return;
-                                }
-                                if let Some(chosen) = selected_option.clone() {
-                                    (on_answer_question)(answer_card.clone(), chosen);
-                                } else if !has_question_options {
-                                    (on_decide_approve)(approve_card.clone(), true);
-                                }
-                            })
-                            .child(if pane.bot_action_busy {
-                                "처리 중…"
-                            } else if has_question_options {
-                                "답변 보내기"
-                            } else {
-                                "승인"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("inbox-bot-deny", ix))
-                            .h(px(component_size::INLINE_ACTION_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(danger_bg)
-                            .hover(|s| {
-                                if gate_blocked {
-                                    s
+    card_el
+        .children(render_recheck(
+            ("inbox-bot-recheck", ix),
+            pane,
+            true,
+            palette,
+            cx,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(space::S1U))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .id(("inbox-bot-approve", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .when(can_primary_submit, |s| {
+                                    s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                })
+                                .when(!can_primary_submit, |s| s.cursor_default())
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !can_primary_submit || !this.begin_bot_action() {
+                                        return;
+                                    }
+                                    cx.notify();
+                                    if let Some(chosen) = selected_option.clone() {
+                                        (on_answer_question)(answer_card.clone(), chosen);
+                                    } else if !has_question_options {
+                                        (on_decide_approve)(approve_card.clone(), true);
+                                    }
+                                }))
+                                .child(if pane.bot_action_busy {
+                                    "처리 중…"
+                                } else if has_question_options {
+                                    "답변 보내기"
                                 } else {
-                                    s.shadow(palette.lift_2())
-                                }
-                            })
-                            .border_1()
-                            .border_color(danger_border)
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(danger_fg)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                if !gate_blocked {
-                                    (on_decide_deny)(deny_card.clone(), false);
-                                }
-                            })
-                            .child("거절"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg4))
-                    .child(if pane.bot_action_busy {
-                        "응답을 전달하고 있습니다…"
-                    } else if pane.gate_blocked {
-                        "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
-                    } else if missing_question_choice {
-                        "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
-                    } else {
-                        "질문과 맥락을 확인한 뒤 선택하세요."
-                    }),
-            ),
-    )
+                                    "승인"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("inbox-bot-deny", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .hover(|s| {
+                                    if gate_blocked {
+                                        s
+                                    } else {
+                                        s.shadow(palette.lift_2())
+                                    }
+                                })
+                                .border_1()
+                                .border_color(danger_border)
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .whitespace_nowrap()
+                                .when(!gate_blocked, |s| s.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.begin_bot_action() {
+                                        cx.notify();
+                                        (on_decide_deny)(deny_card.clone(), false);
+                                    }
+                                }))
+                                .child("거절"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(if pane.bot_action_busy {
+                            "응답을 전달하고 있습니다…"
+                        } else if pane.connection.bots_need_check() {
+                            NEEDS_CHECK.label
+                        } else if pane.gate_blocked {
+                            "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
+                        } else if missing_question_choice {
+                            "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
+                        } else {
+                            "질문과 맥락을 확인한 뒤 선택하세요."
+                        }),
+                ),
+        )
 }
 
 #[cfg(test)]

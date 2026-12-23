@@ -28,6 +28,8 @@ use crate::session_question_card::{
 };
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/inbox_offline_journey.rs"]
+mod inbox_offline_journey;
 #[path = "support/tool_approval_journey.rs"]
 mod tool_approval_journey;
 
@@ -2690,7 +2692,7 @@ pub fn run() {
                 .await;
                 let outcome = match outcome {
                     Ok(()) => {
-                        tool_approval_journey::verify(tool_approval_journey::Screen {
+                        let mut screen = tool_approval_journey::Screen {
                             cx,
                             window,
                             app: &app_entity,
@@ -2700,8 +2702,11 @@ pub fn run() {
                             workspace_dir: &workspace_dir,
                             logs_dir: &logs_dir,
                             journey: &journey_app,
-                        })
-                        .await
+                        };
+                        match inbox_offline_journey::verify(&mut screen).await {
+                            Ok(()) => tool_approval_journey::verify(screen).await,
+                            failed => failed,
+                        }
                     }
                     failed => failed,
                 };

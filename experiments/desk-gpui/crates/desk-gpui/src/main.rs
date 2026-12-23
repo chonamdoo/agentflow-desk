@@ -4154,6 +4154,7 @@ impl DeskApp {
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
         let inbox_bot_answer_tx = backend.ui_tx.clone();
+        let inbox_recheck_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
                 cx,
@@ -4186,6 +4187,9 @@ impl DeskApp {
                     card.card_id.clone(),
                 ));
                 backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
+            }))
+            .with_recheck_handler(Arc::new(move || {
+                let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
             }))
             .with_shared_question_in_flight(inbox_question_in_flight)
             .with_question_respond_handler(Arc::new(move |inbox_id, sid, req_id, response| {
@@ -5882,6 +5886,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_inbox_connection(cx);
                     app.sync_tool_approvals(cx);
                     app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
@@ -7018,7 +7023,7 @@ impl DeskApp {
             return false;
         }
         let pane = self.thread_pane.read(cx);
-        if pane.session_archived {
+        if pane.session_archived || !self.inbox_pane.read(cx).connection.is_live() {
             return false;
         }
         let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
@@ -7090,13 +7095,18 @@ impl DeskApp {
         if active_questions.is_empty() && notice.is_none() {
             return None;
         }
+        let notice = if active_questions.is_empty() {
+            notice
+        } else {
+            self.inbox_pane.read(cx).connection.notice()
+        };
         let (expected_session_id, gate_blocked) = {
             let pane = self.thread_pane.read(cx);
             (
                 pane.session_id
                     .clone()
                     .or_else(|| self.active_session_id.clone()),
-                pane.session_archived,
+                pane.session_archived || !self.inbox_pane.read(cx).connection.is_live(),
             )
         };
         let targets = SharedQuestionRespondTargets {
@@ -7127,9 +7137,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S2U));
-        if let Some(notice) = notice
-            && active_questions.is_empty()
-        {
+        if let Some(notice) = notice {
             inner = inner.child(
                 div()
                     .id("session-question-status-thread")
@@ -7145,8 +7153,10 @@ impl DeskApp {
                     .child(notice.to_string()),
             );
         }
+        let notice_height_px = notice.map_or(0.0, |_| type_scale::legacy::LH_20 + 3.0 * space::S2U);
         let body_max_height_px =
-            thread_question_body_max_height_px(viewport_height, active_questions.len());
+            thread_question_body_max_height_px(viewport_height, active_questions.len())
+                - notice_height_px / active_questions.len().max(1) as f32;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -7228,6 +7238,40 @@ impl DeskApp {
             pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
         });
         self.load_tool_approvals(load);
+    }
+
+    fn recheck_inbox_again(&mut self, cx: &mut Context<Self>) {
+        let round = self.inbox_pane.update(cx, |pane, cx| {
+            let round = pane.recheck_again();
+            if round.is_some() {
+                cx.notify();
+            }
+            round
+        });
+        if let Some(round) = round {
+            self.backend.recheck_inbox(round);
+        }
+    }
+
+    fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
+        let connected = self.surface_state.connection.connected;
+        let generation = self.backend.connection_generation();
+        let server = connected.then(|| self.backend.inbox_server()).flatten();
+        let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
+            let before = pane.connection.notice();
+            pane.connection.see_server(server);
+            let round = pane.sync_connection(connected, generation);
+            let notice = pane.connection.notice();
+            if before != notice {
+                cx.notify();
+            }
+            (round, notice)
+        });
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        if let Some(round) = round {
+            self.backend.recheck_inbox(round);
+        }
     }
 
     fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
@@ -9480,6 +9524,7 @@ impl DeskApp {
                     .thread_pane
                     .update(cx, |pane, _| pane.retry_tool_approvals());
                 self.load_tool_approvals(load);
+                self.recheck_inbox_again(cx);
                 if !self.surface_state.connection.connected {
                     self.host_came_back();
                     self.sync_factory_stop(cx);
@@ -11193,6 +11238,26 @@ impl DeskApp {
                 });
                 self.recalculate_confirm_counts(cx);
                 cx.notify();
+            }
+            BackendMsg::RecheckInbox => {
+                if self.surface_state.connection.connected {
+                    self.recheck_inbox_again(cx);
+                } else {
+                    self.server_error = None;
+                    self.handle_backend_msg(BackendMsg::RetryRemoteAttach, session_slot, cx);
+                }
+            }
+            BackendMsg::InboxRechecked { round, result } => {
+                let server = self.backend.inbox_server();
+                let changed = self.inbox_pane.update(cx, |pane, cx| {
+                    cx.notify();
+                    pane.connection.see_server(server);
+                    pane.finish_recheck(round, result)
+                });
+                if changed {
+                    self.recalculate_confirm_counts(cx);
+                    cx.notify();
+                }
             }
             BackendMsg::OpenWebUi(path_suffix) => {
                 self.open_web_ui(path_suffix.as_deref(), cx);

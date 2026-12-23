@@ -396,12 +396,12 @@ pub struct ToolApprovalCard {
 }
 
 impl ToolApprovalCard {
-    pub fn from_inbox(item: InboxItemView) -> Self {
+    pub fn from_inbox(item: InboxItemView, notice: Option<&'static str>) -> Self {
         Self {
             item,
-            can_approve: true,
-            can_reject: true,
-            notice: None,
+            can_approve: notice.is_none(),
+            can_reject: notice.is_none(),
+            notice,
         }
     }
 }

@@ -392,7 +392,7 @@ async fn a_full_stop_leaves_a_bound_run_alone(
 }
 
 impl Screen<'_> {
-    fn connect(&mut self, url: &str, token: &str) -> Result<(), String> {
+    pub(super) fn connect(&mut self, url: &str, token: &str) -> Result<(), String> {
         let client = DeskConfig::new(url, token)
             .and_then(DeskClient::new)
             .map_err(|e| e.to_string())?;
@@ -411,7 +411,7 @@ impl Screen<'_> {
             .map_err(|e| e.to_string())
     }
 
-    fn session(&self, title: &str) -> Result<String, String> {
+    pub(super) fn session(&self, title: &str) -> Result<String, String> {
         create_supervised_session(self.base_url, self.project_id, self.workspace_dir, title)
     }
 
@@ -427,7 +427,7 @@ impl Screen<'_> {
         Ok(sid)
     }
 
-    async fn select(&mut self, sid: &str) -> Result<(), String> {
+    pub(super) async fn select(&mut self, sid: &str) -> Result<(), String> {
         let app = self.app;
         wait_for(self.cx, "the conversation is listed", LIMIT, |cx| {
             app.read_with(cx, |app, _| app.sessions_meta.contains_key(sid))
@@ -447,7 +447,7 @@ impl Screen<'_> {
         .await
     }
 
-    async fn cards(
+    pub(super) async fn cards(
         &mut self,
         label: &str,
         mut wanted: impl FnMut(&[ToolApprovalCard]) -> bool,
@@ -531,7 +531,7 @@ impl Screen<'_> {
             .map_err(|e| e.to_string())
     }
 
-    async fn rest(&mut self, time: Duration) {
+    pub(super) async fn rest(&mut self, time: Duration) {
         self.cx.background_executor().timer(time).await;
     }
 
@@ -617,7 +617,7 @@ impl Screen<'_> {
         self.sql(&sql)
     }
 
-    fn sql(&self, sql: &str) -> Result<(), String> {
+    pub(super) fn sql(&self, sql: &str) -> Result<(), String> {
         let output = Command::new("sqlite3")
             .args(["-cmd", ".timeout 5000"])
             .arg(self.journey.root.join("data/agentflow.db"))
@@ -638,7 +638,7 @@ fn decisions(sid: &str) -> String {
     format!("/api/sessions/{sid}/tool-approvals/")
 }
 
-fn ready(card: &ToolApprovalCard) -> bool {
+pub(super) fn ready(card: &ToolApprovalCard) -> bool {
     card.can_approve && card.can_reject
 }
 
@@ -646,10 +646,10 @@ fn told(card: &ToolApprovalCard, reason: &str) -> bool {
     card.notice.is_some_and(|text| text.contains(reason))
 }
 
-fn blocked_with(cards: &[ToolApprovalCard], reason: &str) -> bool {
+pub(super) fn blocked_with(cards: &[ToolApprovalCard], reason: &str) -> bool {
     matches!(cards, [card] if !card.can_approve && !card.can_reject && told(card, reason))
 }
 
-fn ensure(ok: bool, message: &str) -> Result<(), String> {
+pub(super) fn ensure(ok: bool, message: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| message.to_string())
 }

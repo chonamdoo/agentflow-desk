@@ -1925,6 +1925,7 @@ pub struct ThreadPane {
     pub session_archived: bool,
     pub(crate) own_archive: bool,
     pub(crate) af_bound_session: Option<String>,
+    inbox_notice: Option<&'static str>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -2133,6 +2134,7 @@ impl ThreadPane {
             session_archived: false,
             own_archive: false,
             af_bound_session: None,
+            inbox_notice: None,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -4049,12 +4051,19 @@ impl ThreadPane {
         load
     }
 
+    pub fn set_inbox_notice(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.inbox_notice != notice {
+            self.inbox_notice = notice;
+            cx.notify();
+        }
+    }
+
     pub fn approval_cards(&self) -> Vec<ToolApprovalCard> {
         let mut cards: Vec<ToolApprovalCard> = self
             .pending_approvals
             .iter()
             .cloned()
-            .map(ToolApprovalCard::from_inbox)
+            .map(|item| ToolApprovalCard::from_inbox(item, self.inbox_notice))
             .collect();
         if self.tool_approvals.shows(self.session_id.as_deref()) {
             cards.extend(self.tool_approvals.cards());
@@ -4085,7 +4094,7 @@ impl ThreadPane {
             {
                 send(approval, approve);
             }
-        } else {
+        } else if self.inbox_notice.is_none() {
             self.record_inline_approval_decision(item, approve);
             if let Some(send) = &self.on_decide_approval {
                 send(item.clone(), approve);
