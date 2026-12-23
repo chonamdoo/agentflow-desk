@@ -8,13 +8,16 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "test-support")]
+use desk_protocol::ops_studios::IncidentApproval;
 use desk_protocol::ops_studios::{
     SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note,
 };
 use desk_protocol::{
-    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
-    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryWorkerStatus,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    DeskClient, DeskError, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
+    FactoryWorkerStatus, IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse,
+    ProjectVisionResponse,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -1471,8 +1474,28 @@ fn incident_action_label_ko(action: &str) -> &'static str {
         .unwrap_or("초안 처리")
 }
 
-fn incident_action_needs_publishing(action: &str) -> bool {
-    matches!(action, "approve" | "publish")
+fn incident_refusal_ko(err: &DeskError) -> Option<&'static str> {
+    Some(match err.api_error_code()?.as_str() {
+        "publish_disabled" => "서버에서 이 저장소의 게시가 꺼져 있어서 거절했어요.",
+        "publish_unsupported" => {
+            "서버에 이슈를 올리는 기능이 아직 연결되지 않아서 거절했어요. 승인은 쓰지 않고 남아 있어요."
+        }
+        "explicit_approval_required" | "approval_not_found" | "invalid_approval_id" => {
+            "승인한 기록이 없어서 서버가 거절했어요. 먼저 승인해 주세요."
+        }
+        "approval_already_used" => {
+            "이미 게시에 쓴 승인이라서 서버가 거절했어요. 다시 승인해 주세요."
+        }
+        "approval_stale_body_changed" | "approval_mismatch" => {
+            "승인한 뒤에 내용이 바뀌어서 서버가 거절했어요. 다시 승인해 주세요."
+        }
+        "private_draft_publish_forbidden" => "공개하지 않는 초안이라서 서버가 거절했어요.",
+        "owner_approval_required" => {
+            "이 연결에는 승인하거나 게시할 권한이 없어서 서버가 거절했어요."
+        }
+        "draft_not_found" => "그 초안을 찾지 못해서 서버가 거절했어요. 번호를 확인해 주세요.",
+        _ => return None,
+    })
 }
 
 fn github_reference(typed: &str) -> Option<(&'static str, String)> {
@@ -1536,17 +1559,15 @@ fn incident_action_fields(
             }
         }
         "publish" => {
-            let approval = draft_id
-                .and_then(|id| store?.approvals.get(id))
-                .ok_or("먼저 승인해 주세요.")?;
-            if approval.used {
-                return Err("이미 게시에 쓴 승인이에요. 다시 승인해 주세요.");
-            }
-            put("approvalId", approval.approval_id.clone().into());
-            put("targetRepo", approval.target_repo.clone().into());
-            put("action", approval.action.clone().into());
-            if let Some(number) = approval.existing_issue_number {
-                put("issueNumber", number.into());
+            if let Some(approval) = draft_id.and_then(|id| store?.approvals.get(id)) {
+                put("approvalId", approval.approval_id.clone().into());
+                put("targetRepo", approval.target_repo.clone().into());
+                put("action", approval.action.clone().into());
+                if let Some(number) = approval.existing_issue_number {
+                    put("issueNumber", number.into());
+                }
+            } else if !typed.is_empty() {
+                put("targetRepo", typed.into());
             }
         }
         _ if typed.is_empty() => {}
@@ -3328,6 +3349,11 @@ impl FactoryIncidentsPane {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn incident_approval(&self, draft_id: &str) -> Option<&IncidentApproval> {
+        self.incidents_store.as_ref()?.approvals.get(draft_id)
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn set_incident_target(&mut self, typed: &str) {
         set_composer(&mut self.incident_target, typed);
     }
@@ -3381,7 +3407,9 @@ impl FactoryIncidentsPane {
                     "서버가 {} 결과를 저장하지 않았어요. 다시 해 주세요.",
                     incident_action_label_ko(action)
                 )),
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    Err(incident_refusal_ko(&err).map_or_else(|| err.to_string(), str::to_string))
+                }
             };
             let _ = tx.send(res).await;
         });
@@ -5660,14 +5688,7 @@ impl FactoryIncidentsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S1_5U));
-            let publishes = self
-                .incidents_store
-                .as_ref()
-                .is_some_and(|store| store.publish_supported);
             for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
-                if incident_action_needs_publishing(act) && !publishes {
-                    continue;
-                }
                 let target_id = sel_id.clone();
                 action_row = action_row.child(
                     render_secondary_button(("fi-inc-act", ix), label, palette)
@@ -6642,8 +6663,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        IncidentActionResponse, IncidentsStoreResponse, incident_action_fields,
-        incident_action_was_saved,
+        DeskError, IncidentActionResponse, IncidentsStoreResponse, incident_action_fields,
+        incident_action_was_saved, incident_refusal_ko,
     };
 
     fn fields(action: &str, typed: &str) -> Result<Value, &'static str> {
@@ -6671,6 +6692,8 @@ mod tests {
             ("merge", "inc-2", json!({"sourceId": "inc-2"})),
             ("reassign", "both", json!({"ownerRepo": "both"})),
             ("approve", "owner/repo", json!({"targetRepo": "owner/repo"})),
+            ("publish", "", json!({})),
+            ("publish", "owner/repo", json!({"targetRepo": "owner/repo"})),
             ("split", "", json!({})),
         ] {
             assert_eq!(fields(action, typed), Ok(sent), "{action} {typed}");
@@ -6683,17 +6706,15 @@ mod tests {
             ("merge", ""),
             ("merge", "inc-1"),
             ("reassign", "someone"),
-            ("publish", ""),
         ] {
             assert!(fields(action, typed).is_err(), "{action} {typed}");
         }
     }
 
     #[test]
-    fn publishing_uses_the_recorded_approval_once() {
+    fn publishing_sends_the_recorded_approval_and_the_server_decides() {
         let store = |used: bool| -> IncidentsStoreResponse {
             serde_json::from_value(json!({
-                "publishSupported": true,
                 "approvals": {"inc-1": {
                     "schema": 1, "approval_id": "appr-1", "draft_id": "inc-1",
                     "target_repo": "owner/repo", "action": "reopen",
@@ -6707,14 +6728,39 @@ mod tests {
         let publish = |store| {
             incident_action_fields("publish", "", Some("inc-1"), Some(&store)).map(Value::Object)
         };
-        assert_eq!(
-            publish(store(false)),
-            Ok(json!({
-                "approvalId": "appr-1", "targetRepo": "owner/repo",
-                "action": "reopen", "issueNumber": 12
-            }))
-        );
-        assert!(publish(store(true)).is_err());
+        for used in [false, true] {
+            assert_eq!(
+                publish(store(used)),
+                Ok(json!({
+                    "approvalId": "appr-1", "targetRepo": "owner/repo",
+                    "action": "reopen", "issueNumber": 12
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_incident_action_says_what_the_server_said() {
+        let refused = |code: &str| {
+            incident_refusal_ko(&DeskError::HttpStatus {
+                status: 409,
+                message: json!({"error": {"code": code, "message": "server text"}}).to_string(),
+            })
+        };
+        for code in [
+            "publish_disabled",
+            "publish_unsupported",
+            "explicit_approval_required",
+            "approval_already_used",
+            "approval_stale_body_changed",
+            "private_draft_publish_forbidden",
+            "owner_approval_required",
+            "draft_not_found",
+        ] {
+            let shown = refused(code).unwrap_or_else(|| panic!("{code} has no reason"));
+            assert_eq!(super::format_factory_error(shown).message, shown);
+        }
+        assert_eq!(refused("some_new_code"), None);
     }
 
     #[test]

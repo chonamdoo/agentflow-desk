@@ -647,8 +647,6 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_incident_drafts")]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
-    #[serde(default)]
-    pub publish_supported: bool,
     #[serde(default, deserialize_with = "null_as_default")]
     pub approvals: BTreeMap<String, IncidentApproval>,
 }
