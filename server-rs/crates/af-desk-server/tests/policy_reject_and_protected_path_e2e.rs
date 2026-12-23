@@ -558,7 +558,13 @@ async fn config_save_works_in_every_locatable_folder_and_explains_the_rest() {
 
     let temp = unique_temp_dir("spelled-config");
     let root = fs::canonicalize(&temp).expect("canonicalize root");
-    for dir in ["data", "lock", "usual", "volume", "hidden"] {
+    for dir in [
+        "data",
+        "lock",
+        "usual/.agent-flow",
+        "volume/.agent-flow",
+        "hidden/.agent-flow",
+    ] {
         fs::create_dir_all(root.join(dir)).expect("mkdir");
     }
     let hidden = fs::metadata(root.join("hidden")).expect("hidden metadata");
@@ -592,32 +598,43 @@ async fn config_save_works_in_every_locatable_folder_and_explains_the_rest() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "{name}: {proj}");
-        let (st, saved) = http_req(
-            port,
-            Method::PUT,
-            "/api/agent-config/file",
-            Some(json!({
-                "root": "project",
-                "projectId": proj["project"]["id"],
-                "path": "notes.md",
-                "content": name
-            })),
-        )
-        .await;
-        assert_eq!(st, expected, "{name}: {saved}");
-        assert_eq!(
-            fs::read_to_string(root.join(name).join("notes.md")).is_ok_and(|text| text == name),
-            expected == StatusCode::OK,
-            "{name}: {saved}"
-        );
-        if expected == StatusCode::FORBIDDEN {
-            assert_eq!(saved["error"]["code"], "forbidden_file", "{saved}");
-            assert!(
-                saved["error"]["message"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("실제 위치를 확인할 수 없어요")),
-                "{saved}"
+        for (endpoint, config_root, file, place) in [
+            ("/api/agent-config/file", "project", "a.md", "a.md"),
+            ("/api/files", "project", "b.md", "b.md"),
+            (
+                "/api/agent-config/file",
+                "agentflow",
+                "INSTRUCTIONS.md",
+                ".agent-flow/INSTRUCTIONS.md",
+            ),
+        ] {
+            let (st, saved) = http_req(
+                port,
+                Method::PUT,
+                endpoint,
+                Some(json!({
+                    "root": config_root,
+                    "projectId": proj["project"]["id"],
+                    "path": file,
+                    "content": name
+                })),
+            )
+            .await;
+            assert_eq!(st, expected, "{name} {endpoint} {file}: {saved}");
+            assert_eq!(
+                fs::read_to_string(root.join(name).join(place)).is_ok_and(|text| text == name),
+                expected == StatusCode::OK,
+                "{name} {endpoint} {file}: {saved}"
             );
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(saved["error"]["code"], "forbidden_file", "{saved}");
+                assert!(
+                    saved["error"]["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("실제 위치를 확인할 수 없어요")),
+                    "{endpoint} {file}: {saved}"
+                );
+            }
         }
     }
 
