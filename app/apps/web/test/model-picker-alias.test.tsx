@@ -124,7 +124,21 @@ describe("Refresh models", () => {
     const asked: string[] = [];
     client.refreshModels = async (providerId) => {
       asked.push(providerId);
-      return { providers: providers.map((p) => (p.id === "claude" ? released : p)) };
+      const snapshot = await client.getSnapshot();
+      client.getSnapshot = async () => ({
+        ...snapshot,
+        runner: {
+          ...snapshot.runner,
+          providers: snapshot.runner.providers.map((p) => (p.id === "claude" ? released : p)),
+        },
+      });
+      return {
+        id: "claude",
+        models: released.models,
+        status: "live",
+        error: null,
+        fetchedAt: "2026-12-23T00:00:00.000Z",
+      };
     };
     const { queryClient } = renderWithClient(<SnapshotPicker />, client, { withRouter: true });
     await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeTruthy());
