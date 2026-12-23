@@ -2431,7 +2431,36 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
+    if op == "merge" {
+        if let Some(expect) = body.get("expect") {
+            args.push("--expect".to_string());
+            args.push(expect.as_str().unwrap_or_default().trim().to_string());
+        }
+        require_confirmed_commit(&args)?;
+    }
     Ok(Some((args, needs_project)))
+}
+
+fn require_confirmed_commit(args: &[String]) -> Result<(), ScreenAfOpError> {
+    let observes = args.iter().any(|arg| arg == "--observed");
+    let expected: Vec<Option<&String>> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--expect")
+        .map(|(index, _)| args.get(index + 1))
+        .collect();
+    let confirmed = match expected.as_slice() {
+        [] => observes,
+        [Some(sha)] => !observes && crate::factory::af_port::is_valid_commit_sha(sha),
+        _ => false,
+    };
+    if confirmed {
+        return Ok(());
+    }
+    Err((
+        "invalid_request",
+        "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
+    ))
 }
 
 fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
