@@ -27097,7 +27097,6 @@ mod tests {
                 "대화",
                 "`Cmd+2`: Focus **Thread**",
             ),
-            ("secondary-3", "FocusHome", "홈", "`Cmd+3`: Open **Home**"),
             (
                 "secondary-4",
                 "FocusDiff",

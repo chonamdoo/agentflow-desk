@@ -60,7 +60,6 @@ Additional flags:
 
 - `Cmd+1`: Focus **Tasks** (project and session list, `Up`/`Down`/`Enter`)
 - `Cmd+2`: Focus **Thread** (transcript + Korean-IME-safe composer: `Enter` send, `Shift+Enter` newline, `Cmd+V` paste)
-- `Cmd+3`: Open **Home**
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Open **Inbox** (open approvals and notices; `af:` items are read-only)
 - `Cmd+6`: Open **Bots**

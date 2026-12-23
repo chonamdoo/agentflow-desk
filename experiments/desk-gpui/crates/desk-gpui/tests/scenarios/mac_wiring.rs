@@ -477,10 +477,10 @@ async fn result_checklist(
     screen.requested(cx, &save, 1).await?;
     expect(server.checked(bot)?, || "the toggle was not stored".into())?;
     screen.capture(cx, "2-result-checklist")?;
-    screen.press(cx, "cmd-3")?;
+    screen.press(cx, "cmd-5")?;
     screen
-        .wait(cx, "home opened", |cx| {
-            screen.app(cx, |app, _| app.center_mode == CenterMode::Home)
+        .wait(cx, "confirm opened", |cx| {
+            screen.app(cx, |app, _| app.center_mode == CenterMode::Confirm)
         })
         .await?;
     server.call(
@@ -897,7 +897,16 @@ async fn notifications(
             _ => None,
         })
         .collect();
+    settings_tab(cx, screen, SettingsTab::Media).await?;
     screen.click(cx, toast).await?;
+    screen
+        .wait(cx, "the toast opened the conversation", |cx| {
+            screen.app(cx, |app, _| {
+                app.center_mode != CenterMode::Settings
+                    && app.active_session_id.as_deref() == Some(session)
+            })
+        })
+        .await?;
     server.sql("DELETE FROM inbox_items WHERE id='ask-3'")?;
     expect(notified == [asked], || {
         format!("a question notification said {notified:?}")
