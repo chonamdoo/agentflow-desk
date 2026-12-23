@@ -1620,7 +1620,7 @@ fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn derive_first_line_title(text: &str) -> Option<String> {
+pub fn derive_first_line_title(text: &str) -> Option<String> {
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let truncated = crate::validation::truncate_utf8_chars(first_line, 72).trim_end();
     (!truncated.is_empty()).then(|| truncated.to_string())
