@@ -114,6 +114,7 @@ import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
@@ -821,9 +822,12 @@ fun AgentFlowAppShell(
                             cachedSession = cachedMatch?.second,
                         )
                     }
-                    LaunchedEffect(homeState.activeHost, key.sessionId) {
-                        sessionParityViewModel.bind(homeState.activeHost, key.sessionId)
-                    }
+                    FollowSessionToolApprovals(
+                        homeState.activeHost,
+                        key.sessionId,
+                        projectSessionViewModel.toolApprovalChanges,
+                        sessionParityViewModel,
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -898,6 +902,7 @@ fun AgentFlowAppShell(
                                     onDecide = { approval, decision ->
                                         sessionParityViewModel.decideToolApproval(approval, decision)
                                     },
+                                    offline = sessionOffline,
                                 )
                             }
                         } else {
