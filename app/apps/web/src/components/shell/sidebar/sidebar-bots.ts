@@ -25,6 +25,7 @@ interface SidebarBotsData {
   readonly bots: readonly BotApiSummaryRow[];
   readonly rooms: readonly SidebarBotRoom[];
   readonly pendingApprovals: number;
+  readonly approvalBotIds: readonly string[];
 }
 
 async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
@@ -41,15 +42,19 @@ async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
       ? ((await roomsRes.json().catch(() => null)) as { rooms?: SidebarBotRoom[] } | null)
       : null;
     const approvalsJson = approvalsRes.ok
-      ? ((await approvalsRes.json().catch(() => null)) as { cards?: unknown[] } | null)
+      ? ((await approvalsRes.json().catch(() => null)) as {
+          cards?: { botId?: unknown }[];
+        } | null)
       : null;
+    const cards = Array.isArray(approvalsJson?.cards) ? approvalsJson.cards : [];
     return {
       bots: Array.isArray(botsJson?.bots) ? botsJson.bots : [],
       rooms: Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [],
-      pendingApprovals: Array.isArray(approvalsJson?.cards) ? approvalsJson.cards.length : 0,
+      pendingApprovals: cards.length,
+      approvalBotIds: cards.flatMap((card) => (typeof card?.botId === "string" ? card.botId : [])),
     };
   } catch {
-    return { bots: [], rooms: [], pendingApprovals: 0 };
+    return { bots: [], rooms: [], pendingApprovals: 0, approvalBotIds: [] };
   }
 }
 

@@ -330,6 +330,22 @@ export const BotChatProgressEnvelope = z.object({
 });
 export type BotChatProgressEnvelope = z.infer<typeof BotChatProgressEnvelope>;
 
+export const RoomProgressEnvelope = z.object({
+  seq: z.int().nonnegative(),
+  sessionId: Id.nullable(),
+  type: z.literal("room.progress"),
+  payload: z.object({
+    roomId: Id,
+    chainId: Id.nullable(),
+    botId: Id,
+    phase: z.string(),
+    label: z.string(),
+    hasOutput: z.boolean(),
+  }),
+  ts: Timestamp,
+});
+export type RoomProgressEnvelope = z.infer<typeof RoomProgressEnvelope>;
+
 export const BotChatMessageDto = z.object({
   messageId: z.string().min(1).max(128),
   conversationId: z.string(),
@@ -547,6 +563,7 @@ export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEn
 
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
   "bot.chat.progress",
+  "room.progress",
   ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
 ]);
 

@@ -210,6 +210,7 @@ import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
+import { useRoomProgress } from "./room-progress";
 import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
@@ -2128,6 +2129,7 @@ export function BotWorkspace({
     (message) => message.role === "assistant" && isBotChatRowTerminal(message),
   )?.messageId;
 
+  const liveRoomProgress = useRoomProgress(effectiveRoomId);
   const liveBotProgress = useBotChatProgress(
     activeBot?.botId ?? null,
     activeBotConversationId ?? streamConversationId,
@@ -5350,18 +5352,24 @@ export function BotWorkspace({
                         const participants = activeRoomMembers
                           .map((member) => botsById.get(member.botId))
                           .filter((bot): bot is BotRosterItem => bot !== undefined);
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
+                        return participants.map((participant) => {
+                          if (liveRoomProgress?.botId === participant.botId) {
+                            return {
+                              id: participant.botId,
+                              bot: { id: participant.botId, name: participant.name },
+                              stage: liveRoomProgress.hasOutput ? "writing" : "thinking",
+                              status: "running",
+                              startedAt: liveRoomProgress.startedAt,
+                              lastActivityAt: liveRoomProgress.updatedAt,
+                              steps: [],
+                              ...(liveRoomProgress.label ? { liveText: liveRoomProgress.label } : {}),
+                            } satisfies WorkingRoomItem;
+                          }
                           const isBotActive =
                             participant.status === "thinking" ||
                             participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
+                            participant.status === "delegating";
+                          const isBotWaiting = !isBotActive && participant.status !== "paused";
                           return {
                             id: participant.botId,
                             bot: { id: participant.botId, name: participant.name },
@@ -5373,6 +5381,14 @@ export function BotWorkspace({
                                   ? "running"
                                   : "waiting",
                             startedAt: roomStartedAt,
+                            ...(isBotWaiting
+                              ? {
+                                  steps: [],
+                                  ...(liveRoomProgress
+                                    ? {}
+                                    : { statusText: t("bots.workspace.roomTurnUnknown") }),
+                                }
+                              : {}),
                           } satisfies WorkingRoomItem;
                         });
                       })()

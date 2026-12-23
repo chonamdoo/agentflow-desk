@@ -1,0 +1,1255 @@
+{
+  "dismiss": {
+    "ok": true,
+    "skippedAfIds": ["af:x:y:attach_stalled"],
+    "updated": 2
+  },
+  "restore": {
+    "ok": true,
+    "skippedAfIds": [],
+    "updated": 2
+  },
+  "projectStatus": {
+    "project": {
+      "agentCiEnv": true,
+      "archivedAt": null,
+      "autonomy": null,
+      "autonomyMode": "assisted",
+      "createdAt": "2026-12-23T03:44:14.597759+00:00",
+      "defaultAccounts": {},
+      "defaultBranch": "main",
+      "defaultEffort": null,
+      "defaultModel": null,
+      "defaultProvider": null,
+      "execution": {
+        "backend": "local"
+      },
+      "id": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+      "isGitRepo": true,
+      "killSwitch": false,
+      "kind": "local",
+      "name": "demo-repo",
+      "noCommentPolicy": false,
+      "path": "/tmp/demo-repo",
+      "pinned": false,
+      "slug": "demo-repo",
+      "sortOrder": 0,
+      "timezone": null,
+      "updatedAt": "2026-12-23T03:44:14.597759+00:00",
+      "visionPath": ".agent-flow/VISION.md"
+    },
+    "sessions": [
+      {
+        "accountId": null,
+        "afAttempt": null,
+        "afRun": null,
+        "afTask": null,
+        "archivedAt": null,
+        "automationRunId": null,
+        "autonomy": "auto",
+        "baseBranch": null,
+        "branch": null,
+        "checks": null,
+        "createdAt": "2026-12-23T03:44:14.601Z",
+        "cwd": "/tmp/demo-repo",
+        "effort": null,
+        "endedAt": null,
+        "forkedFrom": null,
+        "id": "s-idle",
+        "issue": null,
+        "mcpServers": null,
+        "model": null,
+        "parentSessionId": null,
+        "planMode": false,
+        "pr": null,
+        "progress": null,
+        "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+        "provider": "claude",
+        "purpose": "s-idle",
+        "result": null,
+        "resumeToken": null,
+        "role": "agent",
+        "rootThreadId": null,
+        "runnerId": null,
+        "scope": {
+          "paths": [],
+          "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+          "write": true
+        },
+        "startError": null,
+        "startedBy": {
+          "kind": "user"
+        },
+        "status": "idle",
+        "title": "s-idle",
+        "updatedAt": "2026-12-23T03:44:14.601Z",
+        "workKey": "task:s-idle",
+        "worktreePath": null,
+        "worktreeRemovedAt": null
+      },
+      {
+        "accountId": null,
+        "afAttempt": null,
+        "afRun": null,
+        "afTask": null,
+        "archivedAt": null,
+        "automationRunId": null,
+        "autonomy": "auto",
+        "baseBranch": null,
+        "branch": null,
+        "checks": null,
+        "createdAt": "2026-12-23T03:44:14.601Z",
+        "cwd": "/tmp/demo-repo",
+        "effort": null,
+        "endedAt": null,
+        "forkedFrom": null,
+        "id": "s-run",
+        "issue": null,
+        "mcpServers": null,
+        "model": null,
+        "parentSessionId": null,
+        "planMode": false,
+        "pr": null,
+        "progress": null,
+        "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+        "provider": "claude",
+        "purpose": "s-run",
+        "result": null,
+        "resumeToken": null,
+        "role": "agent",
+        "rootThreadId": null,
+        "runnerId": null,
+        "scope": {
+          "paths": [],
+          "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+          "write": true
+        },
+        "startError": null,
+        "startedBy": {
+          "kind": "user"
+        },
+        "status": "running",
+        "title": "s-run",
+        "updatedAt": "2026-12-23T03:44:14.601Z",
+        "workKey": "task:s-run",
+        "worktreePath": null,
+        "worktreeRemovedAt": null
+      }
+    ]
+  },
+  "digest": {
+    "createdAt": "2026-12-23T03:44:14.669859+00:00",
+    "day": "2026-12-23",
+    "digest": {
+      "createdAt": "2026-12-23T03:44:14.669859+00:00",
+      "day": "2026-12-23",
+      "id": "ea86a518-cab1-4785-a4c5-75c77c03c2ac",
+      "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f",
+      "rejected": [
+        {
+          "itemId": "i2",
+          "stage": "rejected",
+          "title": "Item i2"
+        }
+      ],
+      "shipped": [
+        {
+          "itemId": "i1",
+          "title": "Item i1"
+        }
+      ],
+      "text": "Factory digest (2026-12-23): 1 shipped, 1 rejected, 1 waiting",
+      "totalItems": 3,
+      "waiting": [
+        {
+          "itemId": "i3",
+          "stage": "building",
+          "title": "Item i3"
+        }
+      ]
+    },
+    "id": "ea86a518-cab1-4785-a4c5-75c77c03c2ac",
+    "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f"
+  },
+  "factory": {
+    "digests": [
+      {
+        "createdAt": "2026-12-23T04:22:01.149230+00:00",
+        "day": "2026-12-23",
+        "digest": {
+          "createdAt": "2026-12-23T04:22:01.149230+00:00",
+          "day": "2026-12-23",
+          "id": "5df1f543-ce62-4c73-885f-1e38a10c4dc2",
+          "projectId": "1ee179e0-d737-40e5-910a-0fada1387538",
+          "rejected": [
+            {
+              "itemId": "i2",
+              "stage": "rejected",
+              "title": "i2"
+            }
+          ],
+          "shipped": [
+            {
+              "itemId": "i1",
+              "title": "i1"
+            }
+          ],
+          "text": "Factory digest (2026-12-23): 1 shipped, 1 rejected, 1 waiting",
+          "totalItems": 3,
+          "waiting": [
+            {
+              "itemId": "i3",
+              "stage": "building",
+              "title": "i3"
+            }
+          ]
+        },
+        "id": "5df1f543-ce62-4c73-885f-1e38a10c4dc2"
+      }
+    ],
+    "held": [],
+    "items": [
+      {
+        "createdAt": "2026-12-23T03:00:00.000Z",
+        "id": "i3",
+        "item": {
+          "title": "i3"
+        },
+        "stage": "building",
+        "updatedAt": "2026-12-23T03:00:00.000Z",
+        "workKey": "task:i3"
+      },
+      {
+        "createdAt": "2026-12-23T03:00:00.000Z",
+        "id": "i2",
+        "item": {
+          "title": "i2"
+        },
+        "stage": "rejected",
+        "updatedAt": "2026-12-23T03:00:00.000Z",
+        "workKey": "task:i2"
+      },
+      {
+        "createdAt": "2026-12-23T03:00:00.000Z",
+        "id": "i1",
+        "item": {
+          "title": "i1"
+        },
+        "stage": "merged",
+        "updatedAt": "2026-12-23T03:00:00.000Z",
+        "workKey": "task:i1"
+      }
+    ],
+    "lessons": [],
+    "loop": {
+      "loop": {
+        "consecutiveFailures": 0,
+        "currentDay": "2026-12-23",
+        "executed": false,
+        "factoryEnabledAt": 1797999721,
+        "lastError": null,
+        "lastIntakeAt": null,
+        "lastPassAt": "2026-12-23T04:22:01Z",
+        "limits": {
+          "dailyBudgetUsd": 25
+        },
+        "mode": "software_factory",
+        "pausedReason": null,
+        "reason": null,
+        "spendToday": 0,
+        "startThrottle": null,
+        "worker": {
+          "attached": true,
+          "reason": ""
+        }
+      },
+      "projectId": "1ee179e0-d737-40e5-910a-0fada1387538",
+      "state": "idle",
+      "updatedAt": "2026-12-23T04:22:01.251498+00:00"
+    },
+    "projectId": "1ee179e0-d737-40e5-910a-0fada1387538",
+    "spotCheckSummary": {
+      "checked30d": 0,
+      "outstanding": 0,
+      "pending": [],
+      "problems30d": 0,
+      "recent": []
+    },
+    "startThrottle": null,
+    "worker": {
+      "attached": true,
+      "reason": ""
+    }
+  },
+  "digestEvent": {
+    "type": "factory.digest.created",
+    "payload": {
+      "day": "2026-12-23",
+      "digestId": "ea86a518-cab1-4785-a4c5-75c77c03c2ac",
+      "projectId": "eeeee305-feac-4d37-b91a-4fadca664d9f"
+    }
+  },
+  "usageReport": {
+    "from": "2026-12-01",
+    "to": "2026-12-23",
+    "query": {
+      "from": "2026-12-01",
+      "to": "2026-12-23",
+      "projectId": "1c690210-89a2-4952-8e2a-4abe141c88ba"
+    },
+    "timezone": "UTC+09:00",
+    "days": [
+      "2026-12-01",
+      "2026-12-02",
+      "2026-12-03",
+      "2026-12-04",
+      "2026-12-05",
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+      "2026-12-11",
+      "2026-12-12",
+      "2026-12-13",
+      "2026-12-14",
+      "2026-12-15",
+      "2026-12-16",
+      "2026-12-17",
+      "2026-12-18",
+      "2026-12-19",
+      "2026-12-20",
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23"
+    ],
+    "totals": {
+      "inputTokens": 5000,
+      "outputTokens": 1000,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0,
+      "totalTokens": 6000,
+      "costUsd": 6.5,
+      "resolvedCostUsd": null,
+      "costStatus": "partial",
+      "usageStatus": "observed",
+      "estimatedCostUsd": 0,
+      "unpricedTurns": 2,
+      "turns": 5,
+      "sessions": 1,
+      "cacheHitRate": 0
+    },
+    "previousTotals": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0,
+      "totalTokens": 0,
+      "costUsd": 0,
+      "resolvedCostUsd": null,
+      "costStatus": "no_data",
+      "usageStatus": "no_data",
+      "estimatedCostUsd": 0,
+      "unpricedTurns": 0,
+      "turns": 0,
+      "sessions": 0,
+      "cacheHitRate": null
+    },
+    "series": {
+      "model": [
+        {
+          "key": "gpt-5.3-codex",
+          "label": "gpt-5.3-codex",
+          "costUsd": 4,
+          "resolvedCostUsd": 4,
+          "costStatus": "reported",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "tokens": 1200,
+          "turns": 1,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        },
+        {
+          "key": "claude-sonnet-4-5",
+          "label": "claude-sonnet-4-5",
+          "costUsd": 2.5,
+          "resolvedCostUsd": 2.5,
+          "costStatus": "reported",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "tokens": 2400,
+          "turns": 2,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0.5],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+            null,
+            null,
+            0.5
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 1200]
+        },
+        {
+          "key": "some-local-model",
+          "label": "some-local-model",
+          "costUsd": 0,
+          "resolvedCostUsd": null,
+          "costStatus": "unknown",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "tokens": 2400,
+          "turns": 2,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 1200]
+        }
+      ],
+      "project": [
+        {
+          "key": "1c690210-89a2-4952-8e2a-4abe141c88ba",
+          "label": "demo-repo",
+          "costUsd": 6.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "tokens": 6000,
+          "turns": 5,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0.5],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 1200, 0, 1200, 0, 0, 2400
+          ]
+        }
+      ],
+      "provider": [
+        {
+          "key": "codex",
+          "label": "Codex",
+          "costUsd": 4,
+          "resolvedCostUsd": 4,
+          "costStatus": "reported",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "tokens": 1200,
+          "turns": 1,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        },
+        {
+          "key": "claude",
+          "label": "Claude",
+          "costUsd": 2.5,
+          "resolvedCostUsd": 2.5,
+          "costStatus": "reported",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "tokens": 2400,
+          "turns": 2,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0.5],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+            null,
+            null,
+            0.5
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 1200]
+        },
+        {
+          "key": "new-local",
+          "label": "new-local",
+          "costUsd": 0,
+          "resolvedCostUsd": null,
+          "costStatus": "unknown",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "tokens": 2400,
+          "turns": 2,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 1200]
+        }
+      ],
+      "role": [
+        {
+          "key": "agent",
+          "label": "Agent",
+          "costUsd": 6.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "tokens": 6000,
+          "turns": 5,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0.5],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 1200, 0, 1200, 0, 0, 2400
+          ]
+        }
+      ],
+      "source": [
+        {
+          "key": "user",
+          "label": "You",
+          "costUsd": 6.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "tokens": 6000,
+          "turns": 5,
+          "sessions": 1,
+          "dailyCostUsd": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0.5],
+          "dailyResolvedCostUsd": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            2,
+            null,
+            null,
+            null
+          ],
+          "dailyTokens": [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 0, 0, 0, 0, 1200, 0, 1200, 0, 0, 2400
+          ]
+        }
+      ]
+    },
+    "topSessions": [
+      {
+        "sessionId": "s1",
+        "title": "s1",
+        "projectId": "1c690210-89a2-4952-8e2a-4abe141c88ba",
+        "projectName": "demo-repo",
+        "provider": "claude",
+        "model": "claude-sonnet-4-5",
+        "role": "agent",
+        "source": "user",
+        "costUsd": 6.5,
+        "resolvedCostUsd": null,
+        "costStatus": "partial",
+        "unpricedTurns": 2,
+        "estimated": false,
+        "tokens": 6000,
+        "turns": 5,
+        "lastAt": "2026-12-23T03:00:00.000Z",
+        "pr": null
+      }
+    ],
+    "automations": {
+      "manualCostUsd": 6.5,
+      "manualResolvedCostUsd": null,
+      "manualUnpricedTurns": 2,
+      "automationCostUsd": 0,
+      "automationResolvedCostUsd": null,
+      "automationUnpricedTurns": 0,
+      "factoryCostUsd": 0,
+      "factoryResolvedCostUsd": null,
+      "factoryUnpricedTurns": 0,
+      "byAutomation": []
+    },
+    "averages": {
+      "perSessionUsd": null,
+      "perMergedPrUsd": null,
+      "mergedPrs": 0,
+      "unpricedTurns": 2,
+      "costStatus": "partial"
+    },
+    "billing": {
+      "claude": "unknown",
+      "codex": "unknown",
+      "new-local": "unknown"
+    },
+    "byDay": [
+      {
+        "key": "2026-12-13",
+        "label": "2026-12-13",
+        "totals": {
+          "inputTokens": 1000,
+          "outputTokens": 200,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 1200,
+          "costUsd": 4,
+          "resolvedCostUsd": 4,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 1,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "2026-12-18",
+        "label": "2026-12-18",
+        "totals": {
+          "inputTokens": 1000,
+          "outputTokens": 200,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 1200,
+          "costUsd": 0,
+          "resolvedCostUsd": null,
+          "costStatus": "unknown",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 1,
+          "turns": 1,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "2026-12-20",
+        "label": "2026-12-20",
+        "totals": {
+          "inputTokens": 1000,
+          "outputTokens": 200,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 1200,
+          "costUsd": 2,
+          "resolvedCostUsd": 2,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 1,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "2026-12-23",
+        "label": "2026-12-23",
+        "totals": {
+          "inputTokens": 2000,
+          "outputTokens": 400,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 2400,
+          "costUsd": 0.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 1,
+          "turns": 2,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      }
+    ],
+    "byProvider": [
+      {
+        "key": "claude",
+        "label": "claude",
+        "totals": {
+          "inputTokens": 2000,
+          "outputTokens": 400,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 2400,
+          "costUsd": 2.5,
+          "resolvedCostUsd": 2.5,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 2,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "codex",
+        "label": "codex",
+        "totals": {
+          "inputTokens": 1000,
+          "outputTokens": 200,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 1200,
+          "costUsd": 4,
+          "resolvedCostUsd": 4,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 1,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "new-local",
+        "label": "new-local",
+        "totals": {
+          "inputTokens": 2000,
+          "outputTokens": 400,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 2400,
+          "costUsd": 0,
+          "resolvedCostUsd": null,
+          "costStatus": "unknown",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "turns": 2,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      }
+    ],
+    "byModel": [
+      {
+        "key": "claude-sonnet-4-5",
+        "label": "claude-sonnet-4-5",
+        "totals": {
+          "inputTokens": 2000,
+          "outputTokens": 400,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 2400,
+          "costUsd": 2.5,
+          "resolvedCostUsd": 2.5,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 2,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "gpt-5.3-codex",
+        "label": "gpt-5.3-codex",
+        "totals": {
+          "inputTokens": 1000,
+          "outputTokens": 200,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 1200,
+          "costUsd": 4,
+          "resolvedCostUsd": 4,
+          "costStatus": "reported",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 0,
+          "turns": 1,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      },
+      {
+        "key": "some-local-model",
+        "label": "some-local-model",
+        "totals": {
+          "inputTokens": 2000,
+          "outputTokens": 400,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 2400,
+          "costUsd": 0,
+          "resolvedCostUsd": null,
+          "costStatus": "unknown",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "turns": 2,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      }
+    ],
+    "byProject": [
+      {
+        "key": "1c690210-89a2-4952-8e2a-4abe141c88ba",
+        "label": "demo-repo",
+        "totals": {
+          "inputTokens": 5000,
+          "outputTokens": 1000,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 6000,
+          "costUsd": 6.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "turns": 5,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      }
+    ],
+    "byInitiatorKind": [
+      {
+        "key": "unknown",
+        "label": "unknown",
+        "totals": {
+          "inputTokens": 5000,
+          "outputTokens": 1000,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 6000,
+          "costUsd": 6.5,
+          "resolvedCostUsd": null,
+          "costStatus": "partial",
+          "usageStatus": "observed",
+          "estimatedCostUsd": 0,
+          "unpricedTurns": 2,
+          "turns": 5,
+          "sessions": 1,
+          "cacheHitRate": 0
+        }
+      }
+    ]
+  },
+  "budgets": {
+    "budgets": [
+      {
+        "budget": {
+          "enabled": true,
+          "id": "b1",
+          "limitUsd": 1,
+          "period": "daily",
+          "projectId": "1c690210-89a2-4952-8e2a-4abe141c88ba",
+          "spentUsd": 0.5,
+          "warnAtPercent": 40
+        },
+        "costStatus": "partial",
+        "evaluationStatus": "partial_unpriced",
+        "knownSpentUsd": 0.5,
+        "percent": 50,
+        "periodStart": "2026-12-23",
+        "pricedTurns": 1,
+        "resolvedPercent": null,
+        "resolvedSpentUsd": null,
+        "spentUsd": 0.5,
+        "state": "warning",
+        "turns": 2,
+        "unpricedTurns": 1
+      },
+      {
+        "budget": {
+          "enabled": true,
+          "id": "b2",
+          "limitUsd": 5,
+          "period": "monthly",
+          "projectId": "1c690210-89a2-4952-8e2a-4abe141c88ba",
+          "spentUsd": 6.5,
+          "warnAtPercent": 80
+        },
+        "costStatus": "partial",
+        "evaluationStatus": "partial_unpriced",
+        "knownSpentUsd": 6.5,
+        "percent": 130,
+        "periodStart": "2026-12-01",
+        "pricedTurns": 3,
+        "resolvedPercent": null,
+        "resolvedSpentUsd": null,
+        "spentUsd": 6.5,
+        "state": "exceeded",
+        "turns": 5,
+        "unpricedTurns": 2
+      },
+      {
+        "budget": {
+          "enabled": true,
+          "id": "b3",
+          "limitUsd": 500,
+          "period": "monthly",
+          "projectId": null,
+          "spentUsd": 105.5,
+          "warnAtPercent": 80
+        },
+        "costStatus": "partial",
+        "evaluationStatus": "partial_unpriced",
+        "knownSpentUsd": 105.5,
+        "percent": 21.1,
+        "periodStart": "2026-12-01",
+        "pricedTurns": 4,
+        "resolvedPercent": null,
+        "resolvedSpentUsd": null,
+        "spentUsd": 105.5,
+        "state": "ok",
+        "turns": 6,
+        "unpricedTurns": 2
+      }
+    ]
+  },
+  "frames": {
+    "providersUpdated": {
+      "payload": {
+        "fetchedAt": "2026-12-23T03:58:22.549312+00:00",
+        "modelCount": 1,
+        "provider": "claude",
+        "reason": "refresh",
+        "status": "live"
+      },
+      "seq": 6,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:22.556797+00:00",
+      "type": "providers.updated"
+    },
+    "workflowRunCreated": {
+      "payload": {
+        "botId": "alpha",
+        "status": "FAILED",
+        "workflowId": "wf_d503f4b878b1",
+        "workflowRunId": "wfr_658b38e6f42c"
+      },
+      "seq": 8,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:23.579196+00:00",
+      "type": "workflow.run.created"
+    },
+    "roomProgress": {
+      "payload": {
+        "botId": "beta",
+        "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+        "displayName": "beta",
+        "hasOutput": false,
+        "heartbeat": false,
+        "hop": 1,
+        "label": "beta 응답 생성 중…",
+        "maxHops": 6,
+        "model": "claude-fable-5-2",
+        "phase": "running",
+        "provider": "claude",
+        "roomId": "launch"
+      },
+      "seq": 12,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:24.178813+00:00",
+      "type": "room.progress"
+    },
+    "ownerMessage": {
+      "payload": {
+        "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+        "message": {
+          "authorRef": "owner",
+          "bodyRef": "msg:rmsg_15085709-b52d-4712-9752-33318565648b",
+          "bodySha256": "46bf0ed165dd0e815ea3630b3d62b3466014bf4d0dbb155e910245be38479114",
+          "bodyText": "@beta 정리해 줘.",
+          "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+          "content": "@beta 정리해 줘.",
+          "createdAt": 1797998304154,
+          "durationMs": null,
+          "elapsedMs": null,
+          "handoffSummary": null,
+          "handoffTo": null,
+          "hop": null,
+          "inRoomHandoff": false,
+          "messageId": "rmsg_15085709-b52d-4712-9752-33318565648b",
+          "model": null,
+          "msgId": "rmsg_15085709-b52d-4712-9752-33318565648b",
+          "originClass": "owner",
+          "provider": null,
+          "qaRequestId": null,
+          "replyTarget": null,
+          "roomId": "launch",
+          "senderBotId": null,
+          "senderRole": "user",
+          "seqOrder": 0,
+          "status": null,
+          "taint": 0,
+          "toolEvents": [],
+          "turnSeq": 1
+        },
+        "roomId": "launch",
+        "state": "TURN_ACTIVE",
+        "turnSeq": 1
+      },
+      "seq": 10,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:24.155523+00:00",
+      "type": "room.message"
+    },
+    "botMessage": {
+      "payload": {
+        "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+        "message": {
+          "authorRef": "beta",
+          "bodyRef": "msg:rmsg_6f564e19-135f-4573-b5be-2e75225d59a7",
+          "bodySha256": "7cd48cc422608cd4157d700deee92c480d9df13c9b191bf17009c8ead4603359",
+          "bodyText": "Answered.",
+          "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+          "content": "Answered.",
+          "createdAt": 1797998304449,
+          "durationMs": 287,
+          "elapsedMs": 287,
+          "handoffSummary": null,
+          "handoffTo": null,
+          "hop": 1,
+          "inRoomHandoff": false,
+          "messageId": "rmsg_6f564e19-135f-4573-b5be-2e75225d59a7",
+          "model": "claude-fable-5-2",
+          "msgId": "rmsg_6f564e19-135f-4573-b5be-2e75225d59a7",
+          "originClass": "bot",
+          "provider": "claude",
+          "qaRequestId": null,
+          "replyTarget": null,
+          "roomId": "launch",
+          "senderBotId": "beta",
+          "senderRole": "assistant",
+          "seqOrder": 1,
+          "status": "done",
+          "taint": 0,
+          "toolEvents": [],
+          "turnSeq": 2
+        },
+        "roomId": "launch",
+        "state": "COMPLETED",
+        "turnSeq": 2
+      },
+      "seq": 13,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:24.450317+00:00",
+      "type": "room.message"
+    },
+    "roomCompleted": {
+      "payload": {
+        "chainId": "chain_130e099c-dfea-489d-a8ef-946335d85996",
+        "hopCount": 1,
+        "hops": 1,
+        "roomId": "launch",
+        "state": "COMPLETED",
+        "turnSeq": 2
+      },
+      "seq": 15,
+      "sessionId": null,
+      "ts": "2026-12-23T03:58:24.450462+00:00",
+      "type": "room.completed"
+    }
+  }
+}

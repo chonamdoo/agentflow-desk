@@ -1,7 +1,8 @@
 import {
   AutonomyMode,
   type FactoryAdmitRequest,
-  FactoryDigest,
+  type FactoryDigest,
+  FactoryDigestResponse,
   type FactoryDismissRequest,
   type FactoryFileFollowUpRequest,
   FactoryFollowUp,
@@ -95,7 +96,6 @@ export interface FactoryApi {
    * `status.scout.runNowBlockedBy` does).
    */
   runScout(projectId: string): Promise<FactoryStatus>;
-  /** Today's digest, now (also raised in the inbox). */
   digest(projectId: string): Promise<FactoryDigest>;
   /** Let an issue from an untrusted author in (it is never merged automatically). */
   admit(projectId: string, req: FactoryAdmitRequest): Promise<FactoryItem>;
@@ -403,6 +403,11 @@ function adaptRustSpotChecks(summary: unknown, percent: number) {
   };
 }
 
+function newestDigest(digests: unknown): FactoryDigest | null {
+  const newest = Array.isArray(digests) ? FactoryDigestResponse.safeParse(digests[0]) : null;
+  return newest?.success ? newest.data.digest : null;
+}
+
 function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   if (!isRecord(v) || typeof v.projectId !== "string" || v.projectId.length === 0) return null;
   if (!isAttachedWorker(v)) return null;
@@ -488,7 +493,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     recent,
     ignored,
     visionExists: innerLoop?.pausedReason !== "vision_required",
-    lastDigest: null,
+    lastDigest: newestDigest(v.digests),
     lastTickAt:
       parseOptionalTimestamp(innerLoop?.lastPassAt) ??
       parseOptionalTimestamp(loopWrapper?.updatedAt),
@@ -697,7 +702,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     tick: async (id) => adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/tick`, {})),
     runScout: async (id) =>
       adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/scout`, {})),
-    digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
+    digest: (id) =>
+      post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigestResponse.parse(v).digest),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),
     retry: (id, itemId, opts) =>

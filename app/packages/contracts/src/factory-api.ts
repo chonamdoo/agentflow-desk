@@ -528,25 +528,40 @@ export const FactoryLoop = z.object({
 });
 export type FactoryLoop = z.infer<typeof FactoryLoop>;
 
-/** The daily digest (inbox item + notice to the orchestrator). */
 export const FactoryDigest = z.object({
   id: Id,
   projectId: Id,
   day: z.string(),
   shipped: z.array(
-    z.object({ itemId: Id, title: z.string(), pr: GitHubPrRef.nullable(), reverted: z.boolean() }),
+    z.object({
+      itemId: Id,
+      title: z.string(),
+      pr: GitHubPrRef.nullable().optional(),
+      reverted: z.boolean().optional(),
+    }),
   ),
   rejected: z.array(
-    z.object({ itemId: Id, title: z.string(), stage: FactoryItemStage, reason: z.string() }),
+    z.object({
+      itemId: Id,
+      title: z.string(),
+      stage: FactoryItemStage,
+      reason: z.string().optional(),
+    }),
   ),
-  spend: z.object({
-    usd: z.number().nonnegative(),
-    tokens: z.int().nonnegative(),
-    budgetUsd: z.number().nullable(),
-    budgetTokens: z.int().nullable(),
-  }),
+  spend: z
+    .object({
+      usd: z.number().nonnegative(),
+      tokens: z.int().nonnegative(),
+      budgetUsd: z.number().nullable(),
+      budgetTokens: z.int().nullable(),
+    })
+    .optional(),
   waiting: z.array(
-    z.object({ title: z.string(), inboxItemId: Id.nullable(), itemId: Id.nullable() }),
+    z.object({
+      title: z.string(),
+      inboxItemId: Id.nullable().optional(),
+      itemId: Id.nullable(),
+    }),
   ),
   /** Judgement calls factory agents made on their own during the day (dark factory). */
   decisions: z
@@ -577,6 +592,9 @@ export const FactoryDigest = z.object({
   createdAt: Timestamp,
 });
 export type FactoryDigest = z.infer<typeof FactoryDigest>;
+
+export const FactoryDigestResponse = z.object({ digest: FactoryDigest });
+export type FactoryDigestResponse = z.infer<typeof FactoryDigestResponse>;
 
 /**
  * `factory_record_decision` (§10.1): in a dark factory nobody is watching, so a factory agent
@@ -1061,7 +1079,7 @@ export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeCha
 export const FACTORY_EVENT_PAYLOADS = {
   "factory.loop.updated": z.object({ loop: FactoryLoop }),
   "factory.item.updated": z.object({ item: FactoryItem }),
-  "factory.digest.created": z.object({ digest: FactoryDigest }),
+  "factory.digest.created": z.object({ projectId: Id, digestId: Id, day: z.string() }),
   /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
   "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
 } as const;

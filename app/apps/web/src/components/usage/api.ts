@@ -1,6 +1,5 @@
 import {
   BudgetsResponse,
-  ProjectSpend,
   RateLimitsResponse,
   SessionUsage,
   type SetupStatus,
@@ -16,14 +15,17 @@ import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { setupKey } from "@/lib/queries";
+import { localToday } from "./format";
 import { mockUsageApi } from "./mock-data";
+import { projectSpend, projectSpendRange } from "./project-spend";
+
+const tzOffsetMinutes = () => -new Date().getTimezoneOffset();
 
 /** The `/api/usage` endpoints (§12.6). */
 export interface UsageApi {
   report(q: UsageQuery): Promise<UsageReport>;
   breakdown(q: UsageBreakdownQuery): Promise<UsageBreakdownResponse>;
   session(sessionId: string, conversationId?: string | null): Promise<SessionUsage>;
-  project(projectId: string): Promise<ProjectSpend>;
   limits(): Promise<RateLimitsResponse>;
   fetchNewTaskHeadroom(projectId: string): Promise<RateLimitsResponse>;
   budgets(): Promise<BudgetsResponse>;
@@ -108,7 +110,6 @@ export function createHttpUsageApi(origin: string): UsageApi {
         return usage;
       });
     },
-    project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),
     fetchNewTaskHeadroom: (projectId) => {
@@ -117,7 +118,10 @@ export function createHttpUsageApi(origin: string): UsageApi {
         RateLimitsResponse.parse(normalizeRateLimitsResponse(v)),
       );
     },
-    budgets: () => http.get("/usage/budgets", (v) => BudgetsResponse.parse(v)),
+    budgets: () =>
+      http.get(`/usage/budgets?tzOffsetMinutes=${tzOffsetMinutes()}`, (v) =>
+        BudgetsResponse.parse(v),
+      ),
     settings: () => http.get("/usage/settings", (v) => UsageSettingsResponse.parse(v)),
     saveSettings: (settings) =>
       http.call("PUT", "/usage/settings", settings, (v) => UsageSettingsResponse.parse(v)),
@@ -143,7 +147,6 @@ export const usageKeys = {
     const conv = conversationId?.trim();
     return conv ? (["usage", "session", id, conv] as const) : (["usage", "session", id] as const);
   },
-  project: (id: string) => ["usage", "project", id] as const,
   limits: providerUsageLimitsKey,
   budgets: ["usage", "budgets"] as const,
   settings: ["usage", "settings"] as const,
@@ -194,9 +197,16 @@ export function useSessionUsage(sessionId: string | undefined, conversationId?: 
 
 export function useProjectSpend(projectId: string) {
   const api = useUsageApi();
+  const today = localToday();
+  const query: UsageQuery = {
+    ...projectSpendRange(today),
+    projectId,
+    tzOffsetMinutes: tzOffsetMinutes(),
+  };
   return useQuery({
-    queryKey: usageKeys.project(projectId),
-    queryFn: () => api.project(projectId),
+    queryKey: usageKeys.report(query),
+    queryFn: () => api.report(query),
+    select: (report) => ({ ...projectSpend(report, today), billing: report.billing }),
     staleTime: 30_000,
   });
 }

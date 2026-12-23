@@ -227,6 +227,7 @@ export function Sidebar({
     : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
+  const approvalBotIds = new Set(botsQuery.data?.approvalBotIds);
   const { requestPause, pauseDialog } = useBotPauseConfirmation(
     (id) => bots.find((bot) => bot.botId === id && bot.state !== "paused")?.displayName,
     (id) => void patchSidebarBot(id, { state: "paused" }),
@@ -400,7 +401,11 @@ export function Sidebar({
             {!botsCollapsed &&
               (bots.length > 0 ? (
                 bots.map((bot) => {
-                  const pill = botRowStatusPill(bot.state, t);
+                  const state =
+                    bot.state === "active" && approvalBotIds.has(bot.botId)
+                      ? "needs_you"
+                      : bot.state;
+                  const pill = botRowStatusPill(state, t);
                   const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                   return (
                     <NavRow
@@ -415,7 +420,7 @@ export function Sidebar({
                     >
                       <BotCharacter
                         seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                        state={sidebarBotCharacterState(bot.state)}
+                        state={sidebarBotCharacterState(state)}
                         size={18}
                         ground="var(--sunk, var(--sidebar))"
                       />

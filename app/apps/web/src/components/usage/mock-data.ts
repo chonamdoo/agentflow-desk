@@ -134,6 +134,12 @@ export function mockReport(q: UsageQuery): UsageReport {
     },
     averages: { perSessionUsd: 2.1, perMergedPrUsd: 6.8, mergedPrs: 11 },
     billing: { claude: "subscription", codex: "subscription" },
+    byDay: dayList.map((day, i) => ({ key: day, label: day, totals: totals(daily(day, i)) })),
+    byModel: bySeries.model.map(({ key, label, costUsd }) => ({
+      key,
+      label,
+      totals: totals(costUsd),
+    })),
     byInitiatorKind: [],
   };
 }
@@ -288,17 +294,6 @@ export const mockUsageApi: UsageApi = {
         ],
       },
     ],
-  }),
-  project: async (projectId) => ({
-    projectId,
-    todayUsd: 4.2,
-    last7Usd: 38.6,
-    monthUsd: 61.1,
-    estimated: false,
-    dailyUsd: Array.from({ length: 14 }, (_, i) => daily("2026-11-02", i) * 0.5),
-    topModel: "claude-opus-5-5",
-    budgets: [],
-    billing: { claude: "subscription" },
   }),
   limits: async () => ({
     windows: [

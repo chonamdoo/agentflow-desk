@@ -874,6 +874,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workspace.startersHeading": "시작 프롬프트 (클릭하면 입력창에 채워집니다)",
   "bots.workspace.toBot": "받는 봇: {name}",
   "bots.workspace.reselectReply": "답장할 봇을 다시 선택하세요",
+  "bots.workspace.roomTurnUnknown": "상태 확인 중",
   "bots.workspace.clearPrompt": "비우기",
   "bots.walkthrough.title": "작업 진행 단계 ({shown} / {total} 노드)",
   "bots.walkthrough.subtitle":

@@ -214,6 +214,13 @@ export const AutomationSpend = z.object({
 });
 export type AutomationSpend = z.infer<typeof AutomationSpend>;
 
+export const UsageBucket = z.object({
+  key: z.string(),
+  label: z.string(),
+  totals: UsageTotals,
+});
+export type UsageBucket = z.infer<typeof UsageBucket>;
+
 export const UsageInitiatorKind = z.enum([
   "owner",
   "owner_routine",
@@ -256,6 +263,8 @@ export const UsageReport = z.object({
   }),
   /** How each provider in the range is billed, for the "API-equivalent" label. */
   billing: z.record(ProviderId, BillingMode),
+  byDay: z.array(UsageBucket).default([]),
+  byModel: z.array(UsageBucket).default([]),
   byInitiatorKind: z.array(UsageInitiatorBucket).default([]),
 });
 export type UsageReport = z.infer<typeof UsageReport>;
@@ -823,27 +832,13 @@ export const BudgetStatus = z.object({
   spentUsd: z.number().nonnegative(),
   percent: z.number().nonnegative(),
   state: z.enum(["ok", "warning", "exceeded"]),
+  costStatus: UsageCostStatus.optional(),
 });
 export type BudgetStatus = z.infer<typeof BudgetStatus>;
 
 /** `GET /api/usage/budgets`. */
 export const BudgetsResponse = z.object({ budgets: z.array(BudgetStatus) });
 export type BudgetsResponse = z.infer<typeof BudgetsResponse>;
-
-/** `GET /api/usage/projects/:id`: the project home spend card. */
-export const ProjectSpend = z.object({
-  projectId: Id,
-  todayUsd: z.number().nonnegative(),
-  last7Usd: z.number().nonnegative(),
-  monthUsd: z.number().nonnegative(),
-  estimated: z.boolean(),
-  /** Last 14 local days, oldest first. */
-  dailyUsd: z.array(z.number().nonnegative()),
-  topModel: z.string().nullable(),
-  budgets: z.array(BudgetStatus),
-  billing: z.record(ProviderId, BillingMode),
-});
-export type ProjectSpend = z.infer<typeof ProjectSpend>;
 
 export const AfRunUsageRow = z.object({
   afRun: z.string(),

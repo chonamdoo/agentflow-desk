@@ -1,18 +1,32 @@
+import type { BudgetStatus } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, Coins } from "lucide-react";
+import { formatTodayUsageCost } from "@/components/shell/ambient-bar";
 import { Meter } from "@/components/ui/design-system";
-import { useProjectSpend } from "./api";
-import { isApiEquivalent, localToday, longDay, money, shiftDay } from "./format";
+import { useI18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
+import { useBudgets, useProjectSpend } from "./api";
+import { isApiEquivalent, longDay, money } from "./format";
+
+function budgetSpentText(
+  { costStatus, spentUsd }: BudgetStatus,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (costStatus === "unknown") return t("ambient.todayCostUnknown");
+  const known = money(spentUsd);
+  return costStatus === "partial" ? t("ambient.todayCostPartial", { cost: known }) : known;
+}
 
 export function ProjectSpendCard({ projectId }: { projectId: string }) {
+  const { t } = useI18n();
   const { data } = useProjectSpend(projectId);
+  const budgets = useBudgets().data?.budgets.filter((b) => b.budget.projectId === projectId) ?? [];
   if (!data) return null;
-  const max = Math.max(...data.dailyUsd, 0.01);
-  const first = shiftDay(localToday(), -13);
+  const max = Math.max(...data.days.map((d) => d.totals.costUsd), 0.01);
   const stats = [
-    { label: "Today", value: data.todayUsd },
-    { label: "7 days", value: data.last7Usd },
-    { label: "This month", value: data.monthUsd },
+    { label: "Today", totals: data.today },
+    { label: "7 days", totals: data.last7Days },
+    { label: "This month", totals: data.month },
   ];
   return (
     <section className="card px-4 py-3.5" data-testid="project-spend">
@@ -35,29 +49,34 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
         </Link>
       </div>
       <div className="mt-3 flex flex-wrap items-end gap-x-8 gap-y-3">
-        {stats.map((s) => (
-          <div key={s.label}>
-            <div className="caps text-3xs font-semibold text-fg4">{s.label}</div>
-            <div className="text-lg font-semibold text-fg tabular-nums">
-              {money(s.value, data.estimated)}
+        {stats.map((s) => {
+          const { costText, costStatus } = formatTodayUsageCost(s.totals, t);
+          return (
+            <div key={s.label} data-cost-status={costStatus}>
+              <div className="caps text-3xs font-semibold text-fg4">{s.label}</div>
+              <div className="text-lg font-semibold text-fg tabular-nums">{costText}</div>
             </div>
-          </div>
-        ))}
+          );
+        })}
         <div
-          className="chart ml-auto min-w-40 flex-1 sm:max-w-72"
-          style={{ blockSize: "40px", paddingTop: 0 }}
+          className="chart ml-auto flex-1 sm:max-w-72"
+          style={{ blockSize: "40px", minInlineSize: "min(10rem, 100%)", paddingTop: 0 }}
           role="img"
           aria-label="Daily spend over the last 14 days"
         >
-          {data.dailyUsd.map((v, i) => {
-            const day = shiftDay(first, i);
+          {data.days.map(({ day, totals }) => {
+            const { costText, costStatus } = formatTodayUsageCost(totals, t);
             return (
               <div key={day} className="b">
-                {v > 0 && (
+                {costStatus !== "no_data" && (
                   <i
-                    title={`${longDay(day)}: ${money(v)}`}
-                    className="block rounded-t-[3px] bg-[var(--running)]"
-                    style={{ blockSize: `${Math.max(10, (v / max) * 100)}%` }}
+                    title={`${longDay(day)}: ${costText}`}
+                    data-cost-status={costStatus}
+                    className={cn(
+                      "block rounded-t-[var(--r-xs)]",
+                      costStatus === "unknown" ? "bg-[var(--line-2)]" : "bg-[var(--running)]",
+                    )}
+                    style={{ blockSize: `${Math.max(10, (totals.costUsd / max) * 100)}%` }}
                   />
                 )}
               </div>
@@ -65,10 +84,10 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
           })}
         </div>
       </div>
-      {data.budgets.length > 0 && (
+      {budgets.length > 0 && (
         <div className="mt-3 space-y-1.5 border-t border-line pt-2.5 text-2xs text-fg3">
-          {data.budgets.map((b) => (
-            <div key={b.budget.id} className="flex items-center gap-2 tabular-nums">
+          {budgets.map((b) => (
+            <div key={b.budget.id} className="flex flex-wrap items-center gap-2 tabular-nums">
               <span>{b.budget.period === "daily" ? "Daily" : "Monthly"} budget</span>
               <Meter
                 value={Math.min(100, Math.round(b.percent))}
@@ -77,7 +96,7 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
                 className="flex-1"
               />
               <span className="font-mono text-fg2">
-                {money(b.spentUsd)} / {money(b.budget.limitUsd)}
+                {budgetSpentText(b, t)} / {money(b.budget.limitUsd)}
               </span>
             </div>
           ))}

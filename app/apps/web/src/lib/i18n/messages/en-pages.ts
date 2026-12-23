@@ -873,6 +873,7 @@ export const enPages = {
   "bots.workspace.startersHeading": "Starter prompts (click to fill)",
   "bots.workspace.toBot": "To: {name}",
   "bots.workspace.reselectReply": "Choose a reply target again",
+  "bots.workspace.roomTurnUnknown": "Checking status",
   "bots.workspace.clearPrompt": "Clear",
   "bots.walkthrough.title": "Walkthrough Graph ({shown} / {total} nodes)",
   "bots.walkthrough.subtitle":

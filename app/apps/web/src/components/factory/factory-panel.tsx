@@ -110,7 +110,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   const digest = useMutation({
     mutationFn: () => client.factory.digest(projectId),
     onSuccess: (d) => {
-      toast.success("Digest ready in your inbox", {
+      toast.success("Digest ready", {
         description: `${d.shipped.length} shipped, ${d.rejected.length} rejected, ${d.waiting.length} waiting`,
       });
       refresh();
@@ -307,7 +307,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           <details className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
             <summary className="cursor-pointer text-muted-foreground">
               Digest {f.lastDigest.day}: {f.lastDigest.shipped.length} shipped,{" "}
-              {f.lastDigest.rejected.length} rejected, {f.lastDigest.waiting.length} waiting on you
+              {f.lastDigest.rejected.length} rejected, {f.lastDigest.waiting.length} waiting
             </summary>
             <pre className="mt-2 font-sans text-2xs leading-relaxed whitespace-pre-wrap text-foreground/85">
               {f.lastDigest.text}
