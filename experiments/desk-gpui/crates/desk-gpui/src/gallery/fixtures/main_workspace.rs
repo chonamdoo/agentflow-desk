@@ -5,7 +5,7 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::ThemePalette;
 use crate::{WorkspaceEmptyState, render_workspace_empty_surface};
 
-const SOURCES: &[&str] = &["main.rs", "add_project_entry.rs"];
+const SOURCES: &[&str] = &["main.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkspaceEmpty, SOURCES;
     "typical", Typical, typical, || sv(&["AgentFlow", "시작하려면 사이드바에서 프로젝트를 선택하세요.", "새 작업 만들기"]), None;
