@@ -530,6 +530,9 @@ final class PersonalDeviceRealServerTests: XCTestCase {
         let following = Task { await store.followPendingQueries() }
         defer { following.cancel() }
 
+        try await Task.sleep(for: .seconds(65))
+        XCTAssertTrue(store.isReceivingQueries)
+
         let answered = try askCalendar("follow-1", waiting: 20_000, deviceId: deviceId, botId: botId, url: connections, token: ownerToken)
         let question = try await waitForQuestion("follow-1", in: store)
         store.prepareCalendarConsent(for: question)
