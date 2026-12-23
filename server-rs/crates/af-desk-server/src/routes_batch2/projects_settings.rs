@@ -341,6 +341,17 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    if let Some(reason) =
+                        crate::factory::refused_health_address(body.get("factoryLimits"))
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            &reason,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                     let limits_writer = crate::factory::limits_writer(
                         ctx.actor,
                         ctx.server_state
