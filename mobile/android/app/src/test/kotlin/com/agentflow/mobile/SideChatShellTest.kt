@@ -7,7 +7,6 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -227,13 +226,15 @@ class SideChatShellTest {
     }
 
     @Test
-    fun aSideQuestionIsNeverOpenedOrListedAsAProjectConversation() {
+    fun aSideQuestionIsListedButTheAppStillOpensTheConversation() {
         asked += "남은 자리는 어디에서 계산해?"
         launch()
         composeRule.onNodeWithTag("home-project-target-picker").assertTextContains("신청 화면", substring = true)
-        composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
-        await("Alpha")
-        composeRule.onNode(hasText("남은 자리는 어디에서 계산해?", substring = true)).assertDoesNotExist()
+        composeRule.onNodeWithTag("home-drawer-button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("최근 대화").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("남은 자리는 어디에서 계산해?", substring = true)).assertExists()
     }
 
     @Test
@@ -257,11 +258,11 @@ class SideChatShellTest {
     }
 
     @Test
-    fun theSideQuestionIsHiddenWhenTheServerCannotTakeIt() {
+    fun theEntryExplainsAServerThatCannotTakeASideQuestion() {
         capability = "not_built"
         launch()
         openTools()
-        composeRule.onNodeWithText("사진 선택").assertIsDisplayed()
-        composeRule.onNodeWithTag("composer-side-chat-option").assertDoesNotExist()
+        composeRule.onNodeWithTag("composer-side-chat-option").assertIsNotEnabled()
+        composeRule.onNodeWithText("지원하지 않아요", substring = true).assertIsDisplayed()
     }
 }
