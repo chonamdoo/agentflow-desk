@@ -2899,6 +2899,14 @@ impl DeskDb {
                     &json!({ "session": updated_val, "archived": archived }),
                 )?;
                 if archived {
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     return append_session_archived_on_conn(tx, &updated);
                 }
                 Ok(seq)

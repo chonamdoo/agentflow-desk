@@ -865,6 +865,10 @@ fn stop_events() -> Vec<StopEvent> {
             )
             .expect("interrupt");
         }),
+        ("archive", STOP_CANCEL, true, |db, _, seed| {
+            db.set_session_archived(&seed.session, true)
+                .expect("archive");
+        }),
         ("estop", STOP_ESTOP, true, |db, _, _| {
             db.set_estop_with_expired_approvals(true).expect("estop on");
             db.set_estop_with_expired_approvals(false)
@@ -1349,4 +1353,92 @@ fn the_approved_hash_covers_the_source_the_command_and_the_effective_timeout() {
             &[ProjectCheckConfig::Command("echo ok2".to_string())]
         )
     );
+}
+
+const CHAIN_MIGRATION: &str = "20261223030000_completion_check_chains";
+
+fn copy_migrations_without_chains(dest: &Path) {
+    for entry in fs::read_dir(af_desk_db::test_support::migrations_dir()).expect("migrations") {
+        let entry = entry.expect("migration entry");
+        let from = entry.path().join("migration.sql");
+        if entry.file_name() == CHAIN_MIGRATION || !from.is_file() {
+            continue;
+        }
+        let to = dest.join(entry.file_name());
+        fs::create_dir_all(&to).expect("migration dir");
+        fs::copy(from, to.join("migration.sql")).expect("copy migration");
+    }
+}
+
+fn other_schema(db: &DeskDb) -> Vec<(String, String)> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+             WHERE name NOT LIKE 'completion_check_chains%' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("schema")
+}
+
+fn chain_tables(db: &DeskDb) -> i64 {
+    count_rows(
+        db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1 AND type = ?2",
+        ["completion_check_chains", "table"],
+    )
+}
+
+#[test]
+fn an_old_database_upgrades_and_rolls_back_without_touching_other_data() {
+    let root = TempDirGuard::new("upgrade");
+    let old_migrations = root.path().join("old-migrations");
+    copy_migrations_without_chains(&old_migrations);
+    let new_migrations = af_desk_db::test_support::migrations_dir();
+    let path = root.path().join("agentflow.db");
+
+    let old = DeskDb::open(&path, Some(&old_migrations)).expect("open old database");
+    let (project, session, turn, thread) = seed_session(&old, root.path(), "claude");
+    assert_eq!(chain_tables(&old), 0);
+    let schema = other_schema(&old);
+    let turns = old.list_turns(&session).expect("turns").len();
+    drop(old);
+
+    let upgraded = DeskDb::open(&path, Some(&new_migrations)).expect("upgrade");
+    assert_eq!(chain_tables(&upgraded), 1);
+    assert_eq!(other_schema(&upgraded), schema);
+    assert_eq!(upgraded.list_turns(&session).expect("turns").len(), turns);
+    finish_turn(&upgraded, &session, &turn);
+    create_chain(&upgraded, &project, &session, &turn, &thread);
+    upgraded
+        .with_write_tx(|tx| {
+            tx.execute_batch("DROP TABLE completion_check_chains;")?;
+            tx.execute(
+                "DELETE FROM __drizzle_migrations WHERE name = ?1",
+                [CHAIN_MIGRATION],
+            )?;
+            Ok(())
+        })
+        .expect("roll back");
+    drop(upgraded);
+
+    let rolled_back = DeskDb::open(&path, Some(&old_migrations)).expect("reopen old version");
+    assert_eq!(chain_tables(&rolled_back), 0);
+    assert_eq!(other_schema(&rolled_back), schema);
+    assert_eq!(
+        rolled_back.list_turns(&session).expect("turns").len(),
+        turns
+    );
+    rolled_back
+        .append_session_turn_message(
+            &session,
+            "messages",
+            &json!({ "text": "still works" }),
+            TurnOrigin::Owner,
+        )
+        .expect("message without the table");
 }

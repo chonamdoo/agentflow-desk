@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::project_config::{CHECK_DEFAULT_TIMEOUT_SEC, ProjectCheckConfig};
@@ -602,6 +602,16 @@ fn load_chain_on_conn(
         .map_err(DbError::from)
 }
 
+fn require_chain_on_conn(
+    conn: &Connection,
+    chain_id: &str,
+) -> Result<CompletionCheckChainRecord, DbError> {
+    load_chain_on_conn(conn, chain_id)?.ok_or_else(|| DbError::NotFound {
+        code: "completion_check_not_found",
+        message: format!("Completion check {chain_id} not found"),
+    })
+}
+
 fn resolve_origin_thread_id_on_conn(
     conn: &Connection,
     chain: &CompletionCheckChainRecord,
@@ -1029,29 +1039,17 @@ impl DeskDb {
                 if !settings.is_object() {
                     settings = json!({});
                 }
-                let root = settings.as_object_mut().expect("settings root object");
-                if !root.get("projects").is_some_and(Value::is_object) {
-                    root.insert("projects".to_string(), Value::Object(Map::new()));
+                if !settings["projects"].is_object() {
+                    settings["projects"] = json!({});
                 }
-                let projects = root
-                    .get_mut("projects")
-                    .and_then(Value::as_object_mut)
-                    .expect("projects object");
-                if !projects.get(&pid).is_some_and(Value::is_object) {
-                    projects.insert(pid.clone(), Value::Object(Map::new()));
+                if !settings["projects"][&pid].is_object() {
+                    settings["projects"][&pid] = json!({});
                 }
-                let entry = projects
-                    .get_mut(&pid)
-                    .and_then(Value::as_object_mut)
-                    .expect("project entry object");
-                entry.insert(
-                    "completionChecks".to_string(),
-                    json!({
-                        "enabled": next_setting.enabled,
-                        "approvedHash": next_setting.approved_hash,
-                        "approvedAt": next_setting.approved_at,
-                    }),
-                );
+                settings["projects"][&pid]["completionChecks"] = json!({
+                    "enabled": next_setting.enabled,
+                    "approvedHash": next_setting.approved_hash,
+                    "approvedAt": next_setting.approved_at,
+                });
                 persist_settings_on_conn(tx, data_dir, &settings)?;
                 let interrupted =
                     if !next_setting.enabled || prev.approved_hash != next_setting.approved_hash {
@@ -1274,7 +1272,7 @@ impl DeskDb {
                         return Ok(TryStartCheckOutcome::Stale);
                     }
                     clear_pending_meta_on_conn(tx, chain_id)?;
-                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("closed chain");
+                    let fresh = require_chain_on_conn(tx, chain_id)?;
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartCheckOutcome::Closed(fresh));
                 }
@@ -1326,7 +1324,7 @@ impl DeskDb {
                 if updated == 0 {
                     return Ok(TryStartCheckOutcome::Stale);
                 }
-                let fresh = load_chain_on_conn(tx, chain_id)?.expect("running chain");
+                let fresh = require_chain_on_conn(tx, chain_id)?;
                 let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                 Ok(TryStartCheckOutcome::Started(fresh))
             })
@@ -1752,7 +1750,7 @@ impl DeskDb {
                     &format!("{grant}:0"),
                     chrono::Utc::now().timestamp_millis(),
                 )?;
-                let fresh = load_chain_on_conn(tx, input.chain_id)?.expect("retry_queued chain");
+                let fresh = require_chain_on_conn(tx, input.chain_id)?;
                 let _ = upsert_completion_check_item_on_conn(
                     tx,
                     &fresh,
@@ -1815,7 +1813,7 @@ impl DeskDb {
                     }
                     delete_waiting_auto_turn_on_conn(tx, &chain)?;
                     clear_pending_meta_on_conn(tx, chain_id)?;
-                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("closed chain");
+                    let fresh = require_chain_on_conn(tx, chain_id)?;
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 }
@@ -1832,7 +1830,7 @@ impl DeskDb {
                     }
                     delete_waiting_auto_turn_on_conn(tx, &chain)?;
                     clear_pending_meta_on_conn(tx, chain_id)?;
-                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("closed chain");
+                    let fresh = require_chain_on_conn(tx, chain_id)?;
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 }
@@ -1851,7 +1849,7 @@ impl DeskDb {
                     }
                     delete_waiting_auto_turn_on_conn(tx, &chain)?;
                     clear_pending_meta_on_conn(tx, chain_id)?;
-                    let fresh = load_chain_on_conn(tx, chain_id)?.expect("missing turn closed");
+                    let fresh = require_chain_on_conn(tx, chain_id)?;
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 };
@@ -1889,7 +1887,7 @@ impl DeskDb {
                     "DELETE FROM desk_flags WHERE key = ?1",
                     [queued_provenance_key(&chain.session_id, auto_turn_id)],
                 )?;
-                let fresh = load_chain_on_conn(tx, chain_id)?.expect("retry_running chain");
+                let fresh = require_chain_on_conn(tx, chain_id)?;
                 let _ = upsert_completion_check_item_on_conn(tx, &fresh, Some(&thread_id), &now)?;
                 append_event_on_conn(
                     tx,
