@@ -689,7 +689,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
-- **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트에서 휴대폰이 보낸 말만 지우고 지금 보낼 수 있다. 내용은 소유자만 고친다. 휴대폰의 고치기와 다른 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
+- **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
 
 ---
 
@@ -729,6 +729,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
+
+- **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
@@ -4604,6 +4606,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
 `§52.4`의 `multi_commit_rebase`에 병합 커밋의 제목, 파일의 옛 이름, 파일 수를 더하고, 비교도 같은 증거가 없으면 `pending`으로 두게 했다. 이름이 바뀐 파일의 옛 이름을 읽지 못하면 파일을 다 읽지 못한 것으로 본다. 파일 이름과 줄 수만 보면 rebase 병합의 마지막 커밋이 PR 전체처럼 보일 수 있기 때문이다. 되돌리기 PR을 만들지 않고 사람이 확인하는 경우만 늘어난다. 권한과 자동 동작은 늘지 않는다.
+
+### 2026-12-23 · #2817 휴대폰의 줄 선 말 지우기와 보내기
+
+§7.6에 휴대폰의 줄 선 말 권한을 적고 §7.4의 문장을 맞췄다. 이전에는 휴대폰이 보낸 말만 지우고 보낼 수 있었다. 이제 사람이 보낸 말이면 보낸 기기를 가리지 않는다. 내용 고치기는 소유자만 하는 그대로다. 보관할 때 남긴 말을 자동으로 보내지 않는 규칙은 네 앱의 화면이 준비된 뒤 따로 적는다.
 
 ### 2026-12-23 · #2828 줄 선 말 지금 보내기
 
