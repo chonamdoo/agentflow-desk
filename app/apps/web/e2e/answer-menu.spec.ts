@@ -93,12 +93,14 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     expect(asked.forkedFrom.sessionId).toBe(session.id);
     expect(asked.forkedFrom.turnId).toBeTruthy();
     expect(asked.autonomy).toBe("read_only");
+    const beforeAside = readFileSync(join(bin, "calls"), "utf8").length;
     await side.getByRole("combobox", { name: "메시지" }).fill("마감일이 없으면?");
     await side.getByRole("button", { name: "전송", exact: true }).click();
     await expect(side.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-chat.png") });
-    const lastCall = readFileSync(join(bin, "calls"), "utf8").split("마감일이 없으면?")[0] ?? "";
-    expect(lastCall).toContain("남은 자리는 어떻게 계산해?");
+    const asideCall = readFileSync(join(bin, "calls"), "utf8").slice(beforeAside);
+    expect(asideCall).toContain("마감일이 없으면?");
+    expect(asideCall).toContain("남은 자리는 어떻게 계산해?");
     expect(await turnCount(session.id)).toBe(1);
     await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
     await expect(side.getByRole("button", { name: "입력 도구" })).toHaveCount(0);

@@ -296,9 +296,10 @@ export function AssistantMessage({
     () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
     [sessionId, item.genuiBlocks],
   );
+  const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
     <div className="group relative">
-      <Markdown streaming={streaming}>{stripRenderedA2UiFences(item.text, rendered)}</Markdown>
+      <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces
           sessionId={sessionId}
@@ -328,7 +329,7 @@ export function AssistantMessage({
             </button>
           )}
           {item.text && sessionId && menuTurnId && (
-            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} />
+            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} shown={shown} />
           )}
         </div>
       )}

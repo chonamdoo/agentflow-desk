@@ -679,6 +679,7 @@ export const enPages = {
   "answer.menu": "More for this answer",
   "answer.continue": "Continue",
   "answer.quote": "Quote this answer",
+  "answer.quoteNeedsLatest": "Go back to the latest messages to use this.",
   "answer.copy": "Copy",
   "answer.copyThis": "This answer",
   "answer.copyMarkdown": "Whole chat · Markdown",
