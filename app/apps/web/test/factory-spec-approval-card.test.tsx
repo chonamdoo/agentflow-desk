@@ -1,8 +1,10 @@
 import { FactoryItem } from "@codeden/contracts";
 import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RetryButton } from "@/components/factory/retry-button";
 import { InboxSpecDecision, SpecApprovalCard } from "@/components/factory/spec-approval";
 import { createMockClient } from "@/lib/api/mock";
+import { FactoryItemPage } from "@/routes/factory-item";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -86,7 +88,23 @@ describe("the spec card after a request for changes (#365)", () => {
     renderWithClient(
       <SpecApprovalCard item={item({ specApproval, stage: "backlog" })} projectId="p-app" />,
     );
-    expect(card()).toContain("It asks for your approval again when its turn comes.");
+    expect(card()).toContain("It asks for your approval again when its turn comes");
+    expect(card()).toContain("If spec approval is off by then, it starts right away.");
+  });
+
+  it("doesn't offer Retry or an approval once the work runs without one", () => {
+    const spec = item({}).specApproval;
+    const running = item({ specApproval: spec && { ...spec, sentAt: null }, runId: "run-1" });
+    renderWithClient(
+      <>
+        <SpecApprovalCard item={running} projectId="p-app" />
+        <RetryButton item={running} projectId="p-app" />
+      </>,
+    );
+    expect(card()).toContain("The agent started without the changes you asked for.");
+    expect(card()).toContain("Also offer JSON");
+    expect(card()).not.toMatch(/revises its analysis|asks for your approval again/);
+    expect(screen.queryByTestId("factory-retry")).toBeNull();
   });
 
   it("shows the final decision once the revised analysis decided not to build it", () => {
@@ -172,6 +190,32 @@ describe("the decision on an inbox spec", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec").value).toBe(
       "Also offer JSON",
     );
+  });
+
+  it("keeps what you were writing on the item page when a later read fails", async () => {
+    let down = false;
+    const client = createMockClient();
+    vi.spyOn(client.factory, "item").mockImplementation(async () => {
+      if (down) throw new Error("offline");
+      return { item: { ...pending, projectId: "p-storefront" }, cost: null };
+    });
+    const { queryClient } = renderWithClient(
+      <FactoryItemPage projectId="p-storefront" itemId="item-1" />,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    const words = () => screen.getByLabelText<HTMLTextAreaElement>("What to change in the spec");
+    fireEvent.change(words(), { target: { value: "Also offer JSON" } });
+    down = true;
+    await act(() => queryClient.refetchQueries());
+    expect(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .some((q) => q.state.error),
+    ).toBe(true);
+    expect(words().value).toBe("Also offer JSON");
   });
 
   it("says why when the spec can't be read", async () => {
