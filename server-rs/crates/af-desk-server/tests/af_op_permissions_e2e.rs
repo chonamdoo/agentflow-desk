@@ -1705,6 +1705,8 @@ async fn merge_without_a_confirmed_commit_never_reaches_af() {
         json!(["--", "--expect", PR_HEAD]),
         json!(["--extra", "--observed"]),
         json!(["--observed", "--observed"]),
+        json!(["--run", "--observed", "--observed"]),
+        json!(["--run", RUN_ID, "--extra", "--observed"]),
     ] {
         let mut body = base.clone();
         body["argv"] = argv;
@@ -1746,6 +1748,18 @@ async fn owner_merge_argv_keeps_a_confirmed_commit_and_observed() {
         assert_eq!(status, StatusCode::OK, "{response}");
         let mut expected = vec!["merge", "--run", RUN_ID];
         expected.extend(argv);
+        assert_eq!(h.calls()[before..], [h.call(true, &h.repo_a, &expected)]);
+    }
+    for argv in [
+        ["--run", RUN_ID, "--observed"].as_slice(),
+        &["--observed", "--run", RUN_ID],
+        &["--run", RUN_ID, "--expect", PR_HEAD],
+    ] {
+        let before = h.calls().len();
+        let body = json!({ "project": "proj-a", "argv": argv });
+        let (status, response) = h.af(&owner(), "merge", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let expected = [["merge"].as_slice(), argv].concat();
         assert_eq!(h.calls()[before..], [h.call(true, &h.repo_a, &expected)]);
     }
     h.stop().await;

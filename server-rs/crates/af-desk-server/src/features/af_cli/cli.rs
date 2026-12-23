@@ -2471,7 +2471,15 @@ fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError>
             .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
             .map(|_| None)
             .ok_or(refusal),
-        (None, []) if extra == ["--observed"] => Ok(None),
+        (None, []) => match extra.as_slice() {
+            ["--observed"] => Ok(None),
+            ["--run", run, "--observed"] | ["--observed", "--run", run]
+                if !run.starts_with('-') =>
+            {
+                Ok(None)
+            }
+            _ => Err(refusal),
+        },
         _ => Err(refusal),
     }
 }
