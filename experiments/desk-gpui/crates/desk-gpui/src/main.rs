@@ -11038,6 +11038,7 @@ impl DeskApp {
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
+                                pane.own_archive = payload.archived;
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }
@@ -15962,9 +15963,11 @@ impl DeskApp {
                         return;
                     }
                     if pane.session_archived != effective_archived
+                        || pane.own_archive != session_archived
                         || (!effective_archived && pane.is_session_archived())
                     {
                         pane.session_archived = effective_archived;
+                        pane.own_archive = session_archived;
                         if !effective_archived {
                             pane.archive_project_id = None;
                             if pane.session_status.eq_ignore_ascii_case("archived") {

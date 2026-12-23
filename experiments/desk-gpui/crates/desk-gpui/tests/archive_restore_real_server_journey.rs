@@ -745,6 +745,15 @@ async fn an_opened_conversation_is_read_only_until_it_is_restored(
         "an archived conversation must show the notice and no send button",
     )?;
     check(
+        stage.read(|app, cx| {
+            app.thread_pane
+                .read(cx)
+                .archive_notice()
+                .contains("보관을 해제")
+        })?,
+        "the notice must say how to use the conversation again",
+    )?;
+    check(
         world.archived(&world.reading)?,
         "reading must not restore it",
     )?;
@@ -768,6 +777,18 @@ async fn an_opened_conversation_is_read_only_until_it_is_restored(
             .is_none()
             && stage.placed(&stage.thread, "thread-send-btn").is_some(),
         "a restored conversation must show the send button and no notice",
+    )?;
+    let project_only = stage.update(|app, cx| {
+        app.thread_pane.update(cx, |pane, _| {
+            pane.session_archived = true;
+            let notice = pane.archive_notice();
+            pane.session_archived = false;
+            notice
+        })
+    })?;
+    check(
+        project_only.contains("프로젝트가 보관돼") && !project_only.contains("해제"),
+        &format!("an archived project has nothing to restore here: {project_only}"),
     )?;
     check(
         !world.archived(&world.reading)?,

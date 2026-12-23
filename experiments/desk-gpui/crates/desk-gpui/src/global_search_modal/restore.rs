@@ -3,11 +3,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{ArchivedSession, DeskError};
-use gpui::{App, Context, Div, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb};
+use gpui::{
+    App, Context, Div, InteractiveElement, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled, div, px, rgb,
+};
 
 use super::{DirectoryEntry, GlobalSearchClickHandler, GlobalSearchModal, matching_entries};
 use crate::DeskApp;
-use crate::backend::{BackendController, BackendMsg, refresh_snapshot_and_emit};
+use crate::backend::{BackendController, BackendMsg, refresh_connection_snapshot};
 use crate::reports_pane::local_tz_offset_minutes;
 use crate::schedule_pane::local_date_time_from_utc_ms;
 use crate::task_pane::normalize_session_title;
@@ -149,20 +152,20 @@ impl GlobalSearchModal {
             .items_center()
             .gap(px(space::S2U))
             .child(
-                render_secondary_button(("directory-open", ix), "열기", palette).on_click(
-                    move |_, window, cx| {
+                render_secondary_button(("directory-open", ix), "열기", palette)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         open(window, cx);
-                    },
-                ),
+                    }),
             )
             .child(
-                render_secondary_button(("directory-restore", ix), label, palette).on_click(
-                    move |_, window, cx| {
+                render_secondary_button(("directory-restore", ix), label, palette)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         restore(window, cx);
-                    },
-                ),
+                    }),
             )
     }
 }
@@ -240,19 +243,27 @@ fn refusal_reason(err: &DeskError) -> &'static str {
 }
 
 fn request_restore(backend: &BackendController, session_id: String) {
-    let Some(client) = backend.current_desk_client() else {
-        let _ = backend.ui_tx.try_send(BackendMsg::SessionUnarchived {
+    let (client, tx) = backend.scoped_client();
+    let Some(client) = client else {
+        let _ = tx.try_send(BackendMsg::SessionUnarchived {
             session_id,
             result: Err("서버에 연결한 뒤 다시 눌러 주세요."),
         });
         return;
     };
-    let tx = backend.ui_tx.clone();
+    let ui_tx = backend.ui_tx.clone();
     let realtime = backend.shared_realtime_slot();
+    let current = Arc::clone(&backend.realtime_gen);
     backend.runtime.spawn(async move {
         let result = match client.unarchive_session(&session_id).await {
             Ok(_) => {
-                refresh_snapshot_and_emit(&client, &realtime, &tx).await;
+                refresh_connection_snapshot(
+                    &client,
+                    &realtime,
+                    &ui_tx,
+                    Some((&current, tx.connection())),
+                )
+                .await;
                 Ok(())
             }
             Err(err) => Err(refusal_reason(&err)),
@@ -298,6 +309,8 @@ impl DeskApp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use serde_json::json;
 
@@ -318,6 +331,24 @@ mod tests {
             session.extend(extra.clone());
         }
         serde_json::from_value(session).unwrap()
+    }
+
+    #[test]
+    fn a_restore_answer_from_the_previous_server_never_reaches_the_next_one() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime, ui_tx);
+        request_restore(&backend, "s-1".to_string());
+        let answer = rx.try_recv().unwrap();
+        backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+        let now = backend.connection_generation();
+        assert!(answer.for_connection(now).is_none());
+
+        request_restore(&backend, "s-1".to_string());
+        assert!(matches!(
+            rx.try_recv().unwrap().for_connection(now),
+            Some(BackendMsg::SessionUnarchived { session_id, result: Err(_) }) if session_id == "s-1"
+        ));
     }
 
     #[test]
