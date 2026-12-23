@@ -51,15 +51,23 @@ impl AcpTodoReader {
             *steps = Some(read);
         }
         let status = update.get("status").and_then(Value::as_str);
-        match parse_item_status_for_event("", status) {
-            NormalizedItemStatus::InProgress => None,
-            NormalizedItemStatus::Completed => self.open_calls.remove(&call)?,
-            _ => {
-                self.open_calls.remove(&call);
-                None
-            }
+        if status.is_none_or(is_still_open) {
+            return None;
+        }
+        let ended = self.open_calls.remove(&call)?;
+        if parse_item_status_for_event("", status) == NormalizedItemStatus::Completed {
+            ended
+        } else {
+            None
         }
     }
+}
+
+fn is_still_open(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "pending" | "starting" | "in_progress" | "inprogress" | "running"
+    )
 }
 
 fn is_steps_tool(update: &Value) -> bool {
@@ -200,7 +208,15 @@ mod tests {
     #[test]
     fn a_call_counts_only_after_it_succeeds() {
         let steps = |text: &str| json!([{ "title": text, "status": "in_progress" }]);
-        for refused in ["failed", "cancelled", "declined", "FAILED", "rejected"] {
+        for refused in [
+            "failed",
+            "cancelled",
+            "declined",
+            "FAILED",
+            "rejected",
+            "aborted",
+            "never seen before",
+        ] {
             assert_eq!(
                 lists(&[
                     steps_call("call-1", steps("Kept")),
@@ -208,6 +224,7 @@ mod tests {
                     steps_call("call-2", steps("Refused")),
                     ended("call-2", "in_progress"),
                     ended("call-2", refused),
+                    ended("call-2", "completed"),
                 ]),
                 [json!([{ "text": "Kept", "status": "in_progress" }])],
                 "{refused}"
@@ -220,6 +237,28 @@ mod tests {
                 ended("call-1", "completed"),
             ]),
             Vec::<Value>::new()
+        );
+    }
+
+    #[test]
+    fn calls_that_ended_badly_leave_room_for_later_calls() {
+        let mut updates = Vec::new();
+        for index in 0..=MAX_OPEN_CALLS {
+            let id = format!("call-{index}");
+            updates.push(steps_call(
+                &id,
+                json!([{ "title": "Refused", "status": "pending" }]),
+            ));
+            updates.push(ended(&id, "rejected"));
+        }
+        updates.push(steps_call(
+            "last",
+            json!([{ "title": "Kept", "status": "pending" }]),
+        ));
+        updates.push(ended("last", " Completed "));
+        assert_eq!(
+            lists(&updates),
+            [json!([{ "text": "Kept", "status": "pending" }])]
         );
     }
 
