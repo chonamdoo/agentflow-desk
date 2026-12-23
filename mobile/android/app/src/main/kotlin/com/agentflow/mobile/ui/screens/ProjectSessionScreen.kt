@@ -143,6 +143,7 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    focusItemId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -225,6 +226,7 @@ fun ProjectSessionScreen(
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
+            focus = searchHitFocus(state, focusItemId.takeIf { sessionSynced }, state.isSending || isTurnActive),
         ) {
             item {
                 BackHeader(onBack = onBack, label = "프로젝트")
@@ -252,6 +254,11 @@ fun ProjectSessionScreen(
                         )
                         compactAction?.invoke()
                     }
+                }
+            }
+            if (state.hasEarlierTurns) {
+                item(key = "search-window-line") {
+                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
                 }
             }
             if (state.sessionId.isNotBlank()) {
@@ -339,6 +346,9 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+                if (state.messages[index].messageId == state.resumesAtMessageId) {
+                    SearchWindowLine("중간 대화는 생략했어요")
+                }
                 val userQuestion = state.messages[index].userQuestion
                 if (userQuestion != null) {
                     val requestId = userQuestion.requestId
@@ -456,6 +466,14 @@ fun ProjectSessionScreen(
                     }
                 }
             }
+        }
+        if (sessionSynced && searchHitMissing(state, focusItemId)) {
+            NoticeBox(
+                title = "찾은 메시지를 보여 드릴 수 없어요",
+                body = "지워졌거나 이 화면에 보이지 않는 항목이에요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
+            )
         }
         if (lockReason != null) {
             Column(
