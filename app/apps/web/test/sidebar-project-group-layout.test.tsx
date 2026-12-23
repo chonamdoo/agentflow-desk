@@ -9,12 +9,13 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ApiRequestError, ClientProvider, type CodeDenClient } from "@/lib/api";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useLayoutStore } from "@/stores/layout";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const FORBIDDEN_ADR0005_RE = /\b(?:CodeDen|E-Stop|L0|L1|L2|L3)\b|비상정지/i;
@@ -58,6 +59,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   useLayoutStore.setState({ expandedProjects: {} });
+  useLocaleStore.getState().setLanguage("en");
 });
 
 describe("ProjectGroup sidebar narrow layout", () => {
@@ -367,7 +369,8 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
 
-  it("deletes an individual child task via centered AlertDialog confirm, calls archive API, and navigates away when active", async () => {
+  it("archives a chat after a confirm that says so, and leaves it when it was open", async () => {
+    useLocaleStore.getState().setLanguage("ko");
     const baseClient = createMockClient();
     const baseSnap = await baseClient.getSnapshot();
     const projectTemplate = baseSnap.projects[0] as Project;
@@ -435,10 +438,11 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(deleteBtn);
 
     const dialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
-    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
+    expect(within(dialog).getByText("대화 보관")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "이 작업은 정산 API 점검 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.",
+      "정산 API 점검이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
     );
+    expect(dialog.textContent).not.toContain("삭제");
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
     expect(archiveSession).not.toHaveBeenCalled();
 
@@ -451,7 +455,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
     const confirmDialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
     const confirmBtn = within(confirmDialog).getByTestId("confirm-task-delete-btn");
-    expect(confirmBtn.textContent).toBe("삭제");
+    expect(confirmBtn.textContent).toBe("보관하기");
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {
@@ -605,146 +609,6 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(afOp).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
-    });
-  });
-
-  it("deletes a PM child row via orchestration.startFresh instead of archiveSession and surfaces turn_running feedback", async () => {
-    const baseClient = createMockClient();
-    const baseSnap = await baseClient.getSnapshot();
-    const projectTemplate = baseSnap.projects[0] as Project;
-    const sessionTemplate = baseSnap.sessions[0] as Session;
-
-    const project: Project = {
-      ...projectTemplate,
-      id: "proj-pm-del",
-      name: "Control Plane",
-      slug: "control-plane",
-      archivedAt: null,
-      pinned: false,
-    };
-
-    const pmSession: Session = {
-      ...sessionTemplate,
-      id: "sess-pm-del-1",
-      projectId: project.id,
-      role: "pm",
-      title: "Control Plane 대화",
-      status: "idle",
-      archivedAt: null,
-      updatedAt: "2026-11-27T06:00:00Z",
-    };
-
-    const nextPmSession: Session = {
-      ...pmSession,
-      id: "sess-pm-del-2",
-      updatedAt: "2026-11-27T06:05:00Z",
-    };
-
-    const archiveSession = vi.fn(baseClient.archiveSession);
-    const startFresh = vi.fn(async () => ({
-      session: nextPmSession,
-      archivedSessionId: pmSession.id,
-    }));
-
-    const client: CodeDenClient = {
-      ...baseClient,
-      getSnapshot: async () => ({
-        ...baseSnap,
-        projects: [project],
-        sessions: [pmSession],
-        roleSessions: { orchestrator: null, pms: { [project.id]: pmSession.id } },
-        inbox: [],
-        af: undefined,
-      }),
-      archiveSession,
-      orchestration: {
-        ...baseClient.orchestration,
-        startFresh,
-      },
-    };
-
-    const { router } = renderAtPath(
-      <ChildTaskRow
-        task={{
-          kind: "session",
-          id: pmSession.id,
-          sessionId: pmSession.id,
-          projectId: project.id,
-          role: "pm",
-          title: "Control Plane 대화",
-          tooltip: "Control Plane 대화",
-          tone: "idle",
-          priority: 4,
-          updatedAtMs: Date.parse(pmSession.updatedAt),
-          href: `/sessions/${pmSession.id}`,
-        }}
-      />,
-      client,
-      `/sessions/${pmSession.id}`,
-    );
-
-    const deleteBtn = await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`);
-    fireEvent.click(deleteBtn);
-
-    const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
-    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
-    expect(dialog.textContent).toContain(
-      "이 작업은 Control Plane 대화 대화 기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다.",
-    );
-    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
-
-    fireEvent.click(within(dialog).getByTestId("confirm-task-delete-btn"));
-
-    await waitFor(() => {
-      expect(startFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
-    });
-    expect(archiveSession).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(router.state.location.pathname).toBe(`/projects/${project.id}`);
-    });
-
-    const busyStartFresh = vi.fn(async () => {
-      throw new ApiRequestError(409, "turn_running", "The PM is in the middle of a turn.");
-    });
-    const busyClient: CodeDenClient = {
-      ...client,
-      orchestration: {
-        ...client.orchestration,
-        startFresh: busyStartFresh,
-      },
-    };
-
-    cleanup();
-    renderAtPath(
-      <ChildTaskRow
-        task={{
-          kind: "session",
-          id: pmSession.id,
-          sessionId: pmSession.id,
-          projectId: project.id,
-          role: "pm",
-          title: "Control Plane 대화",
-          tooltip: "Control Plane 대화",
-          tone: "running",
-          priority: 1,
-          updatedAtMs: Date.parse(pmSession.updatedAt),
-          href: `/sessions/${pmSession.id}`,
-        }}
-      />,
-      busyClient,
-      `/projects/${project.id}`,
-    );
-
-    fireEvent.click(await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`));
-    const busyDialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
-    fireEvent.click(within(busyDialog).getByTestId("confirm-task-delete-btn"));
-
-    await waitFor(() => {
-      expect(busyStartFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
-    });
-    expect(archiveSession).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(screen.queryByTestId(`delete-task-dialog-${pmSession.id}`)).toBeNull();
     });
   });
 

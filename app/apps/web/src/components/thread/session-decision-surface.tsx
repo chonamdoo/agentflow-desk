@@ -8,10 +8,12 @@ import {
   GenUiSurface,
   isRenderableGenUiBlock,
   normalizeServerGenUiBlock,
+  resolveFieldKey,
 } from "@/components/ui/genui";
 import { stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
 import { useClient } from "@/lib/api";
 import { useProjectArchived, useSession } from "@/lib/queries";
+import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 
 export interface RenderedDecisionEntry {
@@ -30,8 +32,12 @@ function formatSessionFormReply(
 ): string | null {
   const lines: string[] = [];
   for (const [index, field] of block.fields.entries()) {
-    const key = field.name || field.id || `field_${index}`;
+    const key = resolveFieldKey(field, index);
     const label = field.label.trim() || key;
+    if (field.control === "checkbox") {
+      lines.push(`${label}: ${values[key] === "true" ? "예" : "아니요"}`);
+      continue;
+    }
     const raw = (values[key] ?? field.value ?? field.defaultValue ?? "").trim();
     if (raw.length > 0) {
       lines.push(`${label}: ${raw}`);
@@ -103,6 +109,9 @@ export function SessionDecisionSurfaces({
     !projectArchived &&
     !(session && isActiveSession(session));
 
+  const writeOwn = () =>
+    useComposerStore.getState().requestPendingFocus(sessionId, "choice_write_own");
+
   const submitReply = (blockId: string, text: string) => {
     const trimmed = text.trim();
     if (!selectable || !trimmed || inFlight.current || submitted.has(blockId)) return;
@@ -139,6 +148,7 @@ export function SessionDecisionSurfaces({
                   ? ({ label }) => submitReply(entry.blockId, label)
                   : undefined
               }
+              onWriteOwn={generic.kind === "choice_list" ? writeOwn : undefined}
               onSubmitReview={
                 generic.kind === "form" && "fields" in generic
                   ? ({ values }) => {
@@ -163,6 +173,7 @@ export function SessionDecisionSurfaces({
             submitted={submitted.has(entry.blockId)}
             error={failedBlock === entry.blockId}
             onConfirm={(text) => submitReply(entry.blockId, text)}
+            onWriteOwn={writeOwn}
           />
         );
       })}
