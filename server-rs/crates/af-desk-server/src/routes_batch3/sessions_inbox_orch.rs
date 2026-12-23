@@ -1871,7 +1871,9 @@ fn swarm_batch_decision_denial(
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<(StatusCode, &'static str, &'static str)> {
-    if !crate::oncall_repro::is_owner_approval_actor(actor) {
+    if !crate::oncall_repro::is_owner_approval_actor(actor)
+        && actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD
+    {
         return Some((StatusCode::FORBIDDEN, "owner_required", owner_message));
     }
     match mode {
@@ -2020,6 +2022,11 @@ pub async fn handle(
         {
             return Some(resp);
         }
+        fn sent<'de, D: serde::Deserializer<'de>>(
+            value: D,
+        ) -> Result<Option<Option<String>>, D::Error> {
+            serde::Deserialize::deserialize(value).map(Some)
+        }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct BatchReviseSliceRequest {
@@ -2030,7 +2037,8 @@ pub async fn handle(
             acceptance_command: String,
             provider: String,
             model: String,
-            effort: Option<String>,
+            #[serde(default, deserialize_with = "sent")]
+            effort: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2046,6 +2054,12 @@ pub async fn handle(
                 "Expected planSha, optional baseOid, and slices",
             ));
         };
+        let effort_not_sent = body
+            .slices
+            .iter()
+            .filter(|slice| slice.effort.is_none())
+            .map(|slice| slice.slice_ref.trim().to_string())
+            .collect();
         let slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice> = body
             .slices
             .into_iter()
@@ -2056,7 +2070,7 @@ pub async fn handle(
                 acceptance_command: slice.acceptance_command,
                 provider: slice.provider,
                 model: slice.model,
-                effort: slice.effort,
+                effort: slice.effort.flatten(),
             })
             .collect();
         let mut id = project.to_string();
@@ -2075,7 +2089,13 @@ pub async fn handle(
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
             backend
-                .revise_batch(batch_id, body.plan_sha, body.base_oid, slices)
+                .revise_batch(
+                    batch_id,
+                    body.plan_sha,
+                    body.base_oid,
+                    slices,
+                    effort_not_sent,
+                )
                 .await
         })
         .await
@@ -5441,7 +5461,11 @@ mod tests {
         use crate::config::HostMode;
         use http::StatusCode;
 
-        for owner in ["desktop_owner:local", "ssh_attach:session-1"] {
+        for owner in [
+            "desktop_owner:local",
+            "ssh_attach:session-1",
+            "mobile:standard",
+        ] {
             assert_eq!(
                 super::swarm_batch_decision_denial(owner, HostMode::Normal, "owner only", true),
                 None
@@ -5479,6 +5503,9 @@ mod tests {
             "pm:proj-1",
             "bot:bot-1",
             "mobile:device-1",
+            "mobile:readonly",
+            "qa:node",
+            "anonymous",
             "system:role_wake",
             "",
         ] {

@@ -3006,7 +3006,6 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
             "proj-alpha",
             "pub-alpha",
         ] {
-            let foreign = project.ends_with("bravosecret");
             for (method, action, body) in [
                 ("PATCH", "", &revised),
                 ("POST", "/retry", &decision),
@@ -3020,7 +3019,7 @@ async fn scoped_phone_swarm_batches_stay_inside_the_allowed_project() {
                 let missing = format!("{batches}/missing-batch{action}");
                 let (missing_status, _, missing_raw) =
                     send_json(fx.port, token, method, &missing, Some(body)).await;
-                let expected = if foreign && scope == "mobile:standard" {
+                let expected = if scope == "mobile:standard" {
                     StatusCode::NOT_FOUND
                 } else {
                     StatusCode::FORBIDDEN
