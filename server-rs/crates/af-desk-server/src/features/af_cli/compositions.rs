@@ -1324,6 +1324,83 @@ async fn read_custom_item(
     }
 }
 
+fn custom_compositions_dir(
+    real_project_root: &Path,
+) -> Result<Option<PathBuf>, (&'static str, String)> {
+    let af_dir = real_project_root.join(".agent-flow");
+    let comp_dir = af_dir.join("compositions");
+    if !check_dir_not_symlink(&af_dir)? || !check_dir_not_symlink(&comp_dir)? {
+        return Ok(None);
+    }
+    assert_contained_compositions_dir(real_project_root, &comp_dir)?;
+    Ok(Some(comp_dir))
+}
+
+pub(crate) async fn list_items(
+    data_dir: &Path,
+    real_project_root: &Path,
+    has_live_runs: bool,
+) -> Result<(Vec<Value>, Vec<Value>), (&'static str, String)> {
+    let builtins = BUILTIN_SEEDS
+        .iter()
+        .map(|seed| build_builtin_item(seed, has_live_runs))
+        .collect();
+    let mut customs = Vec::new();
+    if let Some(comp_dir) = custom_compositions_dir(real_project_root)?
+        && let Ok(rd) = fs::read_dir(&comp_dir)
+    {
+        let mut ids: Vec<String> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let slug = name.strip_suffix(".yaml")?;
+                if is_valid_composition_slug(slug) && !is_builtin_id(slug) {
+                    Some(slug.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ids.sort();
+        for id in ids {
+            if let Ok(item) =
+                read_custom_item(data_dir, real_project_root, &id, has_live_runs).await
+            {
+                customs.push(item);
+            }
+        }
+    }
+    Ok((builtins, customs))
+}
+
+pub(crate) async fn find_item(
+    data_dir: &Path,
+    real_project_root: &Path,
+    selector: &str,
+) -> Result<Option<Value>, (&'static str, String)> {
+    if let Some(seed) = BUILTIN_SEEDS.iter().find(|seed| seed.id == selector) {
+        return Ok(Some(build_builtin_item(seed, false)));
+    }
+    let Some(id) = selector
+        .strip_prefix(".agent-flow/compositions/")
+        .and_then(|name| name.strip_suffix(".yaml"))
+        .filter(|id| is_valid_composition_slug(id) && !is_builtin_id(id))
+    else {
+        return Ok(None);
+    };
+    if custom_compositions_dir(real_project_root)?.is_none() {
+        return Ok(None);
+    }
+    match read_custom_item(data_dir, real_project_root, id, false).await {
+        Ok(item) => Ok(Some(item)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(("read_failed", format!("Failed to read composition: {err}"))),
+    }
+}
+
 async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
@@ -1331,54 +1408,10 @@ async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full
     };
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
-    let builtins: Vec<Value> = BUILTIN_SEEDS
-        .iter()
-        .map(|seed| build_builtin_item(seed, has_live_runs))
-        .collect();
-
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let mut customs = Vec::new();
-    let af_ok = check_dir_not_symlink(&af_dir);
-    let comp_ok = match af_ok {
-        Ok(true) => check_dir_not_symlink(&comp_dir),
-        Ok(false) => Ok(false),
-        Err(e) => Err(e),
-    };
-    match comp_ok {
-        Ok(true) => {
-            if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-                return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-            }
-            if let Ok(rd) = fs::read_dir(&comp_dir) {
-                let mut ids: Vec<String> = rd
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.starts_with('.') {
-                            return None;
-                        }
-                        let slug = name.strip_suffix(".yaml")?;
-                        if is_valid_composition_slug(slug) && !is_builtin_id(slug) {
-                            Some(slug.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                ids.sort();
-                for id in ids {
-                    if let Ok(item) =
-                        read_custom_item(ctx.data_dir, &real_root, &id, has_live_runs).await
-                    {
-                        customs.push(item);
-                    }
-                }
-            }
-        }
-        Ok(false) => {}
+    let (builtins, customs) = match list_items(ctx.data_dir, &real_root, has_live_runs).await {
+        Ok(items) => items,
         Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-    }
+    };
 
     json_response_opts(
         StatusCode::OK,
@@ -1426,30 +1459,17 @@ async fn handle_get(project_id: &str, id: &str, ctx: &Batch2Context<'_>) -> Resp
         );
     }
 
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let af_exists = match check_dir_not_symlink(&af_dir) {
-        Ok(b) => b,
-        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-    };
-    let comp_exists = if af_exists {
-        match check_dir_not_symlink(&comp_dir) {
-            Ok(b) => b,
-            Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
+    match custom_compositions_dir(&real_root) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return comp_error(
+                StatusCode::NOT_FOUND,
+                "composition_not_found",
+                &format!("Composition not found: {id}"),
+                ctx,
+            );
         }
-    } else {
-        false
-    };
-    if !comp_exists {
-        return comp_error(
-            StatusCode::NOT_FOUND,
-            "composition_not_found",
-            &format!("Composition not found: {id}"),
-            ctx,
-        );
-    }
-    if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-        return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
+        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
     }
 
     match read_custom_item(ctx.data_dir, &real_root, id, has_live_runs).await {
@@ -1845,31 +1865,18 @@ async fn handle_delete(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let af_dir = real_root.join(".agent-flow");
-    let comp_dir = af_dir.join("compositions");
-    let af_exists = match check_dir_not_symlink(&af_dir) {
-        Ok(b) => b,
+    let comp_dir = match custom_compositions_dir(&real_root) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => {
+            return comp_error(
+                StatusCode::NOT_FOUND,
+                "composition_not_found",
+                &format!("Composition not found: {id}"),
+                ctx,
+            );
+        }
         Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
     };
-    let comp_exists = if af_exists {
-        match check_dir_not_symlink(&comp_dir) {
-            Ok(b) => b,
-            Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-        }
-    } else {
-        false
-    };
-    if !comp_exists {
-        return comp_error(
-            StatusCode::NOT_FOUND,
-            "composition_not_found",
-            &format!("Composition not found: {id}"),
-            ctx,
-        );
-    }
-    if let Err((code, msg)) = assert_contained_compositions_dir(&real_root, &comp_dir) {
-        return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx);
-    }
 
     let target_path = comp_dir.join(format!("{id}.yaml"));
     match fs::symlink_metadata(&target_path) {

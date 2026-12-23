@@ -23,6 +23,7 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
+use super::pm_workflow;
 use super::role_wake::{RoleTarget, TurnWake};
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
@@ -613,6 +614,11 @@ impl DeskPmBackend {
         Ok(PathBuf::from(project.path))
     }
 
+    async fn start_root(&self, project_id: &str) -> Result<PathBuf, PmToolError> {
+        let project_root = self.project_root().await?;
+        Ok(resolve_af_project_cwd(&self.data_dir, project_id).unwrap_or(project_root))
+    }
+
     async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
         let argv = vec![
             "status".to_string(),
@@ -739,6 +745,10 @@ impl DeskPmBackend {
     }
 
     async fn collect_status(&self, query: PmStatusQuery) -> Result<Vec<PmStatusRow>, PmToolError> {
+        if pm_workflow::is_list_filter(query.filter.as_deref()) {
+            let root = self.start_root(&self.project_id).await?;
+            return pm_workflow::rows(&self.data_dir, &root, query.card.as_deref()).await;
+        }
         let project_root = self.project_root().await?;
         let mut rows = self.fleet_rows();
         rows.extend(self.scope_rows(&project_root).await);
@@ -1977,7 +1987,7 @@ impl DeskPmBackend {
             .await
             .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task).await {
+        match self.start_pinned_slice(slice, task, None).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -1998,10 +2008,10 @@ impl DeskPmBackend {
         &self,
         slice: &PmSwarmSlice,
         prompt: &str,
+        composition: Option<&str>,
     ) -> Result<PmStartedRun, PmToolError> {
-        let project_root = self.project_root().await?;
-        let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
-        let body = json!({
+        let cwd = self.start_root(&slice.project_id).await?;
+        let mut body = json!({
             "requestId": af_request_id_for_slice(slice),
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
@@ -2009,6 +2019,7 @@ impl DeskPmBackend {
             "model": slice.pinned_model,
             "effort": slice.pinned_effort,
         });
+        pm_workflow::add_to_start_body(&mut body, composition);
         let (argv, _) = match build_af_op_argv("start", &body) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -2019,6 +2030,14 @@ impl DeskPmBackend {
             }
             Err((code, message)) => return Err(PmToolError::new(code, message)),
         };
+        let argv = pm_workflow::with_step_models(
+            &self.data_dir,
+            &cwd,
+            composition,
+            &slice.pinned_provider,
+            argv,
+        )
+        .await?;
         let Some(host_id) = desk_host_id(&self.data_dir, &cwd, None).await else {
             return Err(PmToolError::new(
                 "host_id_unavailable",
@@ -2301,7 +2320,19 @@ impl PmMcpBackend for DeskPmBackend {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt).await
+            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref())
+                .await
+        })
+    }
+
+    fn start_workflow_check(
+        &self,
+        composition: String,
+        worker_provider: String,
+    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+        Box::pin(async move {
+            let root = self.start_root(&self.project_id).await?;
+            pm_workflow::check(&self.data_dir, &root, &composition, &worker_provider).await
         })
     }
 
