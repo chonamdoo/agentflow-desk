@@ -590,7 +590,7 @@ class SameContentRuns(unittest.TestCase):
     def test_whole_environment_is_keyed_except_volatile_names(self):
         self.check()
         for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
-                     "WINDOWID"):
+                     "WINDOWID", "CARGO_INCREMENTAL"):
             with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertTrue(self.check()[1]["cached"])
         for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
@@ -955,20 +955,20 @@ class BuildFolders(unittest.TestCase):
         self.main.mkdir()
         git(self.main, "init", "-q", "-b", "main")
         git(self.main, "commit", "-q", "--allow-empty", "-m", "base")
-        self.common = self.main / ".git"
-        patcher = patch.dict(API, ROOT=self.main)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.log = self.main / ".git/af-dev-check-sweep.log"
+        for patcher in (patch.dict(API, ROOT=self.main), patch.dict(os.environ)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def worktree(self, name, idle_hours, profile="server-rs/target/debug"):
         root = self.base / name
-        git(self.main, "worktree", "add", "-q", "-b", name, str(root))
+        git(self.main, "worktree", "add", "-q", "-b", name.replace(" ", "-"), str(root))
         self.fill(root, idle_hours, profile)
         return root
 
     def fill(self, root, idle_hours, profile="server-rs/target/debug"):
         folder = root / profile
-        for name in API["CACHE_FOLDERS"]:
+        for name in ("deps", "incremental", "build", ".fingerprint"):
             (folder / name).mkdir(parents=True)
         (folder / "deps/lib.rlib").write_bytes(b"x" * 2**20)
         (folder / ".cargo-lock").touch()
@@ -979,11 +979,14 @@ class BuildFolders(unittest.TestCase):
         for path in root.glob("*/**/*"):
             os.utime(path, (when, when))
 
-    def sweep(self):
+    def sweep(self, **options):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            API["sweep"]()
-        return [json.loads(line) for line in output.getvalue().splitlines()]
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            API["sweep"](**options)
+        return output.getvalue()
+
+    def last(self):
+        return json.loads(self.log.read_text().splitlines()[-1])
 
     def kept(self, *roots):
         return [any(root.glob("**/deps/lib.rlib")) for root in roots]
@@ -992,22 +995,31 @@ class BuildFolders(unittest.TestCase):
         self.fill(self.main, 100)
         idle, recent, pinned = self.worktree("idle", 13), self.worktree("recent", 11), self.worktree("pinned", 100)
         git(self.main, "worktree", "lock", str(pinned))
-        report = self.sweep()[-1]
-        self.assertGreaterEqual(report["freed_bytes"], 2**20)
-        self.assertGreaterEqual(report["kept_bytes"], 2**20)
+        self.assertEqual(json.loads(self.sweep())["cleaned"], [str(idle / "server-rs/target/debug")])
         self.assertEqual(self.kept(self.main, idle, recent, pinned), [True, False, True, True])
+        self.assertGreaterEqual(self.last()["kept_bytes"], 2**20)
 
-    def test_only_cargo_cache_folders_are_removed(self):
+    def test_main_checkout_with_a_separate_git_folder_is_kept(self):
+        apart = self.base / "apart"
+        git(self.base, "clone", "-q", f"--separate-git-dir={self.base / 'store'}", str(self.main), str(apart))
+        self.fill(apart, 100)
+        with patch.dict(API, ROOT=apart):
+            self.sweep()
+        self.assertEqual(self.kept(apart), [True])
+
+    def test_only_compiler_output_is_removed(self):
         root = self.worktree("idle", 100)
         target = root / "server-rs/target"
-        others = [root / "note.md", target / "fixture.sql", target / "scratch/main.rs", target / "debug/af-desk-server"]
+        others = [root / "note.md", target / "fixture.sql", target / "scratch/main.rs", target / "debug/af-desk-server",
+                  target / "debug/build/native-1/out/checkout/fix.c"]
         for path in others:
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("mine")
         self.age(root, 100)
         self.sweep()
-        self.assertEqual([path.read_text() for path in others], ["mine"] * 4)
-        self.assertEqual(sorted(path.name for path in (target / "debug").iterdir()), [".cargo-lock", "af-desk-server"])
+        self.assertEqual([path.read_text() for path in others], ["mine"] * 5)
+        self.assertEqual(sorted(path.name for path in (target / "debug").iterdir()),
+                         [".cargo-lock", ".fingerprint", "af-desk-server", "build"])
 
     def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
         root = self.worktree("mixed", 100, "server-rs/target/release")
@@ -1037,33 +1049,65 @@ class BuildFolders(unittest.TestCase):
         self.sweep()
         self.assertEqual(self.kept(self.main), [True])
 
-    def test_other_repository_at_a_registered_path_is_kept(self):
-        moved = self.worktree("moved", 100)
-        moved.rename(self.base / "elsewhere")
-        git(self.base, "clone", "-q", str(self.main), str(moved))
-        self.fill(moved, 100)
-        self.sweep()
-        self.assertEqual(self.kept(moved), [True])
+    def test_target_swapped_during_the_checks_is_kept(self):
+        self.fill(self.main, 100)
+        swapped = self.worktree("swapped", 100)
+
+        def swap(root):
+            (root / "server-rs/target").rename(self.base / "old")
+            (root / "server-rs/target").symlink_to(self.main / "server-rs/target")
+            return False
+
+        with patch.dict(API, in_use=swap):
+            self.sweep()
+        self.assertEqual(self.kept(self.main, self.base / "old"), [True, True])
+
+    def test_target_set_aside_during_the_checks_is_kept(self):
+        self.worktree("replaced", 100)
+
+        def replace(root):
+            (root / "server-rs/target").rename(self.base / "old")
+            self.fill(root, 100)
+            return False
+
+        with patch.dict(API, in_use=replace):
+            self.sweep()
+        self.assertEqual(self.kept(self.base / "old"), [True])
+
+    def test_target_swapped_during_removal_does_not_redirect_it(self):
+        self.fill(self.main, 100)
+        swapped = self.worktree("swapped", 100)
+        remove = shutil.rmtree
+
+        def swap_then_remove(name, **options):
+            if not (self.base / "old").exists():
+                (swapped / "server-rs/target").rename(self.base / "old")
+                (swapped / "server-rs/target").symlink_to(self.main / "server-rs/target")
+            remove(name, **options)
+
+        with patch.object(shutil, "rmtree", swap_then_remove):
+            self.sweep()
+        self.assertEqual(self.kept(self.main, self.base / "old"), [True, False])
 
     def test_cargo_lock_is_respected_and_held_while_cleaning(self):
         built, idle = self.worktree("built", 200), self.worktree("idle", 100)
         states = []
         remove = shutil.rmtree
 
-        def watched(folder):
-            with lock_handle(Path(folder).parent / ".cargo-lock") as other:
+        def watched(name, **options):
+            with lock_handle(idle / "server-rs/target/debug/.cargo-lock") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     states.append("free")
                 except BlockingIOError:
                     states.append("held")
-            remove(folder)
+            remove(name, **options)
 
         with lock_handle(built / "server-rs/target/debug/.cargo-lock") as cargo, patch.object(shutil, "rmtree", watched):
             fcntl.flock(cargo, fcntl.LOCK_EX)
             self.sweep()
         self.assertEqual(self.kept(built, idle), [True, False])
-        self.assertEqual(set(states), {"held"})
+        self.assertEqual(states, ["held", "held"])
 
     def test_state_is_read_again_after_the_listing(self):
         first, pinned, rebuilt = self.worktree("first", 300), self.worktree("pinned", 200), self.worktree("rebuilt", 100)
@@ -1073,27 +1117,28 @@ class BuildFolders(unittest.TestCase):
             if self.kept(first) == [True]:
                 git(self.main, "worktree", "lock", str(pinned))
                 (rebuilt / "server-rs/target/debug/deps/new.rlib").touch()
-            clean(*args)
+            return clean(*args)
 
         with patch.dict(API, clean_profile=change_then_clean):
             self.sweep()
         self.assertEqual(self.kept(first, pinned, rebuilt), [False, True, True])
 
-    def test_running_programs_and_cargo_processes_protect_the_caches(self):
-        served, inside, named = (self.worktree(name, 100) for name in ("served", "inside", "named"))
-        server, cargo = served / "server-rs/target/debug/deps/server", self.base / "cargo"
-        subprocess.run(["cc", "-x", "c", "-", "-o", str(server)], check=True,
+    def test_running_processes_protect_their_worktree(self):
+        served, inside, named, name = (self.worktree(name, 100) for name in ("served", "inside", "named it", "named"))
+        program, sleeper = served / "server-rs/target/debug/deps/server", self.base / "sleeper"
+        subprocess.run(["cc", "-x", "c", "-", "-o", str(program)], check=True,
                        input=b"#include <unistd.h>\nint main(void) { return sleep(60); }\n")
-        shutil.copy(server, cargo)
+        shutil.copy(program, sleeper)
         self.age(served, 100)
         with contextlib.ExitStack() as stack:
-            for command, cwd in (([server], "/"), ([cargo], inside),
-                                 ([cargo, "test", "--manifest-path=named/server-rs/Cargo.toml"], self.base)):
-                stack.callback(stack.enter_context(subprocess.Popen(command, cwd=cwd)).terminate)
+            for command, cwd in (([program], "/"), ([sleeper], inside),
+                                 ([sleeper, f"--manifest-path={named}/server-rs/Cargo.toml"], "/")):
+                process = stack.enter_context(subprocess.Popen(command, cwd=cwd))
+                stack.callback(process.terminate)
             self.sweep()
             self.assertEqual(self.kept(served, inside, named), [True, True, True])
         self.sweep()
-        self.assertEqual(self.kept(served, inside, named), [False, False, False])
+        self.assertEqual(self.kept(served, inside, named, name), [False] * 4)
 
     def test_nothing_is_deleted_when_processes_cannot_be_listed(self):
         idle = self.worktree("idle", 100)
@@ -1102,7 +1147,7 @@ class BuildFolders(unittest.TestCase):
         (empty / "lsof").write_text("#!/bin/sh\nexit 1\n")
         (empty / "lsof").chmod(0o755)
         with patch.dict(os.environ, PATH=f"{empty}{os.pathsep}{os.environ['PATH']}"):
-            self.assertIn("lsof", self.sweep()[0]["error"])
+            self.assertIn("lsof", self.sweep())
         self.assertEqual(self.kept(idle), [True])
 
     def test_budget_evicts_the_oldest_first_and_spares_the_last_hour(self):
@@ -1114,23 +1159,80 @@ class BuildFolders(unittest.TestCase):
             self.sweep()
         self.assertEqual(self.kept(middle, fresh), [False, True])
 
-    def test_failed_removal_is_reported_and_does_not_stop_the_others(self):
-        broken, idle = self.worktree("broken", 200), self.worktree("idle", 100)
-        deps = broken / "server-rs/target/debug/deps"
+    def test_one_broken_worktree_does_not_stop_the_others(self):
+        closed, stuck, idle = self.worktree("closed", 300), self.worktree("stuck", 200), self.worktree("idle", 100)
+        deps = stuck / "server-rs/target/debug/deps"
         deps.chmod(0o500)
         self.addCleanup(deps.chmod, 0o700)
-        reports = self.sweep()
-        self.assertEqual(self.kept(broken, idle), [True, False])
-        self.assertIn(str(broken), reports[0]["skipped"])
-        self.assertLess(reports[-1]["freed_bytes"], 2 * 2**20)
+        profiles = API["cache_profiles"]
 
-    def test_rust_run_counts_as_use_even_without_a_rebuild(self):
-        root = self.worktree("used", 100)
-        tasks = {"trial": ("rust", "server-rs", [sys.executable, "-c", "raise SystemExit(7)"])}
-        with patch.dict(API, TASKS=tasks, ROOT=root), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(RUN("trial", [], 0, False, self.base), 7)
+        def refuse(root):
+            if root == closed:
+                raise PermissionError(13, "Permission denied", str(root))
+            return profiles(root)
+
+        with patch.dict(API, cache_profiles=refuse):
+            lines = [json.loads(line) for line in self.sweep().splitlines()]
+        self.assertEqual(self.kept(stuck, idle), [True, False])
+        self.assertEqual([line["skipped"] for line in lines[:-1]],
+                         [str(closed), str(stuck / "server-rs/target/debug")])
+        self.assertEqual(lines[-1]["cleaned"], [str(idle / "server-rs/target/debug")])
+
+    def test_inherited_git_variables_do_not_change_the_repository(self):
+        idle, other = self.worktree("idle", 100), self.base / "other"
+        git(self.base, "init", "-q", str(other))
+        os.environ.update(GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
         self.sweep()
-        self.assertEqual(self.kept(root), [True])
+        self.assertEqual((self.kept(idle), list(other.glob(".git/af-*"))), ([False], []))
+
+    def test_automatic_sweeps_are_spaced_out_and_manual_ones_are_not(self):
+        self.sweep(automatic=True)
+        idle = self.worktree("idle", 100)
+        self.sweep(automatic=True)
+        self.assertEqual(self.kept(idle), [True])
+        with patch.object(sys, "argv", ["dev-check", "sweep"]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(API["main"](), 0)
+        self.assertEqual(self.kept(idle), [False])
+
+    def test_automatic_sweep_runs_again_after_the_interval(self):
+        self.sweep(automatic=True)
+        idle = self.worktree("idle", 100)
+        old = time.time() - API["SWEEP_EVERY"] - 1
+        os.utime(self.log, (old, old))
+        self.sweep(automatic=True)
+        self.assertEqual(self.kept(idle), [False])
+
+    def test_second_sweep_leaves_the_running_one_alone(self):
+        idle = self.worktree("idle", 100)
+        with lock_handle(self.log) as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            self.assertIn("another sweep is running", self.sweep())
+        self.assertEqual(self.kept(idle), [True])
+
+    def test_rust_run_keeps_its_own_profiles_and_starts_a_detached_sweep(self):
+        idle, used = self.worktree("idle", 100), self.worktree("used", 100, "server-rs/target/release")
+        (used / "tools").mkdir()
+        shutil.copy(SCRIPT, used / "tools/dev-check.py")
+        tasks = {"trial": ("rust", "server-rs", [sys.executable, "-c", "raise SystemExit(7)"])}
+        with warnings.catch_warnings(), contextlib.redirect_stderr(io.StringIO()):
+            warnings.simplefilter("ignore", ResourceWarning)
+            with patch.dict(API, TASKS=tasks, ROOT=used, start_sweep=START_SWEEP):
+                self.assertEqual(RUN("trial", [], 0, False, self.base), 7)
+        deadline = time.monotonic() + 60
+        while not (self.log.exists() and self.log.read_bytes().endswith(b"\n")) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.last()["cleaned"], [str(idle / "server-rs/target/debug")])
+        self.assertEqual(self.kept(idle, used), [False, True])
+        self.assertLess(time.time() - (used / "server-rs/target/release").stat().st_mtime, 600)
+
+    def test_sweep_trouble_does_not_change_the_result_of_a_run(self):
+        self.fill(self.main, 100)
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", "raise SystemExit(7)"])}
+        errors = io.StringIO()
+        with patch.dict(API, TASKS=tasks, start_sweep=START_SWEEP), contextlib.redirect_stderr(errors):
+            with patch.object(os, "utime", side_effect=PermissionError(1, "Operation not permitted")):
+                self.assertEqual(RUN("trial", [], 0, False, self.base), 7)
+        self.assertIn("sweep not started", errors.getvalue())
 
     def test_only_an_executed_rust_run_starts_a_sweep(self):
         started = []
@@ -1143,40 +1245,14 @@ class BuildFolders(unittest.TestCase):
                 self.assertEqual(RUN("rusty", [], 0, False, self.base), 7)
         self.assertEqual(started, [1])
 
-    def test_automatic_sweeps_are_detached_and_spaced_out(self):
-        idle = self.worktree("idle", 100)
-        (self.main / "tools").mkdir()
-        shutil.copy(SCRIPT, self.main / "tools/dev-check.py")
-        log = self.common / "af-dev-check-sweep.log"
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ResourceWarning)
-            with patch.dict(os.environ, GIT_DIR="/nonexistent"), patch.dict(API, common_git_dir=lambda: self.common):
-                START_SWEEP()
-        deadline = time.monotonic() + 60
-        while not (log.exists() and log.read_bytes().endswith(b"\n")) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertGreaterEqual(json.loads(log.read_bytes())["freed_bytes"], 2**20)
-        self.assertEqual(self.kept(idle), [False])
-        with patch.object(subprocess, "Popen", side_effect=AssertionError("started again")):
-            with patch.dict(API, common_git_dir=lambda: self.common):
-                START_SWEEP()
 
-    def test_manual_sweep_ignores_the_interval_and_tells_when_one_is_running(self):
-        self.sweep()
-        idle = self.worktree("idle", 100)
-        with lock_handle(self.common / "af-dev-check-sweep.lock") as gate:
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            self.assertIn("running", self.sweep()[0]["skipped"])
-        with patch.object(sys, "argv", ["dev-check", "sweep"]), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(API["main"](), 0)
-        self.assertEqual(self.kept(idle), [False])
-
+class IncrementalBuilds(unittest.TestCase):
     def test_rust_runs_use_the_incremental_default_of_the_profile(self):
         child = "import os, sys; sys.exit('CARGO_INCREMENTAL' in os.environ)"
-        with patch.dict(os.environ, CARGO_INCREMENTAL="0"):
-            with patch.dict(API, TASKS={"trial": ("rust", None, [sys.executable, "-c", child])}):
-                with contextlib.redirect_stderr(io.StringIO()):
-                    self.assertEqual(RUN("trial", [], 0, False, self.base), 0)
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", child])}
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, CARGO_INCREMENTAL="0"):
+            with patch.dict(API, TASKS=tasks), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(RUN("trial", [], 0, False, Path(temp)), 0)
 
 
 class GpuiObserveGate(unittest.TestCase):
@@ -1248,6 +1324,34 @@ class GpuiObserveGate(unittest.TestCase):
         os.environ.pop("GPUI_OBSERVE_LOCK", None)
         self.addCleanup(self.env_patch.stop)
         self.addCleanup(self.api_patch.stop)
+
+    def test_server_tests_get_the_feature_only_when_the_server_crate_is_selected(self):
+        for crate in ("af-desk-server", "af-desk-db"):
+            (self.root / "server-rs" / crate).mkdir(parents=True)
+            (self.root / "server-rs" / crate / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\n')
+        (self.root / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = ["af-desk-*"]\n')
+        feature = ["--features", "af-desk-server/test-support"]
+        for args, extra in [
+            ([], feature),
+            (["--workspace"], feature),
+            (["-p", "af-desk-server", "--lib"], feature),
+            (["-p", "af-desk-db", "-paf-desk-server", "--lib"], feature),
+            (["--package=af-desk-*", "--lib"], feature),
+            (["-p", "af-desk-db", "--lib"], []),
+            (["-p", "af-desk-db", "--", "-p", "af-desk-server"], []),
+            (["--workspace", "--exclude", "af-desk-server"], []),
+            (["--manifest-path", "af-desk-db/Cargo.toml", "--lib"], []),
+            (["--manifest-path=af-desk-server/Cargo.toml", "--lib"], feature),
+            (["--manifest-path", "Cargo.toml"], feature),
+            (["--manifest-path", "af-desk-db/Cargo.toml", "--workspace"], feature),
+            (["-p", "path+file:///x/server-rs/crates/af-desk-server#0.1.0"], feature),
+            (["-p", "path+file:///x/renamed#af-desk-server@0.1.0"], feature),
+            (["-p", "path+file:///x/af-desk-server#af-desk-db@0.1.0"], []),
+            (["-p", "af-desk-server@0.1.0"], feature),
+        ]:
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(RUN("server", args, 0, False, self.folder), 0)
+                self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
 
     def run_gpui(self, args, platform="darwin"):
         for log in (self.patch_log, self.cargo_log):
