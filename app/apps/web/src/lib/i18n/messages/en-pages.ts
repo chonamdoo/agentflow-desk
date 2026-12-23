@@ -730,6 +730,15 @@ export const enPages = {
   "composer.sideChatPlaceholder": "Ask a follow-up in this side chat…",
   "childThread.talkElsewhere":
     "You can't message a helper directly. Say what to change in the main chat.",
+  "terminal.tab": "Terminal",
+  "terminal.folder": "Work folder · {folder}",
+  "terminal.clear": "Clear",
+  "terminal.note": "Commands run right away with your permissions. Phones cannot open the terminal.",
+  "terminal.exited": "The terminal has ended.",
+  "terminal.unavailable":
+    "Could not open the terminal. On a connected device such as a phone, open it on the computer that runs the server.",
+  "terminal.disconnected": "Disconnected. Open again to return to the running terminal.",
+  "terminal.reopen": "Open again",
   "sideChat.title": "Side chat",
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",

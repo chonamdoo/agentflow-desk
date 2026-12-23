@@ -7,6 +7,7 @@ export type RightTab =
   | "files"
   | "work-items"
   | "browser"
+  | "terminal"
   | "github"
   | "details"
   | "thread"

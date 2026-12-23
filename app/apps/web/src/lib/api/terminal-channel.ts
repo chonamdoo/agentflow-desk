@@ -16,6 +16,7 @@ export function openTerminalSocket(baseUrl: string, opts: OpenTerminalOptions): 
   const eventListeners = new Set<(e: TerminalEvent) => void>();
   const pending: string[] = [];
   let opened = false;
+  let exited = false;
   let size: { cols: number; rows: number } | undefined;
 
   const emit = (event: TerminalEvent) => {
@@ -42,6 +43,7 @@ export function openTerminalSocket(baseUrl: string, opts: OpenTerminalOptions): 
         if (size) ws.send(JSON.stringify({ type: "resize", ...size }));
         emit({ type: "opened", ptyId: parsed.ptyId, attached: parsed.attached });
       } else if (parsed.type === "exited") {
+        exited = true;
         emit({ type: "exited", exitCode: parsed.exitCode });
       } else {
         emit({ type: "error", message: parsed.message });
@@ -51,7 +53,8 @@ export function openTerminalSocket(baseUrl: string, opts: OpenTerminalOptions): 
     for (const l of dataListeners) l(text);
   };
   ws.onclose = (e) => {
-    if (!opened && e.code !== 1000) emit({ type: "error", message: "Terminal unavailable" });
+    if (exited || e.code === 1000) return;
+    emit({ type: "error", message: opened ? "Terminal disconnected" : "Terminal unavailable" });
   };
 
   return {

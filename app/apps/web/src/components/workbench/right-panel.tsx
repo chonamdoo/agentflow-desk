@@ -10,6 +10,7 @@ import {
   ListChecks,
   type LucideIcon,
   MessageSquareText,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
@@ -26,6 +27,7 @@ import { ChildThreadPanel } from "./child-thread-panel";
 import { DetailsPanel } from "./details-panel";
 import { GitHubPanel } from "./github-panel";
 import { SideChatPanel } from "./side-chat-panel";
+import { TerminalPanel } from "./terminal-panel";
 import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
 
@@ -120,6 +122,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       ...(openWorkItemsCount > 0 ? { count: formatTabCount(openWorkItemsCount) } : {}),
     },
     { id: "browser", label: lang === "ko" ? "브라우저" : "Browser", icon: Globe },
+    { id: "terminal", label: t("terminal.tab"), icon: SquareTerminal },
     { id: "github", label: lang === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
     { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
   ];
@@ -189,6 +192,13 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           <WorkItemsPanel key={sessionId} sessionId={sessionId} />
         )}
         {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
+        {active === "terminal" && hasWorkbench && session && (
+          <TerminalPanel
+            key={sessionId}
+            sessionId={sessionId}
+            folder={session.worktreePath ?? session.cwd}
+          />
+        )}
         {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
         {active === "thread" && showChild && child && (

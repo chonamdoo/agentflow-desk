@@ -726,6 +726,15 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.sideChatPlaceholder": "이 사이드 채팅에서 이어서 질문하세요…",
   "childThread.talkElsewhere":
     "도우미에게는 직접 말할 수 없어요. 바꿀 점은 작업 대화의 입력창에서 말하세요.",
+  "terminal.tab": "터미널",
+  "terminal.folder": "작업 폴더 · {folder}",
+  "terminal.clear": "비우기",
+  "terminal.note": "내 권한으로 바로 실행돼요. 휴대폰에서는 터미널을 열 수 없어요.",
+  "terminal.exited": "터미널이 끝났어요.",
+  "terminal.unavailable":
+    "터미널을 열지 못했어요. 휴대폰처럼 연결한 기기라면 서버가 있는 컴퓨터에서 열어 주세요.",
+  "terminal.disconnected": "연결이 끊겼어요. 새로 열면 켜져 있던 터미널로 돌아가요.",
+  "terminal.reopen": "새로 열기",
   "sideChat.title": "사이드 채팅",
   "sideChat.plural": "사이드 채팅",
   "sideChat.readOnly": "읽기 전용 사이드 채팅",

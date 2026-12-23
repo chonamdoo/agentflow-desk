@@ -238,6 +238,42 @@ describe("terminal channel", () => {
     expect(out).toEqual(["hello\r\n"]);
     expect(events).toEqual([{ type: "opened", ptyId: "pty-1", attached: false }]);
   });
+
+  it("reports a dropped connection, but not a terminal that ended or was closed here", () => {
+    const control = (msg: object) => `\u0000${JSON.stringify(msg)}`;
+    const errorsAfter = (steps: (ws: FakeSocket) => void) => {
+      const ch = openTerminalSocket("ws://x", { sessionId: "s1" });
+      const ws = FakeSocket.instances.at(-1);
+      if (!ws) throw new Error("no socket");
+      const errors: string[] = [];
+      ch.onEvent((e) => {
+        if (e.type === "error") errors.push(e.message);
+      });
+      steps(ws);
+      return errors;
+    };
+    const opened = control({ type: "opened", ptyId: "p", pid: 3, attached: false });
+    expect(errorsAfter((ws) => ws.drop())).toEqual(["Terminal unavailable"]);
+    expect(
+      errorsAfter((ws) => {
+        ws.push(opened);
+        ws.drop();
+      }),
+    ).toEqual(["Terminal disconnected"]);
+    expect(
+      errorsAfter((ws) => {
+        ws.push(opened);
+        ws.push(control({ type: "exited", exitCode: 0 }));
+        ws.drop();
+      }),
+    ).toEqual([]);
+    expect(
+      errorsAfter((ws) => {
+        ws.push(opened);
+        ws.drop(1000);
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("transcript watch", () => {

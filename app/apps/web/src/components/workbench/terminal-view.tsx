@@ -1,13 +1,18 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { useEffect, useRef } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import { useClient } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { readTerminalTheme, watchTerminalTheme } from "./terminal-theme";
 
 /** Terminals opened per slot (`<session>:<slot>`), re-attached when the view remounts. */
 const attached = new Map<string, string>();
+
+export type TerminalState = "opening" | "open" | "exited" | "disconnected" | "unavailable";
+export interface TerminalActions {
+  clear: () => void;
+}
 
 /**
  * xterm.js wired to a `TerminalChannel` from the client (§12.1). Session terminals live in the
@@ -20,6 +25,8 @@ export function TerminalView({
   className,
   slot = "panel",
   ephemeral = false,
+  actions,
+  onState,
 }: {
   sessionId: string | null;
   command?: string;
@@ -27,6 +34,8 @@ export function TerminalView({
   /** Distinguishes several terminals of one session (panel, drawer). */
   slot?: string;
   ephemeral?: boolean;
+  actions?: RefObject<TerminalActions | null>;
+  onState?: (state: TerminalState) => void;
 }) {
   const client = useClient();
   const host = useRef<HTMLDivElement>(null);
@@ -52,15 +61,23 @@ export function TerminalView({
     const key = `${sessionId ?? "home"}:${slot}`;
     const ptyId = ephemeral ? undefined : attached.get(key);
     const channel = client.openTerminal({ sessionId, command, ptyId });
+    if (actions) actions.current = { clear: () => term.clear() };
     const offData = channel.onData((d) => term.write(d));
+    let live = false;
     const offEvent = channel.onEvent((e) => {
-      if (e.type === "opened" && !ephemeral) attached.set(key, e.ptyId);
+      if (e.type === "opened") {
+        live = true;
+        if (!ephemeral) attached.set(key, e.ptyId);
+        onState?.("open");
+      }
       if (e.type === "exited") {
         attached.delete(key);
+        onState?.("exited");
         term.write("\r\n\x1b[2m[process exited]\x1b[0m\r\n");
       }
       if (e.type === "error") {
-        if (ptyId) attached.delete(key);
+        if (ptyId && !live) attached.delete(key);
+        onState?.(live ? "disconnected" : ptyId ? "exited" : "unavailable");
         term.write(`\r\n\x1b[31m${e.message}\x1b[0m\r\n`);
       }
     });
@@ -85,8 +102,9 @@ export function TerminalView({
       if (ephemeral) channel.kill();
       else channel.close();
       term.dispose();
+      if (actions) actions.current = null;
     };
-  }, [client, sessionId, command, slot, ephemeral]);
+  }, [client, sessionId, command, slot, ephemeral, actions, onState]);
 
   return (
     <div className={cn("h-full bg-s1 p-2", className)}>
