@@ -138,6 +138,17 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
+  "settings.skills.title": "스킬",
+  "settings.skills.desc": "대화에 무엇을 저절로 넣을지 정해요. 다음 답변부터 적용돼요.",
+  "settings.skills.autoLoad": "맞는 스킬 자동으로 넣기",
+  "settings.skills.autoLoadHelp": "요청에 맞는 스킬을 골라 넣어요. 끄면 직접 부른 스킬만 써요.",
+  "settings.skills.pinnedNote": "봇에 고정한 스킬은 이 설정과 상관없이 써요.",
+  "settings.workflow.minApprovals": "필요한 승인",
+  "settings.workflow.minApprovalsCount": "{count}명",
+  "settings.workflow.minApprovalsHelp":
+    "서로 다른 리뷰어가 이만큼 승인해야 다음으로 가요. 리뷰어를 한 명만 두기로 한 프로젝트는 1명이에요.",
+  "settings.workflow.minApprovalsMany":
+    "서로 다른 회사의 리뷰어가 {count}명 있어야 해요. 같은 회사의 모델은 여러 개여도 한 명이에요. 부족하면 리뷰 단계에서 멈춰요.",
   "settings.general.backgroundTitle": "백그라운드 작업",
   "settings.general.automations": "자동화",
   "settings.general.automationsHelp":

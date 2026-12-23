@@ -135,6 +135,18 @@ export const enSettings = {
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
+  "settings.skills.title": "Skills",
+  "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
+  "settings.skills.autoLoad": "Add matching skills automatically",
+  "settings.skills.autoLoadHelp":
+    "Picks skills that fit your request. When off, only skills you call yourself are used.",
+  "settings.skills.pinnedNote": "Skills pinned to a bot are used regardless of this setting.",
+  "settings.workflow.minApprovals": "Required approvals",
+  "settings.workflow.minApprovalsCount": "{count} reviewers",
+  "settings.workflow.minApprovalsHelp":
+    "This many different reviewers must approve before moving on. A project set to a single reviewer needs one.",
+  "settings.workflow.minApprovalsMany":
+    "You need reviewers from {count} different providers. Several models from one provider count as one. With fewer, the review step stops.",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
