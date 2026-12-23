@@ -2,7 +2,8 @@ import { useRouterState } from "@tanstack/react-router";
 import { Bot, Loader2, Square } from "lucide-react";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
 import { Transcript } from "@/components/thread/transcript";
-import { useFocusedTranscript } from "@/lib/queries";
+import { useI18n } from "@/lib/i18n";
+import { useFocusedTranscript, useProjectArchived, useSession } from "@/lib/queries";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
@@ -19,6 +20,9 @@ export function ChildThreadPanel({
   threadId: string;
   focusItemId?: string;
 }) {
+  const { t } = useI18n();
+  const session = useSession(sessionId);
+  const projectArchived = useProjectArchived(session?.projectId);
   const live = useTranscriptsStore((s) => s.byId[sessionId]);
   const rootItem = useRouterState({ select: (s) => s.location.search.item });
   const item = typeof rootItem === "string" ? rootItem : undefined;
@@ -89,6 +93,11 @@ export function ChildThreadPanel({
         focusItemId={focusItemId}
         contentClassName="max-w-none px-4 pt-4"
       />
+      {!history && session && !session.archivedAt && !projectArchived && (
+        <p className="shrink-0 border-t border-border px-4 py-2.5 text-2xs text-muted-foreground">
+          {t("childThread.talkElsewhere")}
+        </p>
+      )}
     </div>
   );
 }

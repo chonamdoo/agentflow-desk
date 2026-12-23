@@ -79,6 +79,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/lib/realtime", () => ({
+  onBotEvent: () => () => {},
   onLiveEvent: (listener: (env: EventEnvelope) => void) => {
     mocks.liveListeners.add(listener);
     return () => {
