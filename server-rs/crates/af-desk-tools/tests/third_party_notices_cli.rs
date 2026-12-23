@@ -773,6 +773,7 @@ fn every_image_the_mac_app_takes_from_this_repository_has_a_known_license() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn mac_bundle_script_writes_notices_before_it_signs() {
     let scripts = repo_root().join("experiments/desk-gpui/scripts");

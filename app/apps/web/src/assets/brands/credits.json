@@ -1,0 +1,14 @@
+{
+  "Gmail": {
+    "owner": "Google",
+    "source": "drawn in this repository for the channel disconnect dialog",
+    "license": "Product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "components/channels/disconnect-button.tsx"
+  },
+  "Slack": {
+    "owner": "Slack Technologies",
+    "source": "drawn in this repository for the channel disconnect dialog",
+    "license": "Product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "components/channels/disconnect-button.tsx"
+  }
+}
