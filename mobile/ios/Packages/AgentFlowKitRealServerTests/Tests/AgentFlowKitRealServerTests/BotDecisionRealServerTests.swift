@@ -53,9 +53,19 @@ final class BotDecisionRealServerTests: XCTestCase {
             let after = try await stored()
             XCTAssertEqual(after, ["가격 resolved", "날짜 open", "장소 open"])
 
-            let sameNumber = ["가격", "날짜"].map { item($0).merging(["itemId": "dec-1"]) { _, new in new } }
-            try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": sameNumber])
+            try await desk.call("POST", "/api/bots/\(botId)/dashboard/decisions", ["decisionItems": [item("가격"), item("날짜")]])
+            try desk.sql("""
+            UPDATE bot_dashboards
+            SET decision_items_json = json_set(decision_items_json, '$[0].itemId', 'dec-1', '$[1].itemId', 'dec-1')
+            WHERE bot_id = '\(botId)';
+            """)
+            let storedNumbers = try desk.sql("""
+            SELECT json_extract(decision_items_json, '$[0].itemId') || ',' || json_extract(decision_items_json, '$[1].itemId')
+            FROM bot_dashboards WHERE bot_id = '\(botId)';
+            """)
+            XCTAssertEqual(storedNumbers, "dec-1,dec-1")
             let (twins, _) = await screen(phone)
+            XCTAssertEqual(twins.dashboard?.decisionItems.map(\.itemId), ["dec-1", "dec-2"])
             let date = try XCTUnwrap(twins.dashboard?.decisionItems.first { $0.title == "날짜" })
             let closed = await twins.updateDecisionStatus(item: date, to: .dismissed, client: client)
             XCTAssertTrue(closed, twins.mutationError ?? "")
