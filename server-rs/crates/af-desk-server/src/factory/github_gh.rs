@@ -8,9 +8,10 @@ use af_desk_db::write::{
     normalize_github_checks_summary, normalize_github_issue_state_reason,
     normalize_github_mergeable, normalize_github_pr_state, normalize_github_review_decision,
 };
-use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, Timestamp};
+use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, Timestamp, WorkflowRun};
 use af_redact::redact_text_secrets_untruncated_json;
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -28,7 +29,7 @@ const MAX_ISSUE_PAGES: usize = 100;
 const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt,updatedAt,url";
 const PR_JSON_FIELDS: &str =
     "number,url,state,headRefOid,baseRefName,baseRefOid,mergeCommit,mergeable,statusCheckRollup";
-const RUN_JSON_FIELDS: &str = "name,status,conclusion,headSha";
+const RUN_JSON_FIELDS: &str = "databaseId,attempt,status,conclusion,headSha";
 
 #[derive(Debug, Clone)]
 pub struct GhCli {
@@ -1225,23 +1226,43 @@ fn parse_check_conclusion(obj: &serde_json::Map<String, Value>) -> CiCheckConclu
     }
 }
 
-fn parse_checks_array(items: &[Value], sha_filter: Option<&str>) -> CiSnapshot {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhWorkflowRun {
+    database_id: u64,
+    attempt: u32,
+    status: String,
+    conclusion: Option<String>,
+    head_sha: String,
+}
+
+fn parse_commit_runs(stdout: &str, sha: &str) -> Result<Vec<WorkflowRun>, PortError> {
+    let runs: Vec<GhWorkflowRun> = serde_json::from_str(stdout.trim())
+        .map_err(|err| PortError::ParseError(format!("invalid gh run list JSON: {err}")))?;
+    runs.into_iter()
+        .map(|run| {
+            if !run.head_sha.eq_ignore_ascii_case(sha) {
+                return Err(PortError::ParseError(format!(
+                    "gh run list returned run {} for another commit",
+                    run.database_id
+                )));
+            }
+            Ok(WorkflowRun {
+                id: run.database_id,
+                attempt: run.attempt,
+                status: run.status,
+                conclusion: run.conclusion.filter(|value| !value.is_empty()),
+            })
+        })
+        .collect()
+}
+
+fn parse_checks_array(items: &[Value]) -> CiSnapshot {
     let mut checks = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        if let Some(expected_sha) = sha_filter
-            && let Some(item_sha) = obj
-                .get("headSha")
-                .or_else(|| obj.get("head_sha"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && !item_sha.eq_ignore_ascii_case(expected_sha)
-        {
-            continue;
-        }
         let name = obj
             .get("name")
             .or_else(|| obj.get("context"))
@@ -1314,7 +1335,7 @@ fn parse_pr_snapshot(val: &Value, expected_number: u64) -> Result<PrSnapshot, Po
     let checks = obj
         .get("statusCheckRollup")
         .and_then(Value::as_array)
-        .map(|arr| parse_checks_array(arr, None))
+        .map(|arr| parse_checks_array(arr))
         .unwrap_or_default();
 
     Ok(PrSnapshot {
@@ -1481,40 +1502,29 @@ impl GithubPort for GhCli {
         })
     }
 
-    fn branch_ci<'a>(
+    fn commit_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
-        branch: &'a str,
         sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
+        limit: usize,
+    ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
         Box::pin(async move {
             repo.validate()?;
-            let clean_branch = validate_safe_cli_value(branch, "branch")?;
             let clean_sha = validate_safe_cli_value(sha, "sha")?;
-            let args = vec![
-                "run".to_string(),
-                "list".to_string(),
-                "--repo".to_string(),
-                repo.slug(),
-                "--branch".to_string(),
-                clean_branch,
-                "--commit".to_string(),
-                clean_sha.clone(),
-                "--json".to_string(),
-                RUN_JSON_FIELDS.to_string(),
-            ];
-            let stdout = self.run_gh(&args).await?;
-            let val: Value = serde_json::from_str(stdout.trim())
-                .map_err(|err| PortError::ParseError(format!("invalid gh run list JSON: {err}")))?;
-            if let Some(arr) = val.as_array() {
-                return Ok(parse_checks_array(arr, Some(&clean_sha)));
-            }
-            if let Some(arr) = val.get("check_runs").and_then(Value::as_array) {
-                return Ok(parse_checks_array(arr, Some(&clean_sha)));
-            }
-            Err(PortError::ParseError(
-                "gh run list JSON must be an array or object with check_runs".to_string(),
-            ))
+            let args = [
+                "run",
+                "list",
+                "--repo",
+                &repo.slug(),
+                "--commit",
+                &clean_sha,
+                "--limit",
+                &limit.to_string(),
+                "--json",
+                RUN_JSON_FIELDS,
+            ]
+            .map(str::to_string);
+            parse_commit_runs(&self.run_gh(&args).await?, &clean_sha)
         })
     }
 }

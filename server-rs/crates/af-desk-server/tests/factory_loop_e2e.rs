@@ -32,7 +32,7 @@ use af_factory_core::{
     AbortCause, CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, FactoryLimits,
     GateReport, HeldPreviousStage, HeldReason, InboxKind, ItemEvent, ItemStage, ItemState,
     LoopPhase, PrRef, StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind,
-    WorkType,
+    WorkType, WorkflowRun,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -2302,6 +2302,8 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/regression_watch.rs"]
+mod regression_watch;
 #[path = "support/spot_check_cli.rs"]
 mod spot_check_cli;
 async fn ready_cli_env(label: &str, author: &str) -> (BuildEnv, PathBuf, PathBuf, String) {
@@ -3146,12 +3148,12 @@ async fn merge_commit_wait_ignores_item_budget_while_open_pr_is_still_held() {
     env.finish().await;
 }
 
-struct EstopDuringIssueList {
+struct EstopDuringGithubRead {
     inner: Arc<FakeGithub>,
     db: std::sync::Mutex<Option<Arc<DeskDb>>>,
 }
 
-impl EstopDuringIssueList {
+impl EstopDuringGithubRead {
     async fn env(label: &str) -> (BuildEnv, Arc<Self>) {
         let gh = Arc::new(FakeGithub::new("maintainer"));
         let port = Arc::new(Self {
@@ -3183,9 +3185,15 @@ impl EstopDuringIssueList {
     fn arm(&self, env: &BuildEnv) {
         *self.db.lock().expect("arm") = Some(env.db());
     }
+
+    fn stop_if_armed(&self) {
+        if let Some(db) = self.db.lock().expect("armed").take() {
+            db.set_estop(true).expect("estop");
+        }
+    }
 }
 
-impl GithubPort for EstopDuringIssueList {
+impl GithubPort for EstopDuringGithubRead {
     fn viewer_login(&self) -> PortFuture<'_, Result<String, PortError>> {
         self.inner.viewer_login()
     }
@@ -3195,9 +3203,7 @@ impl GithubPort for EstopDuringIssueList {
         repo: &'a RepoRef,
         since: Timestamp,
     ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
-        if let Some(db) = self.db.lock().expect("armed").take() {
-            db.set_estop(true).expect("estop");
-        }
+        self.stop_if_armed();
         self.inner.list_issues(repo, since)
     }
 
@@ -3217,19 +3223,20 @@ impl GithubPort for EstopDuringIssueList {
         self.inner.pr_status(repo, number)
     }
 
-    fn branch_ci<'a>(
+    fn commit_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
-        branch: &'a str,
         sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-        self.inner.branch_ci(repo, branch, sha)
+        limit: usize,
+    ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+        self.stop_if_armed();
+        self.inner.commit_runs(repo, sha, limit)
     }
 }
 
 #[tokio::test]
 async fn merge_commit_wait_stops_on_estop_and_records_once_after_release() {
-    let (env, port) = EstopDuringIssueList::env("merge-commit-estop").await;
+    let (env, port) = EstopDuringGithubRead::env("merge-commit-estop").await;
     let head = "e".repeat(40);
     seed_gates_item(&env, 946, &head);
     env.gh
@@ -3267,7 +3274,7 @@ async fn merge_commit_wait_stops_on_estop_and_records_once_after_release() {
 
 #[tokio::test]
 async fn merge_commit_checks_then_estop_keeps_gates_from_starting() {
-    let (env, port) = EstopDuringIssueList::env("merge-commit-gates-estop").await;
+    let (env, port) = EstopDuringGithubRead::env("merge-commit-gates-estop").await;
     env.db()
         .update_project(&env.pid, &json!({ "factoryLimits": {} }))
         .expect("drop budget");

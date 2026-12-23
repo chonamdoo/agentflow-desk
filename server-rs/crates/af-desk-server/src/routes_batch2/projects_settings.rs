@@ -337,6 +337,12 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
+                    let limits_writer = crate::factory::limits_writer(
+                        ctx.actor,
+                        ctx.server_state
+                            .as_ref()
+                            .and_then(|state| state.factory_supervisor.as_deref()),
+                    );
                     let audit_default_accounts = body.get("defaultAccounts").cloned();
                     let audit_actor = if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                         "owner"
@@ -344,7 +350,7 @@ pub async fn handle(
                         "non_owner"
                     };
                     let res = run_db(ctx.db, move |db| {
-                        let proj = db.update_project(&id, &body)?;
+                        let proj = db.update_project_as(&id, &body, limits_writer)?;
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {

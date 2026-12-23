@@ -30,6 +30,7 @@ export const CapabilityId = z.enum([
   "github.pr_merge",
   "factory.set_type",
   "factory.follow_ups",
+  "factory.regression_watch",
   "images.remote_fetch",
   "images.connection_test",
   "app.self_update",
