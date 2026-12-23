@@ -156,6 +156,12 @@ export type CloneProjectRequest = z.infer<typeof CloneProjectRequest>;
 export const CloneProjectResponse = z.object({ path: z.string().min(1) });
 export type CloneProjectResponse = z.infer<typeof CloneProjectResponse>;
 
+export const EmptyProjectRequest = z.object({
+  name: z.string().trim().min(1),
+  parentDir: z.string().min(1).nullable().optional(),
+});
+export type EmptyProjectRequest = z.infer<typeof EmptyProjectRequest>;
+
 /** Where a new project comes from: an existing folder, or a git URL to clone. */
 export const ProjectSource = z.discriminatedUnion("type", [
   z.object({ type: z.literal("local"), path: z.string().min(1) }),

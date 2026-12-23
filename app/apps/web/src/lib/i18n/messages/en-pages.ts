@@ -580,6 +580,21 @@ export const enPages = {
     "Your project was added but is not listed yet. Refresh the list or finish setup.",
   "addProject.refreshList": "Refresh list",
   "addProject.waitingRefresh": "Waiting for the project list to refresh…",
+  "addProject.emptyTitle": "Empty project",
+  "addProject.emptyDesc": "Give it a name and get a new folder.",
+  "addProject.emptyName": "Project name",
+  "addProject.emptyPlaceholder": "For example: Spring campaign",
+  "addProject.emptyHint": "Work without code, such as writing, design or ads, fits here too.",
+  "addProject.emptyInfo":
+    "The new folder is made on the computer that runs AgentFlow. Adding a project does not start a run; work starts when you send your first message.",
+  "addProject.emptyBadName":
+    "This name can't be used. Leave out /, \\ and .., don't start with a dot, and keep it short.",
+  "addProject.emptyExists": "A folder with this name already exists. Choose another name.",
+  "addProject.emptyUnavailable":
+    "Couldn't make a new folder on this computer. Check its free space and folder permissions.",
+  "addProject.emptyNoGit": "Git isn't installed on this computer. Install it and try again.",
+  "addProject.emptyGitFailed": "Couldn't prepare the new folder, so it was removed. Try again.",
+  "addProject.creating": "Creating…",
   "addProject.cloning": "Cloning…",
   "addProject.adding": "Adding…",
   "addProject.addedToast": "Added {name}",

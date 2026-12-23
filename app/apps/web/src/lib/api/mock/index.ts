@@ -720,6 +720,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       }
       return { ok: true, cleared };
     },
+    createEmptyProject({ name, parentDir }) {
+      return this.afOp("project-add", { path: `${parentDir ?? "/projects"}/${name}` });
+    },
     async afOp(op, body) {
       const result = { code: 0, stdout: "", stderr: "", timedOut: false };
       if (op === "start") {

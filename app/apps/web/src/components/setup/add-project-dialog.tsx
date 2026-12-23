@@ -1,8 +1,8 @@
 import type { ProjectSource } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { Copy, FolderOpen, GitBranch, Info, TriangleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Copy, FolderOpen, GitBranch, Info, SquarePen, TriangleAlert } from "lucide-react";
+import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,9 +14,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useUiStore } from "@/stores/ui";
@@ -32,6 +33,14 @@ interface ProjectAddRemediation {
   lockPath?: string;
   rawMessage: string;
 }
+
+const EMPTY_PROJECT_ERRORS: Record<string, MessageKey> = {
+  invalid_project_name: "addProject.emptyBadName",
+  project_folder_exists: "addProject.emptyExists",
+  project_folder_unavailable: "addProject.emptyUnavailable",
+  git_not_found: "addProject.emptyNoGit",
+  git_init_failed: "addProject.emptyGitFailed",
+};
 
 function resolveProjectAddErrorCode(error: ApiRequestError): string {
   if (
@@ -171,10 +180,13 @@ export function ProjectSourcePicker({
 }) {
   const client = useClient();
   const { lang, t } = useI18n();
+  const id = useId();
   const resolvedSubmitLabel = submitLabel ?? t("addProject.submit");
-  const [source, setSource] = useState<"folder" | "clone">("folder");
+  const [source, setSource] = useState<"folder" | "clone" | "empty">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
+  const [name, setName] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
   const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
     platform.capabilities.folderPicker ? null : false,
   );
@@ -207,10 +219,16 @@ export function ProjectSourcePicker({
         : null,
   });
   const create = useMutation({
-    mutationFn: async (input: ProjectSource) => {
-      const path =
-        input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
-      const { registration } = await client.afOp("project-add", { path });
+    mutationFn: async (input: ProjectSource | { type: "empty"; name: string }) => {
+      const { registration } =
+        input.type === "empty"
+          ? await client.createEmptyProject({ name: input.name })
+          : await client.afOp("project-add", {
+              path:
+                input.type === "local"
+                  ? input.path
+                  : (await client.cloneProject({ url: input.url })).path,
+            });
       if (!registration) throw new Error("AgentFlow did not return project registration");
       if (registration.kit.action === "blocked") {
         throw new ApiRequestError(
@@ -221,7 +239,10 @@ export function ProjectSourcePicker({
       }
       return registration;
     },
-    onMutate: () => setRemediation(null),
+    onMutate: () => {
+      setRemediation(null);
+      setNameError(null);
+    },
     onSuccess: ({ project, kit }) => {
       setRemediation(null);
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
@@ -245,6 +266,11 @@ export function ProjectSourcePicker({
         return;
       }
       setRemediation(null);
+      const reason = e instanceof ApiRequestError ? EMPTY_PROJECT_ERRORS[e.code] : undefined;
+      if (reason && source === "empty") {
+        setNameError(t(reason));
+        return;
+      }
       toast.error(t("addProject.addError"), { description: e.message });
     },
   });
@@ -270,11 +296,24 @@ export function ProjectSourcePicker({
   const valid =
     source === "folder"
       ? Boolean(folder)
-      : /^((https:\/\/|git@)github\.com[:/].+\/.+|[\w.-]+\/[\w.-]+)$/.test(url.trim());
+      : source === "empty"
+        ? name.trim() !== ""
+        : /^((https:\/\/|git@)github\.com[:/].+\/.+|[\w.-]+\/[\w.-]+)$/.test(url.trim());
+
+  const submit = () => {
+    onCreatingChange?.(true);
+    create.mutate(
+      source === "folder"
+        ? { type: "local", path: folder ?? "" }
+        : source === "empty"
+          ? { type: "empty", name: name.trim() }
+          : { type: "clone", url: url.trim() },
+    );
+  };
 
   return (
     <div className="min-w-0 space-y-4">
-      <div className="grid grid-cols-2 gap-3.5">
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
         {(
           [
             [
@@ -284,17 +323,21 @@ export function ProjectSourcePicker({
               isRemoteAttach ? t("addProject.remoteFolderDesc") : t("addProject.folderDesc"),
             ],
             ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
+            ["empty", SquarePen, t("addProject.emptyTitle"), t("addProject.emptyDesc")],
           ] as const
-        ).map(([id, Icon, title, desc]) => (
+        ).map(([kind, Icon, title, desc]) => (
           <button
-            key={id}
+            key={kind}
             type="button"
-            aria-pressed={source === id}
+            aria-pressed={source === kind}
+            data-testid={`add-project-source-${kind}`}
+            disabled={creating}
             onClick={() => {
-              setSource(id);
+              setSource(kind);
               setRemediation(null);
+              setNameError(null);
             }}
-            className="pick transition-colors hover:bg-[var(--s2)]"
+            className="pick transition-colors last:col-span-2 hover:bg-[var(--s2)] sm:last:col-span-1"
           >
             <Icon className="ic size-5" aria-hidden="true" />
             <div className="t-ui mt-3 font-semibold text-foreground">{title}</div>
@@ -338,6 +381,39 @@ export function ProjectSourcePicker({
             }}
           />
         )
+      ) : source === "empty" ? (
+        <div className="space-y-2">
+          <Label htmlFor={`${id}-name`}>{t("addProject.emptyName")}</Label>
+          <Input
+            id={`${id}-name`}
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setRemediation(null);
+              setNameError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              if (valid && !creating && !disabled) submit();
+            }}
+            placeholder={t("addProject.emptyPlaceholder")}
+            aria-invalid={nameError !== null}
+            aria-describedby={`${id}-name-note`}
+            data-testid="empty-project-name"
+            disabled={creating}
+            autoFocus
+          />
+          {nameError ? (
+            <p id={`${id}-name-note`} role="alert" className="t-2xs text-[var(--failed)]">
+              {nameError}
+            </p>
+          ) : (
+            <p id={`${id}-name-note`} className="t-2xs ink3 leading-snug">
+              {t("addProject.emptyHint")}
+            </p>
+          )}
+        </div>
       ) : (
         <Input
           value={url}
@@ -354,7 +430,7 @@ export function ProjectSourcePicker({
         <div className="card flex min-w-0 items-start gap-2.5 p-3.5">
           <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p className="t-2xs ink3 min-w-0 flex-1 break-words leading-relaxed">
-            {t("addProject.info")}
+            {t(source === "empty" ? "addProject.emptyInfo" : "addProject.info")}
           </p>
         </div>
       )}
@@ -453,19 +529,14 @@ export function ProjectSourcePicker({
             <Button
               disabled={disabled || !valid || creating}
               data-testid="add-project-submit"
-              onClick={() => {
-                onCreatingChange?.(true);
-                create.mutate(
-                  source === "folder"
-                    ? { type: "local", path: folder ?? "" }
-                    : { type: "clone", url: url.trim() },
-                );
-              }}
+              onClick={submit}
             >
               {create.isPending
                 ? source === "clone"
                   ? t("addProject.cloning")
-                  : t("addProject.adding")
+                  : source === "empty"
+                    ? t("addProject.creating")
+                    : t("addProject.adding")
                 : resolvedSubmitLabel}
             </Button>
           </>

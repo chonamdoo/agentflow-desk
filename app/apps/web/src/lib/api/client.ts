@@ -25,6 +25,7 @@ import type {
   DiffScope,
   DisconnectGithubResponse,
   DismissInboxResponse,
+  EmptyProjectRequest,
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponse,
@@ -394,6 +395,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
+  createEmptyProject(input: EmptyProjectRequest): Promise<AfOperationResult>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
   /**

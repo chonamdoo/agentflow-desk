@@ -456,6 +456,19 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
+    createEmptyProject: async (input) => {
+      const res = await post("/projects/empty", input, (v) => AfOperationResult.parse(v));
+      if (res.code !== 0) {
+        const { code: exitCode, stdout, stderr, timedOut } = res;
+        throw new ApiRequestError(200, "af_failed", (stderr || stdout).trim() || "af_failed", {
+          exitCode,
+          stdout,
+          stderr,
+          timedOut,
+        });
+      }
+      return res;
+    },
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
     executionBackends: ({ projectId, refresh } = {}) => {

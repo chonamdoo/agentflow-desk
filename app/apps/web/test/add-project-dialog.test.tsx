@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AddProjectDialog, ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { ApiRequestError, ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { platform } from "@/lib/platform";
@@ -23,8 +24,21 @@ afterEach(() => {
   });
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
+
+function renderPicker(client: CodeDenClient, onCreated: (id: string) => void) {
+  render(
+    <ClientProvider client={client}>
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ProjectSourcePicker onCreated={onCreated} />
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+}
 
 describe("ProjectSourcePicker", () => {
   it.each(["folder", "clone", "late projection", "closed dialog", "registration failure"] as const)(
@@ -209,6 +223,76 @@ describe("ProjectSourcePicker", () => {
       expect(toast.error).not.toHaveBeenCalled();
     },
   );
+
+  it("makes a project from a name alone and opens it", async () => {
+    const client = createMockClient();
+    const make = vi.spyOn(client, "createEmptyProject");
+    const clone = vi.spyOn(client, "cloneProject");
+    const onCreated = vi.fn();
+    renderPicker(client, onCreated);
+    fireEvent.click(screen.getByTestId("add-project-source-empty"));
+    const submit = screen.getByTestId<HTMLButtonElement>("add-project-submit");
+    const name = screen.getByLabelText("Project name");
+    fireEvent.change(name, { target: { value: "   " } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.keyDown(name, { key: "Enter" });
+    expect(make).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: " 봄 모집 캠페인 " } });
+    fireEvent.keyDown(name, { key: "Enter", isComposing: true });
+    expect(make).not.toHaveBeenCalled();
+    fireEvent.keyDown(name, { key: "Enter" });
+    fireEvent.click(submit);
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(make).toHaveBeenCalledExactlyOnceWith({ name: "봄 모집 캠페인" });
+    expect(clone).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith("Added 봄 모집 캠페인");
+  });
+
+  it.each([
+    [400, "invalid_project_name", /This name can't be used/],
+    [409, "project_folder_exists", /already exists/],
+    [400, "project_folder_unavailable", /Couldn't make a new folder/],
+    [503, "git_not_found", /Git isn't installed/],
+    [502, "git_init_failed", /it was removed/],
+  ])("says next to the name why it was refused: %i %s", async (status, code, reason) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ error: { code, message: "refused" } }, { status })),
+    );
+    const onCreated = vi.fn();
+    renderPicker(createHttpClient("http://desk"), onCreated);
+    fireEvent.click(screen.getByTestId("add-project-source-empty"));
+    const name = screen.getByLabelText("Project name");
+    fireEvent.change(name, { target: { value: "taken" } });
+    fireEvent.click(screen.getByTestId("add-project-submit"));
+    expect((await screen.findByRole("alert")).textContent).toMatch(reason);
+    expect(name.getAttribute("aria-invalid")).toBe("true");
+    expect(toast.error).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: "other" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onCreated).not.toHaveBeenCalled();
+  });
+
+  it("doesn't call a project made when af refuses it with HTTP 200", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({ code: 2, stdout: "", stderr: "af: project_moved", timedOut: false }),
+      ),
+    );
+    const onCreated = vi.fn();
+    renderPicker(createHttpClient("http://desk"), onCreated);
+    fireEvent.click(screen.getByTestId("add-project-source-empty"));
+    fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "moved" } });
+    fireEvent.click(screen.getByTestId("add-project-submit"));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't add the project", {
+        description: "af: project_moved",
+      }),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(onCreated).not.toHaveBeenCalled();
+  });
 
   it("renders direct remote folder path input without pickFolder or listDirectory in remote attach mode", async () => {
     const mockClient = createMockClient();

@@ -579,6 +579,22 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "프로젝트를 등록했지만 목록에 아직 보이지 않습니다. 목록을 새로고침하거나 설정을 마칠 수 있습니다.",
   "addProject.refreshList": "목록 새로고침",
   "addProject.waitingRefresh": "프로젝트 목록 새로고침을 기다리는 중…",
+  "addProject.emptyTitle": "빈 프로젝트",
+  "addProject.emptyDesc": "이름만 정하면 새 폴더를 만들어요.",
+  "addProject.emptyName": "프로젝트 이름",
+  "addProject.emptyPlaceholder": "예: 봄 모집 캠페인",
+  "addProject.emptyHint": "글, 디자인, 광고처럼 코드가 없는 일도 이 프로젝트에서 해요.",
+  "addProject.emptyInfo":
+    "새 폴더는 AgentFlow가 켜져 있는 컴퓨터에 만들어요. 추가해도 작업은 시작되지 않아요. 첫 메시지를 보내면 시작해요.",
+  "addProject.emptyBadName":
+    "이 이름은 쓸 수 없어요. /, \\, ..을 빼고, 점(.)으로 시작하지 않게 짧게 적어 주세요.",
+  "addProject.emptyExists": "같은 이름의 폴더가 이미 있어요. 다른 이름을 적어 주세요.",
+  "addProject.emptyUnavailable":
+    "이 컴퓨터에 새 폴더를 만들지 못했어요. 저장 공간과 폴더 권한을 확인해 주세요.",
+  "addProject.emptyNoGit": "이 컴퓨터에 Git이 없어요. Git을 설치한 뒤 다시 해 주세요.",
+  "addProject.emptyGitFailed":
+    "새 폴더를 준비하지 못했어요. 만들던 폴더는 지웠어요. 다시 해 주세요.",
+  "addProject.creating": "만드는 중…",
   "addProject.cloning": "클론 중…",
   "addProject.adding": "추가 중…",
   "addProject.addedToast": "{name} 추가됨",
