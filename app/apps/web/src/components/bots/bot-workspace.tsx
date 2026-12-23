@@ -31,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   ComposerForm,
@@ -1380,6 +1381,7 @@ export function BotWorkspace({
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
@@ -1431,6 +1433,14 @@ export function BotWorkspace({
       ...messageMenuPlace(event, botRunsListRef.current),
     });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const toggleInspectorFromMenu = () => {
+    flushSync(() => setInspectorOpen(!inspectorOpen));
+    const panel = inspectorRef.current;
+    panel?.scrollIntoView({ block: "start" });
+    panel
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.focus({ preventScroll: true });
+  };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
@@ -6445,6 +6455,7 @@ export function BotWorkspace({
 
       {inspectorOpen && activeBot ? (
         <section
+          ref={inspectorRef}
           aria-label="봇 설정"
           data-testid="bot-inspector"
           className="ds-drawer-enter flex min-w-0 flex-col gap-3 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:rounded-bl-none lg:rounded-tr-[15px] lg:border-t-0 lg:border-l"
@@ -7230,7 +7241,7 @@ export function BotWorkspace({
           botId={activeBot?.botId}
           settingsOpen={inspectorOpen}
           onFind={() => messageSearchRef.current?.open()}
-          onToggleSettings={() => setInspectorOpen((prev) => !prev)}
+          onToggleSettings={toggleInspectorFromMenu}
           onClose={() => setMsgContextMenu(null)}
         />
       ) : null}

@@ -1,5 +1,6 @@
 import type { MouseEvent } from "react";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
+import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 
 export interface BotMessageMenuTarget {
@@ -22,8 +23,6 @@ export function messageMenuPlace(event: MouseEvent<HTMLElement>, feed: HTMLEleme
     y: event.clientY,
   };
 }
-
-const copy = (text: string) => void navigator.clipboard?.writeText(text);
 
 export function BotMessageMenu({
   target,
@@ -56,9 +55,19 @@ export function BotMessageMenu({
       entries={[
         { kind: "group", label: t("bots.menu.message") },
         ...(target.selection
-          ? [item("copy-selection", t("bots.menu.copySelection"), () => copy(target.selection))]
+          ? [
+              item(
+                "copy-selection",
+                t("bots.menu.copySelection"),
+                () => void copyWithFeedback(target.selection),
+              ),
+            ]
           : []),
-        item("copy-message", t("bots.menu.copyMessage"), () => copy(target.content)),
+        item(
+          "copy-message",
+          t("bots.menu.copyMessage"),
+          () => void copyWithFeedback(target.content),
+        ),
         item("find", t("bots.menu.find"), onFind),
         { kind: "separator" },
         { kind: "group", label: t("bots.menu.bot") },
@@ -67,7 +76,9 @@ export function BotMessageMenu({
           t(settingsOpen ? "bots.menu.closeSettings" : "bots.menu.openSettings"),
           onToggleSettings,
         ),
-        ...(botId ? [item("copy-bot-id", t("bots.menu.copyBotId"), () => copy(botId))] : []),
+        ...(botId
+          ? [item("copy-bot-id", t("bots.menu.copyBotId"), () => void copyWithFeedback(botId))]
+          : []),
       ]}
       onClose={onClose}
     />

@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import type { BotChatMessageRow } from "@/components/bots/bots-api";
@@ -51,12 +52,14 @@ const message = (
 const writeText = vi.fn(async () => undefined);
 
 beforeEach(() => {
+  vi.stubGlobal("isSecureContext", true);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 });
 
 afterEach(() => {
   window.getSelection()?.removeAllRanges();
   writeText.mockClear();
+  vi.unstubAllGlobals();
   cleanup();
 });
 
@@ -79,6 +82,9 @@ const select = (node: Node) => {
 
 describe.each([
   ["claude", "claude-sonnet-4-6"],
+  ["codex", "gpt-5"],
+  ["agy", "gemini-3-pro"],
+  ["local-llm", "local-model"],
   ["brand-new-cli", "brand-new-model"],
 ])("bot message menu with %s", (harness, model) => {
   const open = async () => {
@@ -146,10 +152,36 @@ describe.each([
     expect((input as HTMLInputElement).value).toBe("notes");
   });
 
+  it("keeps the keyboard in the search field when chosen from a found message", async () => {
+    const { user, answer } = await open();
+    choose(user, "Find in conversation");
+    const input = await screen.findByRole("searchbox", { name: "Find in conversation" });
+    fireEvent.change(input, { target: { value: "ready" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(document.activeElement).toBe(answer));
+    fireEvent.contextMenu(answer);
+    fireEvent.keyDown(answer, { key: "ArrowDown" });
+    fireEvent.keyDown(answer, { key: "ArrowDown" });
+    fireEvent.keyDown(answer, { key: "Enter" });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("tells the user when the clipboard refuses", async () => {
+    const failed = vi.spyOn(toast, "error");
+    writeText.mockRejectedValueOnce(new Error("NotAllowedError"));
+    const { answer } = await open();
+    choose(answer, "Copy message");
+    await waitFor(() => expect(failed).toHaveBeenCalledOnce());
+    failed.mockRestore();
+  });
+
   it("opens and closes the existing bot settings", async () => {
     const { user } = await open();
     choose(user, "Open bot settings");
     expect(await screen.findByTestId("bot-inspector")).toBeTruthy();
+    expect(document.activeElement).toBe(
+      within(screen.getByTestId("bot-inspector")).getByRole("tab", { selected: true }),
+    );
     choose(user, "Close bot settings");
     await waitFor(() => expect(screen.queryByTestId("bot-inspector")).toBeNull());
   });

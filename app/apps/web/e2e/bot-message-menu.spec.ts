@@ -5,6 +5,7 @@ import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery
 import { startE2eServer } from "./support/server";
 
 const QUESTION = "이번 주 점검할 항목을 정리해 줘.";
+const LONG = "앞에서 나눈 긴 이야기\n\n".repeat(60);
 const ANSWER = "먼저 변경 파일을 확인하고 점검하겠습니다.";
 
 for (const harness of ["claude", "brand-new-cli"]) {
@@ -54,10 +55,13 @@ for (const harness of ["claude", "brand-new-cli"]) {
         agentHarness: "claude",
         model: discoveredModel,
       });
-      await request("POST", "bots/audit/messages", {
-        content: QUESTION,
-        clientMessageId: "menu-qa",
-      });
+      for (const [clientMessageId, content] of [
+        ["menu-long", LONG],
+        ["menu-qa", QUESTION],
+      ])
+        await expect(() =>
+          request("POST", "bots/audit/messages", { content, clientMessageId }),
+        ).toPass();
       if (harness !== "claude")
         await page.route(/\/api\/bots(\/audit)?(\?.*)?$/, async (route) => {
           const response = await route.fetch();
@@ -76,10 +80,14 @@ for (const harness of ["claude", "brand-new-cli"]) {
         if (req.method() !== "GET" && /\/api\/bots\//.test(req.url())) writes.push(req.url());
       });
       const composer = page.getByTestId("bot-run-prompt-input");
-      const answer = page.locator('li[data-message-role="assistant"]');
+      const answers = page.locator('li[data-message-role="assistant"]');
+      const answer = answers.last();
       const menu = page.getByRole("menu");
       const choose = async (name: string) => {
-        await answer.getByText(ANSWER, { exact: true }).click({ button: "right" });
+        const text = answer.getByText(ANSWER, { exact: true });
+        await text.scrollIntoViewIfNeeded();
+        await expect(text).toBeInViewport({ ratio: 1 });
+        await text.click({ button: "right" });
         await menu.getByRole("menuitem", { name, exact: true }).click();
         await expect(menu).toHaveCount(0);
       };
@@ -87,8 +95,12 @@ for (const harness of ["claude", "brand-new-cli"]) {
       const search = page.getByRole("searchbox", { name: "대화에서 찾기" });
       const settings = page.getByTestId("bot-inspector");
 
-      await expect(answer.getByText(ANSWER, { exact: true })).toBeVisible();
-      for (const visit of ["first", "reloaded"]) {
+      await expect(answers.getByText(ANSWER, { exact: true })).toHaveCount(2);
+      for (const [visit, width] of [
+        ["first", 1440],
+        ["reloaded", 390],
+      ] as const) {
+        await page.setViewportSize({ width, height: 844 });
         await composer.fill("유지할 초안");
         await choose("메시지 복사");
         expect(await copied(), visit).toBe(ANSWER);
@@ -107,18 +119,21 @@ for (const harness of ["claude", "brand-new-cli"]) {
         await choose("대화에서 찾기");
         await expect(search).toBeFocused();
         await search.fill("점검");
-        await expect(page.getByTestId("bot-message-matches")).toHaveText("2건");
+        await expect(page.getByTestId("bot-message-matches")).toHaveText("3건");
         await search.press("Escape");
         await expect(search).toHaveCount(0);
 
         await choose("봇 설정 열기");
-        await expect(settings).toBeVisible();
+        await expect(settings.getByRole("tab", { selected: true })).toBeInViewport({ ratio: 1 });
+        await expect(settings.getByRole("tab", { selected: true })).toBeFocused();
+        if (process.env.SHOTS)
+          await page.screenshot({ path: `${process.env.SHOTS}/settings-${harness}-${width}.png` });
         await choose("봇 설정 닫기");
         await expect(settings).toHaveCount(0);
 
         await expect(composer).toHaveValue("유지할 초안");
         await page.reload();
-        await expect(answer.getByText(ANSWER, { exact: true })).toBeVisible();
+        await expect(answers.getByText(ANSWER, { exact: true })).toHaveCount(2);
       }
       expect(writes).toEqual([]);
     } finally {
