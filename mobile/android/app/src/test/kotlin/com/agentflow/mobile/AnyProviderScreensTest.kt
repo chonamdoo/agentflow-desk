@@ -24,14 +24,16 @@ import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.domain.repository.NewChatAccount
 import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
-import com.agentflow.mobile.ui.screens.newChatAccount
+import com.agentflow.mobile.viewmodel.newChatAccount
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -104,11 +106,11 @@ class AnyProviderScreensTest {
     @Test
     fun newChatUsesTheAccountPickedForANewProvider() {
         val picked = mapOf(ProviderId("aurora") to "a1", ProviderId("claude") to "c1")
-        assertEquals("aurora-cli" to "a1", newChatAccount(testProviders, "aurora-cli", picked))
-        assertEquals("claude-code" to "c1", newChatAccount(testProviders, "claude-code", picked))
-        assertEquals(null to null, newChatAccount(testProviders, "nova-local", picked))
-        assertEquals(null to null, newChatAccount(testProviders, null, picked))
-        assertEquals("aurora" to "a1", newChatAccount(testProviders, null, mapOf(ProviderId("aurora") to "a1")))
+        assertEquals(NewChatAccount("aurora-cli", "a1"), newChatAccount(testProviders, "aurora-cli", picked))
+        assertEquals(NewChatAccount("claude-code", "c1"), newChatAccount(testProviders, "claude-code", picked))
+        assertNull(newChatAccount(testProviders, "nova-local", picked))
+        assertNull(newChatAccount(testProviders, null, picked))
+        assertEquals(NewChatAccount("aurora", "a1"), newChatAccount(testProviders, null, mapOf(ProviderId("aurora") to "a1")))
     }
 
     @Test

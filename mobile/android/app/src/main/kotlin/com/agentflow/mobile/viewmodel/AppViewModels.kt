@@ -8,6 +8,7 @@ import com.agentflow.mobile.NoOpPendingPairingDraftStore
 import com.agentflow.mobile.PendingPairingDraftStore
 import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.AccountFailoverProjection
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
@@ -2964,8 +2965,9 @@ class BriefingViewModel internal constructor(
     fun send(
         sessionId: String?,
         projects: List<RegisteredProject> = emptyList(),
-        accounts: Map<AccountFailoverProvider, String> = emptyMap(),
+        accounts: Map<ProviderId, String> = emptyMap(),
         onAccountUsed: (String?) -> Unit = {},
+        providers: ProviderDirectory = ProviderDirectory(),
     ) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
@@ -3010,7 +3012,7 @@ class BriefingViewModel internal constructor(
             val sentAttachments = current.attachments
             val account = matchedProject
                 ?.takeIf { project -> project.activeProjectSessions().none { it.role == "pm" } }
-                ?.let { newChatAccount(it.defaultProvider, accounts) }
+                ?.let { newChatAccount(providers, it.defaultProvider, accounts) }
             val sendId = ++nextSendId
             activeSendId = sendId
             isConnected = true
@@ -3554,8 +3556,8 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun holdNewChatAccounts(): (String?) -> Unit {
-        val unchanged = newChatPicks.hold()
+    fun holdNewChatAccounts(providers: ProviderDirectory = ProviderDirectory()): (String?) -> Unit {
+        val unchanged = newChatPicks.hold(providers)
         return { wire ->
             unchanged(wire)?.let { used ->
                 mutableAccountFailover.update {
