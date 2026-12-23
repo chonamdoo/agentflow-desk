@@ -23,7 +23,7 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, SharedReadBudget,
     WORKER_DIGEST_LABEL, start_pm_mcp_server,
 };
-use super::pm_workflow;
+use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{RoleTarget, TurnWake};
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
@@ -572,6 +572,18 @@ fn validated_dispatch_task<'a>(
     Ok(task)
 }
 
+fn planned_slice<'a>(
+    planned: &'a [PmPlanSlice],
+    slice: &PmSwarmSlice,
+) -> Result<&'a PmPlanSlice, PmToolError> {
+    slice
+        .plan_id
+        .as_deref()
+        .and_then(|plan_id| slice_ref_for_plan(plan_id, &slice.request_id))
+        .and_then(|slice_ref| planned.iter().find(|p| p.slice_ref == slice_ref))
+        .ok_or_else(|| PmToolError::new("invalid_plan", "Missing planned slice"))
+}
+
 fn prepare_batch_dispatch<'a>(
     slices: &'a [PmSwarmSlice],
     project_id: &str,
@@ -613,6 +625,28 @@ impl DeskPmBackend {
             .await
             .map_err(db_error)?;
         Ok(PathBuf::from(project.path))
+    }
+
+    async fn check_workflow(
+        &self,
+        selector: &str,
+        worker_provider: &str,
+    ) -> Result<PlanComposition, PmToolError> {
+        let project = find_project(&self.db, &self.data_dir, &self.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::check(&self.data_dir, &project, selector, worker_provider).await
+    }
+
+    async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
+        let Some(composition) = &planned.composition else {
+            return Ok(());
+        };
+        let project = find_project(&self.db, &self.data_dir, &self.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::confirm_unchanged(&self.data_dir, &project, composition, &planned.provider)
+            .await
     }
 
     async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
@@ -887,6 +921,10 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for planned in &body.slices {
+            self.confirm_workflow(planned).await?;
+        }
+        let planned_slices = body.slices.clone();
         let state = Arc::clone(&self.state);
         let root = self.project_root().await?;
         let board = self.read_board(&root).await.ok();
@@ -1025,7 +1063,10 @@ impl DeskPmBackend {
         };
         let mut submitted = Vec::new();
         for (index, (slice, task)) in dispatch_plan.into_iter().enumerate() {
-            match self.dispatch_batch_slice(slice, task).await {
+            match self
+                .dispatch_batch_slice(slice, task, &planned_slices)
+                .await
+            {
                 Ok(slice) => submitted.push(slice),
                 Err(err) => {
                     return self
@@ -1120,6 +1161,7 @@ impl DeskPmBackend {
         expected_plan_sha: String,
         base_oid_override: Option<String>,
         mut slices: Vec<PmPlanSlice>,
+        chosen_workflows: BTreeMap<String, Option<String>>,
     ) -> Result<serde_json::Value, PmToolError> {
         if slices.len() < 2 || slices.len() > 16 {
             return Err(PmToolError::new(
@@ -1229,6 +1271,17 @@ impl DeskPmBackend {
         }
         let existing_body: StoredPlanBody = serde_json::from_str(&existing.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        for slice in &mut slices {
+            slice.composition = match chosen_workflows.get(&slice.slice_ref) {
+                Some(Some(selector)) => Some(self.check_workflow(selector, &slice.provider).await?),
+                Some(None) => None,
+                None => existing_body
+                    .slices
+                    .iter()
+                    .find(|stored| stored.slice_ref == slice.slice_ref)
+                    .and_then(|stored| stored.composition.clone()),
+            };
+        }
         let base_oid = match base_oid_override {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
@@ -1343,6 +1396,7 @@ impl DeskPmBackend {
                 })
             })
             .collect();
+        let stored_slices_json = pm_workflow::add_to_plan(stored_slices_json, &slices);
         let body_json = json!({
             "baseOid": base_oid,
             "slices": stored_slices_json,
@@ -1742,6 +1796,7 @@ impl DeskPmBackend {
             .map_err(db_error)?;
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
+            self.confirm_workflow(planned).await?;
             retried_source_slice_ids.insert(source.slice_id.clone());
             if let Some(run_id) = source.af_run_id.as_deref() {
                 extra_excluded_runs.insert(run_id.to_string());
@@ -1854,7 +1909,7 @@ impl DeskPmBackend {
         let mut retried = Vec::new();
         for (index, slice) in created.iter().enumerate() {
             let result = match tasks.get(&slice.request_id) {
-                Some(task) => self.dispatch_batch_slice(slice, task).await,
+                Some(task) => self.dispatch_batch_slice(slice, task, &body.slices).await,
                 None => Err(PmToolError::new("invalid_plan", "Missing slice task")),
             };
             match result {
@@ -1962,7 +2017,9 @@ impl DeskPmBackend {
         &self,
         slice: &PmSwarmSlice,
         task: &str,
+        planned_slices: &[PmPlanSlice],
     ) -> Result<PmSwarmSlice, PmToolError> {
+        let planned = planned_slice(planned_slices, slice)?;
         match self
             .admit(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -1980,12 +2037,14 @@ impl DeskPmBackend {
                 return Err(PmToolError::new(code, message));
             }
         }
+        self.confirm_workflow(planned).await?;
+        let composition = planned.composition.as_ref().map(|c| c.selector.as_str());
         let id = slice.slice_id.clone();
         run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
             .await
             .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task, None).await {
+        match self.start_pinned_slice(slice, task, composition).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2237,6 +2296,7 @@ impl DeskPmBackend {
                     provider: String::new(),
                     model: String::new(),
                     effort: None,
+                    composition: None,
                 }],
             })
             .await?;
@@ -2325,17 +2385,12 @@ impl PmMcpBackend for DeskPmBackend {
         })
     }
 
-    fn start_workflow_check(
+    fn workflow_check(
         &self,
         composition: String,
         worker_provider: String,
-    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
-        Box::pin(async move {
-            let project = find_project(&self.db, &self.data_dir, &self.project_id)
-                .await
-                .map_err(db_error)?;
-            pm_workflow::check(&self.data_dir, &project, &composition, &worker_provider).await
-        })
+    ) -> BoxBackendFuture<'_, Result<PlanComposition, PmToolError>> {
+        Box::pin(async move { self.check_workflow(&composition, &worker_provider).await })
     }
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
@@ -2482,6 +2537,7 @@ fn build_batch_detail_view(
             "observedModel": board_run.and_then(|r| r.model_observed.as_deref()),
             "modelObservationStatus": slice.model_observation_status,
             "effort": slice.pinned_effort,
+            "composition": planned.composition,
             "afRunId": slice.af_run_id,
             "boardProvider": board_run
                 .and_then(|r| r.provider.as_deref())

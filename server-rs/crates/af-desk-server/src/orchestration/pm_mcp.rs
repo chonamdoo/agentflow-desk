@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::escalation::{
     EscalationDecision, EscalationSignals, EscalationStage, decide, record_escalation_decided,
 };
-use super::pm_workflow;
+use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{RoleTarget, WakeGrant};
 use crate::mcp_contract::{
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
@@ -76,7 +76,7 @@ const MAX_ID_LEN: usize = 128;
 const MAX_PROMPT_LEN: usize = 8000;
 const MAX_MESSAGE_LEN: usize = 4000;
 const MAX_ERROR_MESSAGE_LEN: usize = 512;
-pub(super) const INVALID_PARAMS_CODE: &str = "invalid_params";
+const INVALID_PARAMS_CODE: &str = "invalid_params";
 
 /// Per-turn read-call counter shared between `afdesk_ro` and `afdesk_pm` read tools.
 #[derive(Clone, Debug)]
@@ -281,6 +281,7 @@ pub struct PmPlanSlice {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    pub composition: Option<PlanComposition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,11 +337,11 @@ pub trait PmMcpBackend: Send + Sync {
         owned_paths: Vec<String>,
     ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>>;
 
-    fn start_workflow_check(
+    fn workflow_check(
         &self,
         _composition: String,
         _worker_provider: String,
-    ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+    ) -> BoxBackendFuture<'_, Result<PlanComposition, PmToolError>> {
         Box::pin(async {
             Err(PmToolError::new(
                 "composition_not_found",
@@ -614,7 +615,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
         ToolAnnotations::read_only(),
         object_schema(
             json!({
-                "filter": string_schema("Optional state or kind filter. `workflow` lists the workflows that `start_session` accepts, including the ones made in this project. If `truncated` is true, read on with `next_cursor`.", 64),
+                "filter": string_schema("Optional state or kind filter. `workflow` lists the workflows that `start_session` and `plan_slices` accept, including the ones made in this project. If `truncated` is true, read on with `next_cursor`.", 64),
                 "cursor": string_schema("Opaque cursor returned by a previous page.", 16),
                 "card": string_schema("Optional card id to narrow the rows.", MAX_ID_LEN),
             }),
@@ -717,6 +718,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                             "provider": string_schema("Worker provider: claude or codex.", 32),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
+                            "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. The person who approves the plan sees it.", MAX_ID_LEN),
                         }),
                         &["ref", "task", "ownedPaths", "acceptanceCommand", "provider", "model"],
                     ),
@@ -1329,7 +1331,7 @@ impl PmShared {
         if let Some(composition) = composition.clone() {
             self.turn
                 .backend
-                .start_workflow_check(composition, provider.clone())
+                .workflow_check(composition, provider.clone())
                 .await?;
         }
 
@@ -1613,11 +1615,11 @@ impl PmShared {
             )));
         }
         let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
+        let mut chosen_workflows = Vec::with_capacity(raw_slices.len());
         for raw in raw_slices {
             let Some(slice) = raw.as_object() else {
                 return Err(PmToolError::invalid("each slice must be an object"));
             };
-            pm_workflow::refuse_in_plan(slice)?;
             reject_unknown_keys(
                 slice,
                 &[
@@ -1628,6 +1630,7 @@ impl PmShared {
                     "provider",
                     "model",
                     "effort",
+                    "composition",
                 ],
             )?;
             let slice_ref = req_str(slice, "ref", 64)?;
@@ -1648,7 +1651,9 @@ impl PmShared {
                 provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
                 model: req_str(slice, "model", MAX_ID_LEN)?,
                 effort: opt_str(slice, "effort", 32)?,
+                composition: None,
             });
+            chosen_workflows.push(opt_str(slice, "composition", MAX_ID_LEN)?);
         }
         let grant = &self.turn.grant;
         if !grant.may_start_sessions() {
@@ -1662,6 +1667,15 @@ impl PmShared {
         let estop_epoch = grant.estop_epoch();
         self.db(move |db| db.recheck_estop_epoch(estop_epoch))
             .await?;
+        for (slice, chosen) in slices.iter_mut().zip(chosen_workflows) {
+            if let Some(chosen) = chosen {
+                let check = self
+                    .turn
+                    .backend
+                    .workflow_check(chosen, slice.provider.clone());
+                slice.composition = Some(check.await?);
+            }
+        }
 
         let verdicts = self
             .turn
@@ -1778,7 +1792,7 @@ impl PmShared {
             }
             let body = json!({
                 "baseOid": base_oid,
-                "slices": accepted.iter().map(|slice| json!({
+                "slices": pm_workflow::add_to_plan(accepted.iter().map(|slice| json!({
                     "ref": slice.slice_ref,
                     "task": slice.task,
                     "ownedPaths": normalized_paths(&verdicts, slice),
@@ -1786,7 +1800,7 @@ impl PmShared {
                     "provider": slice.provider,
                     "model": slice.model,
                     "effort": slice.effort,
-                })).collect::<Vec<_>>(),
+                })).collect(), &accepted),
             })
             .to_string();
             let plan_sha = af_redact::sha256_hex(body.as_bytes());
@@ -1867,7 +1881,7 @@ impl PmShared {
 
         let body = json!({
             "baseOid": base_oid,
-            "slices": accepted.iter().map(|slice| json!({
+            "slices": pm_workflow::add_to_plan(accepted.iter().map(|slice| json!({
                 "ref": slice.slice_ref,
                 "task": slice.task,
                 "ownedPaths": normalized_paths(&verdicts, slice),
@@ -1875,7 +1889,7 @@ impl PmShared {
                 "provider": slice.provider,
                 "model": slice.model,
                 "effort": slice.effort,
-            })).collect::<Vec<_>>(),
+            })).collect(), &accepted),
         })
         .to_string();
         let plan_sha = af_redact::sha256_hex(body.as_bytes());

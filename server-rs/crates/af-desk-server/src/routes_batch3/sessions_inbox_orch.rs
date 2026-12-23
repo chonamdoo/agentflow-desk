@@ -2031,6 +2031,11 @@ pub async fn handle(
             provider: String,
             model: String,
             effort: Option<String>,
+            #[serde(
+                default,
+                deserialize_with = "crate::orchestration::pm_workflow::sent_choice"
+            )]
+            composition: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2046,6 +2051,14 @@ pub async fn handle(
                 "Expected planSha, optional baseOid, and slices",
             ));
         };
+        let chosen_workflows = body
+            .slices
+            .iter()
+            .filter_map(|slice| {
+                let chosen = slice.composition.clone()?;
+                Some((slice.slice_ref.trim().to_string(), chosen))
+            })
+            .collect();
         let slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice> = body
             .slices
             .into_iter()
@@ -2057,6 +2070,7 @@ pub async fn handle(
                 provider: slice.provider,
                 model: slice.model,
                 effort: slice.effort,
+                composition: None,
             })
             .collect();
         let mut id = project.to_string();
@@ -2075,7 +2089,13 @@ pub async fn handle(
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
             backend
-                .revise_batch(batch_id, body.plan_sha, body.base_oid, slices)
+                .revise_batch(
+                    batch_id,
+                    body.plan_sha,
+                    body.base_oid,
+                    slices,
+                    chosen_workflows,
+                )
                 .await
         })
         .await
@@ -2090,9 +2110,12 @@ pub async fn handle(
             Err(err) => ctx.err(
                 match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request" | "invalid_params" | "unsupported_af_coding_provider" => {
-                        StatusCode::BAD_REQUEST
-                    }
+                    "invalid_request"
+                    | "invalid_params"
+                    | "unsupported_af_coding_provider"
+                    | "composition_not_found"
+                    | "composition_invalid"
+                    | "composition_needs_managed" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
