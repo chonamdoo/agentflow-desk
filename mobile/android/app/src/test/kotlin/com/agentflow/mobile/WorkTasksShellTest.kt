@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isSelectable
@@ -501,7 +502,7 @@ class WorkTasksShellTest {
         composeRule.onNode(isSelectable() and hasText("프로젝트")).performClick()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("project-p").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("project-p").performClick()
-        composeRule.onNodeWithText("이슈 · PR").performClick()
+        composeRule.onNodeWithText("담당 봇").performClick()
         composeRule.onNodeWithText("보관").performScrollTo().performClick()
         composeRule.onNode(hasText("보관") and hasAnyAncestor(isDialog())).performClick()
         awaitText("끝나지 않은 작업이 2개 있어요")
@@ -561,11 +562,13 @@ class WorkTasksShellTest {
     }
 
     @Test
-    fun taskSessionsStayOutOfTheProjectConversations() {
+    fun taskSessionsAreListedButTheAppStillOpensThePmConversation() {
         launch()
-        composeRule.onNodeWithTag("home-project-target-picker").performClick()
-        awaitText("프로젝트 바꾸기")
-        composeRule.onNode(isSelectable() and hasText("reading-club")).assertTextContains("현재 프로젝트", substring = true)
-        composeRule.onNodeWithText("대화 3개", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("home-project-target-picker").assertTextContains("봄 모집 준비", substring = true)
+        composeRule.onNodeWithTag("home-drawer-button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("최근 대화").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("모집 문구", substring = true) and hasClickAction()).assertExists()
     }
 }
