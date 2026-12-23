@@ -203,7 +203,10 @@ export const enPages = {
   "factory.spec.viewOnly": "This connection is view only. Decide in the app on the computer.",
   "factory.spec.loadFailed": "Couldn't read the spec.",
   "factory.spec.notWaiting": "This item has no spec waiting for approval.",
-  "factory.spec.asksAgain": "It asks for your approval again when its turn comes.",
+  "factory.spec.asksAgain":
+    "It asks for your approval again when its turn comes. If spec approval is off by then, it starts right away.",
+  "factory.spec.startedWithout":
+    "Spec approval was off, so it didn't ask again. The agent started without the changes you asked for.",
   "factory.spec.changesPlaceholder": "What should change?",
   "factory.spec.changesSaved":
     "Your request is saved. It isn't sent to the agent automatically yet. Retry on the item page asks for your approval again.",
@@ -526,6 +529,7 @@ export const enPages = {
   "project.holdPaused": "Automation paused and locked.",
   "project.holdStopped": "Stop requested and automation locked.",
   "project.holdFailed": "Could not change the automation lock.",
+  "project.mergeUnconfirmed": "Could not confirm whether it was merged",
   "project.newSession": "New task",
   "project.settingsBtn": "Settings",
   "project.schedules": "Schedules",

@@ -136,13 +136,15 @@ function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApprova
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
   const text = specChangesUnsent(item)
     ? t("factory.spec.changesSaved")
-    : item.stage === "building"
-      ? `${asked}: the agent revises its analysis, then asks you again.`
-      : item.stage === "backlog"
-        ? t("factory.spec.asksAgain")
-        : notBuilt
-          ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
-          : `${asked}. The item stopped before the agent submitted a revised spec.`;
+    : item.stage === "building" && item.runId && spec.sentAt === null
+      ? t("factory.spec.startedWithout")
+      : item.stage === "building"
+        ? `${asked}: the agent revises its analysis, then asks you again.`
+        : item.stage === "backlog"
+          ? t("factory.spec.asksAgain")
+          : notBuilt
+            ? `${asked}. The revised analysis decided not to build it: ${NOT_BUILT[inv.outcome] ?? inv.outcome}.`
+            : `${asked}. The item stopped before the agent submitted a revised spec.`;
   return (
     <p className="flex items-start gap-2">
       <MessageSquareWarning className="mt-0.5 size-3.5 shrink-0 text-status-waiting" />
