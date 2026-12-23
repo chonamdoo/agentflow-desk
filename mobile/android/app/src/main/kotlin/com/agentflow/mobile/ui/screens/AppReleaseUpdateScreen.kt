@@ -737,7 +737,7 @@ private fun ReleaseNotesSection(
 }
 
 @Composable
-private fun ReleaseActionButton(
+internal fun ReleaseActionButton(
     label: String,
     isPrimary: Boolean,
     onClick: () -> Unit,
@@ -900,6 +900,7 @@ fun GooglePlayUpdateGuideSheetContent(
             .fillMaxWidth()
             .testTag("app-update-install-sheet")
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(
                 start = AgentFlowSpacing.s5u,
                 end = AgentFlowSpacing.s5u,
@@ -1054,5 +1055,6 @@ fun GooglePlayUpdateGuideSheetContent(
                 color = tokens.actionInk,
             )
         }
+        AppReleaseStoreEntry(channel, modifier = Modifier.padding(top = AgentFlowSpacing.s2u))
     }
 }

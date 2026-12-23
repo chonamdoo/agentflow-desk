@@ -322,8 +322,6 @@ class PlayAppUpdateFakePlayBoundaryE2eTest {
             }
         }
 
-        assertEquals("버전 확인 전이에요", compose.textOf("app-update-status-title"))
-        compose.onNodeWithTag("app-update-check-button", useUnmergedTree = true).performClick()
         compose.waitUntil(15_000L) { vm.state.value.phase is AppReleasePhase.Available }
         assertEquals("새 버전이 있습니다", compose.textOf("app-update-status-title"))
         assertEquals("빌드 $nextCode", compose.textOf("app-update-target-version"))

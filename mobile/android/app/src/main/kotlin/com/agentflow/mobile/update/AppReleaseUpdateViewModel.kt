@@ -31,6 +31,7 @@ class AppReleaseUpdateViewModel internal constructor(
         initialAlertsEnabled = devicePrefs.state.value.appUpdateAlertsEnabled,
         alertsFlow = null,
     ) {
+        if (devicePrefs.state.value.appUpdateAlertsEnabled) checkForUpdates()
         viewModelScope.launch {
             devicePrefs.state.collect { prefs ->
                 mutableState.update { AppReleaseUpdateReducer.setAlertsEnabled(it, prefs.appUpdateAlertsEnabled) }
