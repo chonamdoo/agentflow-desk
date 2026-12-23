@@ -327,6 +327,45 @@ test("the orchestrator and PM chats show the tray too", async ({ page }) => {
   }
 });
 
+test("send now stops the current answer and sends the chosen message first", async ({ page }) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-send-now-${Date.now()}`,
+      purpose: "Send a waiting message now",
+      input: { text: "AFX-NOWHOLD" },
+    });
+    expect(started.status).toBe("started");
+    await page.goto(`${url}/sessions/${started.sessionId}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["NOWHOLD"]);
+    await expect(stopButton(page)).toBeVisible();
+    for (const text of ["Later AFX-LATER", "Urgent AFX-URGENT"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(2);
+    await rows.nth(1).getByRole("button", { name: "Send now" }).click();
+    await expect(page.getByText("Sent now", { exact: true })).toBeVisible();
+
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["NOWHOLD", "URGENT", "LATER"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    for (const text of ["reply URGENT", "reply LATER"]) {
+      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    await expect(page.getByText("reply NOWHOLD", { exact: true })).toHaveCount(0);
+  } finally {
+    await close();
+  }
+});
+
 test("steering interrupts a held turn and delivers the steered message", async ({ page }) => {
   test.setTimeout(90_000);
   const { setup, api, model, url, hits, close } = await sessionFixture(page);

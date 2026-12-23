@@ -69,6 +69,7 @@ function QueuedRow({
   index: number;
   canSendNow: boolean;
 }) {
+  const { lang } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
@@ -121,7 +122,7 @@ function QueuedRow({
       return client.queue.sendNow(session.id, message.id);
     },
     onSuccess: () => {
-      toast("Sent now");
+      toast(lang === "ko" ? "지금 보냈습니다" : "Sent now");
       void refresh();
     },
     onError,
@@ -242,7 +243,11 @@ function QueuedRow({
               size="icon-xs"
               variant="ghost"
               aria-label="Send now"
-              title="Send now: stops the current answer"
+              title={
+                lang === "ko"
+                  ? "지금 보내기: 하던 답변을 멈춥니다"
+                  : "Send now: stops the current answer"
+              }
               disabled={busy}
               onClick={handleSendNow}
             >
