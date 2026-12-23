@@ -1064,9 +1064,19 @@ esac
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
-    let root = unique_temp_dir("pr-feedback");
+const PR_FEEDBACK_TOKEN: &str = "test-gh-token-0123456789abcdef0123456789";
+
+struct PrFeedbackFixture {
+    root: PathBuf,
+    data_dir: PathBuf,
+    port: u16,
+    project_id: String,
+    session_id: String,
+    _guard: ChildGuard,
+}
+
+async fn pr_feedback_fixture(label: &str, claude_script: &str) -> PrFeedbackFixture {
+    let root = unique_temp_dir(label);
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
     git_in(&repo, &["init", "-q", "-b", "feat/fix-7"]);
@@ -1120,8 +1130,6 @@ async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
     });
     fs::write(root.join("pr.json"), pr.to_string()).expect("pr json");
     fs::write(root.join("prs.json"), json!([pr]).to_string()).expect("prs json");
-    let gh_log = root.join("gh.log");
-    let prompt_log = root.join("prompts.log");
     let dir = root.display();
     let gh = write_fake_gh(
         &root,
@@ -1143,23 +1151,12 @@ esac
     let claude = write_fake_gh(
         &root,
         "fake-claude",
-        &format!(
-            r#"#!/bin/sh
-prompt="$*"
-case "$*" in
-  *"--input-format stream-json"*) IFS= read -r prompt ;;
-esac
-printf '%s\n' "$prompt" | tr '\n' ' ' >> "{dir}/prompts.log"
-printf '\n' >> "{dir}/prompts.log"
-printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
-"#
-        ),
+        &claude_script.replace("__DIR__", &root.display().to_string()),
     );
-    let token = "test-gh-token-0123456789abcdef0123456789";
     let (port, data_dir, _guard) = spawn_test_server_with_env(
         &root,
         &gh,
-        token,
+        PR_FEEDBACK_TOKEN,
         &[
             ("AFDESK_TEST_PR_FEEDBACK_POLL_SECS", "1"),
             (
@@ -1170,7 +1167,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     );
     let (st, settings) = http_req(
         port,
-        token,
+        PR_FEEDBACK_TOKEN,
         Method::PATCH,
         "/api/settings",
         Some(json!({
@@ -1205,6 +1202,41 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     })
     .expect("attach worktree");
     drop(db);
+    PrFeedbackFixture {
+        root,
+        data_dir,
+        port,
+        project_id: proj.id,
+        session_id: sess.id,
+        _guard,
+    }
+}
+
+#[tokio::test]
+async fn pr_feedback_reaches_inbox_and_one_automation_run_until_switched_off() {
+    let PrFeedbackFixture {
+        root,
+        port,
+        project_id,
+        session_id,
+        _guard,
+        ..
+    } = pr_feedback_fixture(
+        "pr-feedback",
+        r#"#!/bin/sh
+prompt="$*"
+case "$*" in
+  *"--input-format stream-json"*) IFS= read -r prompt ;;
+esac
+printf '%s\n' "$prompt" | tr '\n' ' ' >> "__DIR__/prompts.log"
+printf '\n' >> "__DIR__/prompts.log"
+printf '{"type":"result","result":"ok","session_id":"fake-1","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#,
+    )
+    .await;
+    let token = PR_FEEDBACK_TOKEN;
+    let gh_log = root.join("gh.log");
+    let prompt_log = root.join("prompts.log");
 
     let (st, automation) = http_req(
         port,
@@ -1221,7 +1253,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
                 "model": "haiku-4.5",
                 "prompt": "PR_FIX {{category}} {{url}}"
             },
-            "target": { "type": "project", "projectId": proj.id }
+            "target": { "type": "project", "projectId": project_id }
         })),
     )
     .await;
@@ -1232,7 +1264,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
         port,
         token,
         Method::POST,
-        &format!("/api/projects/{}/github/sync", proj.id),
+        &format!("/api/projects/{project_id}/github/sync"),
         Some(json!({})),
     )
     .await;
@@ -1266,7 +1298,7 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
         .filter(|item| item["kind"] == "pr_review")
         .collect();
     assert_eq!(items.len(), 1, "{inbox}");
-    assert_eq!(items[0]["sessionId"], sess.id);
+    assert_eq!(items[0]["sessionId"], session_id);
     let title = items[0]["title"].as_str().expect("inbox title");
     assert!(title.contains("체크 실패"), "{title}");
     let body = items[0]["body"].as_str().expect("inbox body");
@@ -1303,6 +1335,137 @@ printf '{{"type":"result","result":"ok","session_id":"fake-1","usage":{{"input_t
     assert_eq!(count_lines_with(&gh_log, "pr view 7"), polls_when_off);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+const NOTICE_CLI: &str = r#"#!/bin/sh
+case "$*" in
+  *"utility job 'noticeSummaries'"*)
+    echo noticeSummaries >> "__DIR__/utility.log"
+    [ ! -f "__DIR__/utility-fails" ] || exit 1
+    printf '%s\n' '{"type":"result","result":"NOTICE_SUMMARY","session_id":"utility-1","usage":{"input_tokens":5,"output_tokens":5}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#;
+
+#[derive(Clone, Copy, PartialEq)]
+enum NoticeCase {
+    On,
+    Off,
+    CliFails,
+    UnknownProvider,
+}
+
+async fn pr_notice_with(label: &str, case: NoticeCase) -> (String, usize) {
+    let fx = pr_feedback_fixture(label, NOTICE_CLI).await;
+    let token = PR_FEEDBACK_TOKEN;
+    let (st, saved) = http_req(
+        fx.port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "utilityModel": {
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "jobs": { "noticeSummaries": case != NoticeCase::Off }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    if case == NoticeCase::CliFails {
+        fs::write(fx.root.join("utility-fails"), "").expect("make the utility cli fail");
+    }
+    if case == NoticeCase::UnknownProvider {
+        let path = fx.data_dir.join("settings.json");
+        let raw = fs::read(&path).expect("read settings");
+        let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
+        settings["utilityModel"]["provider"] = json!("future-cli");
+        fs::write(&path, settings.to_string()).expect("write settings");
+    }
+
+    let (st, synced) = http_req(
+        fx.port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{}/github/sync", fx.project_id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+
+    let gh_log = fx.root.join("gh.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
+        assert_eq!(st, StatusCode::OK, "{inbox}");
+        let delivered = inbox
+            .as_array()
+            .or_else(|| inbox["items"].as_array())
+            .expect("inbox items")
+            .iter()
+            .any(|item| item["kind"] == "pr_review");
+        if delivered {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the notice: {inbox}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let polls_after_delivery = count_lines_with(&gh_log, "pr view 7");
+    wait_until("two more polls after the notice", || {
+        count_lines_with(&gh_log, "pr view 7") >= polls_after_delivery + 2
+    })
+    .await;
+
+    let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let notices: Vec<&Value> = inbox
+        .as_array()
+        .or_else(|| inbox["items"].as_array())
+        .expect("inbox items")
+        .iter()
+        .filter(|item| item["kind"] == "pr_review")
+        .collect();
+    assert_eq!(notices.len(), 1, "{inbox}");
+    assert_eq!(notices[0]["sessionId"], fx.session_id);
+    let body = notices[0]["body"]
+        .as_str()
+        .expect("notice body")
+        .to_string();
+    let calls = count_lines_with(&fx.root.join("utility.log"), "noticeSummaries");
+    let root = fx.root.clone();
+    drop(fx);
+    let _ = fs::remove_dir_all(&root);
+    (body, calls)
+}
+
+#[tokio::test]
+async fn pr_notice_summary_runs_the_utility_cli_and_keeps_the_notice_when_off_failed_or_unknown() {
+    let (on, off, failed, unknown) = tokio::join!(
+        pr_notice_with("notice-on", NoticeCase::On),
+        pr_notice_with("notice-off", NoticeCase::Off),
+        pr_notice_with("notice-fails", NoticeCase::CliFails),
+        pr_notice_with("notice-unknown", NoticeCase::UnknownProvider),
+    );
+
+    assert_eq!(on.1, 1, "{}", on.0);
+    assert!(on.0.starts_with("요약:\n"), "{}", on.0);
+    assert!(on.0.contains("NOTICE_SUMMARY"), "{}", on.0);
+    assert!(on.0.contains("실패한 체크: unit-tests"), "{}", on.0);
+
+    for (label, (body, calls), expected_calls) in [
+        ("off", off, 0),
+        ("failed", failed, 1),
+        ("unknown", unknown, 0),
+    ] {
+        assert_eq!(calls, expected_calls, "{label}: {body}");
+        assert!(!body.contains("요약:"), "{label}: {body}");
+        assert!(body.contains("실패한 체크: unit-tests"), "{label}: {body}");
+    }
 }
 
 #[tokio::test]
