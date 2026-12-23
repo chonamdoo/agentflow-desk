@@ -1436,6 +1436,13 @@ impl LoginGuard {
                 }
             }
         }
+        let linked_stores: Vec<String> = login_store_names
+            .iter()
+            .filter_map(|name| resolve_path_for_policy_strict(Path::new(name)))
+            .map(|place| normalize_slash_path(&place.to_string_lossy()))
+            .filter(|place| !login_store_names.contains(place) && !covered_by_base_home(place))
+            .collect();
+        login_store_names.extend(linked_stores);
         Self {
             resolved_dirs,
             login_store_names,
