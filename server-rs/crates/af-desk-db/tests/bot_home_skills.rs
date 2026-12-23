@@ -1281,6 +1281,19 @@ fn unapproved_script_approvals_are_blocked_and_leave_no_record() {
     );
     let denied = skill.request("bot-a", &run);
     assert_ne!(denied, pending);
+    let joined = skill.run("bot-a");
+    assert_eq!(skill.request("bot-a", &joined), denied);
+    assert_eq!(skill.request("bot-a", &joined), denied);
+    skill
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+                [&run],
+            )?;
+            Ok(())
+        })
+        .expect("the run waits for another approval");
 
     skill
         .db
@@ -1294,13 +1307,20 @@ fn unapproved_script_approvals_are_blocked_and_leave_no_record() {
         })
         .expect("deny");
     skill.assert_rejected("bot-a", &run, &denied);
-    assert!(matches!(
-        skill.activate("bot-a", &run, None),
-        Err(DbError::Forbidden {
-            code: "script_approval_denied",
-            ..
-        })
-    ));
+    for asked in [&run, &joined] {
+        assert!(matches!(
+            skill.activate("bot-a", asked, None),
+            Err(DbError::Forbidden {
+                code: "script_approval_denied",
+                ..
+            })
+        ));
+    }
+    assert_eq!(
+        skill.count("SELECT COUNT(*) FROM bot_runs WHERE state = 'WAITING_APPROVAL'"),
+        1,
+        "denying a script leaves the run waiting for its other approval"
+    );
     assert_ne!(skill.request("bot-a", &skill.run("bot-a")), denied);
     assert_eq!(skill.recorded(), (0, 0));
 }

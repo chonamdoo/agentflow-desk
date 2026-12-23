@@ -8077,8 +8077,10 @@ async fn handle_bot_subroute(
                 Value::String(resolved_skill_dir.to_string_lossy().into_owned()),
             );
         }
+        let scope = skill_script_approvals::list_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            db.activate_bot_skill_for_run(&bot_id, &body)
+            let in_scope = skill_script_approvals::scripts_in_scope(db, scope, &bot_id)?;
+            db.activate_bot_skill_for_session(&bot_id, &body, in_scope)
         })
         .await;
         return Some(match res {

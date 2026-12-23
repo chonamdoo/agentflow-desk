@@ -1625,6 +1625,15 @@ impl DeskDb {
         bot_id: &str,
         input: &Value,
     ) -> Result<SkillActivation, DbError> {
+        self.activate_bot_skill_for_session(bot_id, input, true)
+    }
+
+    pub fn activate_bot_skill_for_session(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        scripts_in_scope: bool,
+    ) -> Result<SkillActivation, DbError> {
         let run_id = json_str(input, "runId", "run_id")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1776,6 +1785,13 @@ impl DeskDb {
 
                 let mut kept_approval_id = None;
                 if !script_files.is_empty() {
+                    if !scripts_in_scope {
+                        return Err(DbError::Forbidden {
+                            code: "project_forbidden",
+                            message: "This session is not permitted to access this bot's project."
+                                .to_string(),
+                        });
+                    }
                     let scripts = SkillScripts {
                         bot_id: &resolved_bot_id,
                         run_id: &run_id,

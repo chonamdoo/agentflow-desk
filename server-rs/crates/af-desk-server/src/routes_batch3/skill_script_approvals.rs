@@ -15,7 +15,6 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
 enum Target {
-    Bot(String),
     Approval(String),
     Ticket(String),
 }
@@ -40,10 +39,7 @@ impl Target {
                 .strip_suffix("/deny")
                 .map(|id| Self::Approval(try_decode_uri_component(id)));
         }
-        let (raw_bot_id, tail) = route.split_once('/')?;
-        if tail == "skills/activate" {
-            return Some(Self::Bot(try_decode_uri_component(raw_bot_id)));
-        }
+        let (_, tail) = route.split_once('/')?;
         let (raw_approval_id, decision) = tail.strip_prefix("approvals/")?.rsplit_once('/')?;
         matches!(decision, "approve" | "execute" | "deny" | "answer")
             .then(|| Self::Approval(try_decode_uri_component(raw_approval_id)))
@@ -51,7 +47,6 @@ impl Target {
 
     fn bot_id(self, db: &DeskDb) -> Result<Option<String>, DbError> {
         let approval_id = match self {
-            Self::Bot(bot_id) => return Ok(Some(bot_id)),
             Self::Approval(approval_id) => approval_id,
             Self::Ticket(ticket_id) => match db.load_bot_action_ticket(&ticket_id)? {
                 Some(ticket) => ticket.approval_id,
@@ -80,6 +75,17 @@ fn bot_in_scope(
         .as_str()
         .map(str::trim)
         .is_some_and(|project_id| !project_id.is_empty() && allows_project(project_id)))
+}
+
+pub(super) fn scripts_in_scope(
+    db: &DeskDb,
+    scope: RecallProjectScope,
+    bot_id: &str,
+) -> Result<bool, DbError> {
+    if scope == RecallProjectScope::Unrestricted {
+        return Ok(true);
+    }
+    bot_in_scope(db, bot_id, &scope.project_filter(db)?)
 }
 
 pub(super) async fn refuse_out_of_scope(

@@ -100,7 +100,10 @@ impl SkillScripts<'_> {
         }
         let details = self.details_on_tx(tx)?;
         let mut approval = match self.pending_request_on_tx(tx, now)? {
-            Some(pending) => pending,
+            Some(pending) => {
+                self.join_request_on_tx(tx, &pending, now)?;
+                pending
+            }
             None => self.create_request_on_tx(tx, &details, now)?,
         };
         approval["skillScript"] = details;
@@ -109,9 +112,11 @@ impl SkillScripts<'_> {
 
     fn denied_for_run_on_tx(&self, tx: &Connection) -> Result<bool, DbError> {
         Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bot_approvals \
-             WHERE bot_id = ?1 AND run_id = ?2 AND action_id = ?3 AND payload_sha256 = ?4 \
-             AND policy_epoch = ?5 AND status = 'denied')",
+            "SELECT EXISTS(SELECT 1 FROM bot_approvals a \
+             JOIN bot_pending_actions p ON p.approval_id = a.approval_id \
+             JOIN json_each(p.args_json, '$.askedByRuns') asked \
+             WHERE a.bot_id = ?1 AND asked.value = ?2 AND a.action_id = ?3 \
+             AND a.payload_sha256 = ?4 AND a.policy_epoch = ?5 AND a.status = 'denied')",
             params![
                 self.bot_id,
                 self.run_id,
@@ -159,6 +164,22 @@ impl SkillScripts<'_> {
             .optional()?)
     }
 
+    fn join_request_on_tx(
+        &self,
+        tx: &Connection,
+        pending: &Value,
+        now: i64,
+    ) -> Result<(), DbError> {
+        tx.execute(
+            "UPDATE bot_pending_actions \
+             SET args_json = json_insert(args_json, '$.askedByRuns[#]', ?2), updated_at = ?3 \
+             WHERE approval_id = ?1 AND NOT EXISTS(\
+                 SELECT 1 FROM json_each(args_json, '$.askedByRuns') WHERE value = ?2)",
+            params![pending["approvalId"].as_str(), self.run_id, now],
+        )?;
+        Ok(())
+    }
+
     fn create_request_on_tx(
         &self,
         tx: &Connection,
@@ -195,7 +216,10 @@ impl SkillScripts<'_> {
                 TOOL_NAME,
                 ACTION_CLASS,
                 details["skillName"].as_str().unwrap_or(self.skill_id),
-                serde_json::to_string(&json!({ "skillScript": details }))?,
+                serde_json::to_string(&json!({
+                    "skillScript": details,
+                    "askedByRuns": [self.run_id]
+                }))?,
                 self.payload_sha256(),
                 self.policy_epoch,
                 now
