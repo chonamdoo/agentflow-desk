@@ -16,16 +16,16 @@ internal fun FollowNewSession(
     val next = state.followSessionId
     LaunchedEffect(shownSessionId, next) {
         if (next != null && state.sessionId == shownSessionId &&
-            backStack.replaceProjectSession(shownSessionId, next, state.projectName)
+            backStack.openMovedSession(shownSessionId, next, state.projectName)
         ) {
             onMoved()
         }
     }
 }
 
-internal fun MutableList<NavKey>.replaceProjectSession(from: String, to: String, projectName: String): Boolean {
+internal fun MutableList<NavKey>.openMovedSession(from: String, to: String, projectName: String): Boolean {
     val top = lastOrNull() as? AppDestination.ProjectSession ?: return false
     if (top.sessionId != from) return false
-    this[lastIndex] = AppDestination.ProjectSession(to, projectName.ifBlank { top.projectName })
+    add(AppDestination.ProjectSession(to, projectName.ifBlank { top.projectName }))
     return true
 }

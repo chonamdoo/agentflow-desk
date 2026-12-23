@@ -32,14 +32,19 @@ class FollowNewSessionNavigationTest {
     }
 
     @Test
-    fun theOpenConversationIsReplacedSoBackLeavesAsBefore() {
-        val stack = show(AppDestination.Home, AppDestination.ProjectSession("s1", "책방"))
+    fun theNewConversationOpensOnTopSoBackReturnsToTheOldOne() {
+        val old = AppDestination.ProjectSession("s1", "책방")
+        val stack = show(AppDestination.Home, old)
         compose.runOnIdle { state = state.copy(followSessionId = "s2") }
         compose.waitForIdle()
-        assertEquals(listOf(AppDestination.Home, AppDestination.ProjectSession("s2", "책방")), stack.toList())
+        assertEquals(listOf(AppDestination.Home, old, AppDestination.ProjectSession("s2", "책방")), stack.toList())
         assertEquals(1, moved)
         compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
-        assertEquals(listOf<NavKey>(AppDestination.Home), stack.toList())
+        assertEquals(listOf(AppDestination.Home, old), stack.toList())
+        compose.runOnIdle { state = ProjectSessionUiState(sessionId = "s1", projectName = "책방") }
+        compose.waitForIdle()
+        assertEquals(old, stack.last())
+        assertEquals(1, moved)
     }
 
     @Test
