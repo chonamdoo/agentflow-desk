@@ -7448,12 +7448,16 @@ mod tests {
             .copied()
             .chain(["acme-local"]);
         for provider in providers {
+            let is_registered = af_protocol::providers::ProviderId::ALL
+                .iter()
+                .any(|registered| registered.id() == provider);
+            let stand_in = if is_registered { provider } else { "claude" };
             for kind in ["review", "side_chat", "fork", "handoff"] {
                 for is_explicit in [true, false] {
                     let (source, _) = db
                         .create_session(
                             &json!({
-                                "provider": provider,
+                                "provider": stand_in,
                                 "autonomy": "auto",
                                 "startMeta": { "autonomyExplicit": is_explicit },
                                 "forkedFrom": { "sessionId": "source", "kind": kind },
@@ -7462,7 +7466,17 @@ mod tests {
                             crate::write_usage::UsageInitiatorKind::Unknown,
                         )
                         .expect("create source");
-                    let fork = |body: serde_json::Value| {
+                    db.with_conn(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                            rusqlite::params![source.id, provider],
+                        )?)
+                    })
+                    .expect("store provider");
+                    let fork = |mut body: serde_json::Value| {
+                        if !is_registered {
+                            body["provider"] = json!(stand_in);
+                        }
                         db.fork_session(
                             &source.id,
                             &body,
@@ -7675,10 +7689,21 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
             .create_session(
-                &json!({ "provider": "first-seen-provider", "cwd": "/tmp/ws" }),
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = 'first-seen-provider' WHERE id = ?1",
+                [&session.id],
+            )?)
+        })
+        .expect("store unregistered provider");
+        assert_eq!(
+            db.get_session(&session.id).expect("session").provider,
+            "first-seen-provider"
+        );
 
         let finished = db
             .append_session_turn_message(

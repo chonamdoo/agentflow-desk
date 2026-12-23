@@ -5843,8 +5843,8 @@ async fn pair_telegram_sender(
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{confirmed}");
-    assert_eq!(confirmed["pairing"]["isOwner"], is_owner, "{confirmed}");
-    confirmed["pairing"]["id"]
+    assert_eq!(confirmed["record"]["isOwner"], is_owner, "{confirmed}");
+    confirmed["record"]["id"]
         .as_str()
         .expect("pairing id")
         .to_string()
