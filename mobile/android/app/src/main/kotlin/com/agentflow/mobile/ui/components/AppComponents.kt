@@ -136,6 +136,7 @@ fun ChatScreenList(
             state.scrollToItem(last)
         }
     }
+    ChatFocusEffect(conversationKey, focus, state, follow)
     LaunchedEffect(conversationKey, hasMessages, follow.followLatest) {
         if (!hasMessages || !follow.followLatest) return@LaunchedEffect
         snapshotFlow { state.layoutInfo to state.isScrollInProgress }.collect { (layout, scrolling) ->
@@ -144,7 +145,6 @@ fun ChatScreenList(
             }
         }
     }
-    ChatFocusEffect(conversationKey, focus, state, follow)
     val jumpSize = AgentFlowSpacing.s8u
     val jumpBottomInset = AgentFlowSpacing.s3u
     val jumpArea = AgentFlowSpacing.s1u + jumpSize + jumpBottomInset
