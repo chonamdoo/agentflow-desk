@@ -17,7 +17,7 @@ const LONG_WORKFLOW_LABEL: &str =
 const LONG_ERR_MSG: &str = "https://ci.internal.example.com/pipelines/nightly-regression/summary.json 실행 주기를 확인해 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(RoutineModal, SOURCES;
-    "typical", Typical, typical, || sv(&["새 스케줄 만들기", "스케줄 저장", "취소"]), None;
+    "typical", Typical, typical, || sv(&["새 스케줄 만들기", "말로 적기", "아래 칸 채우기", "스케줄 저장", "취소"]), None;
     "edit-weekly", Dense, edit_weekly, || sv(&["스케줄 편집", "스케줄 수정", "스케줄 삭제"]), None;
     "blocked", Blocked, blocked, || sv(&["새 스케줄 만들기", "E-Stop 상태에서는 일정을 저장할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["새 스케줄 만들기", LONG_WORKFLOW_LABEL, LONG_ERR_MSG]), None;
