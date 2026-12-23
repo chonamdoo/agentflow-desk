@@ -881,7 +881,10 @@ pub fn build_session_body_autonomy_input(
         } else {
             AutonomyLevel::WorkspaceAuto
         });
-    let shape_cap = session_shape_cap(role, plan_mode, body.get("forkedFrom"));
+    let forked_from = body
+        .get("forkedFrom")
+        .and_then(af_desk_db::write_sessions::normalize_forked_from_value);
+    let shape_cap = session_shape_cap(role, plan_mode, forked_from.as_ref());
     (
         AutonomyInput {
             requested,
@@ -3339,6 +3342,59 @@ mod tests {
             is_unattended_session_on_db(&db, &session),
             "DB read error during automation_runs lookup must fail closed as unattended"
         );
+    }
+
+    #[test]
+    fn a_new_chat_is_judged_by_the_origin_it_will_be_saved_with() {
+        let (_dir, db) = temp_db();
+        let settings = json!({});
+        for provider in ["claude", "acme-local"] {
+            for (origin, expected) in [
+                (
+                    json!({ "sessionId": "source", "kind": "review" }),
+                    AutonomyLevel::ReadOnly,
+                ),
+                (
+                    json!({ "session_id": "source", "kind": "side_chat" }),
+                    AutonomyLevel::ReadOnly,
+                ),
+                (json!({ "kind": "review" }), AutonomyLevel::Full),
+                (
+                    json!({ "sessionId": " ", "kind": "side_chat" }),
+                    AutonomyLevel::Full,
+                ),
+                (json!("source"), AutonomyLevel::Full),
+            ] {
+                let body = json!({
+                    "provider": provider,
+                    "role": "agent",
+                    "cwd": "/tmp",
+                    "autonomy": "full",
+                    "forkedFrom": origin,
+                });
+                let (requested, _) = build_session_body_autonomy_input(
+                    &db,
+                    &settings,
+                    &body,
+                    "agent",
+                    ElevationGrant::Owner,
+                    None,
+                );
+                assert_eq!(
+                    effective_autonomy(&requested).0,
+                    expected,
+                    "{provider} {origin}"
+                );
+                let (saved, _) = db
+                    .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                    .expect("create session");
+                assert_eq!(
+                    evaluate_session_autonomy_on_db(&db, &settings, &saved, None, None).0,
+                    expected,
+                    "{provider} {origin}"
+                );
+            }
+        }
     }
 
     #[test]
