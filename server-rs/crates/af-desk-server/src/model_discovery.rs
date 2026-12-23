@@ -1027,7 +1027,6 @@ impl ModelDiscoveryCache {
                 }
                 _ => (Vec::new(), "pending", None, None),
             };
-            let read_only = crate::providers::read_only_supported(Some(data_dir), provider);
             out.push(json!({
                 "id": id,
                 "displayName": desc.display_name,
@@ -1041,9 +1040,9 @@ impl ModelDiscoveryCache {
                     "rollback": false,
                     "fork": false,
                     "images": false,
-                    "planMode": read_only,
-                    "compact": desc.capabilities.manual_compact,
-                    "readOnly": read_only,
+                    "planMode": false,
+                    "compact": true,
+                    "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
                     "reasoningEffort": desc.models.reasoning_effort,
                     "oneShot": desc.capabilities.text_only_one_shot,
                     "mcp": true,
