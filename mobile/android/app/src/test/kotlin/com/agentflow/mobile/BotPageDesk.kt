@@ -38,6 +38,7 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
     var refusal: ParityFailureException? = null
     var body = "처음 본문"
     var revokedInList = false
+    var expiresAt: Long? = null
 
     override fun observeEvents(): Flow<DeskRealtimeEvent> = events
 
@@ -57,7 +58,7 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
         sourceKind = "page_blocks_v1",
         currentVersion = 1L,
         visibility = "private",
-        expiresAt = null,
+        expiresAt = expiresAt,
         revokedAt = if (revokedInList) 2L else null,
         createdAt = 1L,
         updatedAt = 1L,

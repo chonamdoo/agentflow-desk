@@ -108,9 +108,7 @@ class OpenBotPageScreenTest {
         assertEquals(emptyList<String>(), expired)
     }
 
-    @Test
-    fun theOpenViewerClosesWhenThePageIsRevoked() {
-        val desk = BotPageDesk()
+    private fun openViewer(desk: BotPageDesk): BotParityViewModel {
         val viewModel = BotParityViewModel(desk, desk)
         compose.setContent {
             val state by viewModel.state.collectAsState()
@@ -137,6 +135,22 @@ class OpenBotPageScreenTest {
         compose.runOnIdle { viewModel.bind(botPageHost, "b1") }
         compose.onNodeWithText("자료").performClick()
         compose.onNodeWithText("열기").performScrollTo().performClick()
+        return viewModel
+    }
+
+    @Test
+    fun theOpenViewerClosesAPageWhoseTimeHasRunOut() {
+        val desk = BotPageDesk().apply { expiresAt = System.currentTimeMillis() - 1 }
+        val viewModel = openViewer(desk)
+        compose.waitUntil(5_000) { viewModel.state.value.pagesError != null }
+        compose.onNodeWithText("처음 본문").assertDoesNotExist()
+        compose.onNodeWithText("만료된 자료라 화면에서 지웠습니다.").assertExists()
+    }
+
+    @Test
+    fun theOpenViewerClosesWhenThePageIsRevoked() {
+        val desk = BotPageDesk()
+        openViewer(desk)
         compose.onNodeWithText("처음 본문").assertExists()
 
         compose.runOnIdle {
