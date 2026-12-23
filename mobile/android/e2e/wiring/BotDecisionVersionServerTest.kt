@@ -50,7 +50,7 @@ class BotDecisionVersionServerTest : WiringServerCase() {
             owner.bots.confirmDashboard(
                 owner.host, botId, requireNotNull(previewed.preview).previewSha256, "confirm-1", null,
             ).getOrThrow()
-            owner.bots.updateDecisions(owner.host, botId, listOf(BotDashboardDecisionDraft(title = "가격"))).getOrThrow().items.single()
+            owner.bots.updateDecisions(owner.host, botId, listOf(BotDashboardDecisionDraft(title = "가격"))).getOrThrow().single()
         }
         assertNotNull(stored().decisionsVersion)
         val phone = SavedElsewhereAfterRead(owner.bots)

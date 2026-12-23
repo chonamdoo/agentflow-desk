@@ -6,7 +6,6 @@ import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardConfirmed
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
-import com.agentflow.mobile.core.model.BotDashboardDecisionList
 import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardFreshness
 import com.agentflow.mobile.core.model.BotDashboardLayout
@@ -107,7 +106,7 @@ class BotParityViewModelTest {
             botId: String,
             items: List<BotDashboardDecisionDraft>,
             expectedVersion: String?,
-        ): Result<BotDashboardDecisionList> = error("unused")
+        ): Result<List<BotDashboardDecisionItem>> = error("unused")
         override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
             Result.success(emptyList())
         override suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> =
@@ -392,7 +391,7 @@ class BotParityViewModelTest {
             botId: String,
             items: List<BotDashboardDecisionDraft>,
             expectedVersion: String?,
-        ): Result<BotDashboardDecisionList> {
+        ): Result<List<BotDashboardDecisionItem>> {
             writes += items
             versions += expectedVersion
             slowWrite?.let {
@@ -408,7 +407,7 @@ class BotParityViewModelTest {
             stored = items.map {
                 BotDashboardDecisionItem(requireNotNull(it.itemId), it.title, it.reason, it.status, it.evidenceLinks, 2L)
             }
-            return Result.success(BotDashboardDecisionList(stored, "after-save"))
+            return Result.success(stored)
         }
     }
 
@@ -638,7 +637,6 @@ class BotParityViewModelTest {
 
         assertEquals(listOf<String?>("v1", "v2"), repo.versions)
         assertEquals(listOf("resolved", "open"), shownDecisions(vm).map { it.status })
-        assertEquals("after-save", (vm.state.value.dashboard as BotDashboardSnapshot.Active).decisionsVersion)
     }
 
     @Test

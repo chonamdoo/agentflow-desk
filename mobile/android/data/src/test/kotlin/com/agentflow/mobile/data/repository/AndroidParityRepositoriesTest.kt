@@ -241,8 +241,7 @@ class AndroidParityRepositoriesTest {
                 ),
                 "v1",
             )
-            assertEquals("resolved", saved.getOrThrow().items.single().status)
-            assertEquals("v2", saved.getOrThrow().version)
+            assertEquals("resolved", saved.getOrThrow().single().status)
             val request = server.takeRequest()
             assertEquals("/api/bots/b1/dashboard/decisions", request.path)
             assertEquals(

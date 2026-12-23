@@ -477,7 +477,7 @@ class BotParityViewModel @Inject constructor(
                     _state.update { current ->
                         val shownNow = current.dashboard as? BotDashboardSnapshot.Active
                         current.copy(
-                            dashboard = shownNow?.copy(decisionItems = updated.items, decisionsVersion = updated.version)
+                            dashboard = shownNow?.copy(decisionItems = updated)
                                 ?: current.dashboard,
                         )
                     }

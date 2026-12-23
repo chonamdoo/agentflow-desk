@@ -185,12 +185,6 @@ data class BotDashboardDecisionItem(
 )
 
 @Immutable
-data class BotDashboardDecisionList(
-    val items: List<BotDashboardDecisionItem>,
-    val version: String?,
-)
-
-@Immutable
 data class BotDashboardMilestoneDraft(
     val milestoneId: String,
     val title: String,

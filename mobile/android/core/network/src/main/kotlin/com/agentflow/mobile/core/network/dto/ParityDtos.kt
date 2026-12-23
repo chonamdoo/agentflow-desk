@@ -255,7 +255,6 @@ data class DashboardDecisionsRequestDto(
 data class DashboardDecisionsResponseDto(
     val botId: String? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
-    val decisionsVersion: String? = null,
 )
 
 @Serializable
