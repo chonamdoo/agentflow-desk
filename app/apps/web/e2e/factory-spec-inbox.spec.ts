@@ -76,10 +76,36 @@ test("a spec approved or sent back from the inbox is saved and the card changes"
     await expect(page.getByTestId("spec-approval")).toContainText(saved);
     await page.getByTestId("factory-retry").click();
     await expect(page.getByTestId("factory-retry")).toHaveCount(0);
+    await expect(page.getByTestId("spec-approval")).toContainText(
+      "If spec approval is off by then, it starts right away.",
+    );
     await send("POST", "/factory/tick", {});
     expect(await spec(11)).toMatchObject({ state: "pending", feedback: "Also offer JSON" });
     await page.goto(`${server.url}/inbox`);
     await expect(card(11).getByRole("button", { name: "Approve spec" })).toBeEnabled();
+
+    await page.goto(`${server.url}/projects/${project.id}/factory/${item11}`);
+    await page.getByRole("button", { name: "Request changes" }).click();
+    const words = page.getByLabel("What to change in the spec");
+    await words.fill("Also offer CSV");
+    let refused = 0;
+    const read = `**/factory/items/${item11}`;
+    await page.route(read, (route) => {
+      refused += 1;
+      return route.fulfill({ status: 503, body: "{}" });
+    });
+    await expect
+      .poll(
+        async () => {
+          await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+          return refused;
+        },
+        { timeout: 40_000 },
+      )
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForLoadState("networkidle");
+    await expect(words).toHaveValue("Also offer CSV");
+    await page.unroute(read);
 
     await page.goto(`${server.url}/projects/${project.id}/factory/${itemId(12)}`);
     await expect(page.getByTestId("spec-approval")).toContainText("Approved by you");
