@@ -451,6 +451,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         text: String,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         account: NewChatAccount?,
+        onCreated: () -> Unit,
     ): Result<String> = runSuspendCatching {
         requireWritableHost(hostRepository)
         require(text.isNotBlank() || attachments.isNotEmpty()) { "메시지를 입력하세요" }
@@ -467,6 +468,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         check(session.projectId == projectId && session.role == "pm") {
             "열린 대화가 고른 프로젝트와 다릅니다. 새로고침한 뒤 다시 보내 주세요."
         }
+        if ((response.body()?.seq ?: 0L) > 0L) onCreated()
         dispatchSessionTurn(hostRepository, text, null, attachments) { request ->
             api.sendSessionMessage(session.id, request)
         }

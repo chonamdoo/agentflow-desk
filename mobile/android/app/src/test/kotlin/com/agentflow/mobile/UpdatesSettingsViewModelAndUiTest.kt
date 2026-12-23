@@ -30,6 +30,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AndroidAppUpdateInfo
 import com.agentflow.mobile.core.model.BrokenCliExecutable
 import com.agentflow.mobile.core.model.CapabilityAvailability
@@ -249,6 +250,48 @@ class UpdatesSettingsViewModelAndUiTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h1400dp-xhdpi")
+    fun aPickedAccountIsReleasedOnlyAfterTheNewTaskIsCreated() {
+        val host = hostProfile()
+        val snapshot = DeskSnapshot(
+            serverVersion = "1", generatedAt = "", estop = EstopState(false),
+            bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
+            notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("one", "책방", defaultProvider = "claude")),
+        )
+        val fake = FakeWorkspace().apply { editResult = Result.failure(IllegalStateException("만들지 못했어요")) }
+        val workspace = WorkspaceViewModel(fake, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val released = mutableListOf<String?>()
+        composeRule.setContent {
+            val selection = remember { mutableStateOf<String?>("one") }
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    onOpenDrawer = {},
+                    start = ProjectStart.LIST,
+                    host = host, snapshot = snapshot, online = true, scope = host.scope,
+                    selected = selection.value, onSelectProject = { selection.value = it },
+                    splitProjects = false, workspace = workspace,
+                    onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
+                    onEvidence = {}, onModels = { Result.success(emptyList()) },
+                    onBack = {}, onAllWork = {},
+                    selectedNewChatAccounts = mapOf(AccountFailoverProvider.CLAUDE to "acc-1"),
+                    holdNewChatAccounts = { { released += it } },
+                )
+            }
+        }
+        composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
+        composeRule.onNode(hasSetTextAction()).performTextInput("정리")
+        composeRule.onNodeWithText("대화 열기").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, fake.edits)
+        assertEquals(emptyList<String?>(), released)
+        fake.editResult = Result.success("task-1")
+        composeRule.onNodeWithText("대화 열기").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf<String?>("claude"), released)
+    }
+
+    @Test
     fun projectDetailCoversTabsAndBackRestoresFilterAndQuery() {
         checkProjectBack(ProjectStart.LIST)
     }
@@ -348,6 +391,7 @@ class UpdatesSettingsViewModelAndUiTest {
 
     private class FakeWorkspace : Workspace {
         var edits = 0
+        var editResult: Result<String> = Result.success("ok")
         var note: suspend (ProjectQuery.Note) -> Result<ProjectRecord> = { Result.success(ProjectRecord.Note("")) }
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = note(query as ProjectQuery.Note)
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
@@ -364,7 +408,7 @@ class UpdatesSettingsViewModelAndUiTest {
         override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success("")
         override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> {
             edits++
-            return Result.success("ok")
+            return editResult
         }
     }
 

@@ -179,6 +179,7 @@ fun BriefingScreen(
     onSelectProjectTarget: (String?) -> Unit = {},
     onConfirmProjectCandidate: (HomeProjectCandidate) -> Unit = {},
     onDismissProjectRequestCard: () -> Unit = {},
+    newChatStart: String? = null,
     onAddAttachment: (ChatAttachmentDraft) -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
     onAttachmentError: (String) -> Unit = {},
@@ -506,13 +507,15 @@ fun BriefingScreen(
             },
             leadingActionSlot = {
                 val model = selectedProject?.defaultModel?.trim()
-                if (isConnected && !hostOffline && !model.isNullOrEmpty()) {
+                val shown = newChatStart ?: model
+                if (isConnected && !hostOffline && !shown.isNullOrEmpty()) {
+                    val spoken = if (newChatStart == null) "프로젝트 기본 모델 $shown" else "새 대화 AI와 계정 $shown"
                     Text(
-                        text = model,
-                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 기본 모델 $model" },
+                        text = shown,
+                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = spoken },
                         style = MaterialTheme.typography.labelLarge,
                         color = tokens.fg,
-                        maxLines = 1,
+                        maxLines = if (newChatStart == null) 1 else 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

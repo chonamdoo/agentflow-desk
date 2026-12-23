@@ -43,12 +43,17 @@ class ChatStartTest {
     @Test
     fun withoutASavedProjectTheMostRecentConversationOpens() {
         assertEquals("b" to "b-1", start(null))
-        assertEquals("b" to "b-1", start(LastChat("removed", "a-old")))
+        assertEquals("b" to "b-1", start(LastChat("removed", "gone")))
     }
 
     @Test
-    fun aProjectWithoutConversationsStartsANewOne() {
-        assertEquals("c" to null, start(LastChat("c", null)))
+    fun anEmptyLastProjectOpensTheMostRecentConversationOfAll() {
+        assertEquals("b" to "b-1", start(LastChat("c", null)))
+    }
+
+    @Test
+    fun aNewConversationStartsOnlyWhenThereIsNoneAtAll() {
+        assertEquals("c" to null, start(LastChat("c", null), listOf(empty)))
         assertEquals("c" to null, start(null, listOf(empty)))
         assertNull(start(LastChat("a", "a-old"), emptyList()))
     }

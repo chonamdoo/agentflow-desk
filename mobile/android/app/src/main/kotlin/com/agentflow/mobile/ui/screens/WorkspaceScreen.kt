@@ -96,6 +96,7 @@ internal fun WorkspaceScreen(
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
+    holdNewChatAccounts: () -> (String?) -> Unit = { {} },
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -127,6 +128,7 @@ internal fun WorkspaceScreen(
         if (busy || !writable) return
         busy = true
         error = null
+        val accountUsed = holdNewChatAccounts()
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
@@ -140,7 +142,10 @@ internal fun WorkspaceScreen(
                     onRefresh()
                     when (change) {
                         is WorkspaceEdit.Add -> { query = ""; filter = ProjectList.ALL; open(id) }
-                        is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
+                        is WorkspaceEdit.Start -> {
+                            accountUsed(change.provider)
+                            onSession(id, project?.name.orEmpty())
+                        }
                         else -> Unit
                     }
                 }.onFailure { error = it.message }
