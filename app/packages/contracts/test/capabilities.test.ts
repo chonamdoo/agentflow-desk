@@ -90,6 +90,7 @@ describe("capability contract", () => {
       "sessions.conversation_quote",
       "sessions.approved_recall",
       "sessions.pm_work_tasks",
+      "sessions.delete",
       "lsp.manager",
       "lsp.bridge",
       "agent_config.hooks_skills_write",

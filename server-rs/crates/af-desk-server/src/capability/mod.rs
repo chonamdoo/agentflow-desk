@@ -86,6 +86,7 @@ pub enum Verb {
     GetPost,
     GetPatch,
     GetPut,
+    Delete,
     Any,
 }
 
@@ -93,6 +94,7 @@ impl Verb {
     fn accepts(self, method: &Method) -> bool {
         match self {
             Verb::Any => true,
+            Verb::Delete => *method == Method::DELETE,
             Verb::Get => *method == Method::GET || *method == Method::HEAD,
             Verb::Post => *method == Method::POST,
             Verb::GetPost => {

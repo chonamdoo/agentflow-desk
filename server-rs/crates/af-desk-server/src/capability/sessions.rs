@@ -127,6 +127,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::SessionsDelete,
+        routes: &[route(Verb::Delete, "/api/sessions/*")],
+        state: available,
+    },
+    Row {
         capability: Capability::SessionsPrFeedback,
         routes: &[],
         state: available,
