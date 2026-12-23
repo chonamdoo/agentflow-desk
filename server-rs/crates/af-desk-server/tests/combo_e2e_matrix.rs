@@ -581,6 +581,9 @@ async fn assert_pid_reaped(pid: u32, label: &str) {
     }
 }
 
+#[path = "combo_e2e_matrix/empty_project.rs"]
+mod empty_project;
+
 struct ChildSandbox {
     root: PathBuf,
     bin_dir: PathBuf,
