@@ -26,7 +26,7 @@ use super::pm_mcp::{
 use super::role_wake::{RoleTarget, TurnWake};
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
-    live_dirty_leases, plan_slices_scope_check_for_project_at_oid,
+    live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
 };
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach_plan::{
@@ -50,8 +50,7 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
-    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, detect_worktree_dirty_paths_with_timeout,
-    resolve_fork_point_with_timeout, resolve_head_oid_with_timeout,
+    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
@@ -499,15 +498,13 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
     CardLookup::Missing
 }
 
-fn diff_summary_lines(project_root: &Path, worktree: &Path) -> Result<Vec<String>, String> {
+pub(super) fn diff_summary_lines(
+    project_root: &Path,
+    worktree: &Path,
+) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let fork = resolve_fork_point_with_timeout(worktree, &head, DEFAULT_STERILE_GIT_TIMEOUT)
-        .map_err(|err| err.to_string())?;
-    let dirty =
-        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?
-            .without_harness_runtime_paths();
+    let dirty = scan_run_changes(worktree, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
