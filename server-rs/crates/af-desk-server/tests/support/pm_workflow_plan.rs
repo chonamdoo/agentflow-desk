@@ -71,12 +71,21 @@ async fn proposed_slices(fx: &Fx, seeded: &Seeded) -> Vec<Value> {
 }
 
 async fn decide(fx: &Fx, plan: &Plan) -> (StatusCode, Value) {
-    fx.api(
-        Method::POST,
-        &format!("{}/approve", plan.path),
-        Some(json!({"planSha": plan.sha})),
+    approve_with(
+        fx,
+        plan,
+        json!({"planSha": plan.sha, "compositionsShown": true}),
     )
     .await
+}
+
+async fn decide_from_an_old_app(fx: &Fx, plan: &Plan) -> (StatusCode, Value) {
+    approve_with(fx, plan, json!({"planSha": plan.sha})).await
+}
+
+async fn approve_with(fx: &Fx, plan: &Plan, body: Value) -> (StatusCode, Value) {
+    fx.api(Method::POST, &format!("{}/approve", plan.path), Some(body))
+        .await
 }
 
 async fn revise(fx: &Fx, plan: &Plan, slices: &[Value]) -> (StatusCode, Value) {
@@ -243,7 +252,7 @@ async fn plan_without_a_workflow_keeps_its_bytes_and_its_sha() {
     );
     plan.sha = revised["planSha"].as_str().expect("sha").to_string();
 
-    let (status, result) = decide(&fx, &plan).await;
+    let (status, result) = decide_from_an_old_app(&fx, &plan).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let starts = fx.af_start_lines();
     assert_eq!(starts.len(), 2, "{starts:?}");
@@ -251,6 +260,50 @@ async fn plan_without_a_workflow_keeps_its_bytes_and_its_sha() {
         starts.iter().all(|line| !line.contains("--composition")),
         "{starts:?}"
     );
+}
+
+#[tokio::test]
+async fn plan_with_a_workflow_waits_for_an_app_that_shows_it() {
+    let (fx, seeded) = workflow_fixture("wf-plan-shown", "claude").await;
+    let changes = [slice("a", None), slice("b", Some("bugfix"))];
+    let rejected = propose(&fx, &seeded, &changes).await;
+    let (status, result) = fx
+        .api(
+            Method::POST,
+            &format!("{}/reject", rejected.path),
+            Some(json!({"planSha": rejected.sha})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let mut plan = propose(&fx, &seeded, &changes).await;
+    for answer in [
+        decide_from_an_old_app(&fx, &plan).await,
+        approve_with(
+            &fx,
+            &plan,
+            json!({"planSha": plan.sha, "compositionsShown": false}),
+        )
+        .await,
+    ] {
+        assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
+        assert_eq!(
+            answer.1["error"]["code"], "composition_not_shown",
+            "{}",
+            answer.1
+        );
+        assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+        assert_eq!(proposed_slices(&fx, &seeded).await.len(), 2);
+    }
+
+    let mut cleared = slice("b", None);
+    cleared["composition"] = Value::Null;
+    let (status, revised) = revise(&fx, &plan, &[slice("a", None), cleared]).await;
+    assert_eq!(status, StatusCode::OK, "{revised}");
+    plan.sha = revised["planSha"].as_str().expect("sha").to_string();
+    let (status, result) = decide_from_an_old_app(&fx, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(fx.af_start_lines().len(), 2, "{:?}", fx.af_start_lines());
 }
 
 #[tokio::test]

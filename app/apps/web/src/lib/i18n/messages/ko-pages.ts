@@ -92,6 +92,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.swarmWorkflowPr": "PR로 끝남",
   "role.swarmWorkflowChanged":
     "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았습니다. PM에게 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowNotShown":
+    "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 앱을 새로고침하거나 업데이트한 뒤 다시 승인해 주세요.",
   "role.swarmWorkflowNotFound":
     "계획에 적힌 작업 흐름을 찾지 못했습니다. PM에게 새 계획을 요청해 주세요.",
   "role.swarmWorkflowInvalid":

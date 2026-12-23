@@ -2258,6 +2258,8 @@ pub async fn handle(
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct BatchDecision {
             plan_sha: String,
+            #[serde(default)]
+            compositions_shown: bool,
         }
         let Ok(body) = serde_json::from_slice::<BatchDecision>(ctx.body) else {
             return Some(ctx.err(
@@ -2280,17 +2282,18 @@ pub async fn handle(
             None,
         );
         let batch_id = batch.to_string();
-        let decision =
-            tokio::spawn(
-                async move { backend.decide_batch(batch_id, body.plan_sha, approve).await },
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(crate::orchestration::pm_mcp::PmToolError::new(
-                    "db_error",
-                    "Batch decision task failed",
-                ))
-            });
+        let decision = tokio::spawn(async move {
+            backend
+                .decide_batch(batch_id, body.plan_sha, approve, body.compositions_shown)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::orchestration::pm_mcp::PmToolError::new(
+                "db_error",
+                "Batch decision task failed",
+            ))
+        });
         return Some(match decision {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
             Err(err) => ctx.err(

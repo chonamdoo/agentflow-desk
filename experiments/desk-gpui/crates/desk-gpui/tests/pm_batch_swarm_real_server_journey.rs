@@ -7259,6 +7259,7 @@ pub fn run() {
                             req.plan_sha,
                             req.action,
                             req.generation,
+                            req.compositions_shown,
                         );
                         cx.notify();
                     })

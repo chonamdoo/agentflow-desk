@@ -3,6 +3,7 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 
 const REFUSAL_KEYS: ReadonlyMap<string, MessageKey> = new Map([
   ["composition_changed", "role.swarmWorkflowChanged"],
+  ["composition_not_shown", "role.swarmWorkflowNotShown"],
   ["composition_not_found", "role.swarmWorkflowNotFound"],
   ["composition_invalid", "role.swarmWorkflowInvalid"],
   ["composition_needs_managed", "role.swarmWorkflowNeedsManaged"],
@@ -21,6 +22,14 @@ export function planRefusalToast(
   const key = typeof code === "string" ? REFUSAL_KEYS.get(code) : undefined;
   if (!key) return [message, { description: summary }];
   return [t(key), { description: [summary, message].filter(Boolean).join(" · ") }];
+}
+
+export type ShownWorkflows = [] | [{ readonly compositionsShown: true }];
+
+export function shownWorkflows(
+  slices: readonly { readonly composition?: PlannedWorkflow | null }[],
+): ShownWorkflows {
+  return slices.some((slice) => slice.composition) ? [{ compositionsShown: true }] : [];
 }
 
 export function PlanWorkflow({

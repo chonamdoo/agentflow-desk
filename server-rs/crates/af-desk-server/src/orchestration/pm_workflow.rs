@@ -10,6 +10,7 @@ use crate::features::af_cli::compositions;
 
 const ROW_KIND: &str = "workflow";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
+const NOT_SHOWN: &str = "this plan chooses a workflow and this app does not show it; update the app and approve again, or reject the plan";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Agent Flow kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
 
@@ -151,6 +152,13 @@ pub(super) async fn confirm_unchanged(
         .filter(|item| item["sha256"] == planned.sha256.as_str())
         .ok_or_else(|| PmToolError::new("composition_changed", CHANGED))?;
     check_item(data_dir, project, &item, &planned.selector, worker_provider).await
+}
+
+pub(super) fn require_shown(slices: &[PmPlanSlice], shown: bool) -> Result<(), PmToolError> {
+    if shown || slices.iter().all(|slice| slice.composition.is_none()) {
+        return Ok(());
+    }
+    Err(PmToolError::new("composition_not_shown", NOT_SHOWN))
 }
 
 pub(super) fn add_to_plan(mut stored: Vec<Value>, slices: &[PmPlanSlice]) -> Vec<Value> {

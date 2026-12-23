@@ -878,6 +878,7 @@ impl DeskPmBackend {
         plan_id: String,
         sha: String,
         approve: bool,
+        compositions_shown: bool,
     ) -> Result<serde_json::Value, PmToolError> {
         let lookup = plan_id.clone();
         let plan = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
@@ -921,6 +922,7 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
             self.confirm_workflow(planned).await?;
         }

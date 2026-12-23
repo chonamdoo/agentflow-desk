@@ -28,6 +28,9 @@ pub fn explain_plan_refusal_ko(code: &str, raw: &str) -> Option<String> {
         "composition_changed" => {
             "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. PM에게 새 계획을 요청해 주세요."
         }
+        "composition_not_shown" => {
+            "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았어요. 앱을 업데이트한 뒤 다시 승인해 주세요."
+        }
         "composition_not_found" => {
             "계획에 적힌 작업 흐름을 찾지 못했어요. PM에게 새 계획을 요청해 주세요."
         }
@@ -47,12 +50,12 @@ pub fn explain_plan_refusal_ko(code: &str, raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use desk_protocol::DeskError;
-    use desk_protocol::orchestration::SwarmBatchSliceDetail;
+    use desk_protocol::orchestration::{SwarmBatchDecisionAction, SwarmBatchSliceDetail};
+    use desk_protocol::{DeskError, HostMode};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::swarm_batches::format_swarm_error_ko;
+    use crate::swarm_batches::{SwarmActionGuardInput, SwarmBatchesState, format_swarm_error_ko};
 
     fn slice_from_wire(composition: Value) -> SwarmBatchSliceDetail {
         serde_json::from_value(json!({
@@ -116,6 +119,7 @@ mod tests {
     fn explains_a_refused_workflow_and_keeps_the_original_reason() {
         for (status, code, expected) in [
             (409, "composition_changed", "바뀌었거나 지워져"),
+            (409, "composition_not_shown", "보여 주지 못해"),
             (400, "composition_not_found", "찾지 못했어요"),
             (400, "composition_invalid", "지금은 쓸 수 없어요"),
             (409, "composition_needs_managed", "관리 모드로만"),
@@ -132,5 +136,82 @@ mod tests {
             );
         }
         assert_eq!(explain_plan_refusal_ko("af_start_failed", "raw"), None);
+    }
+
+    #[test]
+    fn says_the_workflow_was_shown_only_when_approving_a_plan_that_has_one() {
+        let guard = SwarmActionGuardInput {
+            connected: true,
+            host_mode: HostMode::Normal,
+            can_start_work: true,
+            bots_estop: false,
+        };
+        let shown_after = |composition: Value, action: SwarmBatchDecisionAction| {
+            let mut state = SwarmBatchesState::default();
+            let (project, generation, epoch) = state
+                .select_project(Some("proj-1".to_string()))
+                .expect("select project");
+            let mut slice = slice_from_wire(composition);
+            slice.task = Some("작업 A".to_string());
+            let listed = serde_json::from_value(json!({"batches": [{
+                "batchId": "plan-1",
+                "planSha": "sha-1",
+                "state": "proposed",
+                "baseOid": "oid",
+                "slices": [slice],
+            }]}))
+            .expect("plans from the server");
+            assert!(state.apply_list_result(&project, generation, epoch, Ok(listed)));
+            state
+                .begin_decision("plan-1", "sha-1", action, guard)
+                .expect("decision")
+                .compositions_shown
+        };
+        let workflow = json!({
+            "selector": "bugfix",
+            "label": "버그 수정",
+            "disposition": "pr",
+            "sha256": "0f1e",
+        });
+        assert!(shown_after(
+            workflow.clone(),
+            SwarmBatchDecisionAction::Approve
+        ));
+        assert!(!shown_after(workflow, SwarmBatchDecisionAction::Reject));
+        assert!(!shown_after(Value::Null, SwarmBatchDecisionAction::Approve));
+    }
+
+    #[test]
+    fn names_the_reason_when_a_start_stops_after_approval() {
+        let mut state = SwarmBatchesState::default();
+        let (project, generation, _) = state
+            .select_project(Some("proj-1".to_string()))
+            .expect("select project");
+        let stopped = json!({
+            "slices": [{"sliceId": "slice-a", "state": "submitted", "afRunId": "run-a"}],
+            "dispatchError": {"code": "composition_changed", "message": "raw server reason"},
+        });
+
+        let _ = state.finish_decision(
+            &project,
+            "plan-1",
+            SwarmBatchDecisionAction::Approve,
+            generation,
+            Ok(serde_json::from_value(stopped.clone()).expect("decision from the server")),
+        );
+        let after_approval = state.action_notice().expect("notice").message.clone();
+        let _ = state.finish_retry(
+            &project,
+            "plan-1",
+            generation,
+            Ok(serde_json::from_value(stopped).expect("retry from the server")),
+        );
+        let after_retry = state.action_notice().expect("notice").message.clone();
+
+        assert!(after_approval.contains("시작됨 1건"), "{after_approval}");
+        for text in [after_approval, after_retry] {
+            assert!(text.contains("바뀌었거나 지워져"), "{text}");
+            assert!(text.contains("자세히: raw server reason"), "{text}");
+        }
     }
 }

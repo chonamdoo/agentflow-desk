@@ -38,6 +38,7 @@ pub struct SwarmDecisionRequest {
     pub plan_sha: String,
     pub action: SwarmBatchDecisionAction,
     pub generation: u64,
+    pub compositions_shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -876,6 +877,8 @@ impl SwarmBatchesState {
             plan_sha: batch.plan_sha.clone(),
             action,
             generation: self.project_generation,
+            compositions_shown: action == SwarmBatchDecisionAction::Approve
+                && batch.slices.iter().any(|s| s.composition.is_some()),
         })
     }
 

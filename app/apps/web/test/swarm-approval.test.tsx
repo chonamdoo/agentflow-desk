@@ -232,14 +232,20 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
         { ...gamma, composition: null },
       ] as SwarmBatchSliceDetail[],
     });
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ batches: [wireBatch] }), { status: 200 }),
+    const sent: { path: string; body: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method !== "POST") return Response.json({ batches: [wireBatch] });
+      sent.push({ path: path.split("/").at(-1) ?? "", body: JSON.parse(String(init.body)) });
+      return Response.json({ slices: [] });
+    });
+    const { listBatches, decideBatch } = httpOrchestrationApi(
+      createFetcher("http://127.0.0.1:4318"),
     );
-    const { listBatches } = httpOrchestrationApi(createFetcher("http://127.0.0.1:4318"));
 
     renderWithClient(
       <SwarmApproval projectId="p1" updatedAt="2026-12-23T01:00:00Z" />,
-      clientWithOrchestration({ listBatches }),
+      clientWithOrchestration({ listBatches, decideBatch }),
     );
 
     const builtin = await screen.findByTestId("swarm-slice-workflow-alpha");
@@ -250,11 +256,25 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
       "작업 흐름: ad-copy · PR로 끝남.agent-flow/compositions/ad-copy.yaml · 903c6b7b73db",
     );
     expect(screen.queryByTestId("swarm-slice-workflow-gamma")).toBeNull();
-    expect((screen.getByTestId("swarm-batch-approve") as HTMLButtonElement).disabled).toBe(false);
+
+    const press = async (id: string) => {
+      const button = screen.getByTestId(id) as HTMLButtonElement;
+      await waitFor(() => expect(button.disabled).toBe(false));
+      fireEvent.click(button);
+    };
+    await press("swarm-batch-approve");
+    await waitFor(() =>
+      expect(sent).toEqual([
+        { path: "approve", body: { planSha: "sha-v1", compositionsShown: true } },
+      ]),
+    );
+    await press("swarm-batch-reject");
+    await waitFor(() => expect(sent[1]).toEqual({ path: "reject", body: { planSha: "sha-v1" } }));
   });
 
   it.each([
     ["composition_changed", /계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져/],
+    ["composition_not_shown", /작업 흐름을 보여 주지 못해/],
     ["composition_not_found", /작업 흐름을 찾지 못했습니다/],
     ["composition_invalid", /작업 흐름을 지금은 쓸 수 없습니다/],
     ["composition_needs_managed", /관리 모드로만 시작할 수 있습니다/],

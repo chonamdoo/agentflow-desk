@@ -92,6 +92,8 @@ export const enPages = {
   "role.swarmWorkflowPr": "Ends with a PR",
   "role.swarmWorkflowChanged":
     "The workflow was changed or removed after this plan was made, so nothing was started. Ask the PM for a new plan.",
+  "role.swarmWorkflowNotShown":
+    "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
   "role.swarmWorkflowNotFound":
     "The workflow in this plan could not be found. Ask the PM for a new plan.",
   "role.swarmWorkflowInvalid":

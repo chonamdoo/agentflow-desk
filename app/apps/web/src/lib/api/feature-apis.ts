@@ -386,6 +386,7 @@ export interface OrchestrationApi {
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
+    shown?: { readonly compositionsShown: true },
   ): Promise<SwarmBatchDecision>;
   retryBatch(
     projectId: string,
