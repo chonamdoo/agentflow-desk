@@ -25,10 +25,12 @@ use url::Url;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::channels_ops::{IncomingChannelText, hand_over_channel_text};
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{
     PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
 };
+use crate::workflow_runtime::channel_text::ChannelHandoff;
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -1984,17 +1986,113 @@ fn build_sync_spec(
     }
 }
 
+fn allowlist_entries<'a>(allowlist: &'a Value, key: &str) -> Vec<&'a str> {
+    allowlist
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+struct TelegramHandover {
+    next_offset: Option<i64>,
+    queued: u64,
+    duplicates: u64,
+    skipped: u64,
+    waiting: Option<Value>,
+}
+
+fn json_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn hand_over_telegram_update(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    update: &Value,
+) -> Result<ChannelHandoff, af_desk_db::DbError> {
+    let message = &update["message"];
+    let (Some(text), Some(sender_id), Some(channel_id)) = (
+        message["text"].as_str(),
+        json_id(message.pointer("/from/id")),
+        json_id(message.pointer("/chat/id")),
+    ) else {
+        return Ok(ChannelHandoff::NotRun("not_a_message"));
+    };
+    let username = message.pointer("/from/username").and_then(Value::as_str);
+    let senders = allowlist_entries(&rec.allowlist, "allowlistedSenders");
+    let channels = allowlist_entries(&rec.allowlist, "allowlistedChannels");
+    let sender_listed = senders.is_empty()
+        || senders
+            .iter()
+            .any(|entry| *entry == sender_id || Some(*entry) == username);
+    let channel_listed = channels.is_empty() || channels.contains(&channel_id.as_str());
+    if !sender_listed || !channel_listed {
+        return Ok(ChannelHandoff::NotRun("not_allowlisted"));
+    }
+    let Some(sender) = run_db(ctx.db, move |db| {
+        db.find_active_channel_pairing("telegram", &sender_id)
+    })
+    .await?
+    else {
+        return Ok(ChannelHandoff::NotRun("sender_not_paired"));
+    };
+    let message_id = json_id(message.get("message_id"));
+    let incoming = IncomingChannelText {
+        provider: "telegram",
+        connector_id: Some(&rec.id),
+        channel_id: &channel_id,
+        message_id: message_id.as_deref(),
+        text,
+    };
+    hand_over_channel_text(ctx, incoming, sender).await
+}
+
+async fn hand_over_telegram_updates(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    body: &Value,
+) -> TelegramHandover {
+    let mut updates: Vec<(i64, &Value)> = body["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|update| Some((update["update_id"].as_i64()?, update)))
+        .collect();
+    updates.sort_by_key(|(id, _)| *id);
+    let mut done = TelegramHandover {
+        next_offset: rec.cursor.get("offset").and_then(Value::as_i64),
+        queued: 0,
+        duplicates: 0,
+        skipped: 0,
+        waiting: None,
+    };
+    for (update_id, update) in updates {
+        match hand_over_telegram_update(ctx, rec, update).await {
+            Ok(handoff) if !handoff.is_settled() => {
+                done.waiting = Some(handoff.to_json()["reason"].clone());
+                break;
+            }
+            Ok(ChannelHandoff::Queued(_)) => done.queued += 1,
+            Ok(ChannelHandoff::Duplicate) => done.duplicates += 1,
+            Ok(_) => done.skipped += 1,
+            Err(_) => {
+                done.waiting = Some(json!("delivery_failed"));
+                break;
+            }
+        }
+        done.next_offset = Some(update_id + 1);
+    }
+    done
+}
+
 fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64, Value) {
-    let allowed_senders: Vec<&str> = allowlist
-        .get("allowlistedSenders")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed_channels: Vec<&str> = allowlist
-        .get("allowlistedChannels")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let allowed_senders = allowlist_entries(allowlist, "allowlistedSenders");
+    let allowed_channels = allowlist_entries(allowlist, "allowlistedChannels");
 
     let items: &[Value] = match kind {
         "gmail" => body
@@ -2254,12 +2352,28 @@ pub async fn handle_connector_sync(
         return ctx.err(StatusCode::BAD_GATEWAY, "sync_failed", &redacted);
     }
 
-    let (fetched_count, rejected_count, next_cursor) =
+    let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
+    let mut delivery = None;
+    if rec.kind == "telegram" {
+        let handed = hand_over_telegram_updates(ctx, &rec, &parsed_body).await;
+        if let Some(cursor) = next_cursor.as_object_mut() {
+            cursor.remove("offset");
+            if let Some(offset) = handed.next_offset {
+                cursor.insert("offset".to_string(), json!(offset));
+            }
+        }
+        delivery = Some(json!({
+            "queued": handed.queued,
+            "duplicates": handed.duplicates,
+            "skipped": handed.skipped,
+            "waiting": handed.waiting,
+        }));
+    }
     let now_iso = millis_to_iso_utc(now_millis());
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
-        state: Some("connected".to_string()),
+        state: (rec.state != "paused").then(|| "connected".to_string()),
         last_error: Some(None),
         last_inbound_at: Some(now_iso),
         cursor_json: Some(next_cursor.clone()),
@@ -2271,17 +2385,16 @@ pub async fn handle_connector_sync(
     })
     .await;
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "fetchedCount": fetched_count,
-            "rejectedCount": rejected_count,
-            "cursor": next_cursor,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+    let mut synced = json!({
+        "ok": true,
+        "fetchedCount": fetched_count,
+        "rejectedCount": rejected_count,
+        "cursor": next_cursor,
+    });
+    if let Some(delivery) = delivery {
+        synced["delivery"] = delivery;
+    }
+    json_response_opts(StatusCode::OK, &synced, ctx.csp_host, ctx.skip_csp)
 }
 
 fn parse_preview_input(
