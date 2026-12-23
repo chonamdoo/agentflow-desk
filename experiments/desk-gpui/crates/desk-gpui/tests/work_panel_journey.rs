@@ -852,6 +852,37 @@ impl Stage<'_> {
         Ok(self.read(|app, _| find(app))?.unwrap_or_default())
     }
 
+    fn toggle_panel(&mut self) -> Result<(), String> {
+        let app = self.app.clone();
+        self.window
+            .update(self.cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.toggle_diff_pane(window, cx));
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn header_button_leads_to_the_changes_and_back(&mut self) -> Result<(), String> {
+        self.toggle_panel()?;
+        check(
+            self.read(|app, cx| !app.folded_work_list_visible(cx))?,
+            "the header button must fold the open list",
+        )?;
+        self.toggle_panel()?;
+        check(
+            self.read(|app, cx| app.right_panel_visible(cx) && !app.work_panel_folded(cx))?,
+            "the header button must still open the changed files in a narrow window",
+        )?;
+        self.shows(&["inspector-tab-changes", "inspector-tab-work"], &[])?;
+        self.press("inspector-tab-work", |app, cx| {
+            app.diff_pane
+                .update(cx, |pane, cx| pane.pick_tab(InspectorTab::Work, cx));
+        })?;
+        check(
+            self.read(|app, cx| app.folded_work_list_visible(cx))?,
+            "the work tab must open the list in the conversation",
+        )
+    }
+
     async fn viewing(&mut self, session: &str) -> Result<(), String> {
         self.until("the chosen conversation in the center", |app, _| {
             app.active_session_id.as_deref() == Some(session)
@@ -922,7 +953,7 @@ async fn the_flag_turns_the_feature_on(
     draw_window(stage.window, stage.cx)?;
     check(
         stage.read(|app, cx| !app.right_panel_visible(cx))?,
-        "an undivided conversation must not open the panel by itself",
+        "an undivided conversation without changed files must not open the panel by itself",
     )?;
     stage.lists_only(APP_SWARM).await
 }
@@ -939,7 +970,14 @@ async fn other_conversations_keep_the_provider_command(
     let project = stage.read(|app, _| app.active_project_id.clone())?;
     check(project.is_some(), "the conversation belongs to a project")?;
     stage.update(|app, cx| app.begin_new_project_task(project, None, cx))?;
-    stage.lists_only(APP_SWARM).await
+    stage.lists_only(APP_SWARM).await?;
+    let slot = stage.read(|app, _| app.session_slot.clone())?;
+    stage.update(|app, cx| app.navigate_home(&slot, cx))?;
+    let listed = stage.swarm_commands()?;
+    check(
+        listed.iter().all(|shown| shown != APP_SWARM),
+        &format!("home belongs to no project: {listed:?}"),
+    )
 }
 
 async fn a_plan_is_asked_and_approved(
@@ -1017,6 +1055,51 @@ async fn a_plan_is_asked_and_approved(
     check(
         last["status"] == "waiting",
         &format!("the last task must wait for the two before it: {last}"),
+    )
+}
+
+async fn work_without_a_conversation_is_resumed_from_its_row(
+    stage: &mut Stage<'_>,
+    world: &World<'_>,
+) -> Result<(), String> {
+    let task = world.server.task(&world.pm, "post")?;
+    let id = task["id"].as_str().unwrap_or_default().to_string();
+    check(
+        task["sessionId"].is_null(),
+        &format!("waiting work has no conversation yet: {task}"),
+    )?;
+    world.server.ok(
+        "POST",
+        &format!("/api/sessions/{}/work-tasks/{id}/pause", world.pm),
+        Some(json!({})),
+    );
+    let resumable = |app: &DeskApp, wanted: bool| {
+        app.work_board().is_some_and(|board| {
+            board
+                .tasks
+                .iter()
+                .any(|task| task.id == id && task.can_resume == wanted)
+        })
+    };
+    stage
+        .until("the waiting task paused from another device", |app, _| {
+            resumable(app, true)
+        })
+        .await?;
+    stage.shows(&["work-row-resume-", "이어서 하기"], &["work-resume"])?;
+    stage.capture("1-waiting-work-paused")?;
+    let row = id.clone();
+    stage.press(&format!("work-row-resume-{id}"), move |app, cx| {
+        app.resume_work(row, cx);
+    })?;
+    stage
+        .until("the task waiting again", |app, _| resumable(app, false))
+        .await?;
+    stage.shows(&[], &["work-row-resume-"])?;
+    let task = world.server.task(&world.pm, "post")?;
+    check(
+        task["status"] == "waiting",
+        &format!("the server must keep it waiting: {task}"),
     )
 }
 
@@ -1142,6 +1225,12 @@ async fn a_changed_file_is_counted_beside_the_work_list(
     )?;
     stage.shows(&["inspector-tab-work", "inspector-changed-count"], &[])?;
     stage.capture("4-changed-files")?;
+    stage.open(&world.plain).await?;
+    stage
+        .until("the panel opened by changed files", |app, cx| {
+            app.right_panel_visible(cx)
+        })
+        .await?;
     std::fs::remove_file(&file).map_err(|err| err.to_string())
 }
 
@@ -1343,17 +1432,7 @@ async fn narrow_window_folds_the_panel(stage: &mut Stage<'_>) -> Result<(), Stri
     )?;
     stage.shows(&["work-row-pm"], &[])?;
     stage.capture("7-narrow")?;
-    let window = stage.window;
-    let app = stage.app.clone();
-    window
-        .update(stage.cx, |_, window, cx| {
-            app.update(cx, |app, cx| app.toggle_diff_pane(window, cx));
-        })
-        .map_err(|err| err.to_string())?;
-    check(
-        stage.read(|app, cx| !app.folded_work_list_visible(cx))?,
-        "the header button must fold the list again",
-    )?;
+    stage.header_button_leads_to_the_changes_and_back()?;
     stage.resize(SIDE_PANEL_MIN_WINDOW).await?;
     check(
         stage.read(|app, cx| app.right_panel_visible(cx) && !app.work_panel_folded(cx))?,
@@ -1375,6 +1454,8 @@ async fn run_journey(
     println!("work_panel_journey: todos in the panel PASSED");
     a_plan_is_asked_and_approved(stage, world).await?;
     println!("work_panel_journey: plan and approve PASSED");
+    work_without_a_conversation_is_resumed_from_its_row(stage, world).await?;
+    println!("work_panel_journey: resume from the row PASSED");
     a_result_is_chosen(stage, world).await?;
     println!("work_panel_journey: choose a result PASSED");
     a_pm_answer_is_counted_while_away(stage, world).await?;

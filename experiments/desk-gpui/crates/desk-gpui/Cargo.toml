@@ -42,6 +42,7 @@ signal-hook = "0.4"
 [[test]]
 name = "work_panel_journey"
 path = "tests/entrypoints/run_work_panel_journey.rs"
+required-features = ["gallery-observe"]
 harness = false
 
 [[test]]

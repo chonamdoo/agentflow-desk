@@ -1871,6 +1871,14 @@ pub fn build_unfinished_work_items_resume_prompt(items: &[SessionWorkItem]) -> O
     Some(lines.join("\n"))
 }
 
+fn prompt_below_draft(draft: &str, prompt: &str) -> String {
+    match draft.trim_end() {
+        "" => prompt.to_string(),
+        written if written.ends_with(prompt) => written.to_string(),
+        written => format!("{written}\n\n{prompt}"),
+    }
+}
+
 struct SavedComposer {
     composer: ComposerBuffer,
     files: Vec<ComposerAttachment>,
@@ -2381,9 +2389,10 @@ impl ThreadPane {
         else {
             return;
         };
+        let text = prompt_below_draft(self.composer.text(), &prompt);
         self.search_focused = false;
         self.composer.clear();
-        self.composer.replace_text_in_range(None, &prompt);
+        self.composer.replace_text_in_range(None, &text);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -13710,6 +13719,10 @@ mod tests {
         assert!(prompt.contains("실기기 캡처 확인"));
         assert!(!prompt.contains("마이그레이션 완료"));
         assert!(!prompt.contains("불필요한 옵션 제거"));
+        assert_eq!(prompt_below_draft(" \n", &prompt), prompt);
+        let kept = prompt_below_draft("쓰던 글\n", &prompt);
+        assert_eq!(kept, format!("쓰던 글\n\n{prompt}"));
+        assert_eq!(prompt_below_draft(&kept, &prompt), kept);
 
         for (status, expected_label, expected_tone) in [
             ("open", "대기", StatusTone::Idle),

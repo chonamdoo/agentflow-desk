@@ -4,21 +4,6 @@ use serde_json::Value;
 use crate::client::DeskClient;
 use crate::error::DeskError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkTaskControl {
-    Pause,
-    Resume,
-}
-
-impl WorkTaskControl {
-    const fn path_segment(self) -> &'static str {
-        match self {
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkTasksUpdated {
     pub session_id: String,
@@ -57,13 +42,8 @@ impl DeskClient {
             .await
     }
 
-    pub async fn control_work_task(
-        &self,
-        session_id: &str,
-        task_id: &str,
-        control: WorkTaskControl,
-    ) -> Result<(), DeskError> {
-        let url = self.work_tasks_url(session_id, &[task_id, control.path_segment()])?;
+    pub async fn resume_work_task(&self, session_id: &str, task_id: &str) -> Result<(), DeskError> {
+        let url = self.work_tasks_url(session_id, &[task_id, "resume"])?;
         self.bots_send_json::<Value, Value>(Method::POST, url, Some(&serde_json::json!({})))
             .await
             .map(|_| ())

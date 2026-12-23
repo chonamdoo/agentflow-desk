@@ -105,6 +105,7 @@ fn reason_ko(state: WorkState, reason: Option<&str>, waiting_for: &[String]) -> 
         (WorkState::NeedsReview, "no_result") => "결과 없이 끝났어요",
         (WorkState::NeedsReview, "start_unknown") => "시작했는지 확인해 주세요",
         (WorkState::NeedsReview, "run_needs_you") => "답을 기다리고 있어요",
+        (WorkState::NeedsReview, "run_blocked") => "더 할 수 없어서 멈췄어요",
         (WorkState::NeedsReview, _) => "상태를 확인해 주세요",
         (WorkState::Paused, "estop") => "전체 정지로 멈췄어요",
         (WorkState::Paused, "server_restarted") => "서버가 다시 켜지면서 멈췄어요",
@@ -113,6 +114,7 @@ fn reason_ko(state: WorkState, reason: Option<&str>, waiting_for: &[String]) -> 
         (WorkState::Failed, "start_failed") => "시작하지 못했어요",
         (WorkState::Failed, "run_failed") => "실행하다 실패했어요",
         (WorkState::Failed, "withdrawn") => "시작하지 않고 닫았어요",
+        (WorkState::Failed, "cancelled") => "취소했어요",
         (WorkState::Failed, _) => "하다가 실패했어요",
         (WorkState::Done, _) => "끝났어요",
     }
@@ -337,6 +339,14 @@ impl WorkBoard {
         self.tasks
             .iter()
             .find(|task| task.session_id.as_deref() == Some(session_id))
+    }
+
+    pub fn has_batch(&self, batch_id: &str) -> bool {
+        self.tasks.iter().any(|task| task.batch_id == batch_id)
+    }
+
+    pub fn holds(&self, session_id: &str) -> bool {
+        self.session_id == session_id || self.task_for_session(session_id).is_some()
     }
 
     pub fn live_summary(&self) -> String {
@@ -603,11 +613,18 @@ mod tests {
             ),
             ("paused", "estop", WorkGroup::Live, "전체 정지로 멈췄어요"),
             (
+                "needs_review",
+                "run_blocked",
+                WorkGroup::Live,
+                "더 할 수 없어서 멈췄어요",
+            ),
+            (
                 "failed",
                 "withdrawn",
                 WorkGroup::Live,
                 "시작하지 않고 닫았어요",
             ),
+            ("failed", "cancelled", WorkGroup::Live, "취소했어요"),
             ("done", "", WorkGroup::Finished, "끝났어요"),
         ];
         for (status, reason, group, text) in cases {
@@ -617,6 +634,18 @@ mod tests {
             assert_eq!(parsed.state.group(), group, "{status}");
             assert_eq!(parsed.detail(), text, "{status}/{reason}");
         }
+    }
+
+    #[test]
+    fn a_board_knows_its_own_plans_and_conversations() {
+        let mut wire = task("a", "running");
+        wire["batchId"] = json!("batch-1");
+        wire["sessionId"] = json!("s-a");
+        let parsed = WorkBoard::from_wire(&board(vec![wire], 0, "r")).unwrap();
+        assert!(parsed.has_batch("batch-1"));
+        assert!(!parsed.has_batch("batch-of-another-conversation"));
+        assert!(parsed.holds("pm-1") && parsed.holds("s-a"));
+        assert!(!parsed.holds("s-elsewhere"));
     }
 
     #[test]

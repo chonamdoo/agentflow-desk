@@ -10,7 +10,6 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
 use desk_protocol::todo_items::{NewTodo, TodoChange};
-use desk_protocol::work_tasks::WorkTaskControl;
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
     AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
@@ -3232,15 +3231,16 @@ impl BackendController {
     }
 
     pub fn load_work_item_changes(&self, session_id: String, request: u64) {
-        let Some(client) = self.live_client() else {
-            return;
-        };
+        let client = self.live_client();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .session_work_item_changes(&session_id)
-                .await
-                .map_err(|e| format_work_item_error_ko(&e));
+            let result = match client {
+                Some(client) => client
+                    .session_work_item_changes(&session_id)
+                    .await
+                    .map_err(|e| format_work_item_error_ko(&e)),
+                None => Err("서버와 연결이 끊겼어요. 다시 연결한 뒤 눌러 주세요.".to_string()),
+            };
             let _ = tx
                 .send(BackendMsg::WorkItemChangesLoaded { request, result })
                 .await;
@@ -4066,7 +4066,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             let result = match backend.live_client() {
                 Some(client) => client
-                    .control_work_task(&session_id, &task_id, WorkTaskControl::Resume)
+                    .resume_work_task(&session_id, &task_id)
                     .await
                     .map_err(|err| resume_failure(&err)),
                 None => Err(ResumeFailure::Refused(
@@ -12077,6 +12077,12 @@ fn work_tasks_error_ko(err: &DeskError) -> &'static str {
     if code.contains("estop_active") {
         return "전체 정지 중이에요. 전체 정지를 푼 뒤 눌러 주세요.";
     }
+    if code.contains("work_session_archived") {
+        return "작업 대화가 보관돼 있어요. 보관을 푼 뒤 이어서 해 주세요.";
+    }
+    if code.contains("project_archived") {
+        return "프로젝트를 제거해서 이어서 할 수 없어요.";
+    }
     if err.is_request_already_settled() || err.is_request_not_found() {
         return "이미 끝난 요청이에요. 목록을 새로 읽었어요.";
     }
@@ -16258,6 +16264,37 @@ Idle: 2
         assert!(matches!(
             resume_failure(&conflict(serde_json::json!({"error": {"code": "estop_active"}}))),
             ResumeFailure::Refused(reason) if reason.contains("전체 정지")
+        ));
+    }
+
+    #[test]
+    fn resuming_archived_work_says_what_stands_in_the_way() {
+        for (code, words) in [
+            ("work_session_archived", "보관을 푼 뒤"),
+            ("project_archived", "프로젝트를 제거해서"),
+        ] {
+            assert!(matches!(
+                resume_failure(&conflict(serde_json::json!({"error": {"code": code}}))),
+                ResumeFailure::Refused(reason) if reason.contains(words)
+            ));
+        }
+    }
+
+    #[test]
+    fn reading_changes_without_a_connection_is_told() {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        backend.load_work_item_changes("s-1".to_string(), 7);
+        let told = runtime.block_on(rx.recv()).expect("an answer");
+        assert!(matches!(
+            told,
+            BackendMsg::WorkItemChangesLoaded { request: 7, result: Err(message) }
+                if message.contains("연결이 끊겼어요")
         ));
     }
 

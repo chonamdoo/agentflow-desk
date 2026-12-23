@@ -245,7 +245,6 @@ pub struct DiffPane {
     pub workbench_git: Entity<WorkbenchGitPane>,
     pub work_panel: Entity<WorkPanel>,
     work_available: bool,
-    work_tab_hidden: bool,
     workbench_git_dirty: bool,
     live_enabled: bool,
     live_runtime: Option<Arc<tokio::runtime::Runtime>>,
@@ -350,7 +349,6 @@ impl DiffPane {
             workbench_git,
             work_panel,
             work_available: false,
-            work_tab_hidden: false,
             workbench_git_dirty: false,
             live_enabled: std::env::var_os("AFDESK_BOXING_URL").is_some(),
             live_runtime: None,
@@ -916,10 +914,11 @@ impl DiffPane {
             .update(cx, |panel, cx| panel.set_theme(theme, cx));
     }
 
-    pub fn set_work_tab_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.work_tab_hidden != hidden {
-            self.work_tab_hidden = hidden;
-            cx.notify();
+    pub fn pick_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.set_tab(tab, cx);
+        if tab == InspectorTab::Work {
+            self.work_panel
+                .update(cx, |_, cx| cx.emit(WorkPanelEvent::OpenList));
         }
     }
 
@@ -2725,9 +2724,7 @@ impl DiffPane {
         ];
         if self.work_available {
             tabs.swap(0, 1);
-            if !self.work_tab_hidden {
-                tabs.insert(0, (InspectorTab::Work, "inspector-tab-work", "작업"));
-            }
+            tabs.insert(0, (InspectorTab::Work, "inspector-tab-work", "작업"));
         }
         let tabs = tabs.into_iter().map(|(tab, id, label)| {
             let selected = self.active_tab == tab;
@@ -2760,7 +2757,7 @@ impl DiffPane {
                 .when(!selected, |button| {
                     button.hover(|style| style.bg(rgb(palette.s1)).text_color(rgb(palette.fg2)))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_tab(tab, cx)))
                 .child(label)
                 .when(
                     tab == InspectorTab::Changes && changed_count > 0,

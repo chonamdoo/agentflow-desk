@@ -120,7 +120,9 @@ fn linked_prs(view: &WorkPanelView, feed: &WorkPrFeed) -> Vec<WorkPr> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkPanelEvent {
+    OpenList,
     OpenSession(String),
+    ResumeTask(String),
     ShowChanges(String),
     MergePr(i64),
 }
@@ -132,6 +134,8 @@ pub struct WorkPanelView {
     pub unread: u64,
     pub todo: TodoView,
     pub error: Option<String>,
+    pub resuming: Option<String>,
+    pub resume_error: Option<(String, String)>,
     pub now_ms: i64,
     pub registry: Arc<ProviderRegistry>,
     pub run_prs: Vec<(String, i64)>,
@@ -276,7 +280,7 @@ impl WorkPanel {
         task: &WorkTask,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let target = task.session_id.clone();
         let selected = target.as_deref() == Some(self.view.viewing.as_str());
         let name = format_provider_display_name(&self.view.registry, &task.provider);
@@ -318,7 +322,57 @@ impl WorkPanel {
                 cx.emit(WorkPanelEvent::OpenSession(target.clone()));
             }));
         }
-        row
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(self.render_resume(task, palette, cx))
+    }
+
+    fn render_resume(
+        &self,
+        task: &WorkTask,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !task.can_resume || task.session_id.is_some() {
+            return None;
+        }
+        let busy = self.view.resuming.as_deref() == Some(task.id.as_str());
+        let failed = self
+            .view
+            .resume_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == task.id)
+            .map(|(_, reason)| {
+                secondary_text(palette)
+                    .text_color(rgb(palette.failed))
+                    .child(reason.clone())
+            });
+        let task_id = task.id.clone();
+        let button = render_fixed_wrap_row_tight().child(
+            render_secondary_button(
+                SharedString::from(format!("work-row-resume-{task_id}")),
+                "이어서 하기",
+                palette,
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(WorkPanelEvent::ResumeTask(task_id.clone()));
+            })),
+        );
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .pl(px(MARK_TILE + space::S4U + space::S0_5U))
+                .pr(px(space::S2U))
+                .pb(px(space::S2U))
+                .children(failed)
+                .when(!busy, |place| place.child(button)),
+        )
     }
 
     fn render_group(

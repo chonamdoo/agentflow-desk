@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::{Provider, SIDE_PANEL_MIN_WINDOW, Server, Stage, World, check};
 use crate::DeskApp;
+use crate::diff_pane::InspectorTab;
 use crate::thread_pane::ThreadRoleKind;
 use crate::todo_section::{TodoEvent, TodoField, TodoMove, TodoSection, TodoView};
 
@@ -13,6 +14,7 @@ const RULE: &str = "모집 기간은 그대로 두기";
 const PROOF: &str = "검사 통과";
 const ELSEWHERE: &str = "포스터 올리기";
 const LEFT: &str = "안내 문자 보내기";
+const DRAFT: &str = "쓰던 글";
 
 pub(super) fn write_rules(provider: &Provider) {
     provider.rule(
@@ -156,6 +158,15 @@ async fn the_card_opens_the_list(stage: &mut Stage<'_>, world: &World<'_>) -> Re
             "the card must open and close the list in a narrow window",
         )?;
     }
+    stage.toggle_panel()?;
+    stage.press("inspector-tab-work", |app, cx| {
+        app.diff_pane
+            .update(cx, |pane, cx| pane.pick_tab(InspectorTab::Work, cx));
+    })?;
+    stage.header_button_leads_to_the_changes_and_back()?;
+    stage.shows(&["todo-add"], &[])?;
+    stage.capture("0-todos-in-a-narrow-window")?;
+    stage.toggle_panel()?;
     stage.resize(1440.0).await?;
     stage.press(&open, |app, cx| app.open_todo_list(cx))?;
     check(
@@ -285,6 +296,12 @@ async fn what_is_left_can_be_continued(
     let path = format!("/api/sessions/{session}/work-items");
     server.ok("POST", &path, Some(json!({"title": LEFT})));
     reaches(stage, server, session, LEFT, "open").await?;
+    stage.update(|app, cx| {
+        app.thread_pane.update(cx, |pane, _| {
+            pane.composer.clear();
+            pane.composer.replace_text_in_range(None, DRAFT);
+        });
+    })?;
     stage.press("todo-continue", |app, cx| {
         app.on_todo_event(&TodoEvent::Continue, cx);
     })?;
@@ -292,7 +309,10 @@ async fn what_is_left_can_be_continued(
         .until("what is left written in the composer", |app, cx| {
             let pane = app.thread_pane.read(cx);
             let text = pane.composer.text();
-            text.contains(LEFT) && !text.contains(TITLE) && !text.contains(ELSEWHERE)
+            text.starts_with(DRAFT)
+                && text.contains(LEFT)
+                && !text.contains(TITLE)
+                && !text.contains(ELSEWHERE)
         })
         .await?;
     stage.update(|app, cx| {

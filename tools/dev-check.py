@@ -30,6 +30,7 @@ TASKS = {
 
 GPUI_OBSERVE_SCRIPT = "tools/gallery/apply-gpui-observe.sh"
 GPUI_OBSERVE_PATCH = "tools/gallery/gpui-observe.patch"
+GPUI_OBSERVED_TESTS = ("settings_pane_layout", "work_panel_journey")
 
 READS = {
     "web": ("app", "design", "docs"),
@@ -497,7 +498,7 @@ def gpui_observe_required(task, args):
 
     if all_tests or not (named_tests or other_targets):
         return True
-    return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
+    return any(fnmatch.fnmatchcase(test, name) for test in GPUI_OBSERVED_TESTS for name in named_tests)
 
 
 def gpui_observe_inputs():
