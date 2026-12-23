@@ -31,6 +31,7 @@ use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
+use crate::features::af_cli::queue_start::{QueueRound, QueueStarter};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport,
@@ -863,6 +864,7 @@ pub struct AfAttachSupervisor {
     changes: watch::Sender<u64>,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
+    queue: QueueStarter,
     shutting_down: AtomicBool,
     term_signals_sent: AtomicU64,
     inner: Mutex<AttachInner>,
@@ -914,6 +916,7 @@ impl AfAttachSupervisor {
             changes,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
+            queue: QueueStarter::default(),
             shutting_down: AtomicBool::new(false),
             term_signals_sent: AtomicU64::new(0),
             inner: Mutex::new(AttachInner::default()),
@@ -1483,6 +1486,16 @@ impl AfAttachSupervisor {
         let Ok(board) = parse_all_board_snapshot(&board_out.stdout) else {
             return AttachTickReport::default();
         };
+        self.queue.spawn_round(QueueRound {
+            all_board: board_out.stdout,
+            host_id: host_id.clone(),
+            home_dir: self.home_dir.clone(),
+            db: self.db.clone(),
+            host_mode: self.host_mode.clone(),
+            publish_credential: self.publish_credential.clone(),
+            stops: [self.shutdown_rx.clone(), self.local_stop_tx.subscribe()],
+            wake: Arc::clone(&self.wake),
+        });
 
         let present_runs = collect_board_runs(&board);
         let existing_worktrees = collect_existing_worktrees(&board);

@@ -5802,3 +5802,251 @@ async fn tick_attach_running(attach: &Arc<AfAttachSupervisor>, run: &String) {
         "{run} was not attached: {report:?}"
     );
 }
+
+impl AttachFixture {
+    async fn start_card(&self, card: &str, provider: &str) {
+        self.request(
+            Method::POST,
+            "/api/af/start",
+            json!({
+                "project": self.af.state.display().to_string(),
+                "card": card,
+                "task": format!("work on {card}"),
+                "provider": provider,
+                "effort": "high",
+                "human": false,
+            }),
+        )
+        .await;
+    }
+
+    fn queued(&self) -> usize {
+        fs::read_dir(self.af.state.join("queue")).map_or(0, |entries| entries.flatten().count())
+    }
+
+    fn runs_by_origin(&self) -> Vec<(String, String)> {
+        let mut runs: Vec<String> = fs::read_dir(self.af.state.join("runs"))
+            .expect("runs")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        runs.sort();
+        runs.into_iter()
+            .map(|run| (self.af.run_file(&run, "origin"), run))
+            .collect()
+    }
+
+    fn origins(&self) -> Vec<String> {
+        self.runs_by_origin()
+            .into_iter()
+            .map(|(origin, _)| origin)
+            .collect()
+    }
+
+    fn end_run(&self, origin: &str) {
+        let (_, run) = self
+            .runs_by_origin()
+            .into_iter()
+            .find(|(found, _)| found == origin)
+            .expect("run of the origin");
+        fs::write(self.af.state.join("runs").join(run).join("desired"), "done")
+            .expect("end the run");
+    }
+
+    fn start_calls(&self, origin: &str) -> Vec<Vec<String>> {
+        self.af
+            .calls_of(("start", ""))
+            .into_iter()
+            .filter(|call| call.flag("--origin") == Some(origin))
+            .map(|call| {
+                let mut target = Vec::new();
+                let mut rest = Vec::new();
+                let mut args = call.argv.into_iter();
+                while let Some(arg) = args.next() {
+                    if matches!(arg.as_str(), "--request-id" | "--origin" | "--host") {
+                        target.push(format!("{arg} {}", args.next().unwrap_or_default()));
+                    } else {
+                        rest.push(arg);
+                    }
+                }
+                target.sort();
+                target.into_iter().chain(rest).collect()
+            })
+            .collect()
+    }
+
+    async fn tick_until_origin_runs(&self, origin: &str) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !self.origins().iter().any(|found| found == origin) {
+            assert!(Instant::now() < deadline, "{origin} was not started");
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn tick_and_settle(&self) {
+        let attach = self.server().af_attach().expect("attach supervisor");
+        for _ in 0..3 {
+            attach.tick_once().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+async fn full_fixture(tag: &str) -> AttachFixture {
+    let fx = AttachFixture::start_with(
+        tag,
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    init_git_repo_with_fixed_commit(&fx.af.state);
+    fx.af.knob("turns_to_done", "1000");
+    fx.af.knob("max_live_runs", "2");
+    for card in ["first", "second"] {
+        fx.start_card(card, "claude").await;
+    }
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+    fx
+}
+
+#[tokio::test]
+async fn queued_start_runs_in_order_with_its_own_choices_when_a_slot_frees() {
+    let mut fx = full_fixture("queue-order").await;
+    for (card, provider) in [("third", "codex"), ("fourth", "claude")] {
+        fx.start_card(card, provider).await;
+    }
+    let unseen = fx.af.run(&[
+        "start",
+        "--request-id",
+        "0190a1b2-c3d4-4e5f-8a9b-0000000000aa",
+        "--origin",
+        "card:fifth",
+        "--host",
+        FAKE_HOST_ID,
+        "--provider",
+        "never-seen-provider",
+        "--model",
+        "worker=local-model",
+        "work on fifth",
+    ]);
+    assert_eq!(unseen.status.code(), Some(2), "{unseen:?}");
+    fx.tick_and_settle().await;
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+
+    assert_eq!(fx.queued(), 3);
+
+    let mut expected = vec!["card:first".to_string(), "card:second".to_string()];
+    for (ended, next, provider) in [
+        ("card:first", "card:third", "codex"),
+        ("card:second", "card:fourth", "claude"),
+        ("card:third", "card:fifth", "never-seen-provider"),
+    ] {
+        fx.end_run(ended);
+        fx.tick_until_origin_runs(next).await;
+        fx.tick_and_settle().await;
+        expected.push(next.to_string());
+        assert_eq!(fx.origins(), expected);
+        let calls = fx.start_calls(next);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0], calls[1]);
+        let (_, run) = fx.runs_by_origin().pop().expect("last run");
+        assert_eq!(fx.af.run_file(&run, "provider"), provider);
+    }
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_survives_a_restart_and_a_wiped_server_db() {
+    let mut fx = full_fixture("queue-wipe").await;
+    fx.start_card("third", "claude").await;
+    fx.shutdown_server().await;
+    for db_file in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
+        let _ = fs::remove_file(fx.data_dir.join(db_file));
+    }
+    fx.end_run("card:first");
+    fx.restart_server(HostMode::Normal, Some(manual_attach_config()))
+        .await;
+    fx.tick_until_origin_runs("card:third").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.origins(), ["card:first", "card:second", "card:third"]);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_leaves_cancelled_refused_held_and_foreign_requests_alone() {
+    let mut fx = full_fixture("queue-skip").await;
+    for card in ["cancelled", "refused", "elsewhere", "factory", "waiting"] {
+        fx.start_card(card, "claude").await;
+    }
+    for entry in fs::read_dir(fx.af.state.join("queue"))
+        .expect("queue")
+        .flatten()
+    {
+        let write = |name: &str, value: &str| {
+            fs::write(entry.path().join(name), value).expect("change the request");
+        };
+        match fs::read_to_string(entry.path().join("origin"))
+            .expect("origin")
+            .as_str()
+        {
+            "card:cancelled" => write("state", "cancelled"),
+            "card:refused" => write("refused", "dirty_leader"),
+            "card:elsewhere" => write("host", "0190a1b2-c3d4-7e5f-8a9b-00000000beef"),
+            "card:factory" => write("origin", "issue:7"),
+            _ => {}
+        }
+    }
+    assert_eq!(fx.queued(), 5);
+    let before = fx.af.calls_of(("start", "")).len();
+    fx.end_run("card:first");
+    fx.end_run("card:second");
+
+    fx.af.knob("hold", "1");
+    fx.tick_and_settle().await;
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before);
+    fs::remove_file(fx.af.state.join("hold")).expect("release the hold");
+
+    for active in [true, false] {
+        let (st, estop) = fx
+            .request(Method::POST, "/api/bots/estop", json!({ "active": active }))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{estop}");
+        if active {
+            fx.tick_and_settle().await;
+            assert_eq!(fx.af.calls_of(("start", "")).len(), before);
+        }
+    }
+
+    fx.tick_until_origin_runs("card:waiting").await;
+    fx.tick_and_settle().await;
+    assert_eq!(fx.origins(), ["card:first", "card:second", "card:waiting"]);
+    assert_eq!(fx.af.calls_of(("start", "")).len(), before + 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
+    let mut fx = full_fixture("queue-busy").await;
+    fx.start_card("third", "claude").await;
+    fx.af.knob("capacity_unknown", "1");
+    fx.tick_and_settle().await;
+    assert!(fx.start_calls("card:third").len() > 1);
+
+    fx.end_run("card:first");
+    fx.af.knob("start_busy", "1");
+    let refused_calls = fx.start_calls("card:third").len();
+    fx.tick_and_settle().await;
+    assert!(fx.start_calls("card:third").len() > refused_calls);
+    assert_eq!(fx.origins(), ["card:first", "card:second"]);
+    let (st, state) = fx.request(Method::GET, "/api/af/state", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    assert_eq!(state["attach"]["blocked"], json!([]));
+
+    fs::remove_file(fx.af.state.join("start_busy")).expect("no longer busy");
+    fx.tick_until_origin_runs("card:third").await;
+    fx.shutdown_server().await;
+}
