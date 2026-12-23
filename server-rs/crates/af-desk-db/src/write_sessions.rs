@@ -637,6 +637,27 @@ pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
+impl DeskDb {
+    pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
+        let folders = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, path FROM projects \
+                 UNION SELECT project_id, worktree_path FROM sessions \
+                 WHERE project_id IS NOT NULL AND worktree_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(folders
+            .into_iter()
+            .filter(|(_, folder)| project_path_covers_cwd(folder, candidate))
+            .max_by_key(|(_, folder)| Path::new(folder).components().count())
+            .map(|(project_id, _)| project_id))
+    }
+}
+
 pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
@@ -5377,6 +5398,16 @@ impl DeskDb {
         status: &str,
         resolution: Option<&Value>,
     ) -> Result<usize, DbError> {
+        self.mutate_inbox_items_in_projects(ids, status, resolution, None)
+    }
+
+    pub fn mutate_inbox_items_in_projects(
+        &self,
+        ids: &[String],
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
         let res_str = json_text(resolution);
@@ -5386,14 +5417,19 @@ impl DeskDb {
         } else {
             None
         };
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
+        let update_sql = format!(
+            "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
+             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
+            crate::read::row_or_session_in_allowed_projects("inbox_items", 6)
+        );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut count = 0usize;
                 for item_id in &owned_ids {
                     let changed = tx.execute(
-                        "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
-                         resolved_at = ?4, updated_at = ?5 WHERE id = ?1",
-                        params![item_id, target_status, res_str, resolved_at, now],
+                        &update_sql,
+                        params![item_id, target_status, res_str, resolved_at, now, allowed],
                     )?;
                     if changed > 0 {
                         count += changed;
@@ -5411,15 +5447,23 @@ impl DeskDb {
         })
     }
 
-    pub fn retry_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
+    pub fn retry_inbox_item(
+        &self,
+        id: &str,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxItemRecord, DbError> {
         let iid = id.to_string();
         let now = now_iso();
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
-                    "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
-                     resolved_at = NULL, updated_at = ?2 WHERE id = ?1",
-                    params![iid, now],
+                    &format!(
+                        "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
+                         resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
+                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
+                    ),
+                    params![iid, now, allowed],
                 )?;
                 if changed == 0 {
                     return Err(DbError::NotFound {
@@ -5545,15 +5589,21 @@ impl DeskDb {
         })
     }
 
-    pub fn list_notices(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let pid = project_id.map(ToString::to_string);
+    pub fn list_notices(
+        &self,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, type, target, project_id, session_id, notice, created_at, delivered_at, not_before \
-                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC LIMIT 200",
-            )?;
+                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) AND {} \
+                 ORDER BY created_at DESC LIMIT 200",
+                crate::read::row_or_session_in_allowed_projects("notices", 2)
+            ))?;
             let rows = stmt
-                .query_map([pid.as_deref()], |r| {
+                .query_map(params![project_id, allowed], |r| {
                     let notice_raw: String = r.get(5)?;
                     let notice_json: Value =
                         serde_json::from_str(&notice_raw).unwrap_or(Value::String(notice_raw));
@@ -8718,7 +8768,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions().unwrap();
+        let resumable = db.list_resumable_sessions(None).unwrap();
         assert!(
             resumable
                 .iter()
