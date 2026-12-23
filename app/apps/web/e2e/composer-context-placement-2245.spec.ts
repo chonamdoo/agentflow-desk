@@ -143,8 +143,6 @@ process.stdout.write(JSON.stringify({
       });
       expect(sessionContext.source).toBe("plus_extras");
       await expect(sessionContext.surface.getByTestId("context-window-reading")).toBeVisible();
-      await expect(sessionContext.surface.getByTestId("session-compaction-controls")).toBeHidden();
-      await sessionContext.surface.getByTestId("session-compaction-override").click();
       await expect(sessionContext.surface.getByTestId("context-compaction-source")).toBeVisible();
       await expect(sessionContext.surface.getByTestId("session-compaction-controls")).toBeVisible();
       await sessionContext.close();

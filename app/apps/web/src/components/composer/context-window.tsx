@@ -6,7 +6,7 @@ import type {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ChevronRight, FoldVertical } from "lucide-react";
+import { FoldVertical } from "lucide-react";
 import { useId, useState } from "react";
 import { toast } from "sonner";
 import { Button, Input } from "@/components/ui/design-system";
@@ -397,24 +397,22 @@ export function ComposerContextToolsButton({
   );
 }
 
-export function ContextWindow({
-  session,
-  showPolicy = false,
-}: {
-  session: Session;
-  showPolicy?: boolean;
-}) {
+export function ContextWindow({ session }: { session: Session }) {
   const usage = useContextReading({ session });
-  return <ContextPanel usage={usage} showPolicy={showPolicy} />;
+  return <ContextPanel usage={usage} />;
 }
 
-function ContextPanel({
-  usage,
-  showPolicy = false,
-}: {
-  usage: ReturnType<typeof useContextReading>;
-  showPolicy?: boolean;
-}) {
+function idleCompactionText(idle: SessionIdleCompaction, isKo: boolean): string {
+  const base = isKo
+    ? `쉬는 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
+    : `Compact idle conversations early · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
+  if (idle.wouldTrigger !== true) return base;
+  return isKo
+    ? `${base} · 다음 메시지를 보낼 때 먼저 압축`
+    : `${base} · compacts before your next message`;
+}
+
+function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const {
@@ -427,6 +425,8 @@ function ContextPanel({
     sessionUsage,
     compaction,
   } = usage;
+  const thresholdPercent = compaction?.thresholdPercent ?? null;
+  const thresholdTokens = compaction?.thresholdTokens ?? null;
   const hasCumulativeTotals =
     sessionUsage !== undefined &&
     sessionUsage.totals.turns > 0 &&
@@ -491,113 +491,70 @@ function ContextPanel({
           <SessionTotalTokensText sessionId={sessionId} conversationId={conversationId} />
         </div>
       )}
-      {session ? (
-        <>
-          <Link
-            to="/settings/$section"
-            params={{ section: "general" }}
-            hash={COMPACTION_SETTINGS_ANCHOR}
-            data-testid="open-compaction-settings"
-            className="inline-flex text-2xs text-primary hover:underline"
+      {session && (
+        <Link
+          to="/settings/$section"
+          params={{ section: "general" }}
+          hash={COMPACTION_SETTINGS_ANCHOR}
+          data-testid="open-compaction-settings"
+          className="inline-flex text-2xs text-primary hover:underline"
+        >
+          {isKo ? "압축 설정 열기" : "Open compaction settings"}
+        </Link>
+      )}
+      {compaction && (session || compaction.owner === "desk") && (
+        <div className="space-y-(--s1u) pt-(--s0_5u)">
+          {thresholdPercent !== null ? (
+            <div
+              data-testid="context-compaction-policy"
+              data-compaction-source={compaction.source}
+              data-compaction-owner={compaction.owner}
+              className="text-3xs text-muted-foreground/90 tabular-nums"
+            >
+              {isKo ? "자동 압축 기준" : "Auto-compact at"} {thresholdPercent}%
+              {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
+              {compaction.wouldTrigger ? (isKo ? " · 기준 도달" : " · threshold reached") : ""}
+            </div>
+          ) : compaction.source === "desk_bot_window" ? (
+            <div
+              data-testid="context-compaction-policy"
+              data-compaction-source={compaction.source}
+              data-compaction-owner={compaction.owner}
+              className="text-3xs text-muted-foreground/90 tabular-nums"
+            >
+              {isKo
+                ? `최근 ${compaction.recentMessagesWindow ?? 20}개 메시지 유지 · 전역 사용자 임계값 미적용`
+                : `Last ${compaction.recentMessagesWindow ?? 20} messages · Global user threshold not applied`}
+            </div>
+          ) : null}
+          <div
+            data-testid="context-compaction-source"
+            data-compaction-source={compaction.source}
+            data-compaction-owner={compaction.owner}
+            className="text-3xs text-muted-foreground/80 tabular-nums"
           >
-            {isKo ? "압축 설정 열기" : "Open compaction settings"}
-          </Link>
-          {compaction &&
-            (showPolicy ? (
-              <CompactionPolicy session={session} compaction={compaction} />
-            ) : (
-              !session.archivedAt && (
-                <details data-testid="session-compaction-override" className="group">
-                  <summary className="flex cursor-pointer list-none items-center gap-(--s1u) text-2xs text-muted-foreground hover:text-foreground">
-                    <ChevronRight
-                      aria-hidden="true"
-                      className="size-[var(--sz-icon-sm)] transition-transform group-open:rotate-90"
-                    />
-                    {isKo ? "이 대화만 다르게" : "Different for this conversation"}
-                  </summary>
-                  <CompactionPolicy session={session} compaction={compaction} />
-                </details>
-              )
-            ))}
-        </>
-      ) : (
-        compaction?.owner === "desk" && <CompactionPolicy compaction={compaction} />
+            {compactionSourceLabel(compaction, isKo)}
+          </div>
+          <div
+            data-testid="context-compaction-counts"
+            data-compaction-count-status={compaction.countStatus ?? "exact"}
+            className="text-3xs text-muted-foreground/75 tabular-nums"
+          >
+            {compactionCountsText(compaction, isKo)}
+          </div>
+          {compaction.idle && (
+            <div
+              data-testid="context-compaction-idle"
+              className="text-3xs text-muted-foreground/80 tabular-nums"
+            >
+              {idleCompactionText(compaction.idle, isKo)}
+            </div>
+          )}
+          {session && !session.archivedAt && (
+            <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
+          )}
+        </div>
       )}
     </section>
-  );
-}
-
-function idleCompactionText(idle: SessionIdleCompaction, isKo: boolean): string {
-  const base = isKo
-    ? `쉬는 대화 미리 압축 · ${idle.minUsedPercent}% 이상 · ${idle.idleCompactCount}회`
-    : `Compact idle conversations early · from ${idle.minUsedPercent}% · ${idle.idleCompactCount} times`;
-  if (idle.wouldTrigger !== true) return base;
-  return isKo
-    ? `${base} · 다음 메시지를 보낼 때 먼저 압축`
-    : `${base} · compacts before your next message`;
-}
-
-function CompactionPolicy({
-  session,
-  compaction,
-}: {
-  session?: Session;
-  compaction: SessionCompactionPolicy;
-}) {
-  const { lang } = useI18n();
-  const isKo = lang === "ko";
-  const { thresholdPercent, thresholdTokens, idle } = compaction;
-  return (
-    <div className="space-y-(--s1u) pt-(--s0_5u)">
-      {thresholdPercent !== null ? (
-        <div
-          data-testid="context-compaction-policy"
-          data-compaction-source={compaction.source}
-          data-compaction-owner={compaction.owner}
-          className="text-3xs text-muted-foreground/90 tabular-nums"
-        >
-          {isKo ? "자동 압축 기준" : "Auto-compact at"} {thresholdPercent}%
-          {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
-          {compaction.wouldTrigger ? (isKo ? " · 기준 도달" : " · threshold reached") : ""}
-        </div>
-      ) : compaction.source === "desk_bot_window" ? (
-        <div
-          data-testid="context-compaction-policy"
-          data-compaction-source={compaction.source}
-          data-compaction-owner={compaction.owner}
-          className="text-3xs text-muted-foreground/90 tabular-nums"
-        >
-          {isKo
-            ? `최근 ${compaction.recentMessagesWindow ?? 20}개 메시지 유지 · 전역 사용자 임계값 미적용`
-            : `Last ${compaction.recentMessagesWindow ?? 20} messages · Global user threshold not applied`}
-        </div>
-      ) : null}
-      <div
-        data-testid="context-compaction-source"
-        data-compaction-source={compaction.source}
-        data-compaction-owner={compaction.owner}
-        className="text-3xs text-muted-foreground/80 tabular-nums"
-      >
-        {compactionSourceLabel(compaction, isKo)}
-      </div>
-      <div
-        data-testid="context-compaction-counts"
-        data-compaction-count-status={compaction.countStatus ?? "exact"}
-        className="text-3xs text-muted-foreground/75 tabular-nums"
-      >
-        {compactionCountsText(compaction, isKo)}
-      </div>
-      {idle && (
-        <div
-          data-testid="context-compaction-idle"
-          className="text-3xs text-muted-foreground/80 tabular-nums"
-        >
-          {idleCompactionText(idle, isKo)}
-        </div>
-      )}
-      {session && !session.archivedAt && (
-        <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
-      )}
-    </div>
   );
 }

@@ -1,7 +1,7 @@
 import { SessionUsage } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextWindow } from "@/components/composer/context-window";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -188,15 +188,13 @@ describe("compaction in the usage window", () => {
     });
   }
 
-  it("keeps the policy folded and links to the place in settings", async () => {
+  it("shows this conversation's own controls without opening anything", async () => {
     vi.spyOn(mockUsageApi, "session").mockResolvedValue(usage());
     renderWithClient(<ContextWindow session={session} />, createMockClient(), { withRouter: true });
 
-    const fold = (await screen.findByTestId("session-compaction-override")) as HTMLDetailsElement;
-    expect(fold.open).toBe(false);
-    expect(within(fold).getByTestId("context-compaction-policy")).toBeTruthy();
-    expect(within(fold).getByTestId("session-compaction-controls")).toBeTruthy();
-    expect(screen.getByTestId("context-window-reading").closest("details")).toBeNull();
+    const controls = await screen.findByTestId("session-compaction-controls");
+    expect(controls.closest("details")).toBeNull();
+    expect(screen.getByTestId("context-compaction-policy").closest("details")).toBeNull();
     expect(screen.queryByTestId("context-compaction-idle")).toBeNull();
     expect(screen.getByTestId("open-compaction-settings").getAttribute("href")).toBe(
       `/settings/general#${COMPACTION_SETTINGS_ANCHOR}`,
@@ -207,7 +205,7 @@ describe("compaction in the usage window", () => {
     vi.spyOn(mockUsageApi, "session").mockResolvedValue(
       usage({ wouldTrigger: true, blockedReason: null }),
     );
-    renderWithClient(<ContextWindow session={session} showPolicy />, createMockClient(), {
+    renderWithClient(<ContextWindow session={session} />, createMockClient(), {
       withRouter: true,
     });
     const line = await screen.findByTestId("context-compaction-idle");
@@ -219,7 +217,7 @@ describe("compaction in the usage window", () => {
     vi.spyOn(mockUsageApi, "session").mockResolvedValue(
       usage({ wouldTrigger: false, blockedReason: "cache_alive" }),
     );
-    renderWithClient(<ContextWindow session={session} showPolicy />, createMockClient(), {
+    renderWithClient(<ContextWindow session={session} />, createMockClient(), {
       withRouter: true,
     });
     expect((await screen.findByTestId("context-compaction-idle")).textContent).toBe(

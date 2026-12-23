@@ -727,7 +727,6 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await expect(
       desktopComposerContext.surface.getByTestId("context-window-reading"),
     ).toBeVisible();
-    await desktopComposerContext.surface.getByTestId("session-compaction-override").click();
     await expect(
       desktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
@@ -792,7 +791,6 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     });
     expect(touchComposerContext.source).toBe("plus_extras");
     await expect(touchComposerContext.surface.getByTestId("context-window-reading")).toBeVisible();
-    await touchComposerContext.surface.getByTestId("session-compaction-override").click();
     await expect(
       touchComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
@@ -988,9 +986,6 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-window-reading"),
     ).toBeVisible();
-    await restartedDesktopComposerContext.surface
-      .getByTestId("session-compaction-override")
-      .click();
     await expect(
       restartedDesktopComposerContext.surface.getByTestId("context-compaction-policy"),
     ).toBeVisible();
