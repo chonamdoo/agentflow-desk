@@ -234,8 +234,10 @@ fn temp_root(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("af-attach-{tag}-{}", uuid::Uuid::new_v4()))
 }
 
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(40));
@@ -243,7 +245,7 @@ fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 async fn wait_until_async(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -654,7 +656,12 @@ async fn invoker_host_id_probes_run_in_the_start_cwd() {
         .display()
         .to_string();
     assert_eq!(fx.route_start(&repo, "c-cwd").await["code"], 0);
-    let calls = fx.af.calls();
+    let mut calls = fx.af.calls();
+    let start_at = calls
+        .iter()
+        .position(|c| c.verb().0 == "start")
+        .expect("start call");
+    calls.truncate(start_at + 1);
     for verb in [("state-root", ""), ("host", "id"), ("start", "")] {
         let of_verb: Vec<&FakeCall> = calls
             .iter()

@@ -69,6 +69,7 @@ export interface GenUiFormField {
   defaultValue?: string;
   placeholder?: string;
   required?: boolean;
+  control?: "checkbox";
   bindingPath?: string;
   checks?: readonly A2UiCheckRule[];
   labelExpr?: unknown;
@@ -214,7 +215,7 @@ export type GenUiBlock = GenUiAllowedBlock | GenUiUnknownBlock;
 
 const FORBIDDEN_APPROVAL_LABEL_RE = /(?:승인|허용|확인|approve|allow|confirm)/i;
 
-function resolveFieldKey(field: GenUiFormField, index: number): string {
+export function resolveFieldKey(field: Pick<GenUiFormField, "name" | "id">, index: number): string {
   const key = field.name?.trim() || field.id?.trim();
   return key && key.length > 0 ? key : `field_${index}`;
 }
@@ -425,6 +426,30 @@ function attachCompiledBlockDecisionMetadata(
   return block;
 }
 
+function fieldText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  return typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
+}
+
+function normalizeFormField(raw: unknown, index: number): GenUiFormField {
+  const source = raw as GenUiFormField & { type?: unknown; checked?: unknown };
+  const field = {
+    ...source,
+    label: fieldText(source.label)?.trim() || resolveFieldKey(source, index),
+    value: fieldText(source.value),
+    defaultValue: fieldText(source.defaultValue),
+  };
+  const type = typeof field.type === "string" ? field.type.trim().toLowerCase() : "";
+  if (type !== "checkbox" && type !== "boolean") return field;
+  const checked: unknown = source.checked ?? source.value ?? source.defaultValue;
+  return {
+    ...field,
+    value: checked === true ? "true" : "false",
+    required: false,
+    control: "checkbox",
+  };
+}
+
 export function normalizeServerGenUiBlock(
   raw: Record<string, unknown> | readonly unknown[],
   fallbackBlockId?: string,
@@ -513,7 +538,7 @@ export function normalizeServerGenUiBlock(
       title,
       subtitle,
       submitLabel: typeof record.submitLabel === "string" ? record.submitLabel : undefined,
-      fields: rawFields as GenUiFormField[],
+      fields: rawFields.map(normalizeFormField),
     };
     return attachCompiledBlockDecisionMetadata(block, record);
   }
@@ -895,6 +920,42 @@ function GenUiFormRenderer({
         const errors = fieldErrorsByKey.get(key) ?? [];
         const showError = (touchedFields[key] || submitAttempted) && errors.length > 0;
         const fieldId = `genui-field-${formInstanceId}-${resolvedBlockId ?? "form"}-${key}`;
+        const errorNote = showError && (
+          <span role="alert" data-slot="genui-field-error" className="t-3xs text-failed">
+            {errors[0]}
+          </span>
+        );
+        const change = (nextValue: string, modelValue: unknown) => {
+          if (controlsLocked) return;
+          setTouchedFields((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+          setValues((prev) => ({ ...prev, [key]: nextValue }));
+          const path = field.bindingPath;
+          if (path) setDataModel((prev) => setJsonPointer(prev, path, modelValue));
+        };
+        if (field.control === "checkbox") {
+          return (
+            <div key={key} className="grid gap-[var(--s1_5u)]">
+              <label
+                htmlFor={fieldId}
+                className="flex min-h-[var(--sz-control-sm)] items-center gap-[var(--s2u)] t-2xs text-fg"
+              >
+                <input
+                  id={fieldId}
+                  type="checkbox"
+                  name={key}
+                  disabled={controlsLocked}
+                  aria-invalid={showError ? true : undefined}
+                  checked={values[key] === "true"}
+                  onChange={(event) =>
+                    change(event.target.checked ? "true" : "false", event.target.checked)
+                  }
+                />
+                <span className="min-w-0 break-words">{liveLabel}</span>
+              </label>
+              {errorNote}
+            </div>
+          );
+        }
         return (
           <div key={key} className="grid gap-[var(--s1_5u)]">
             <label htmlFor={fieldId} className="t-3xs text-fg4">
@@ -909,24 +970,10 @@ function GenUiFormRenderer({
               placeholder={livePlaceholder}
               aria-invalid={showError ? true : undefined}
               value={values[key] ?? ""}
-              onChange={(event) => {
-                if (controlsLocked) return;
-                const nextValue = event.target.value;
-                setTouchedFields((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
-                setValues((prev) => ({ ...prev, [key]: nextValue }));
-                if (field.bindingPath) {
-                  setDataModel((prev) =>
-                    setJsonPointer(prev, field.bindingPath as string, nextValue),
-                  );
-                }
-              }}
+              onChange={(event) => change(event.target.value, event.target.value)}
               className="h-auto"
             />
-            {showError && (
-              <span role="alert" data-slot="genui-field-error" className="t-3xs text-failed">
-                {errors[0]}
-              </span>
-            )}
+            {errorNote}
           </div>
         );
       })}
@@ -967,6 +1014,7 @@ function GenUiChoiceListRenderer({
   submitError = false,
   onSelectChoice,
   onConfirmChoice,
+  onWriteOwn,
   onA2UiAction,
 }: {
   block: GenUiChoiceListBlock;
@@ -982,6 +1030,7 @@ function GenUiChoiceListRenderer({
     readonly choiceId: string;
     readonly label: string;
   }) => void;
+  onWriteOwn?: () => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const items = resolveChoiceItems(block);
@@ -1161,6 +1210,11 @@ function GenUiChoiceListRenderer({
           >
             {confirmLabel}
           </Button>
+          {onWriteOwn && !controlsLocked && (
+            <Button type="button" variant="ghost" size="sm" onClick={onWriteOwn}>
+              {locale === "en" ? "Write my own" : "직접 쓸게요"}
+            </Button>
+          )}
           {pending && (
             <span className="t-3xs text-fg3">{locale === "en" ? "Sending…" : "전송 중…"}</span>
           )}
@@ -1461,6 +1515,7 @@ export interface GenUiSurfaceProps
     readonly choiceId: string;
     readonly label: string;
   }) => void;
+  onWriteOwn?: () => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
   toggleStates?: Readonly<Record<string, boolean>>;
@@ -1485,6 +1540,7 @@ export function GenUiSurface({
   onSubmitReview,
   onSelectChoice,
   onConfirmChoice,
+  onWriteOwn,
   onToggle,
   onA2UiAction,
   toggleStates,
@@ -1552,6 +1608,7 @@ export function GenUiSurface({
           submitError={submitError}
           onSelectChoice={onSelectChoice}
           onConfirmChoice={onConfirmChoice}
+          onWriteOwn={onWriteOwn}
           onA2UiAction={onA2UiAction}
         />
       )}

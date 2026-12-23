@@ -28,7 +28,7 @@ import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
 import { MaterialRef } from "./project-materials";
-import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
+import { AfScope, BrokenExecutable, ModelInfo, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ExcludeMemoryIds, QuoteRefs } from "./recall";
 import { NewTaskHeadroomSelection } from "./usage";
@@ -919,12 +919,12 @@ export const ClaudeSdkStatus = z.object({
 });
 export type ClaudeSdkStatus = z.infer<typeof ClaudeSdkStatus>;
 
-/**
- * `POST /api/providers/:id/refresh-models` response: the runner re-detected the provider and
- * asked it for its models again; `providers` is every provider's list after that refresh.
- */
 export const RefreshModelsResponse = z.object({
-  providers: z.array(ProviderInfo),
+  id: ProviderId,
+  models: z.array(ModelInfo),
+  status: z.enum(["live", "failed"]),
+  error: z.string().nullable(),
+  fetchedAt: z.string().nullable(),
 });
 export type RefreshModelsResponse = z.infer<typeof RefreshModelsResponse>;
 
