@@ -584,6 +584,7 @@ pub async fn handle(
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
+        let saves_usage = body.get("usage").is_some();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
@@ -605,6 +606,9 @@ pub async fn handle(
                     srv.lsp_manager
                         .on_settings_patched(lsp_patch.as_ref())
                         .await;
+                }
+                if saves_usage {
+                    crate::budget_alerts::check(ctx.db).await;
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }

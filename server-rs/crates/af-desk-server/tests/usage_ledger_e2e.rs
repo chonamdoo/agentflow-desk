@@ -1352,7 +1352,9 @@ fn budget(id: &str, project: Option<&str>, period: &str) -> Value {
 }
 
 async fn open_budget_alerts(fx: &Fixture) -> Vec<Value> {
-    let (status, items) = fx.request(Method::GET, "/api/inbox", None).await;
+    let (status, items) = fx
+        .request(Method::GET, "/api/inbox?status=open", None)
+        .await;
     assert_eq!(status, StatusCode::OK, "{items}");
     let (status, snapshot) = fx.request(Method::GET, "/api/snapshot", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1502,9 +1504,140 @@ async fn a_crossed_budget_reaches_the_inbox_once_and_never_stops_a_turn() {
     fx.finish().await;
 }
 
+async fn spend_one_turn(fx: &Fixture) {
+    let dir = fx.root.join("spend");
+    fs::create_dir_all(&dir).expect("session dir");
+    let (status, created) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "input": { "text": "claude-ok" },
+                "cwd": dir
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session = created["sessionId"].as_str().expect("session id");
+    fx.wait_session_idle(session, 1).await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (status, report) = fx.request(Method::GET, "/api/usage/report", None).await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            if report["totals"]["turns"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("recorded usage");
+}
+
+#[tokio::test]
+async fn a_budget_saved_from_the_phone_settings_alerts_without_another_turn() {
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let first = budget("first", None, "monthly");
+    let mut patch = json!({ "usage": { "budgets": [first] } });
+    let (status, saved) = fx
+        .request(Method::PATCH, "/api/settings", Some(patch.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    spend_one_turn(&fx).await;
+    assert_eq!(wait_budget_alerts(&fx, 1).await.len(), 1);
+
+    patch["usage"]["budgets"] = json!([first, budget("mobile-daily-alert", None, "monthly")]);
+    let (status, saved) = fx
+        .request(Method::PATCH, "/api/settings", Some(patch))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let alerts = wait_budget_alerts(&fx, 2).await;
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(
+        alerts.iter().any(|alert| alert["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("budget:mobile-daily-alert:"))),
+        "{alerts:?}"
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn a_budget_for_all_projects_survives_an_ambiguous_project_registration() {
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let mut projects = Vec::new();
+    for name in ["Shop", "Quiet"] {
+        let dir = fx.root.join(name);
+        fs::create_dir_all(&dir).expect("project dir");
+        let (status, body) = fx
+            .request(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": dir })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        projects.push(body["project"].clone());
+    }
+    spend_one_turn(&fx).await;
+    let register_first_at = |path: &Value| {
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&fx.root.join("data"))
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{
+                    "id": projects[0]["id"], "path": path, "board": { "runs": [] }
+                }]
+            }))
+            .expect("projection");
+        assert!(applied.is_complete());
+    };
+    register_first_at(&projects[1]["path"]);
+
+    let all = budget("all", None, "monthly");
+    let (status, saved) = fx
+        .request(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({ "timezone": "UTC", "prices": [], "budgets": [all] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, shown) = fx.request(Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["budgets"][0]["knownSpentUsd"], 0.1234, "{shown}");
+
+    let project = budget("shop", projects[0]["id"].as_str(), "monthly");
+    let (status, saved) = fx
+        .request(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({ "timezone": "UTC", "prices": [], "budgets": [all, project] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, shown) = fx.request(Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{shown}");
+    assert!(shown.to_string().contains("ambiguous_project"), "{shown}");
+
+    register_first_at(&projects[0]["path"]);
+    let alerts = open_budget_alerts(&fx).await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0]["projectId"].is_null(), "{alerts:?}");
+    fx.finish().await;
+}
+
 #[tokio::test]
 async fn budgets_and_their_alerts_count_days_in_the_usage_timezone() {
-    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    spend_one_turn(&fx).await;
     for (zone, hours) in [("Pacific/Kiritimati", 14), ("Etc/GMT+12", -12)] {
         let settings = json!({
             "timezone": zone, "prices": [], "budgets": [budget("day", None, "daily")]
@@ -1525,6 +1658,13 @@ async fn budgets_and_their_alerts_count_days_in_the_usage_timezone() {
         assert!(
             [before, today()].iter().any(|day| day == shown),
             "{zone}: {shown}"
+        );
+        let alerts = wait_budget_alerts(&fx, 1).await;
+        assert_eq!(alerts.len(), 1, "{zone}: {alerts:?}");
+        let id = alerts[0]["id"].as_str().expect("id");
+        assert!(
+            id.starts_with(&format!("budget:day:{shown}:")),
+            "{zone}: {id} is not of {shown}"
         );
     }
     let before = Utc::now().format("%Y-%m-%d").to_string();

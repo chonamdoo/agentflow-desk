@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::settings::read_usage_settings_json;
-use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
+use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use http::StatusCode;
@@ -349,13 +350,12 @@ pub async fn handle(
             .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let aliases = super::registry::Registry::aliases(db)?;
-            let storage_ids = aliases.storage_ids();
+            let storage_ids = budget_storage_ids(db, &data_dir)?;
             if asked {
-                return db.usage_budgets_with_tz(Some(&data_dir), tz_offset, storage_ids);
+                return db.usage_budgets_with_tz(Some(&data_dir), tz_offset, &storage_ids);
             }
             let periods = budget_periods_in(&data_dir, Utc::now())?;
-            db.usage_budgets_in(Some(&data_dir), &periods, storage_ids)
+            db.usage_budgets_in(Some(&data_dir), &periods, &storage_ids)
         })
         .await;
         return Some(match res {
@@ -588,6 +588,26 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "cacheHitRate": row.cache_hit_rate,
         },
     })
+}
+
+pub(crate) fn budget_storage_ids(
+    db: &DeskDb,
+    data_dir: &Path,
+) -> Result<HashMap<String, String>, DbError> {
+    let settings = read_usage_settings_json(data_dir);
+    let names_a_project = settings["budgets"].as_array().is_some_and(|budgets| {
+        budgets.iter().any(|budget| {
+            budget["projectId"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+    });
+    if !names_a_project {
+        return Ok(HashMap::new());
+    }
+    Ok(super::registry::Registry::aliases(db)?
+        .storage_ids()
+        .clone())
 }
 
 pub(crate) fn budget_periods_in(
