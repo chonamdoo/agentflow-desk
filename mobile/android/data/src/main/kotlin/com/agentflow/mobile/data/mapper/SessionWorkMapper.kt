@@ -62,7 +62,7 @@ internal object SessionWorkMapper {
                 }
                 continue
             }
-            val itemId = (obj["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: fallbackId
+            val itemId = (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } ?: fallbackId
             val files = SessionWorkJsonParser.parseFileEvidence(obj, itemId)
             if (files.isNotEmpty()) hold(entry, files)
             if (mapped != null) {

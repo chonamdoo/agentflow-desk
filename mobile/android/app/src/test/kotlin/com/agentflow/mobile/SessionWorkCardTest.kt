@@ -29,6 +29,8 @@ import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.SessionMessageRow
 import com.agentflow.mobile.ui.screens.SessionWorkMessage
 import kotlinx.collections.immutable.persistentListOf
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -102,6 +104,8 @@ class SessionWorkCardTest {
             ),
         )
         val state = BriefingReducer.messagesLoaded(BriefingUiState(), detail)
+        assertFalse(state.canSubmitChoice)
+        assertTrue(state.copy(messages = state.messages.map { it.copy(displayText = "골라 주세요") }).canSubmitChoice)
         compose.setContent {
             AgentFlowTheme {
                 BriefingScreen(

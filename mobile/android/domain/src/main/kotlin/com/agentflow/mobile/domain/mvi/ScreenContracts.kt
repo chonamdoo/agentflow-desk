@@ -268,7 +268,7 @@ data class BriefingUiState(
         get() = !isSending &&
             !isAwaitingReply &&
             messages.lastOrNull()?.let {
-                it.role == HomeChatRole.ASSISTANT && !it.isError && it.id != submittedChoiceMessageId
+                it.role == HomeChatRole.ASSISTANT && !it.isError && it.hasProse && it.id != submittedChoiceMessageId
             } == true
 }
 
