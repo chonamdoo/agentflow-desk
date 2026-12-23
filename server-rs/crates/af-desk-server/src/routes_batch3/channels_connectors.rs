@@ -22,6 +22,7 @@ use crate::routes_batch3::connectors_runtime::{
     require_connector_gate_open, resolve_vault, store_connector_secrets,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::send_execute;
 use crate::vault::ServerVault;
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -616,7 +617,11 @@ async fn handle_channels(
     match (method, sub) {
         (&Method::GET, "/connectors") => {
             let vault = resolve_vault(ctx);
-            let res = run_db(ctx.db, |db| db.list_connectors_rich()).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                channels_ops::visible_connectors(db, &scope)
+            })
+            .await;
             return Some(match res {
                 Ok(list) => {
                     let adapters = build_channel_connectors_list(&list, &vault);
@@ -631,7 +636,11 @@ async fn handle_channels(
             });
         }
         (&Method::GET, "/pairings") => {
-            let res = run_db(ctx.db, |db| db.list_channel_pairings()).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                channels_ops::visible_channel_pairings(db, &scope)
+            })
+            .await;
             return Some(match res {
                 Ok(list) => json_response_opts(
                     StatusCode::OK,
@@ -1267,9 +1276,11 @@ async fn handle_connectors(
                 Ok(g) => g,
                 Err(resp) => return Some(resp),
             };
-            let res = run_db(ctx.db, |db| {
-                let connectors = db.list_connectors_rich()?;
-                let mcp_connectors = db.list_mcp_connector_summaries()?;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                let connectors = channels_ops::visible_connectors(db, &scope)?;
+                let mut mcp_connectors = db.list_mcp_connector_summaries()?;
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut mcp_connectors)?;
                 Ok((connectors, mcp_connectors))
             })
             .await;
@@ -1509,8 +1520,14 @@ async fn handle_connectors(
                     );
                 }
                 Some("send-execute") => {
+                    if let Some(resp) = send_execute::refuse_other_projects(ctx, &cid).await {
+                        return Some(resp);
+                    }
                     let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
                     let _conn_guard = conn_lock.lock().await;
+                    if let Some(resp) = send_execute::already_started_response(ctx, &cid).await {
+                        return Some(resp);
+                    }
                     if let Err(resp) = require_connector_gate_open(ctx).await {
                         return Some(resp);
                     }

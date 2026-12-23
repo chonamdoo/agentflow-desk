@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
-    AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput,
+    AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, ChannelActionTicketRecord, ChannelPairingsList,
+    ConnectorRuntimeRecord, CreateChannelTicketInput, DbError, DeskDb, IssueBotActionTicketInput,
     PairedChannelRecord, ct_eq_hex_64, millis_to_iso_utc,
 };
 use bytes::Bytes;
@@ -14,7 +15,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
@@ -143,13 +146,67 @@ fn build_ingress_payload(
     })
 }
 
+pub(crate) fn visible_connectors(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<Vec<ConnectorRuntimeRecord>, DbError> {
+    let mut connectors = db.list_connectors_rich()?;
+    if !scope.is_restricted() {
+        return Ok(connectors);
+    }
+    let mut bots = db.list_bots()?;
+    crate::mobile_project_scope::retain_rows_in_scope(db, scope, &mut bots)?;
+    let mut bound = std::collections::HashMap::<String, u64>::new();
+    for bot_id in bots.iter().filter_map(|bot| bot["botId"].as_str()) {
+        for binding in db.list_bot_channel_bindings(bot_id)? {
+            if let Some(id) = binding["connectorId"].as_str() {
+                *bound.entry(id.to_string()).or_default() += 1;
+            }
+        }
+    }
+    for connector in &mut connectors {
+        connector.bound_bot_count = bound.get(&connector.id).copied().unwrap_or_default();
+    }
+    Ok(connectors)
+}
+
+pub(crate) fn visible_channel_pairings(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<ChannelPairingsList, DbError> {
+    let mut list = db.list_channel_pairings()?;
+    if scope.is_restricted() {
+        let aliases = Registry::aliases(db)?;
+        let visible = |projects: &Option<Vec<String>>| match projects.as_deref() {
+            None | Some([]) => scope.allows_projectless(),
+            Some(ids) => ids.iter().all(|id| scope.allows(Some(id), &aliases)),
+        };
+        list.pairings.retain(|row| visible(&row.allowed_projects));
+        list.pending.retain(|row| visible(&row.allowed_projects));
+    }
+    Ok(list)
+}
+
+fn visible_channel_tickets(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+) -> Result<Vec<ChannelActionTicketRecord>, DbError> {
+    let mut tickets = db.list_channel_tickets()?;
+    if scope.is_restricted() {
+        let aliases = Registry::aliases(db)?;
+        tickets.retain(|ticket| scope.allows_or_projectless(Some(&ticket.project), &aliases));
+    }
+    Ok(tickets)
+}
+
 pub async fn handle_channel_ingress_or_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let vault = resolve_vault(ctx);
-    let res = run_db(ctx.db, |db| {
-        let connectors = db.list_connectors_rich()?;
-        let pairings = db.list_channel_pairings()?;
-        let tickets = db.list_channel_tickets()?;
+    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let res = run_db(ctx.db, move |db| {
+        let connectors = visible_connectors(db, &scope)?;
+        let pairings = visible_channel_pairings(db, &scope)?;
+        let tickets = visible_channel_tickets(db, &scope)?;
         Ok((connectors, pairings, tickets))
     })
     .await;
@@ -184,7 +241,8 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| db.list_channel_tickets()).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| visible_channel_tickets(db, &scope)).await;
             return Some(match res {
                 Ok(tickets) => json_response_opts(
                     StatusCode::OK,
@@ -448,7 +506,7 @@ pub(crate) async fn hand_over_channel_text(
     ctx: &Batch3Context<'_>,
     incoming: IncomingChannelText<'_>,
     sender: PairedChannelRecord,
-) -> Result<ChannelHandoff, af_desk_db::DbError> {
+) -> Result<ChannelHandoff, DbError> {
     let (command, required_scope, target_project) = parse_inbound_command(incoming.text);
     if !channel_command_allowed(&sender, required_scope, target_project.as_deref()) {
         return Ok(ChannelHandoff::Refused(
@@ -1453,7 +1511,7 @@ async fn prepare_messenger_delivery_target_by_id(
     Ok(target)
 }
 
-fn is_pre_send_certain_failure(code: &str) -> bool {
+pub(crate) fn is_pre_send_certain_failure(code: &str) -> bool {
     matches!(
         code,
         "invalid_header_value"

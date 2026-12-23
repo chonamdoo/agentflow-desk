@@ -36,6 +36,7 @@ pub mod migrate;
 pub mod mobile_push;
 pub mod models;
 pub mod multi_account;
+pub mod outbound_send_outcomes;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
@@ -182,7 +183,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use read_bots::WorkflowDelegationProgress;
+pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
