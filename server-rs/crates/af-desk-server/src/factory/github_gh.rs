@@ -426,6 +426,10 @@ impl GhCli {
         self
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn resolve_binary(&self) -> Result<PathBuf, PortError> {
         let test_bin_env = match &self.test_bin_env_override {
             Some(val) => val.clone(),
