@@ -3386,3 +3386,86 @@ async fn a_revision_keeps_the_effort_the_caller_did_not_send() {
     }
     assert!(fx.af_start_lines().is_empty());
 }
+
+async fn approved_slice_starts(tag: &str, caps: Option<Value>) -> Vec<String> {
+    let fx = Fx::start(tag).await;
+    let seeded = fx.seed().await;
+    let (st, patched) = fx
+        .api(
+            Method::PATCH,
+            &format!("/api/projects/{}", seeded.project_id),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    let plan = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Edit b"),
+            ]),
+        )
+        .await,
+    );
+    if let Some(caps) = caps {
+        let (st, patched) = fx
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "autonomy": caps })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+    }
+    let (st, approved) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{}/approve",
+                seeded.project_id,
+                plan["plan_id"].as_str().unwrap()
+            ),
+            Some(json!({ "planSha": plan["plan_sha"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    let mut starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    starts.sort_by_key(|line| line.contains("--provider codex"));
+    starts
+}
+
+#[tokio::test]
+async fn both_caps_narrow_the_workers_a_pm_starts() {
+    const FULL: [&str; 2] = [
+        " --exec-arg --dangerously-skip-permissions ",
+        " --exec-arg --dangerously-bypass-approvals-and-sandbox ",
+    ];
+    const AUTO: [&str; 2] = [
+        " --exec-arg --permission-mode --exec-arg auto ",
+        " --exec-arg -c --exec-arg sandbox_mode=\"workspace-write\" --exec-arg -c --exec-arg approval_policy=\"never\" ",
+    ];
+    let (untouched, unattended_auto, unattended_supervised, owner_supervised) = tokio::join!(
+        approved_slice_starts("cap-untouched", None),
+        approved_slice_starts("cap-auto", Some(json!({ "unattendedCap": "auto" }))),
+        approved_slice_starts("cap-sup", Some(json!({ "unattendedCap": "supervised" }))),
+        approved_slice_starts("cap-owner", Some(json!({ "ownerCap": "supervised" }))),
+    );
+    for (starts, expected) in [
+        (&untouched, Some(FULL)),
+        (&unattended_auto, Some(AUTO)),
+        (&unattended_supervised, None),
+        (&owner_supervised, None),
+    ] {
+        for (index, line) in starts.iter().enumerate() {
+            for permission in [FULL[index], AUTO[index]] {
+                assert_eq!(
+                    line.contains(permission),
+                    expected.is_some_and(|expected| expected[index] == permission),
+                    "{permission}: {line}"
+                );
+            }
+        }
+    }
+}
