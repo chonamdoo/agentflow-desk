@@ -35,3 +35,25 @@ fn a_chain_of_moves_is_followed_and_a_loop_ends() {
     assert!(chats.leads(&mac, "A", "C"));
     assert!(!chats.leads(&mac, "A", "D"));
 }
+
+#[test]
+fn a_link_waits_for_its_own_computer_and_goes_quiet_when_the_chat_leaves_the_list() {
+    let mut chats = MovedChats::default();
+    let mac: Arc<str> = Arc::from("mac");
+    let studio: Arc<str> = Arc::from("studio");
+    chats.record(chat("mac", "A"), "B");
+    assert!(chats.awaits(&mac, "B") && !chats.awaits(&studio, "B"));
+    assert_eq!(chats.reachable(&chat("mac", "A")), Some("B"));
+    chats.list(Some(&studio), ["B"].into_iter());
+    assert!(chats.awaits(&mac, "B"));
+    chats.list(Some(&mac), ["A", "B"].into_iter());
+    assert!(!chats.awaits(&mac, "B"));
+    assert_eq!(chats.reachable(&chat("mac", "A")), Some("B"));
+    chats.list(Some(&mac), ["A"].into_iter());
+    assert!(!chats.awaits(&mac, "B"));
+    assert_eq!(chats.reachable(&chat("mac", "A")), None);
+    chats.list(Some(&mac), ["A", "B"].into_iter());
+    assert_eq!(chats.reachable(&chat("mac", "A")), Some("B"));
+    chats.record(chat("mac", "C"), "B");
+    assert!(!chats.awaits(&mac, "B"));
+}

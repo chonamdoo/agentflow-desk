@@ -3,7 +3,7 @@ use crate::theme::type_scale;
 use crate::ui_components::{
     build_room_hint_tooltip, render_primary_button, render_surface_card_column,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub(crate) const TITLE: &str = "새 대화에서 이어졌어요";
 pub(crate) const BODY: &str =
@@ -17,8 +17,17 @@ pub(crate) type OpenMovedChat = Arc<dyn Fn(String) + Send + Sync>;
 #[derive(Default)]
 pub(super) struct MovedChats {
     newest: BTreeMap<Origin, String>,
-    unlisted: BTreeSet<String>,
+    unlisted: BTreeSet<Origin>,
+    listed: HashSet<String>,
+    pub(super) sent_elsewhere: BTreeSet<u64>,
     open: Option<OpenMovedChat>,
+}
+
+fn chat_on(server: &Arc<str>, id: &str) -> Origin {
+    Origin {
+        server: Arc::clone(server),
+        chat: Chat::Existing(Arc::from(id)),
+    }
 }
 
 pub(crate) struct MovedSend {
@@ -33,8 +42,28 @@ impl MovedChats {
     }
 
     fn record(&mut self, origin: Origin, to: &str) {
+        if !self.listed.contains(to) {
+            self.unlisted.insert(chat_on(&origin.server, to));
+        }
         self.newest.insert(origin, to.to_owned());
-        self.unlisted.insert(to.to_owned());
+    }
+
+    fn list<'a>(&mut self, server: Option<&Arc<str>>, ids: impl Iterator<Item = &'a str>) {
+        self.listed = ids.map(str::to_owned).collect();
+        let listed = &self.listed;
+        self.unlisted.retain(|origin| {
+            Some(&origin.server) != server
+                || !matches!(&origin.chat, Chat::Existing(id) if listed.contains(id.as_ref()))
+        });
+    }
+
+    fn awaits(&self, server: &Arc<str>, id: &str) -> bool {
+        self.unlisted.contains(&chat_on(server, id))
+    }
+
+    fn reachable(&self, origin: &Origin) -> Option<&str> {
+        self.target(origin)
+            .filter(|to| self.listed.contains(*to) || self.awaits(&origin.server, to))
     }
 
     fn target(&self, origin: &Origin) -> Option<&str> {
@@ -44,11 +73,7 @@ impl MovedChats {
     fn leads(&self, server: &Arc<str>, from: &str, to: &str) -> bool {
         let mut at = from;
         for _ in 0..self.newest.len() {
-            let origin = Origin {
-                server: Arc::clone(server),
-                chat: Chat::Existing(Arc::from(at)),
-            };
-            let Some(next) = self.target(&origin) else {
+            let Some(next) = self.target(&chat_on(server, at)) else {
                 return false;
             };
             if next == to {
@@ -66,22 +91,31 @@ impl ThreadPane {
     }
 
     pub(crate) fn moved_chat(&self) -> Option<&str> {
-        self.moved_chats.target(self.outbox.active.as_ref()?)
+        if !self.send_ready {
+            return None;
+        }
+        self.moved_chats.reachable(self.outbox.active.as_ref()?)
+    }
+
+    pub(crate) fn sent_elsewhere(&mut self, id: u64) {
+        self.moved_chats.sent_elsewhere.insert(id);
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn expect_listing(&mut self, id: &str) {
-        self.moved_chats.unlisted.insert(id.to_owned());
-    }
-
-    pub(crate) fn note_listed<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
-        for id in ids {
-            self.moved_chats.unlisted.remove(id);
+        if let Some(server) = self.send_server.as_ref() {
+            self.moved_chats.unlisted.insert(chat_on(server, id));
         }
     }
 
+    pub(crate) fn note_listed<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.moved_chats.list(self.send_server.as_ref(), ids);
+    }
+
     pub(crate) fn awaits_listing(&self, id: &str) -> bool {
-        self.moved_chats.unlisted.contains(id)
+        self.send_server
+            .as_ref()
+            .is_some_and(|server| self.moved_chats.awaits(server, id))
     }
 
     pub(crate) fn chat_leads_to(&self, from: &str, to: &str) -> bool {

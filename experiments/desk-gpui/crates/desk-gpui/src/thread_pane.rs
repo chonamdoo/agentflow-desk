@@ -4629,7 +4629,11 @@ impl ThreadPane {
             })
             .flatten()
             .unwrap_or_default();
-        if !failed && let Some(entry) = self.outbox.entries.get(&id) {
+        let elsewhere = self.moved_chats.sent_elsewhere.remove(&id);
+        if !failed
+            && !elsewhere
+            && let Some(entry) = self.outbox.entries.get(&id)
+        {
             self.moved_chats.forget(&entry.intent.origin);
         }
         let active = self.outbox.finish(id, result.err());

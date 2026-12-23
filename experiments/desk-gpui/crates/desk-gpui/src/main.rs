@@ -3797,6 +3797,7 @@ impl DeskApp {
                             if let Some((target_label, req)) = routed {
                                 let _ = backend_for_send.ui_tx.try_send(
                                     BackendMsg::HomeProjectRequestStarted {
+                                        request: intent.id,
                                         target_label: target_label.clone(),
                                         content: req.content.clone(),
                                     },
@@ -10056,9 +10057,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HomeProjectRequestStarted {
+                request,
                 target_label,
                 content,
             } => {
+                self.thread_pane
+                    .update(cx, |pane, _| pane.sent_elsewhere(request));
                 self.home_project_request_state
                     .begin_send(target_label, content);
                 cx.notify();

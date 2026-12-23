@@ -140,6 +140,15 @@ fn follow_the_card(window: &mut Window, cx: &mut App) {
         pane.note_listed(["B", "other"].into_iter());
         assert!(!pane.awaits_listing("B"));
         assert_eq!(pane.moved_chat(), Some("B"));
+        pane.note_listed(["A"].into_iter());
+        assert_eq!(pane.moved_chat(), None, "the chat left the list");
+        assert!(!pane.awaits_listing("B"));
+        pane.note_listed(["B", "other"].into_iter());
+        pane.suspend_send();
+        assert_eq!(pane.moved_chat(), None, "no card over a dropped connection");
+        pane.set_send_connection(1, Arc::from("mac"));
+        open(pane, "A");
+        assert_eq!(pane.moved_chat(), Some("B"));
     });
     assert!(drawn(cx));
 
@@ -163,6 +172,14 @@ fn follow_the_card(window: &mut Window, cx: &mut App) {
         let id = send(pane, &sent, "실패할 말", cx);
         pane.finish_send(id, Err(SendFailure::Rejected("거절".into())), cx);
         assert_eq!(pane.moved_chat(), Some("B"));
+        let id = send(pane, &sent, "다른 곳으로 가는 말", cx);
+        pane.sent_elsewhere(id);
+        pane.finish_send(id, Ok(()), cx);
+        assert_eq!(
+            pane.moved_chat(),
+            Some("B"),
+            "words handed to another chat did not stay here"
+        );
         let id = send(pane, &sent, "또 넘어갈 말", cx);
         open(pane, "other");
         let moved = pane.finish_moved_send(id, "C", cx).expect("moved");
