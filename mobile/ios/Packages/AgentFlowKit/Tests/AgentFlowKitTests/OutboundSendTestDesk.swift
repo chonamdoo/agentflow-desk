@@ -166,8 +166,9 @@ final class SendPhone {
     let biometrics: CountingBiometrics
     let host: RemoteHostProfile
     let store: InboxStore
+    let access = ApprovalAccess()
 
-    init(scope: MobileScope = .standard) async throws {
+    init(scope: MobileScope = .standard, sending: (any OutboundSendRepository)? = nil) async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SendDeskURLProtocol.self]
         let api = AgentFlowAPIClient(session: URLSession(configuration: config))
@@ -182,6 +183,8 @@ final class SendPhone {
         _ = try await profiles.selectProfile(id: host.id)
         let repository = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: StubSigner())
         let sender = LiveOutboundSendRepository(apiClient: api, profileStore: profiles)
+        let used: any OutboundSendRepository = sending ?? sender
+        let access = self.access
         let biometrics = CountingBiometrics()
         let resolve = ResolveApprovalUseCase(repository: repository, biometrics: biometrics)
         self.biometrics = biometrics
@@ -190,6 +193,12 @@ final class SendPhone {
         self.repository = repository
         self.sender = sender
         store = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let connection, let attempt) = effect {
+                return AppStores.startSend(
+                    approval, connection: connection, attempt: attempt, access: access,
+                    host: { host }, repository: used, dispatch: dispatch
+                )
+            }
             Task { @MainActor in
                 switch effect {
                 case .fetchApprovals(let generation):
@@ -206,18 +215,12 @@ final class SendPhone {
                     } catch {
                         dispatch(.decisionFailed(key: key, message: error.localizedDescription, connection: connection, attempt: attempt))
                     }
-                case .executeSend(let approval, let connection, let attempt):
-                    do {
-                        let result = try await OutboundSendEffect.run(approval, host: host, repository: sender)
-                        dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
-                    } catch {
-                        dispatch(.accessLost(error.localizedDescription))
-                    }
-                case .observeApprovals, .sessionUnauthorized:
+                case .executeSend, .observeApprovals, .sessionUnauthorized:
                     break
                 }
             }
         }
+        access.onRevoke = { [weak store = self.store] error in store?.send(.accessLost(error.localizedDescription)) }
     }
 
     var card: OutboundSendCard? { store.state.outboundSends["send-1"] }
