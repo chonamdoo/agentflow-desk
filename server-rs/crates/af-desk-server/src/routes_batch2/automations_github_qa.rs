@@ -666,7 +666,11 @@ pub async fn handle(
         let write_scope = scope.clone();
         let state = std::sync::Arc::clone(ctx.state);
         let written = run_db(ctx.db, move |db| {
-            let aliases = Registry::aliases(db)?;
+            let aliases = if write_scope.is_restricted() {
+                Registry::aliases(db)?
+            } else {
+                Registry::default()
+            };
             let _held = crate::budget_store::one_save_at_a_time();
             if write_scope.is_restricted() {
                 let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
@@ -2809,9 +2813,21 @@ async fn handle_github(
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
+            if let Some(requested) = project_id_opt.as_deref()
+                && let Some(refusal) =
+                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
+                        .await
+            {
+                return Some(refusal);
+            }
             let (pr, project_opt) =
                 match find_pr_and_project(ctx, &aliases, &scope, pr_ref, project_id_opt).await {
                     Ok(pair) => pair,
+                    Err(resp)
+                        if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
+                    {
+                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                    }
                     Err(resp) => return Some(*resp),
                 };
             let Some(project) = project_opt else {
