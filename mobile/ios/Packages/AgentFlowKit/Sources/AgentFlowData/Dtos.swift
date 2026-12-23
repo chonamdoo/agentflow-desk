@@ -510,10 +510,15 @@ public struct SessionTurnDTO: Decodable, Sendable {
     public let status: String?
 }
 
+public struct SessionQueuedRowDTO: Decodable, Sendable {
+    public let id: String?
+}
+
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
     public let turns: [SessionTurnDTO]?
+    public let queuedMessages: [SessionQueuedRowDTO]?
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -526,7 +531,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items, turns: turns)
+        return SessionDetailResponseDTO(session: session, items: items, turns: turns, queuedMessages: queuedMessages)
     }
 }
 
@@ -2012,7 +2017,13 @@ extension DtoMapper {
         let isWaiting = { (entry: SessionItemDTO) in entry.turnId.map(queuedTurnIds.contains) ?? false }
         let waiting: MessageDelivery = session.isActiveTurn ? .queued : .held
         let orderedItems = sortedItems.filter { !isWaiting($0) } + sortedItems.filter(isWaiting)
-        let messages = orderedItems.compactMap { mapSessionItem($0, waiting: isWaiting($0) ? waiting : nil) }
+        let queueIds = Set((dto.queuedMessages ?? []).compactMap(\.id))
+        let queueId = { (entry: SessionItemDTO) -> String? in
+            entry.turnId.map { "turn-" + $0 }.flatMap { queueIds.contains($0) ? $0 : nil }
+        }
+        let messages = orderedItems.compactMap {
+            mapSessionItem($0, waiting: isWaiting($0) ? waiting : nil, queueId: isWaiting($0) ? queueId($0) : nil)
+        }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2140,7 +2151,7 @@ extension DtoMapper {
         }
     }
 
-    private static func mapSessionItem(_ entry: SessionItemDTO, waiting: MessageDelivery? = nil) -> ProjectSessionMessage? {
+    private static func mapSessionItem(_ entry: SessionItemDTO, waiting: MessageDelivery? = nil, queueId: String? = nil) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -2171,7 +2182,8 @@ extension DtoMapper {
                 rawText: text ?? "",
                 attachments: structuredAttachments,
                 createdAt: createdAt,
-                delivery: obj["status"]?.stringValue == "cancelled" ? .dropped : waiting ?? .sent
+                delivery: obj["status"]?.stringValue == "cancelled" ? .dropped : waiting ?? .sent,
+                queueId: queueId
             )
         case "assistant_message", "agent_message":
             let text = [

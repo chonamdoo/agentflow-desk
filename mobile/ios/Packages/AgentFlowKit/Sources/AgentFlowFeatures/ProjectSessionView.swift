@@ -379,6 +379,14 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func queuedActions(_ message: ProjectSessionMessage, queueId: String) -> some View {
+        QueuedMessageActions(
+            message: message, queueId: queueId, sessionId: sessionId, connection: connectionStore,
+            sessionScope: sessionScope, isArchived: (store.state.session ?? cachedSession)?.isArchived == true,
+            canRun: canCompose, onChanged: { store.send(.forceRefresh) }
+        )
+    }
+
     @ViewBuilder
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool, draft: String?) -> some View {
         if message.role == .user {
@@ -402,6 +410,9 @@ public struct ProjectSessionView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .accessibilityIdentifier("message-unsent-" + message.id)
+                }
+                if let queueId = message.queueId {
+                    queuedActions(message, queueId: queueId)
                 }
                 if let draft, let unsent = message.returnableText {
                     Button("입력창에 넣기") {

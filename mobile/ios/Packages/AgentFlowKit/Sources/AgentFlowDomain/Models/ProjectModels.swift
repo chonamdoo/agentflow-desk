@@ -231,6 +231,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let isError: Bool
     public let genuiBlocksJson: String?
     public let delivery: MessageDelivery
+    public let queueId: String?
 
     public init(
         id: String,
@@ -243,7 +244,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         createdAt: Date? = nil,
         isError: Bool = false,
         genuiBlocksJson: String? = nil,
-        delivery: MessageDelivery = .sent
+        delivery: MessageDelivery = .sent,
+        queueId: String? = nil
     ) {
         self.id = id
         self.turnId = turnId
@@ -256,6 +258,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.isError = isError
         self.genuiBlocksJson = genuiBlocksJson
         self.delivery = delivery
+        self.queueId = queueId
     }
 
     public var unsentNotice: String? {

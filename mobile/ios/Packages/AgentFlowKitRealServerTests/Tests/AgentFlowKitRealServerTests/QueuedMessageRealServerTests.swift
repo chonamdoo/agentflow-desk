@@ -108,5 +108,47 @@ final class QueuedMessageRealServerTests: XCTestCase {
             XCTAssertEqual(saved.map(\.delivery), [.sent, .dropped])
         }
     }
+
+    private func refusalCode(_ operation: () async throws -> Void) async -> String {
+        do {
+            try await operation()
+            return "accepted"
+        } catch DomainError.serverRefused(let code, _) {
+            return code
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    func testThePhoneIsToldWhyTheServerKeepsTheMessageAndSeesTheOwnersDelete() async throws {
+        try await withQueuedMessage { server, sessionId, repository, store in
+            let queueId = try XCTUnwrap(store.state.messages.last?.queueId)
+            let active = await repository.profileStore.activeProfile()
+            let client = repository.workspace(for: try XCTUnwrap(active))
+
+            let sendCode = await refusalCode { try await client.sendQueuedMessage(sessionId: sessionId, queueId: queueId) }
+            XCTAssertEqual(sendCode, "unsupported")
+            let deleteCode = await refusalCode { try await client.deleteQueuedMessage(sessionId: sessionId, queueId: queueId) }
+            XCTAssertEqual(deleteCode, "owner_required")
+
+            let readonly = try await SubagentStopRealServerTests.pairMobileToken(
+                baseURL: server.baseURL, ownerToken: server.token, scope: "mobile:readonly", deviceName: "iOS 보기 전용"
+            )
+            let path = "/api/sessions/\(sessionId)/queue/\(queueId)"
+            let (readonlyStatus, _) = try await SubagentStopRealServerTests.requestJSON(
+                method: "DELETE", url: server.baseURL.appendingPathComponent(path), token: readonly, body: nil
+            )
+            XCTAssertEqual(readonlyStatus, 403)
+            let kept = try await repository.fetchSessionDetail(sessionId: sessionId).messages
+            XCTAssertEqual(kept.last?.queueId, queueId)
+
+            let (ownerStatus, _) = try await SubagentStopRealServerTests.requestJSON(
+                method: "DELETE", url: server.baseURL.appendingPathComponent(path), token: server.token, body: nil
+            )
+            XCTAssertEqual(ownerStatus, 200)
+            store.send(.forceRefresh)
+            try await wait("지운 말") { !store.state.messages.contains { $0.rawText == "둘째 말" } }
+        }
+    }
 }
 #endif
