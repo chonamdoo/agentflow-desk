@@ -403,6 +403,15 @@ pub fn prepare_install_payload(
                 )
             })?;
 
+        if persistence_mode == PersistenceMode::Remember
+            && provided_secrets.values().any(|v| !v.trim().is_empty())
+            && let Some(vault) = vault
+        {
+            vault
+                .check_remember_available()
+                .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
+        }
+
         let intent = store
             .take_verified(intent_id, expected_hash)
             .map_err(|msg| (409, "intent_mismatch_or_expired", msg.to_string()))?;
