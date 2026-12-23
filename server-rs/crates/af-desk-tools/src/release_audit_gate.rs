@@ -48,10 +48,10 @@ pub struct ReleaseAuditReport {
 }
 
 impl ReleaseAuditReport {
-    fn failed(release_mode: bool, errors: Vec<String>) -> Self {
+    fn failed(errors: Vec<String>) -> Self {
         Self {
             ok: false,
-            release_mode,
+            release_mode: false,
             g1_pending_count: None,
             g2_ok: false,
             g2_pending_count: 0,
@@ -65,6 +65,25 @@ impl ReleaseAuditReport {
             base_pending_count: None,
             errors,
         }
+    }
+
+    pub fn release_verdict(&self) -> Self {
+        let mut report = self.clone();
+        if !report.release_mode {
+            report.release_mode = true;
+            if report.total_ungated_non_works > 0 {
+                report.errors.push(format!(
+                    "release blocked: {} ungated non-WORKS item(s) remain (g1={}, g2={}, g3={}, g5={})",
+                    report.total_ungated_non_works,
+                    report.g1_pending_count.unwrap_or(0),
+                    report.g2_pending_count,
+                    report.g3_pending_count,
+                    report.g5_pending_count
+                ));
+                report.ok = false;
+            }
+        }
+        report
     }
 }
 
@@ -205,16 +224,22 @@ pub fn check_repo(
 }
 
 pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
+    let report = audit_repo(repo_root, options);
+    if options.release_mode {
+        report.release_verdict()
+    } else {
+        report
+    }
+}
+
+fn audit_repo(repo_root: &Path, options: &AuditOptions) -> ReleaseAuditReport {
     let canon_root = match fs::canonicalize(repo_root) {
         Ok(p) => p,
         Err(err) => {
-            return ReleaseAuditReport::failed(
-                options.release_mode,
-                vec![format!(
-                    "invalid repo root `{}`: {err}",
-                    repo_root.display()
-                )],
-            );
+            return ReleaseAuditReport::failed(vec![format!(
+                "invalid repo root `{}`: {err}",
+                repo_root.display()
+            )]);
         }
     };
     let mut errors = Vec::new();
@@ -222,14 +247,14 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
         Ok((_, raw)) => raw,
         Err(err) => {
             errors.push(format!("{AUDIT_MANIFEST_PATH}: {err}"));
-            return ReleaseAuditReport::failed(options.release_mode, errors);
+            return ReleaseAuditReport::failed(errors);
         }
     };
     let manifest: ReleaseAuditManifest = match serde_json::from_str(&manifest_raw) {
         Ok(m) => m,
         Err(err) => {
             errors.push(format!("parse {AUDIT_MANIFEST_PATH} failed: {err}"));
-            return ReleaseAuditReport::failed(options.release_mode, errors);
+            return ReleaseAuditReport::failed(errors);
         }
     };
     if manifest.schema_version != 1 {
@@ -313,19 +338,10 @@ pub fn check_repo_with_options(repo_root: &Path, options: &AuditOptions) -> Rele
     let g5_pending_count = pending_file_map.len();
     let total_ungated_non_works =
         g1_pending_count.unwrap_or(0) + g2.pending_count + g3.pending_count + g5_pending_count;
-    if options.release_mode && total_ungated_non_works > 0 {
-        errors.push(format!(
-            "release blocked: {total_ungated_non_works} ungated non-WORKS item(s) remain (g1={}, g2={}, g3={}, g5={})",
-            g1_pending_count.unwrap_or(0),
-            g2.pending_count,
-            g3.pending_count,
-            g5_pending_count
-        ));
-    }
 
     ReleaseAuditReport {
         ok: errors.is_empty(),
-        release_mode: options.release_mode,
+        release_mode: false,
         g1_pending_count,
         g2_ok: g2.ok,
         g2_pending_count: g2.pending_count,
