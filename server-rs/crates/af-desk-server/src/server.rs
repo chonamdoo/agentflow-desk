@@ -4101,8 +4101,7 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let dispatched = if crate::send_execute::is_send_execute(&args.parts.method, &args.decoded_path)
-    {
+    let dispatched = if crate::phone_send::is_send_execute(&args.parts.method, &args.decoded_path) {
         let state = Arc::clone(state);
         tokio::spawn(async move { dispatch_authenticated(args, &state).await })
             .await

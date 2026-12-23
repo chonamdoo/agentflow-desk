@@ -54,6 +54,7 @@ pub mod personal_connections;
 pub(crate) mod personal_drafts;
 pub mod personal_host;
 pub(crate) mod personal_release;
+mod phone_send;
 mod policy_api;
 pub mod policy_shadow;
 pub mod power_gate;
