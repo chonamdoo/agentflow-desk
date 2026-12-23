@@ -931,6 +931,10 @@ pub struct ChatTurnModel {
 }
 
 impl ChatTurnModel {
+    pub fn picks_host_login(&self) -> bool {
+        self.account_id.is_none() && !self.preserve_account_if_same_provider
+    }
+
     fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
         let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
             1
@@ -996,10 +1000,6 @@ impl ChatTurnModel {
                 forget_session_login_on_conn(conn, session_id, &self.provider)?;
             }
         }
-        let picks_host_login = self.account_id.is_none() && !self.preserve_account_if_same_provider;
-        if picks_host_login {
-            use_session_login_on_conn(conn, session_id, &self.provider, None)?;
-        }
         Ok(())
     }
 }
@@ -1032,37 +1032,12 @@ fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Res
     Ok(())
 }
 
-fn use_session_login_on_conn(
-    conn: &Connection,
-    session_id: &str,
-    provider: &str,
-    account_id: Option<&str>,
-) -> Result<(), DbError> {
-    let key = session_login_key(session_id, provider);
-    let known: Option<String> = conn
-        .query_row(
-            "SELECT value FROM desk_flags WHERE key = ?1",
-            [&key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let answered = match known.map(|raw| serde_json::from_str::<Value>(&raw)) {
-        Some(login) => login.is_ok_and(|login| {
-            login["answered"] == true && login["accountId"].as_str() == account_id
-        }),
-        None => {
-            session_login_on_conn(conn, session_id, provider)?
-                .is_some_and(|used| used.as_deref() == account_id)
-                && conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM turns \
-                     WHERE session_id = ?1 AND status = 'completed')",
-                    [session_id],
-                    |row| row.get(0),
-                )?
-        }
-    };
-    let login = json!({ "accountId": account_id, "answered": answered });
-    write_session_login_on_conn(conn, &key, &login.to_string())
+fn has_completed_turn_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'completed')",
+        [session_id],
+        |row| row.get(0),
+    )?)
 }
 
 fn session_login_on_conn(
@@ -4876,7 +4851,37 @@ impl DeskDb {
         provider: &str,
         account_id: Option<&str>,
     ) -> Result<(), DbError> {
-        self.with_write_tx(|tx| use_session_login_on_conn(tx, session_id, provider, account_id))
+        let key = session_login_key(session_id, provider);
+        self.with_write_tx(|tx| {
+            let known: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let answered = match known.map(|raw| serde_json::from_str::<Value>(&raw)) {
+                Some(login) => login.is_ok_and(|login| {
+                    login["answered"] == true && login["accountId"].as_str() == account_id
+                }),
+                None => {
+                    session_login_on_conn(tx, session_id, provider)?
+                        .is_some_and(|used| used.as_deref() == account_id)
+                        && has_completed_turn_on_conn(tx, session_id)?
+                }
+            };
+            let login = json!({ "accountId": account_id, "answered": answered });
+            write_session_login_on_conn(tx, &key, &login.to_string())
+        })
+    }
+
+    pub fn use_picked_host_login(&self, session_id: &str, provider: &str) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            let kept = has_completed_turn_on_conn(tx, session_id)?;
+            let login = json!({ "accountId": null, "answered": kept });
+            let key = session_login_key(session_id, provider);
+            write_session_login_on_conn(tx, &key, &login.to_string())
+        })
     }
 
     pub fn session_has_client_message(
@@ -7887,35 +7892,38 @@ mod tests {
     }
 
     #[test]
-    fn the_default_login_picked_with_a_message_is_kept_before_the_first_answer() {
+    fn a_picked_default_login_stays_after_a_failed_login_once_the_chat_has_an_answer() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let sid = session.id.as_str();
-        db.set_session_login_in_use(sid, "codex", Some("acc-used"))
+        for (turn_status, kept) in [("completed", true), ("failed", false)] {
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let sid = session.id.as_str();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![sid, turn_status],
+                )?;
+                Ok(())
+            })
             .unwrap();
-        db.confirm_session_login(sid, "codex").unwrap();
-        let mut selection = super::ChatTurnModel {
-            provider: "codex".to_string(),
-            model: "default".to_string(),
-            account_id: None,
-            effort: None,
-            clear_effort: false,
-            subscription_only: false,
-            preserve_account_if_same_provider: true,
-        };
-        db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
-        assert_eq!(
-            db.session_login_in_use(sid, "codex").unwrap(),
-            Some(Some("acc-used".to_string()))
-        );
-        selection.preserve_account_if_same_provider = false;
-        db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
-        assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
+            db.set_session_login_in_use(sid, "codex", Some("acc-used"))
+                .unwrap();
+            db.confirm_session_login(sid, "codex").unwrap();
+            db.use_picked_host_login(sid, "codex").unwrap();
+            assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
+            db.set_session_login_in_use(sid, "codex", None).unwrap();
+            db.release_unproven_session_login(sid, "codex").unwrap();
+            assert_eq!(
+                db.session_login_in_use(sid, "codex").unwrap(),
+                kept.then_some(None),
+                "{turn_status}"
+            );
+        }
     }
 
     #[test]

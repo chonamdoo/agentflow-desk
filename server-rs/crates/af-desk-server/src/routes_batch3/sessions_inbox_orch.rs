@@ -926,10 +926,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            let host_login_picked = selection
-                .as_ref()
-                .is_some_and(|s| s.account_id.is_none() && !s.preserve_account_if_same_provider);
-            if !host_login_picked
+            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
                 && crate::session_runner::chat_account_is_unavailable(
                     db,
                     &sid_c,
@@ -1129,6 +1126,14 @@ async fn dispatch_session_turn_action_locked(
         };
         let saved_attachments = pending.finish();
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_control
+            && !is_duplicate
+            && val["status"] == "running"
+            && let Some(picked) = selection.as_ref().filter(|s| s.picks_host_login())
+            && matches!(crate::session_runner::calls_a_bot(db, &body), Ok(false))
+        {
+            let _ = db.use_picked_host_login(&sid_c, &picked.provider);
+        }
         if !is_duplicate && let Some(ref audit) = pending_recall_audit {
             audit.record_allow(db, &sid_c);
         }

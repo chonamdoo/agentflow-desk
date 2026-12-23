@@ -9590,9 +9590,15 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let (login_sid, login_turn) = (session.id.clone(), turn_id.clone());
+        let login_used = resolved_account_id.clone();
         let _ = run_db(&db, move |d| {
-            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+            let selected = d.turn_subscription_model(&login_sid, &login_turn)?;
+            if selected.is_some_and(|s| s.picks_host_login()) {
+                d.use_picked_host_login(&login_sid, provider.id())
+            } else {
+                d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+            }
         })
         .await;
         let launch_session_turn = |launch_prompt: &str| {
