@@ -82,13 +82,17 @@ final class CompletionCheckUsageTests: XCTestCase {
         CompletionCheckUsageURLProtocol.configure(answers)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CompletionCheckUsageURLProtocol.self]
+        return try await repository(active, configuration)
+            .fetchCompletionCheckUsage(for: ComposerUsageScope(profile: host(), sessionID: "s-1"))
+    }
+
+    private func repository(_ active: String, _ configuration: URLSessionConfiguration) async throws -> LiveAgentFlowRepository {
         let api = AgentFlowAPIClient(session: URLSession(configuration: configuration))
         let profiles = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: api)
         let profile = try host(active)
         try await profiles.saveProfile(profile, bearerToken: "cds_test_token")
         _ = try await profiles.selectProfile(id: profile.id)
-        let repo = LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: StubSigner())
-        return try await repo.fetchCompletionCheckUsage(for: ComposerUsageScope(profile: host(), sessionID: "s-1"))
+        return LiveAgentFlowRepository(apiClient: api, profileStore: profiles, signer: StubSigner())
     }
 
     private func body(_ field: String, sessionId: String = "s-1", turns: String = "[]") -> (Int, String) {
@@ -192,6 +196,64 @@ final class CompletionCheckUsageTests: XCTestCase {
         XCTAssertEqual(amount(nil, returned: 0), row("없음"))
     }
 
+    func testAnAmountStillBeingReadIsNotCalledUnknown() {
+        func shown(_ usage: CompletionCheckUsage?, _ checks: [CompletionCheck]) -> [CompletionCheckRow?] {
+            checks.withUsage(usage, isLoading: true).map { CompletionCheckPresentation($0).cost.last }
+        }
+        let title = "그동안 쓴 양"
+        let loading = CompletionCheckRow(title, value: "불러오는 중…")
+        let unknown = CompletionCheckRow(title, note: "이 대화의 합계만 알 수 있어요.", value: "모름")
+        let returned = check("cc_1", "t-2")
+        XCTAssertEqual(shown(nil, [check("cc_0"), returned]), [CompletionCheckRow(title, value: "없음"), loading])
+        XCTAssertEqual(shown(CompletionCheckUsage(turns: 2, totalTokens: 18_400), [returned]), [loading])
+        XCTAssertEqual(shown(CompletionCheckUsage(turns: 1), [returned]), [loading])
+        XCTAssertEqual(
+            shown(CompletionCheckUsage(turns: 1, totalTokens: 9_100), [returned]),
+            [CompletionCheckRow(title, value: "토큰 9,100")]
+        )
+        XCTAssertEqual(shown(nil, [returned, check("cc_2", "t-3")]), [unknown, unknown])
+    }
+
+    @MainActor
+    func testTheConversationShowsWhileTheAmountHasNotArrived() async throws {
+        let detail = """
+        {"session":{"id":"s-1","projectId":"p1","title":"대화","status":"idle","provider":"next-local-llm"},"turns":[],
+         "items":[{"sessionId":"s-1","turnId":"t-1","position":1,
+           "item":{"id":"a-1","kind":"assistant_message","status":"completed","text":"고쳤어요"}},
+          {"sessionId":"s-1","turnId":"t-1","position":2,"item":{"id":"cc_1","kind":"completion_check",
+           "state":"reported","status":"passed","returnedCount":1,"autoTurnIds":["t-2"]}}]}
+        """
+        CompletionCheckUsageURLProtocol.configure(["/api/sessions/s-1": (200, detail)])
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CompletionCheckUsageURLProtocol.self]
+        let loaded = try await repository("usage-host", configuration).fetchSessionDetail(sessionId: "s-1")
+        XCTAssertEqual(loaded.messages.map(\.id), ["a-1"])
+        XCTAssertFalse(CompletionCheckUsageURLProtocol.paths().contains(usagePath))
+
+        let known = one
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in
+            start.yield()
+            for await _ in gate { break }
+            return known
+        })
+        let request = CompletionCheckUsageRequest(source: source, sessionId: "s-1", checks: loaded.completionChecks)
+        let reading = CompletionCheckUsageReading()
+        func amount() -> String? {
+            loaded.completionChecks
+                .withUsage(reading.current(for: request), isLoading: reading.isReading(request))
+                .first.flatMap { CompletionCheckPresentation($0).cost.last?.value }
+        }
+        XCTAssertEqual(amount(), "불러오는 중…")
+        let task = Task { await reading.read(request, from: source) }
+        for await _ in started { break }
+        XCTAssertEqual(amount(), "불러오는 중…")
+        release.yield()
+        await task.value
+        XCTAssertEqual(amount(), "토큰 9,100 · 약 $0.15")
+    }
+
     @MainActor
     func testAShownAmountDoesNotStayAfterAFailureOrInTheNextConversation() async throws {
         let known = one
@@ -210,29 +272,35 @@ final class CompletionCheckUsageTests: XCTestCase {
         XCTAssertNil(reading.current(for: request(other, "s-1")))
         await reading.read(request(broken, "s-1"), from: broken)
         XCTAssertNil(reading.current(for: request(broken, "s-1")))
+        XCTAssertFalse(reading.isReading(request(broken, "s-1")))
     }
 
     @MainActor
-    func testALateAnswerDoesNotReplaceTheNextConversation() async throws {
-        let known = one
-        let (gate, release) = AsyncStream<Void>.makeStream()
-        let late = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in
-            for await _ in gate { break }
-            return CompletionCheckUsage(turns: 1, totalTokens: 1)
-        })
-        let next = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in known })
-        let first = CompletionCheckUsageRequest(source: late, sessionId: "s-1", checks: [check("cc_1", "t-2")])
-        let second = CompletionCheckUsageRequest(source: next, sessionId: "s-2", checks: [check("cc_1", "t-9")])
-        let reading = CompletionCheckUsageReading()
-        let task = Task { await reading.read(first, from: late) }
-        await Task.yield()
-        task.cancel()
-        await reading.read(second, from: next)
-        release.yield()
-        release.finish()
-        await task.value
-        XCTAssertEqual(reading.current(for: second), known)
-        XCTAssertNil(reading.current(for: first))
+    func testALateAnswerDoesNotReplaceTheNextConversationOrComputer() async throws {
+        for (nextHost, nextSession) in [("usage-host", "s-2"), ("other-host", "s-1")] {
+            let known = one
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let late = ComposerUsageSource(profile: try host(), repository: UsageReader { _ in
+                start.yield()
+                for await _ in gate { break }
+                return CompletionCheckUsage(turns: 1, totalTokens: 1)
+            })
+            let next = ComposerUsageSource(profile: try host(nextHost), repository: UsageReader { _ in known })
+            let first = CompletionCheckUsageRequest(source: late, sessionId: "s-1", checks: [check("cc_1", "t-2")])
+            let second = CompletionCheckUsageRequest(source: next, sessionId: nextSession, checks: [check("cc_1", "t-2")])
+            let reading = CompletionCheckUsageReading()
+            let task = Task { await reading.read(first, from: late) }
+            for await _ in started { break }
+            task.cancel()
+            XCTAssertTrue(reading.isReading(second))
+            await reading.read(second, from: next)
+            release.yield()
+            await task.value
+            XCTAssertEqual(reading.current(for: second), known)
+            XCTAssertFalse(reading.isReading(second))
+            XCTAssertNil(reading.current(for: first))
+        }
     }
 
     #if os(macOS)
