@@ -417,7 +417,7 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
     }
 
     @MainActor
-    func testAnyProviderSendsTheReadVersionAndShowsAConflictAgain() async throws {
+    func testTheVersionDecodedFromTheReadIsSentAndAConflictIsShown() async throws {
         for provider in ["claude", "codex", "agy", "local-llm"] {
             let json = #"""
             {"botId":"bot-1","state":"confirmed","provider":"\#(provider)","confirmedVersion":1,"decisionsVersion":"v-\#(provider)",
