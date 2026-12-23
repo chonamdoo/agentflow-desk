@@ -15,6 +15,9 @@ public struct EvidenceListView: View {
     private let qaPendingCount: Int
     private let estopActive: Bool
     private let unreadCount: Int
+    private let notifications: [NotificationItem]
+    private let approvals: [ApprovalRequest]
+    private let onRefreshRequests: () -> Void
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
@@ -43,6 +46,9 @@ public struct EvidenceListView: View {
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
         unreadCount: Int = 0,
+        notifications: [NotificationItem] = [],
+        approvals: [ApprovalRequest] = [],
+        onRefreshRequests: @escaping () -> Void = {},
         onOpen: @escaping (BoardCard) -> Void,
         onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
         onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
@@ -61,6 +67,9 @@ public struct EvidenceListView: View {
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
         self.unreadCount = unreadCount
+        self.notifications = notifications
+        self.approvals = approvals
+        self.onRefreshRequests = onRefreshRequests
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
         self.onAttachMaterialToHome = onAttachMaterialToHome
@@ -306,6 +315,13 @@ public struct EvidenceListView: View {
                                     }
                                 }
                             } else {
+                                if let onOpenSession {
+                                    ConversationGroupsView(
+                                        groups: ConversationGroup.groups(projectItems, notifications: notifications, approvals: approvals)
+                                    ) {
+                                        onOpenSession($0.session, $0.project)
+                                    }
+                                }
                                 let directory = ProjectDirectory(projectItems)
                                 projectRows("고정", directory.pinned, palette: palette)
                                 projectRows("최근", directory.recent, palette: palette)
@@ -464,6 +480,7 @@ public struct EvidenceListView: View {
             .refreshable {
                 board.send(.load)
                 projects?.send(.load)
+                onRefreshRequests()
             }
         }
     }
