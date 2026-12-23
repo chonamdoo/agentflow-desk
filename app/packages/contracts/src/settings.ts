@@ -470,6 +470,14 @@ const SettingsObject = z.object({
       })
       .prefault({}),
   ),
+  desktop: z
+    .object({
+      launchAtLogin: z.boolean().default(false),
+      closeToTray: z.boolean().default(true),
+      keepAwake: z.boolean().default(true),
+      nativeBrowser: z.boolean().default(true),
+    })
+    .prefault({}),
   /** First-run setup (§14): set once the user finishes the detection checklist. */
   setup: z
     .object({

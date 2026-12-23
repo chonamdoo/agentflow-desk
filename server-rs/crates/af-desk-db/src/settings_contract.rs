@@ -23,6 +23,7 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
 const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
 const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
 const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
+const DESKTOP_BOOL_KEYS: &[&str] = &["launchAtLogin", "closeToTray", "keepAwake", "nativeBrowser"];
 
 fn invalid_patch(message: impl Into<String>) -> DbError {
     DbError::InvalidInput {
@@ -732,6 +733,16 @@ fn validate_updates_contract(val: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
+fn validate_desktop_contract(val: &Value) -> Result<(), DbError> {
+    let obj = require_object(val, "desktop")?;
+    for key in DESKTOP_BOOL_KEYS {
+        if obj.get(*key).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid_patch(format!("desktop.{key} must be a boolean")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_setup_contract(val: &Value) -> Result<(), DbError> {
     let obj = require_object(val, "setup")?;
     if obj.get("completed").is_some_and(|v| !v.is_boolean()) {
@@ -1022,6 +1033,9 @@ fn validate_settings_contract_inner(
     }
     if let Some(updates) = root.get("updates") {
         validate_updates_contract(updates)?;
+    }
+    if let Some(desktop) = root.get("desktop") {
+        validate_desktop_contract(desktop)?;
     }
     if let Some(setup_completed) = root.get("setupCompleted")
         && !setup_completed.is_boolean()
@@ -1777,6 +1791,17 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
             }
         } else {
             root.remove("updates");
+        }
+    }
+    if let Some(desktop) = root.get_mut("desktop") {
+        if let Some(obj) = desktop.as_object_mut() {
+            for key in DESKTOP_BOOL_KEYS {
+                if obj.get(*key).is_some_and(|v| !v.is_boolean()) {
+                    obj.remove(*key);
+                }
+            }
+        } else {
+            root.remove("desktop");
         }
     }
     if let Some(setup) = root.get_mut("setup")

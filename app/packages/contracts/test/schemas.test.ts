@@ -528,11 +528,9 @@ describe("settings", () => {
 
   it("loads settings files that still carry removed settings", () => {
     const parsed = Settings.parse({
-      desktop: { launchAtLogin: true, nativeBrowser: "broken" },
       factory: { enabled: true, lessonsAutoInject: true },
       af: { progress: { maxRetries: -1 }, attach: { maxFastExits: 7 } },
     });
-    expect(parsed).not.toHaveProperty("desktop");
     expect(parsed.factory).toEqual({ enabled: true, killSwitch: false });
     expect(parsed.af).not.toHaveProperty("progress");
     expect(parsed.af.attach.maxFastExits).toBe(7);

@@ -17,7 +17,7 @@ import { useSnapshotData } from "@/lib/queries";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { EngineSelect, TestResult } from "./image-controls";
 import { SecretField } from "./secret-field";
-import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const TEST_ERRORS: ErrorMessages = {
   daily_cap_exceeded: "settings.images.capReached",
@@ -128,6 +128,29 @@ export function ImageSettings() {
             engines={engines.data?.engines ?? []}
             value={ig.engine}
             onChange={(engine) => engine !== "inherit" && update({ imageGeneration: { engine } })}
+          />
+        </SettingRow>
+        <SettingRow label={t("settings.images.defaultSize")}>
+          <Segmented
+            value={ig.defaultSize}
+            onChange={(defaultSize) => update({ imageGeneration: { defaultSize } })}
+            options={[
+              { value: "1024x1024", label: t("settings.images.sizeSquare") },
+              { value: "1536x1024", label: t("settings.images.sizeLandscape") },
+              { value: "1024x1536", label: t("settings.images.sizePortrait") },
+            ]}
+          />
+        </SettingRow>
+        <SettingRow label={t("settings.images.quality")}>
+          <Segmented
+            value={ig.quality}
+            onChange={(quality) => update({ imageGeneration: { quality } })}
+            options={[
+              { value: "auto", label: t("settings.images.qualityAuto") },
+              { value: "low", label: t("settings.images.qualityLow") },
+              { value: "medium", label: t("settings.images.qualityMedium") },
+              { value: "high", label: t("settings.images.qualityHigh") },
+            ]}
           />
         </SettingRow>
         <SettingRow

@@ -1522,6 +1522,14 @@ fn collect_provider_sessions_readonly(
 fn collect_draft_ids_readonly(db: &DeskDb) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let _ = db.with_conn(|conn| {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT draft_id FROM draft_fence_drafts ORDER BY draft_id ASC")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                out.insert(format!("fence:{id}"));
+            }
+        }
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id FROM personal_reply_drafts \
              WHERE status IN ('pending', 'succeeded') ORDER BY id ASC",

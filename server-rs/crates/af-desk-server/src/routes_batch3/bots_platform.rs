@@ -7557,6 +7557,20 @@ async fn handle_bot_subroute(
         });
     }
 
+    if tail == "playbooks" && *method == Method::GET {
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| db.list_bot_playbooks(&bid)).await;
+        return Some(match res {
+            Ok(playbooks) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "botId": bot_id, "playbooks": playbooks, "items": playbooks }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
     if tail == "route-steps" {
         if *method == Method::GET {
             let routine_key = q.get("routineKey").cloned();
