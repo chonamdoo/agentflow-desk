@@ -20,6 +20,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod root_instruction_fallback;
+
 const TEST_TOKEN: &str = "c48-project-hooks-compaction-token-0123456789";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -110,6 +112,16 @@ async fn spawn_isolated_server(
     fake_provider_bin: Option<&Path>,
     current_dir: Option<&Path>,
 ) -> ChildServer {
+    spawn_isolated_server_with_env(root, home_dir, fake_provider_bin, current_dir, &[]).await
+}
+
+async fn spawn_isolated_server_with_env(
+    root: &Path,
+    home_dir: &Path,
+    fake_provider_bin: Option<&Path>,
+    current_dir: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     fs::create_dir_all(&lock_home).expect("lock dir");
@@ -150,6 +162,7 @@ async fn spawn_isolated_server(
     if let Some(dir) = current_dir {
         cmd.current_dir(dir);
     }
+    cmd.envs(extra_env.iter().copied());
 
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
