@@ -24,8 +24,8 @@ package struct SessionGitFile: Identifiable, Sendable, Equatable {
         !isConflicted && !["", " ", "?", "!"].contains(index)
     }
 
-    package var hasUnstagedChange: Bool {
-        isConflicted || !["", " "].contains(workingTree)
+    package var isPartlyStaged: Bool {
+        isStaged && !["", " "].contains(workingTree)
     }
 }
 
@@ -73,14 +73,21 @@ package enum SessionGitBranch {
 }
 
 package enum SessionGitCommitScope: Sendable, Equatable {
-    case everything
     case paths([String])
     case stagedOnly
 
-    package static func resolve(status: SessionGitStatus, selected: [SessionGitFile]) -> SessionGitCommitScope {
-        if !status.truncated, selected.count == status.files.count { return .everything }
-        let paths = selected.filter(\.hasUnstagedChange).map(\.path)
+    package static func resolve(selected: [SessionGitFile]) -> SessionGitCommitScope {
+        let paths = selected.filter { !$0.isStaged }.map(\.path)
         return paths.isEmpty ? .stagedOnly : .paths(paths)
+    }
+}
+
+package enum SessionGitRepositoryRoot {
+    static let marker = ".git"
+
+    package static func isMissing(_ error: any Error) -> Bool {
+        guard case DomainError.serverRefused(let code, let message) = error else { return false }
+        return code == "git_commit_failed" && message.contains("pathspec '\(marker)' did not match any files")
     }
 }
 
@@ -168,6 +175,7 @@ package protocol SessionGitService: Sendable {
     func diff(sessionID: String) async throws -> [DiffFile]
     func commit(sessionID: String, message: String, scope: SessionGitCommitScope) async throws -> String
     func push(sessionID: String, refspec: String) async throws
+    func syncPullRequests(projectID: String) async throws
     func pullRequest(sessionID: String) async throws -> SessionPullRequestLink
     func merge(pullRequestID: String, headSha: String) async throws -> Bool
 }
@@ -209,16 +217,10 @@ struct SessionGitCommitBody: Encodable, Sendable {
     init(message: String, scope: SessionGitCommitScope) {
         self.message = message
         switch scope {
-        case .everything:
-            paths = nil
-            stageAll = true
-        case .paths(let selected):
-            paths = selected
-            stageAll = false
-        case .stagedOnly:
-            paths = nil
-            stageAll = false
+        case .paths(let selected): paths = [SessionGitRepositoryRoot.marker] + selected
+        case .stagedOnly: paths = nil
         }
+        stageAll = false
     }
 }
 
@@ -232,6 +234,12 @@ struct SessionGitCommitReceiptDTO: Decodable, Sendable {
 }
 
 struct SessionGitPushReceiptDTO: Decodable, Sendable {
+    let ok: Bool?
+}
+
+struct SessionGithubSyncBody: Encodable, Sendable {}
+
+struct SessionGithubSyncReceiptDTO: Decodable, Sendable {
     let ok: Bool?
 }
 
@@ -380,6 +388,18 @@ package struct SessionGitClient: SessionGitService {
                 baseURL: context.profile.baseURL,
                 path: "/api/sessions/\(try segment(sessionID))/git/push",
                 body: SessionGitPushBody(branch: refspec),
+                bearerToken: context.token
+            )
+            guard receipt.ok == true else { throw Self.unconfirmed }
+        }
+    }
+
+    package func syncPullRequests(projectID: String) async throws {
+        try await execute(write: true) { context in
+            let receipt: SessionGithubSyncReceiptDTO = try await api.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/projects/\(try segment(projectID))/github/sync",
+                body: SessionGithubSyncBody(),
                 bearerToken: context.token
             )
             guard receipt.ok == true else { throw Self.unconfirmed }

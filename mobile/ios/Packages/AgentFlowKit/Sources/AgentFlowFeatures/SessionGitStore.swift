@@ -21,8 +21,12 @@ struct SessionGitNotice: Equatable {
         switch failure {
         case .serverRefused(let code, let message):
             title = Self.title(for: code)
-            let missing = code == "git_commit_failed" && message.contains("did not match any files")
-            detail = missing ? "\(Self.pathsNotFound)\n\(message) (\(code))" : "\(message) (\(code))"
+            let vanished = code == "git_commit_failed" && message.contains("did not match any files")
+            if SessionGitRepositoryRoot.isMissing(failure) {
+                detail = Self.subfolder
+            } else {
+                detail = vanished ? "\(Self.pathsNotFound)\n\(message) (\(code))" : "\(message) (\(code))"
+            }
         case .transportFailure(let kind, let message):
             let reached = sending && !kind.requestNeverLeftDevice
             title = reached ? "결과를 확인하지 못했어요" : "서버에 닿지 못했어요"
@@ -42,8 +46,9 @@ struct SessionGitNotice: Equatable {
         }
     }
 
-    private static let pathsNotFound =
-        "고른 파일을 찾지 못했어요. 저장소의 하위 폴더에서 시작한 대화는 파일을 모두 골라야 커밋할 수 있어요."
+    private static let subfolder =
+        "저장소의 하위 폴더에서 시작한 대화라 고른 파일을 정확히 가리킬 수 없어요. 아무것도 커밋하지 않았어요. 컴퓨터에서 커밋하세요."
+    private static let pathsNotFound = "고른 파일을 찾지 못했어요. 새로 읽은 목록을 보고 다시 고르세요."
 
     private static func uncertain(_ message: String) -> String {
         "\(message) 서버에서 이미 끝났을 수 있어요. 새로 읽은 상태를 보고 다시 누르세요."
@@ -97,6 +102,8 @@ final class SessionGitStore {
     private(set) var link: SessionPullRequestLink?
     private(set) var linkNotice: SessionGitNotice?
     private(set) var linkIsFresh = false
+    private(set) var syncNotice: SessionGitNotice?
+    private(set) var startsInSubfolder = false
     private(set) var running: Action?
     private(set) var lastCommit: Commit?
     private(set) var lastPush: String?
@@ -113,6 +120,7 @@ final class SessionGitStore {
     private var generation = 0
 
     func attach(_ service: (any SessionGitService)?, sessionID: String) {
+        if self.sessionID != sessionID { startsInSubfolder = false }
         self.service = service
         self.sessionID = sessionID
     }
@@ -144,6 +152,9 @@ final class SessionGitStore {
         if let blocker = commonBlocker(access: access, fresh: statusIsFresh, notice: statusNotice) { return blocker }
         guard let status, !status.files.isEmpty else { return "커밋할 변경이 없어요." }
         if selectedFiles.isEmpty { return "커밋할 파일을 고르세요." }
+        if startsInSubfolder, SessionGitCommitScope.resolve(selected: selectedFiles) != .stagedOnly {
+            return "하위 폴더에서 시작한 대화라 이미 담긴 파일만 커밋할 수 있어요."
+        }
         if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "무엇을 바꿨는지 적으세요." }
         return nil
     }
@@ -156,17 +167,24 @@ final class SessionGitStore {
     }
 
     func mergeBlocker(access: String?) -> String? {
-        if let pullRequest = link?.pullRequest {
-            switch pullRequest.state {
-            case "open": break
-            case "merged": return "이미 병합된 PR이에요."
-            case "closed": return "닫힌 PR이라 병합할 수 없어요."
-            case "draft": return "초안 PR이라 병합할 수 없어요."
-            default: return "PR 상태를 확인하지 못해 병합할 수 없어요."
-            }
-        }
+        if let pullRequest = link?.pullRequest, let reason = Self.stateBlocker(pullRequest) { return reason }
         if let blocker = commonBlocker(access: access, fresh: linkIsFresh, notice: linkNotice) { return blocker }
-        guard let link, let pullRequest = link.pullRequest else { return "연결된 PR이 없어요." }
+        guard let link else { return "연결된 PR이 없어요." }
+        return Self.readinessBlocker(link)
+    }
+
+    private static func stateBlocker(_ pullRequest: SessionPullRequest) -> String? {
+        switch pullRequest.state {
+        case "open": nil
+        case "merged": "이미 병합된 PR이에요."
+        case "closed": "닫힌 PR이라 병합할 수 없어요."
+        case "draft": "초안 PR이라 병합할 수 없어요."
+        default: "PR 상태를 확인하지 못해 병합할 수 없어요."
+        }
+    }
+
+    private static func readinessBlocker(_ link: SessionPullRequestLink) -> String? {
+        guard let pullRequest = link.pullRequest else { return "연결된 PR이 없어요." }
         guard link.connected else { return link.connectionMessage ?? "컴퓨터의 GitHub 연결을 확인하세요." }
         if pullRequest.mergeable == "conflicting" { return "\(pullRequest.baseBranch) 브랜치와 충돌해요. 충돌을 풀어야 병합할 수 있어요." }
         if pullRequest.checks.state == "failure" { return "실패한 검사가 있어 병합할 수 없어요." }
@@ -182,7 +200,7 @@ final class SessionGitStore {
         return fresh ? nil : "상태를 읽고 있어요."
     }
 
-    func reload() async {
+    func reload(syncing projectID: String? = nil) async {
         guard let service, running == nil else { return }
         generation += 1
         let current = generation
@@ -191,9 +209,10 @@ final class SessionGitStore {
         linkIsFresh = false
         statusNotice = nil
         linkNotice = nil
+        if projectID != nil { syncNotice = nil }
         async let nextStatus = Self.capture { try await service.status(sessionID: id) }
         async let nextDiff = Self.capture { try await service.diff(sessionID: id) }
-        async let nextLink = Self.capture { try await service.pullRequest(sessionID: id) }
+        async let nextLink = Self.readLink(service, sessionID: id, syncing: projectID)
         let statusResult = await nextStatus
         guard isCurrent(current) else { return }
         switch statusResult {
@@ -212,7 +231,8 @@ final class SessionGitStore {
         }
         let linkResult = await nextLink
         guard isCurrent(current) else { return }
-        switch linkResult {
+        if let refusal = linkResult.refusal { syncNotice = notice(for: refusal) }
+        switch linkResult.link {
         case .success(let value): apply(value)
         case .failure(let error): linkNotice = notice(for: error)
         }
@@ -239,11 +259,12 @@ final class SessionGitStore {
             let sha = try await service.commit(
                 sessionID: sessionID,
                 message: message.trimmingCharacters(in: .whitespacesAndNewlines),
-                scope: .resolve(status: shown, selected: selected)
+                scope: .resolve(selected: selected)
             )
             lastCommit = Commit(sha: sha, fileCount: selected.count)
             message = ""
         } catch {
+            if SessionGitRepositoryRoot.isMissing(error) { startsInSubfolder = true }
             gitNotice = notice(for: error, sending: true)
         }
     }
@@ -280,10 +301,15 @@ final class SessionGitStore {
         lastMerge = nil
         defer { finish() }
         do {
-            let latest = try await service.pullRequest(sessionID: sessionID).pullRequest
-            guard latest?.id == shown.id, latest?.headSha == shown.headSha,
-                  latest?.baseBranch == shown.baseBranch, latest?.state == shown.state else {
+            let latest = try await service.pullRequest(sessionID: sessionID)
+            guard let fresh = latest.pullRequest, fresh.id == shown.id, fresh.headSha == shown.headSha,
+                  fresh.baseBranch == shown.baseBranch, fresh.state == shown.state else {
                 mergeNotice = Self.changed
+                return
+            }
+            link = latest
+            if let reason = Self.readinessBlocker(latest) {
+                mergeNotice = SessionGitNotice(title: "병합하지 않았어요", detail: reason)
                 return
             }
         } catch {
@@ -341,6 +367,26 @@ final class SessionGitStore {
     private func notice(for error: Error, sending: Bool = false) -> SessionGitNotice {
         if case DomainError.unauthorized = error { needsSignIn = true }
         return SessionGitNotice(error, sending: sending)
+    }
+
+    private struct LinkRead: Sendable {
+        let refusal: (any Error)?
+        let link: Result<SessionPullRequestLink, any Error>
+    }
+
+    private nonisolated static func readLink(
+        _ service: any SessionGitService, sessionID: String, syncing projectID: String?
+    ) async -> LinkRead {
+        var refusal: (any Error)?
+        if let projectID {
+            do {
+                try await service.syncPullRequests(projectID: projectID)
+            } catch {
+                refusal = error
+            }
+        }
+        let link = await capture { try await service.pullRequest(sessionID: sessionID) }
+        return LinkRead(refusal: refusal, link: link)
     }
 
     private nonisolated static func capture<Value: Sendable>(

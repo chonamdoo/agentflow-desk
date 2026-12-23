@@ -12,18 +12,42 @@ struct SessionGitPanel: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
     let revision: Int
+    let refresh: Int
     let onChanged: () -> Void
+    private let connect: @MainActor (ConnectionState) -> (any SessionGitService)?
     @State private var store = SessionGitStore()
+    @State private var synced: Int
+
+    init(
+        session: ProjectSessionSummary, connection: ConnectionStore, revision: Int, refresh: Int = 0,
+        onChanged: @escaping () -> Void,
+        connect: @escaping @MainActor (ConnectionState) -> (any SessionGitService)? = { $0.workspace?.sessionGitClient() }
+    ) {
+        self.session = session
+        self.connection = connection
+        self.revision = revision
+        self.refresh = refresh
+        self.onChanged = onChanged
+        self.connect = connect
+        _synced = State(initialValue: refresh)
+    }
 
     var body: some View {
         SessionGitCards(store: store, access: connection.state.sessionGitAccessBlocker, onChanged: onChanged)
             .task(id: revision) {
-                store.attach(connection.state.workspace?.sessionGitClient(), sessionID: session.id)
-                await store.reload()
+                let syncing = refresh != synced
+                if store.running == nil { synced = refresh }
+                await load(store, syncing: syncing)
             }
             .onChange(of: store.needsSignIn) { _, needed in
                 if needed { connection.send(.sessionUnauthorized) }
             }
+    }
+
+    func load(_ store: SessionGitStore, syncing: Bool) async {
+        store.attach(connect(connection.state), sessionID: session.id)
+        let mayWrite = connection.state.sessionGitAccessBlocker == nil
+        await store.reload(syncing: syncing && mayWrite ? session.projectId : nil)
     }
 }
 
@@ -264,10 +288,11 @@ private struct SessionGitCommitCard: View {
             if let status = store.status {
                 route(status)
                 files(status)
-            } else if let notice = store.statusNotice {
-                SessionGitNoticeView(notice: notice)
-            } else if store.isAttached {
+            } else if store.isAttached, store.statusNotice == nil {
                 SessionGitText(text: "Git 상태를 읽고 있어요.")
+            }
+            if let notice = store.statusNotice {
+                SessionGitNoticeView(notice: notice).accessibilityIdentifier("session-git-status-notice")
             }
             messageField
             commitButton
@@ -305,7 +330,7 @@ private struct SessionGitCommitCard: View {
     private func files(_ status: SessionGitStatus) -> some View {
         SessionGitText(text: "커밋할 파일 \(store.selectedFiles.count)/\(status.files.count)")
         if status.truncated {
-            SessionGitText(text: "바뀐 파일이 많아 일부만 보여요. 보이는 파일만 커밋해요.")
+            SessionGitText(text: "바뀐 파일이 많아 일부만 보여요. 보이는 파일만 골라 커밋할 수 있어요. 이미 담긴 파일은 여기 안 보여도 함께 커밋돼요.")
         }
         ForEach(status.files.prefix(limit)) { file in fileRow(file) }
         if status.files.count > limit {
@@ -316,7 +341,13 @@ private struct SessionGitCommitCard: View {
     private func fileRow(_ file: SessionGitFile) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let selected = store.isSelected(file)
-        let detail: String? = file.isConflicted ? "충돌" : file.isStaged ? "이미 담겨 있어 함께 커밋돼요" : nil
+        let detail: String? = if file.isConflicted {
+            "충돌"
+        } else if file.isPartlyStaged {
+            "담은 부분만 커밋돼요. 담지 않은 변경은 남아요"
+        } else {
+            file.isStaged ? "이미 담겨 있어 함께 커밋돼요" : nil
+        }
         return Button { store.toggle(file) } label: {
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: selected ? "checkmark.square.fill" : "square")
@@ -431,6 +462,9 @@ private struct SessionGitPullRequestCard: View {
                 }
             }
             if let notice = store.linkNotice { SessionGitNoticeView(notice: notice) }
+            if let notice = store.syncNotice {
+                SessionGitNoticeView(notice: notice).accessibilityIdentifier("session-git-sync-notice")
+            }
             Button(store.running == .merge ? "병합하는 중" : "병합하기") {
                 run { await store.merge(access: access) }
             }
@@ -461,11 +495,9 @@ private struct SessionGitPullRequestCard: View {
         StatusPill(text: pill(pullRequest, blocker: blocker), tone: tone(pullRequest, blocker: blocker))
         fact("검사", checks(pullRequest.checks))
         fact("리뷰", review(pullRequest))
-        fact(
-            "닫는 이슈",
-            pullRequest.linkedIssues.isEmpty
-                ? "없음" : pullRequest.linkedIssues.map { "#\($0)" }.joined(separator: ", ")
-        )
+        if !pullRequest.linkedIssues.isEmpty {
+            fact("닫는 이슈", pullRequest.linkedIssues.map { "#\($0)" }.joined(separator: ", "))
+        }
     }
 
     private func fact(_ name: String, _ value: String) -> some View {
