@@ -94,29 +94,28 @@ class UsageLimitCardTest {
     @Test
     fun theTextFollowsWhatTheServerWillDo() {
         val today = at("2026-12-23T05:30:00Z")
-        val mac = "다른 계정으로 새 대화를 시작하려면 Mac에서 하세요."
         assertEquals(
-            "오늘 14:30에 다시 쓸 수 있어요. 컴퓨터에서 AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요. $mac",
+            "오늘 14:30에 다시 쓸 수 있어요. 컴퓨터에서 AgentFlow를 켜 두면 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
             usageLimitBody(limit(today, resumes = true), seoul),
         )
         assertEquals(
-            "오늘 14:30에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요. $mac",
+            "오늘 14:30에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요.",
             usageLimitBody(limit(today, resumes = false), seoul),
         )
         assertEquals(
-            "내일 00:10에 다시 쓸 수 있어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            "내일 00:10에 다시 쓸 수 있어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요.",
             usageLimitBody(limit(at("2026-12-23T15:10:00Z")), seoul),
         )
         assertEquals(
-            "1월 2일 12:00에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. $mac",
+            "1월 2일 12:00에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요.",
             usageLimitBody(limit(at("2027-01-02T03:00:00Z"), resumes = true), seoul),
         )
         assertEquals(
-            "다시 쓸 수 있는 시각을 확인하지 못했어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            "다시 쓸 수 있는 시각을 확인하지 못했어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요.",
             usageLimitBody(limit(resumes = true), seoul),
         )
         assertEquals(
-            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요. $mac",
+            "다시 쓸 수 있는 시각이 지났어요. 한도가 풀린 뒤에도 멈춰 있으면 직접 다시 보내 주세요.",
             usageLimitBody(limit(now, resumes = true), seoul),
         )
         assertEquals(
