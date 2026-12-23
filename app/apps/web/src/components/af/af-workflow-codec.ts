@@ -1027,17 +1027,20 @@ interface StartRefusalReport {
 
 function readStartRefusalReport(stdout: string): StartRefusalReport | null {
   for (const line of stdout.split("\n").reverse()) {
+    let report: unknown;
     try {
-      const report: unknown = JSON.parse(line);
-      if (
-        typeof report === "object" &&
-        report !== null &&
-        "refused" in report &&
-        typeof report.refused === "string"
-      ) {
-        return report as StartRefusalReport;
-      }
-    } catch {}
+      report = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (
+      typeof report === "object" &&
+      report !== null &&
+      "refused" in report &&
+      typeof report.refused === "string"
+    ) {
+      return report as StartRefusalReport;
+    }
   }
   return null;
 }
