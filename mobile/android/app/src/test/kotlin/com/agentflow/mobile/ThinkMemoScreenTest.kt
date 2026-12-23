@@ -244,6 +244,56 @@ class ThinkMemoScreenTest {
         assertEquals(1, refreshed)
     }
 
+    private fun lostAnswerMessage() = compose.onNodeWithText("대화가 시작됐을 수 있으니", substring = true)
+
+    private fun loseTheAnswer() {
+        write("할 일")
+        press()
+        answer(ThinkStart.NoAnswer)
+        lostAnswerMessage().performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun savingTheMemoClearsTheEarlierFailure() {
+        show()
+        loseTheAnswer()
+
+        write(" 더")
+        compose.onNodeWithText("저장").performScrollTo().performClick()
+        compose.waitForIdle()
+
+        lostAnswerMessage().assertDoesNotExist()
+    }
+
+    @Test
+    fun erasingTheMemoClearsTheEarlierFailureButCancelKeepsIt() {
+        show()
+        loseTheAnswer()
+
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        lostAnswerMessage().performScrollTo().assertIsDisplayed()
+
+        compose.onNodeWithTag("project-note-erase").performScrollTo().performClick()
+        compose.onNodeWithTag("project-note-erase-confirm").performClick()
+        compose.waitForIdle()
+
+        lostAnswerMessage().assertDoesNotExist()
+    }
+
+    @Test
+    fun savingTheDraftOnTheWayToAnEarlierConversationClearsTheEarlierFailure() {
+        showWithAnEarlierConversation()
+        loseTheAnswer()
+        write(" 더")
+
+        pressEarlierConversation()
+
+        assertEquals(listOf("s2"), opened)
+        lostAnswerMessage().assertDoesNotExist()
+    }
+
     @Test
     fun aViewOnlyPhoneKeepsWritingAndErasingButCannotStart() {
         show(MobileScope.MOBILE_READONLY)

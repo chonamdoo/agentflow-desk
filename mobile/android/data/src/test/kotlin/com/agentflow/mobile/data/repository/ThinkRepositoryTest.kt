@@ -70,6 +70,18 @@ class ThinkRepositoryTest {
     }
 
     @Test
+    fun aServerFailureMayHaveStartedTheConversationSoItIsNotARefusal() {
+        server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"internal","message":"첫 턴을 저장하지 못했습니다."}}"""))
+        server.enqueue(MockResponse().setResponseCode(502).setBody("<html>Bad Gateway</html>"))
+        server.enqueue(MockResponse().setResponseCode(504))
+
+        assertEquals(ThinkStart.NoAnswer, start())
+        assertEquals(ThinkStart.NoAnswer, start())
+        assertEquals(ThinkStart.NoAnswer, start())
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
     fun anAnswerThatArrivesAfterTheComputerChangedIsNotOpened() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
