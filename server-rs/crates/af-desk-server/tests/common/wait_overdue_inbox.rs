@@ -57,6 +57,7 @@ impl Fixture {
                     "origin": format!("card:{name}"),
                     "desired": "live",
                     "card_state": "WORKING",
+                    "worktree": path_text(&self.root.join("repo")),
                     "provider": "never-seen-cli",
                     "host": "another-host",
                     "waiting": {

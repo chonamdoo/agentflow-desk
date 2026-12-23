@@ -15,7 +15,15 @@ struct OverdueWait {
     deadline_ms: u64,
 }
 
+fn is_still_running(row: &Value) -> bool {
+    let text = |key: &str| row.get(key).and_then(Value::as_str);
+    text("desired") == Some("live") && !matches!(text("card_state"), Some("PAUSED" | "MERGED"))
+}
+
 fn overdue_wait(row: &Value, limits: &AfProgressSettingsData, now_ms: u64) -> Option<OverdueWait> {
+    if !is_still_running(row) {
+        return None;
+    }
     let waiting = row.get("waiting")?;
     let (waiting_kind, deadline_ms) = match waiting.get("kind").and_then(Value::as_str)? {
         "provider_backoff" => ("provider_backoff", limits.provider_backoff_deadline_ms),
@@ -40,9 +48,11 @@ fn overdue_wait(row: &Value, limits: &AfProgressSettingsData, now_ms: u64) -> Op
 }
 
 fn deadline_text(deadline_ms: u64) -> String {
-    match (deadline_ms / 60_000, deadline_ms / 1000) {
+    match (deadline_ms / 60_000, deadline_ms % 60_000 / 1000) {
+        (0, 0) => "1초 미만".to_string(),
         (0, seconds) => format!("{seconds}초"),
-        (minutes, _) => format!("{minutes}분"),
+        (minutes, 0) => format!("{minutes}분"),
+        (minutes, seconds) => format!("{minutes}분 {seconds}초"),
     }
 }
 
@@ -112,7 +122,11 @@ mod tests {
     const MINUTE_MS: u64 = 60_000;
 
     fn row(kind: &str, since: Value) -> Value {
-        json!({ "waiting": { "kind": kind, "since": since, "retry_at": null, "retries": 0 } })
+        json!({
+            "desired": "live",
+            "card_state": "WORKING",
+            "waiting": { "kind": kind, "since": since, "retry_at": null, "retries": 0 }
+        })
     }
 
     fn is_overdue(kind: &str, limits: &AfProgressSettingsData, now_ms: u64) -> bool {
@@ -133,6 +147,63 @@ mod tests {
         }));
         assert!(!is_overdue("provider_backoff", &saved, u64::MAX));
         assert!(is_overdue("ci", &saved, SINCE_MS + 1000));
+    }
+
+    #[test]
+    fn every_registered_provider_and_an_unknown_one_are_reported_alike() {
+        let limits = AfProgressSettingsData::default();
+        for provider in af_desk_db::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .chain(&["never-seen-cli"])
+        {
+            for kind in ["provider_backoff", "ci"] {
+                let mut run = row(kind, json!(SINCE_SECS));
+                run["provider"] = json!(provider);
+                assert!(
+                    overdue_wait(&run, &limits, u64::MAX).is_some(),
+                    "{provider} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_or_finished_run_is_not_reported() {
+        let limits = AfProgressSettingsData::default();
+        for (desired, card_state, reported) in [
+            ("live", "WORKING", true),
+            ("live", "IDLE", true),
+            ("live", "PR_OPEN", true),
+            ("live", "PAUSED", false),
+            ("live", "MERGED", false),
+            ("paused", "PAUSED", false),
+            ("aborted", "ABORTING", false),
+            ("aborted", "CANCELLED", false),
+            ("done", "READY_TO_MERGE", false),
+        ] {
+            for kind in ["provider_backoff", "ci"] {
+                let mut run = row(kind, json!(SINCE_SECS));
+                run["desired"] = json!(desired);
+                run["card_state"] = json!(card_state);
+                assert_eq!(
+                    overdue_wait(&run, &limits, u64::MAX).is_some(),
+                    reported,
+                    "{desired} {card_state} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_shown_deadline_keeps_the_seconds() {
+        for (deadline_ms, shown) in [
+            (500, "1초 미만"),
+            (45_000, "45초"),
+            (90_000, "1분 30초"),
+            (3_600_000, "60분"),
+        ] {
+            assert_eq!(deadline_text(deadline_ms), shown);
+        }
     }
 
     #[test]
