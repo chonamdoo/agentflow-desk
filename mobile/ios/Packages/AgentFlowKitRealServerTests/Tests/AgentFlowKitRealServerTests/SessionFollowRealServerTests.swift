@@ -39,7 +39,17 @@ final class SessionFollowRealServerTests: XCTestCase {
         return (status, obj)
     }
 
-    private func pairedToken(_ server: RealAfDeskServerHandle, scope: MobileScope) async throws -> String {
+    private struct Desk: Sendable {
+        let baseURL: URL
+        let token: String
+
+        init(_ server: RealAfDeskServerHandle) {
+            baseURL = server.baseURL
+            token = server.token
+        }
+    }
+
+    private func pairedToken(_ server: Desk, scope: MobileScope) async throws -> String {
         let (pairStatus, pairBody) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/network/mobile-pair"),
@@ -58,7 +68,7 @@ final class SessionFollowRealServerTests: XCTestCase {
         return try XCTUnwrap(exchangeBody["sessionToken"] as? String)
     }
 
-    private func waitForTurns(_ server: RealAfDeskServerHandle, sessionId: String, count: Int) async throws {
+    private func waitForTurns(_ server: Desk, sessionId: String, count: Int) async throws {
         let limit = Date().addingTimeInterval(30)
         while Date() < limit {
             let (_, body) = try await Self.requestJSON(
@@ -125,9 +135,9 @@ final class SessionFollowRealServerTests: XCTestCase {
                 ]
             )
             let sessionId = try XCTUnwrap(started["sessionId"] as? String)
-            try await waitForTurns(server, sessionId: sessionId, count: 1)
+            try await waitForTurns(Desk(server), sessionId: sessionId, count: 1)
 
-            let token = try await pairedToken(server, scope: .standard)
+            let token = try await pairedToken(Desk(server), scope: .standard)
             let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
             let profile = RemoteHostProfile(
                 id: server.baseURL.absoluteString,
@@ -152,7 +162,7 @@ final class SessionFollowRealServerTests: XCTestCase {
             XCTAssertEqual(store.state.movedToBySessionId, [:])
             XCTAssertEqual(store.state.sessionId, sessionId)
             XCTAssertEqual(store.state.composerText, "")
-            try await waitForTurns(server, sessionId: sessionId, count: 2)
+            try await waitForTurns(Desk(server), sessionId: sessionId, count: 2)
 
             let (rawStatus, rawReply) = try await Self.requestJSON(
                 method: "POST",
@@ -162,9 +172,9 @@ final class SessionFollowRealServerTests: XCTestCase {
             )
             XCTAssertLessThan(rawStatus, 300)
             XCTAssertEqual(rawReply["sessionId"] as? String, sessionId)
-            try await waitForTurns(server, sessionId: sessionId, count: 3)
+            try await waitForTurns(Desk(server), sessionId: sessionId, count: 3)
 
-            let readonly = try await pairedToken(server, scope: .readonly)
+            let readonly = try await pairedToken(Desk(server), scope: .readonly)
             let (deniedStatus, _) = try await Self.requestJSON(
                 method: "POST",
                 url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId)/messages"),
