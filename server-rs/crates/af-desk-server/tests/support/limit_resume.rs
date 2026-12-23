@@ -697,6 +697,7 @@ async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
         desk.limit_until(Some(in_one_hour()));
         let sid = desk.scheduled_chat(id).await;
         assert_eq!(desk.calls().last(), Some(&account), "{id}");
+        desk.register_account_as(id, &format!("{account}-spare"));
         desk.db()
             .bump_provider_account_auth_generation(&account)
             .expect("sign in again");
@@ -712,29 +713,32 @@ async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
 }
 
 #[tokio::test]
-async fn a_chat_whose_sign_in_was_turned_off_resumes_on_no_other_sign_in() {
-    let desk = Desk::start("limit-sign-in-off").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        let used = desk.register_account(id);
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        assert_eq!(desk.calls().last(), Some(&used), "{id}");
+async fn a_chat_whose_sign_in_is_gone_resumes_on_no_other_sign_in() {
+    for is_removed in [false, true] {
+        let desk = Desk::start("limit-sign-in-gone").await;
+        for provider in SupportedProvider::ALL {
+            let id = provider.id();
+            let used = desk.register_account(id);
+            desk.limit_until(Some(in_one_hour()));
+            let sid = desk.scheduled_chat(id).await;
+            assert_eq!(desk.calls().last(), Some(&used), "{id}");
 
-        desk.register_account_as(id, &format!("{used}-spare"));
-        desk.call(
-            Method::PATCH,
-            &format!("/api/provider-accounts/{used}"),
-            Some(json!({ "enabled": false })),
-        )
-        .await;
-        desk.lift_limit();
-        let ran = desk.turns_run();
-        desk.make_due(&sid, TimeDelta::minutes(1));
-        desk.assert_never_resumes(&sid, "account_changed", id).await;
-        assert_eq!(desk.turns_run(), ran, "{id}");
+            desk.register_account_as(id, &format!("{used}-spare"));
+            let account = format!("/api/provider-accounts/{used}");
+            if is_removed {
+                desk.call(Method::DELETE, &account, None).await;
+            } else {
+                desk.call(Method::PATCH, &account, Some(json!({ "enabled": false })))
+                    .await;
+            }
+            desk.lift_limit();
+            let ran = desk.turns_run();
+            desk.make_due(&sid, TimeDelta::minutes(1));
+            desk.assert_never_resumes(&sid, "account_changed", id).await;
+            assert_eq!(desk.turns_run(), ran, "{id} removed={is_removed}");
+        }
+        desk.stop().await;
     }
-    desk.stop().await;
 }
 
 #[tokio::test]
