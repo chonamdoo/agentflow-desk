@@ -4,6 +4,7 @@ import Foundation
 package struct ProjectOpenList: Decodable, Sendable {
     package struct Connection: Decodable, Sendable {
         let connected: Bool
+        let message: String?
     }
 
     package struct Sync: Decodable, Sendable {
@@ -22,21 +23,23 @@ package struct ProjectOpenList: Decodable, Sendable {
 
     static let requestLimit = 500
 
-    package func count(_ kind: ProjectOpenKind) throws -> ProjectOpenCount {
+    package func count(_ kind: ProjectOpenKind, repositoryKnown: Bool) throws -> ProjectOpenCount {
         guard let rows = kind == .issues ? issues : prs else {
-            throw DomainError.invalidInput("목록을 확인하지 못했습니다.")
+            throw DomainError.invalidInput("서버 응답 형식을 확인할 수 없습니다. 다시 불러오세요.")
         }
         return ProjectOpenCount.resolve(
             states: rows.map(\.state),
             connected: connection.connected,
+            connectionMessage: connection.message,
             lastSyncAt: sync?.lastSyncAt,
-            lastError: sync?.lastError
+            lastError: sync?.lastError,
+            repositoryKnown: repositoryKnown
         )
     }
 }
 
 extension WorkspaceClient {
-    package func openCount(_ projectId: String, kind: ProjectOpenKind) async throws -> ProjectOpenCount {
+    package func openCount(_ projectId: String, kind: ProjectOpenKind, repositoryKnown: Bool) async throws -> ProjectOpenCount {
         let context = try await profiles.boundRequestContext(for: host, requireWrite: false)
         return try await profiles.executeIsolated(context: context) { context in
             guard let project = RemoteHostProfile.encodePathSegment(projectId) else {
@@ -48,7 +51,7 @@ extension WorkspaceClient {
                 queryItems: [URLQueryItem(name: "limit", value: String(ProjectOpenList.requestLimit))],
                 bearerToken: context.token
             )
-            return try list.count(kind)
+            return try list.count(kind, repositoryKnown: repositoryKnown)
         }
     }
 }

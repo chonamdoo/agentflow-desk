@@ -26,25 +26,42 @@ struct ProjectOpenCountsState {
     }
 
     func visible(_ kind: ProjectOpenKind, for request: ProjectOpenCountsRequest) -> ProjectOpenCount {
-        guard request.active, request.scope.profile != nil else { return .failed }
+        guard request.active, request.scope.profile != nil else { return .failed(ProjectOpenCountReader.offline) }
         guard current == request else { return .loading }
         return counts[kind] ?? .loading
     }
 }
 
 enum ProjectOpenCountReader {
+    static let offline = "연결이 끊겼습니다. 다시 불러오세요."
+
+    static func reason(_ error: Error, _ kind: ProjectOpenKind) -> String {
+        let unreadable = "서버 응답 형식을 확인할 수 없습니다. 다시 불러오세요."
+        switch error as? DomainError {
+        case .transportFailure:
+            return offline
+        case .networkFailure(let message):
+            guard message.hasPrefix("HTTP ") else { return unreadable }
+            return "\(kind == .issues ? "이슈를" : "PR을") 읽지 못했습니다 (\(message))"
+        case let failure?:
+            return failure.userFacingMessageKo
+        case nil:
+            return unreadable
+        }
+    }
+
     static func read(
         _ kind: ProjectOpenKind,
         request: ProjectOpenCountsRequest,
         client: WorkspaceClient?
     ) async -> (count: ProjectOpenCount, unauthorized: Bool) {
-        guard request.hasRepository else { return (.noGitHub, false) }
-        guard let client else { return (.failed, false) }
+        guard let client else { return (.failed(offline), false) }
         do {
-            return (try await client.openCount(request.projectID, kind: kind), false)
+            let count = try await client.openCount(request.projectID, kind: kind, repositoryKnown: request.hasRepository)
+            return (count, false)
         } catch {
-            if case DomainError.unauthorized = error { return (.failed, true) }
-            return (.failed, false)
+            if case DomainError.unauthorized = error { return (.failed(reason(error, kind)), true) }
+            return (.failed(reason(error, kind)), false)
         }
     }
 }
@@ -95,30 +112,37 @@ struct ProjectOpenCounts: View {
         if result.unauthorized { connection.send(.sessionUnauthorized) }
     }
 
-    private func card(_ kind: ProjectOpenKind, _ count: ProjectOpenCount) -> some View {
-        let palette = AgentFlowPalette.resolved(for: scheme)
-        let age = count.age(now: Date())
-        return Button(action: openList) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                Text(kind.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
-                Text(count.valueText).font(AgentFlowFont.display).foregroundStyle(palette.fg)
-                if let note = count.noteText {
-                    Text(note).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                }
-                if let age {
-                    Text(age).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                }
-            }
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(AgentFlowSpace.u4)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-            .agentFlowCard()
+    @ViewBuilder private func card(_ kind: ProjectOpenKind, _ count: ProjectOpenCount) -> some View {
+        let now = Date()
+        if kind == .issues {
+            Button(action: openList) { face(kind, count, now: now) }
+                .buttonStyle(TactileCardButtonStyle())
+                .accessibilityLabel(kind.title)
+                .accessibilityValue(count.spokenText(now: now))
+                .accessibilityHint("이슈 · PR 화면 열기")
+                .accessibilityIdentifier("project-open-\(kind.rawValue)")
+        } else {
+            face(kind, count, now: now)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(kind.title)
+                .accessibilityValue(count.spokenText(now: now))
+                .accessibilityIdentifier("project-open-\(kind.rawValue)")
         }
-        .buttonStyle(TactileCardButtonStyle())
-        .accessibilityLabel(kind.title)
-        .accessibilityValue([count.spokenText, age].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint("이슈 · PR 화면 열기")
-        .accessibilityIdentifier("project-open-\(kind.rawValue)")
+    }
+
+    private func face(_ kind: ProjectOpenKind, _ count: ProjectOpenCount, now: Date) -> some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text(kind.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
+            Text(count.valueText).font(AgentFlowFont.display).foregroundStyle(palette.fg)
+            if let note = count.noteText(now: now) {
+                Text(note).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+        .agentFlowCard()
     }
 }
