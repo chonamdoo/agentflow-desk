@@ -175,6 +175,7 @@ data class ProjectSessionUiState(
     val subagents: SubagentUiState = SubagentUiState(),
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
+    val reloadCount: Int = 0,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -640,6 +641,7 @@ class ProjectSessionViewModel internal constructor(
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
             visibleSessionId = sessionId
+            mutableState.value = mutableState.value.copy(reloadCount = mutableState.value.reloadCount + 1)
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
@@ -851,6 +853,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank()) return
+        mutableState.value = current.copy(reloadCount = current.reloadCount + 1)
         loadInternal(sid, suppressFailureUi = false)
         loadWorkItemsInternal(sid, preserveError = false)
         val projectId = current.session?.projectId?.trim().orEmpty()
