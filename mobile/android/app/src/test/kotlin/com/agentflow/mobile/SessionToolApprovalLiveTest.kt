@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
@@ -158,6 +159,9 @@ class SessionToolApprovalLiveTest {
         }
         val sessions = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                Result.failure(IllegalStateException("not needed"))
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
                 Result.failure(IllegalStateException("not needed"))
         }
         val conversation = ProjectSessionViewModel(sessions, realtime)
