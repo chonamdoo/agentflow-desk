@@ -333,10 +333,17 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val status: String = "",
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
 )
 
 @Serializable

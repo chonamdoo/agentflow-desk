@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
@@ -43,6 +44,7 @@ import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.core.model.lastSent
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -1011,7 +1013,7 @@ fun AgentFlowAppShell(
                         snapshot?.projects.orEmpty().flatMap { it.sideChats }.filter { it.sideChatOf == key.sessionId }.toImmutableList()
                     }
                     val stoppedByLimit = projectSessionState.sessionId == key.sessionId &&
-                        projectSessionState.messages.lastOrNull()?.isUsageLimit == true
+                        projectSessionState.messages.lastSent?.isUsageLimit == true
                     val usageLimit = rememberUsageLimit(
                         host = homeState.activeHost,
                         sessionId = key.sessionId,
@@ -1053,7 +1055,7 @@ fun AgentFlowAppShell(
                         loaded = sessionSynced && !projectSessionState.isLoading,
                         loadEpoch = projectSessionState.historyEpoch,
                         stopped = projectSessionState.isInterrupting,
-                        answers = projectAnswers(projectSessionState.messages),
+                        answers = projectAnswers(projectSessionState.messages.filter { it.delivery == MessageDelivery.SENT }),
                         prefs = prefs,
                         speaker = speaker,
                     )
@@ -1070,6 +1072,8 @@ fun AgentFlowAppShell(
                             onSwitchProject = if (chatProjects.isNotEmpty()) ({ switchingProject = true }) else null,
                             headerStatus = chatStatus,
                             onQuoteAnswer = projectSessionViewModel::quoteAnswer,
+                            onReturnToDraft = projectSessionViewModel::returnToDraft,
+                            keepsReturnButton = MobileScope.isMobileOwner(activeHost?.scope),
                             usageLimit = usageLimit,
                             sideChat = if (sideChatParent != null && sideChatState.parentSessionId == sideChatParent) {
                                 SideChatUi(
