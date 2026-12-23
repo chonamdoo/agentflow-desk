@@ -394,10 +394,15 @@ async fn check_automation_export(
     client: DeskClient,
 ) {
     let names = ["아침 요약", "주간 정리"];
-    for name in names {
+    let too_big = "너무 큰 자동화";
+    for (name, provider, prompt) in [
+        (names[0], "claude", "아침 요약을 써 줘".to_string()),
+        (names[1], "a-new-provider", "주간 정리를 써 줘".to_string()),
+        (too_big, "claude", "가".repeat(50_000)),
+    ] {
         let request = serde_json::from_value(json!({
             "name": name, "enabled": true, "trigger": {"type": "manual"},
-            "action": {"type": "session", "prompt": format!("{name}를 써 줘")},
+            "action": {"type": "session", "provider": provider, "prompt": prompt},
             "target": {"type": "all_projects"}, "guards": {}
         }))
         .expect("automation request");
@@ -427,8 +432,16 @@ async fn check_automation_export(
     wait_for_pane(cx, &pane).await;
     let path = pane
         .read_with(cx, |pane, _| {
-            assert_eq!(pane.notices(), (Some("자동화 2개를 저장했어요."), None));
-            pane.exported().and_then(|saved| saved.path.clone())
+            assert_eq!(
+                pane.notices(),
+                (Some("자동화 2개를 저장했고 1개는 빠졌어요."), None)
+            );
+            let saved = pane.exported()?;
+            assert_eq!(
+                saved.lines().last().map(String::as_str),
+                Some("빠진 자동화: 너무 큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요")
+            );
+            saved.path.clone()
         })
         .expect("read the export")
         .expect("a saved file");
@@ -455,7 +468,9 @@ async fn check_automation_export(
         let same: Vec<_> = listed.iter().filter(|item| item.name == name).collect();
         assert_eq!(same.len(), 2, "{name} must come back from the file");
         assert_eq!(same[0].trigger, same[1].trigger, "{name}");
-        assert_eq!(same[0].action["prompt"], same[1].action["prompt"], "{name}");
+        for part in ["prompt", "provider"] {
+            assert_eq!(same[0].action[part], same[1].action[part], "{name} {part}");
+        }
     }
 
     pane.update(cx, |pane, cx| {
