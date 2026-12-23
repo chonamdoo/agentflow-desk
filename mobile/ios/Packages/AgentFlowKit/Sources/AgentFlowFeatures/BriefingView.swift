@@ -610,6 +610,7 @@ public struct BriefingView: View {
                         )
                     }
                 }
+                .sessionWork(message)
                 .id(message.id)
             }
 
