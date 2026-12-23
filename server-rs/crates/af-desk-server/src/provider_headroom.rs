@@ -552,8 +552,8 @@ fn verify_account_identity(
     }
 }
 
-fn is_model_scoped_window_id(window_id: &str) -> bool {
-    af_protocol::providers::window_model_scope(window_id).is_some()
+fn is_model_scoped_window_id(provider: &str, window_id: &str) -> bool {
+    af_protocol::providers::provider_window_model_scope(provider, window_id).is_some()
 }
 
 fn is_official_observation_source(source: RateLimitObservationSource) -> bool {
@@ -695,7 +695,7 @@ fn evaluate_provider_candidate(
             {
                 has_active_block = true;
             }
-            if is_model_scoped_window_id(&w.window_id) {
+            if is_model_scoped_window_id(norm_provider, &w.window_id) {
                 has_model_scoped_active = true;
             }
         }
@@ -789,7 +789,7 @@ fn evaluate_provider_candidate(
             Some(db_auth_generation),
         );
     };
-    if is_model_scoped_window_id(&window_id) || has_model_scoped_active {
+    if is_model_scoped_window_id(norm_provider, &window_id) || has_model_scoped_active {
         return excluded_candidate(
             norm_provider,
             HeadroomEligibility::Unknown,
@@ -1506,10 +1506,11 @@ mod tests {
             "orchestrator",
             false
         ));
-        assert!(is_model_scoped_window_id("seven_day_opus"));
-        assert!(is_model_scoped_window_id("SEVEN_DAY_SONNET"));
-        assert!(is_model_scoped_window_id("seven_day_haiku"));
-        assert!(is_model_scoped_window_id("model:foo"));
-        assert!(!is_model_scoped_window_id("weekly"));
+        assert!(is_model_scoped_window_id("claude", "seven_day_opus"));
+        assert!(is_model_scoped_window_id("claude", "SEVEN_DAY_SONNET"));
+        assert!(is_model_scoped_window_id("claude", "seven_day_haiku"));
+        assert!(is_model_scoped_window_id("newcli", "model:foo"));
+        assert!(!is_model_scoped_window_id("claude", "weekly"));
+        assert!(!is_model_scoped_window_id("codex", "seven_day_haiku"));
     }
 }
