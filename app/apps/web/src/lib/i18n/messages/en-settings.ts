@@ -554,18 +554,14 @@ export const enSettings = {
   "settings.desktop.nativeBrowserHelp":
     "Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on.",
   "settings.network.title": "Network access",
-  "settings.network.desc":
-    "Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default.",
+  "settings.network.desc": "Connect your phone over Tailscale. Password access is turned off.",
   "settings.network.allow": "Allow network access",
-  "settings.network.allowRemoteHelp": "Change this on the computer running AgentFlow.",
-  "settings.network.allowOnHelp":
-    "Devices on your network can open AgentFlow after signing in with the password.",
-  "settings.network.allowOffHelp": "AgentFlow only answers on this computer (127.0.0.1).",
-  "settings.network.allowNeedPassword": "Set a password below first.",
+  "settings.network.allowOffHelp":
+    "Password access is turned off. Connect your phone over Tailscale.",
   "settings.network.password": "Password",
-  "settings.network.passwordSetHelp": "Set {ago}. Phones and tablets sign in with it once.",
+  "settings.network.passwordSetHelp": "A password is saved, but it isn't used right now.",
   "settings.network.passwordUnsetHelp":
-    "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy.",
+    "Password access is turned off. Connect your phone over Tailscale.",
   "settings.network.pw.title": "Network access password",
   "settings.network.pw.new": "New password",
   "settings.network.pw.choose": "Choose a password",
@@ -594,11 +590,11 @@ export const enSettings = {
     "That is too close to a very common password. Try a few random words instead.",
   "settings.network.addresses": "Addresses",
   "settings.network.addressesOnDesc":
-    "Scan a code with your phone's camera, or type the address into its browser.",
-  "settings.network.addressesOffDesc": "Where AgentFlow will answer once network access is on.",
-  "settings.network.notOnNetwork": "This computer isn't on a network right now.",
+    "Open the Tailscale address on your phone, or scan its QR code.",
+  "settings.network.addressesOffDesc":
+    "Right now only this computer can open these. Connect your phone over Tailscale.",
   "settings.network.vpnTip":
-    "Away from home, use your own VPN (Tailscale, WireGuard): its address shows up here and needs nothing else. These are plain http addresses, so phones won't allow notifications or the microphone on them. Tip: open AgentFlow on your phone and use Add to Home Screen.",
+    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open AgentFlow and use 'Add to Home Screen'.",
   "settings.network.signedInDevices": "Signed-in devices",
   "settings.network.signedInDevicesDesc":
     "Each device stays signed in for 90 days, or until you sign it out.",
