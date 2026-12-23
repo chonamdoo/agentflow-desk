@@ -6,6 +6,14 @@ MANIFEST="server-rs/Cargo.toml"
 SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
+NESTED_CARGO_BINARIES=(
+  "af-desk-server qa_codemode_mcp_e2e"
+  "af-desk-server qa_node_report_evidence_real_node_e2e"
+  "af-desk-tools release_audit_gate"
+  "af-desk-tools settings_effect_gate"
+  "af-skills-sync sync_identity"
+  "af-skills-sync sync_matrix"
+)
 
 die() {
   echo "FAIL: $*" >&2
@@ -42,6 +50,8 @@ SERVER_PKGS=()
 SERVER_EXPR=""
 OTHER_PKGS=()
 OTHER_EXPR=""
+SERVER_NESTED_EXPR=""
+OTHER_NESTED_EXPR=""
 
 checked_name() {
   [[ "$1" =~ $NAME_PATTERN ]] || die "SSOT 플래그 값이 잘못됐습니다: '$1'"
@@ -129,15 +139,33 @@ load_ssot() {
   [ -n "$OTHER_EXPR" ] || die "SSOT에 나머지 패키지 시험 줄이 0건입니다."
 }
 
+load_nested() {
+  local entry pkg binary expr
+  for entry in "${NESTED_CARGO_BINARIES[@]}"; do
+    read -r pkg binary <<< "$entry"
+    [ -f "server-rs/crates/$pkg/tests/$binary.rs" ] \
+      || die "cargo 를 부르는 시험 파일이 없습니다: $pkg $binary"
+    expr="(package(=$pkg) & kind(test) & binary(=$binary))"
+    if [ "$pkg" = "$SERVER_PKG" ]; then
+      SERVER_NESTED_EXPR="${SERVER_NESTED_EXPR:+$SERVER_NESTED_EXPR | }$expr"
+    else
+      OTHER_NESTED_EXPR="${OTHER_NESTED_EXPR:+$OTHER_NESTED_EXPR | }$expr"
+    fi
+  done
+}
+
 nextest_group() {
   local group="$1" action="$2"
   shift 2
+  local -a server=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" -E)
+  local -a other=("${OTHER_PKGS[@]}" -E)
   local -a args=()
-  if [ "$group" = "server" ]; then
-    args=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" -E "$SERVER_EXPR")
-  else
-    args=("${OTHER_PKGS[@]}" -E "$OTHER_EXPR")
-  fi
+  case "$group" in
+    server) args=("${server[@]}" "($SERVER_EXPR) & not ($SERVER_NESTED_EXPR)") ;;
+    server-nested) args=("${server[@]}" "($SERVER_EXPR) & ($SERVER_NESTED_EXPR)") ;;
+    other) args=("${other[@]}" "($OTHER_EXPR) & not ($OTHER_NESTED_EXPR)") ;;
+    nested) args=("${other[@]}" "($OTHER_EXPR) & ($OTHER_NESTED_EXPR)") ;;
+  esac
   cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${args[@]}" "$@"
 }
 
@@ -201,13 +229,22 @@ cargo_names() {
 }
 
 collect_nextest() {
-  { nextest_names server; nextest_names other; } > "$WORK_DIR/nextest.raw"
+  local group
+  : > "$WORK_DIR/nextest.raw"
+  for group in server other server-nested nested; do
+    nextest_names "$group" >> "$WORK_DIR/nextest.raw"
+  done
   LC_ALL=C sort -u "$WORK_DIR/nextest.raw" > "$WORK_DIR/nextest.names"
 }
 
 verify_sets() {
-  local index=0 server_count=0 other_count=0 only_cargo only_nextest
+  local index=0 server_count=0 other_count=0 only_cargo only_nextest twice
   collect_nextest
+  twice="$(LC_ALL=C sort "$WORK_DIR/nextest.raw" | uniq -d)"
+  if [ -n "$twice" ]; then
+    printf '%s\n' "$twice" >&2
+    die "두 묶음 이상이 고른 시험이 있습니다."
+  fi
   : > "$WORK_DIR/cargo.raw"
   while [ "$index" -lt "${#LINE_PKGS[@]}" ]; do
     cargo_names "$index" >> "$WORK_DIR/cargo.raw"
@@ -257,9 +294,12 @@ provide_server_bin() {
 
 run_group() {
   local group="$1" report_dir="${CARGO_TARGET_DIR:-server-rs/target}/nextest/default" rc=0
+  local -a serial=()
+  case "$group" in *nested) serial=(--test-threads 1) ;; esac
   rm -f "$report_dir/junit.xml" "$report_dir/junit-$group.xml"
   echo "==> nextest run ($group)"
-  nextest_group "$group" run --profile default --retries 0 --no-tests fail || rc=$?
+  nextest_group "$group" run --profile default --retries 0 --no-tests fail \
+    ${serial[@]+"${serial[@]}"} || rc=$?
   [ ! -f "$report_dir/junit.xml" ] || cp "$report_dir/junit.xml" "$report_dir/junit-$group.xml"
   [ "$rc" -eq 0 ] || echo "FAIL: nextest 묶음 $group 종료값 $rc" >&2
   return "$rc"
@@ -273,10 +313,13 @@ run_all() {
     status=1
   fi
   run_group other || status=1
+  run_group server-nested || status=1
+  run_group nested || status=1
   return "$status"
 }
 
 load_ssot
+load_nested
 case "$COMMAND" in
   run) run_all ;;
   list)

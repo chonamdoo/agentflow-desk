@@ -185,9 +185,10 @@ bash tools/server-tests.sh list
 bash tools/server-tests.sh verify
 ```
 
-- 인수가 없으면(`run`) `af-desk-server`와 나머지 패키지를 두 번에 나눠 실행합니다. 결과는 `server-rs/target/nextest/default/junit-server.xml`과 `junit-other.xml`에 남습니다.
+- 인수가 없으면(`run`) `server`(`af-desk-server`), `other`(나머지 패키지), `server-nested`, `nested` 순서로 실행합니다. 결과는 `server-rs/target/nextest/default/`의 `junit-<묶음>.xml`에 남습니다.
+- 시험 중에 공유 `target`에서 `cargo`로 빌드하는 시험 파일은 `server-nested`와 `nested`에서 한 번에 하나씩 실행합니다. 이런 시험 파일을 새로 만들면 `tools/server-tests.sh`의 `NESTED_CARGO_BINARIES`에 추가하세요.
 - `list`는 고른 시험을 `패키지 실행파일 시험이름` 형식으로 출력합니다.
-- `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
+- `verify`는 `cargo test -- --list`와 nextest가 고른 시험 집합이 다르거나, 한 시험을 두 묶음이 고르면 실패합니다. 문서 시험(doctest)은 nextest가 실행하지 않으므로 생기면 여기서 차이로 잡힙니다.
 - 실행기를 고치면 `bash tools/test-server-tests.sh`로 확인합니다. 가짜 `cargo`를 써서 빌드하지 않습니다.
 
 <a id="reclaim-merged"></a>
