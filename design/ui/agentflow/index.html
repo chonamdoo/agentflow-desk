@@ -4991,7 +4991,7 @@ function installGapScreens(){
   work:{state:'run',lock:false,all:false,pr:false,merged:false,clean:false,tree:true},
   git:{msg:'신청 화면에 모집 기간과 남은 자리 표시',committed:false,pushed:false,pr:false,issue:'',issues:[],picked:[true,true,true]},
   web:{pick:'앱 화면',on:true,hold:false,verdict:''},
-  sub:{a:'run',b:'done',open:''},side:{log:[]},limit:{pick:'Claude · 계정 2',done:false},pr:{merged:false,files:false},flow2:{kind:'offer',done:'',pick:'주간 소식 쓰기',mine:['주간 소식 쓰기','게시 준비'],yaml:false,name:'모임 후기 쓰기',edit:false},
+  sub:{a:'run',b:'done',open:''},side:{log:[]},limit:{pick:'Claude · 계정 2',done:false},pr:{merged:false,files:false},flow2:{kind:'offer',done:'',pick:'주간 소식 쓰기',mine:['주간 소식 쓰기','게시 준비'],yaml:false,name:'모임 후기 쓰기',edit:false,all:false},
   caps:{max:'자동',away:'승인 후 실행',all:'',pm:'Claude · Opus 5.5',dev:'Claude · Opus 5.5',art:'Antigravity · Gemini 4 Neon',check:'Codex · GPT-6.3-Astra'},
   kits:{cli:false,lsp:'ask',pack:false},nodes:{code:false,list:['Studio Mac mini']},
   chan:{Slack:{on:true,bot:'일정 도우미',when:'부를 때만'},Telegram:{on:false,bot:'글 다듬기',when:'모든 글'},Discord:{on:false,bot:'PR 리뷰',when:'부를 때만'},hook:true,fresh:false},
@@ -5120,12 +5120,15 @@ function installGapScreens(){
  P.diff={t:'바뀐 파일',d:'',chat:1,on:['iOS','Android'],body:()=>'<section class="afw-card">'+panels.diff()+'</section>'}
  P.git={t:'커밋과 푸시',d:'',chat:1,on:['iOS','Android'],body:()=>'<section class="afw-card">'+panels.git()+'</section>'}
  const yaml=(id,desc)=>'<pre class="afg-code afg-yaml" tabindex="0" aria-label="YAML">'+['id: '+id,'version: 1','kind: graph','description: '+desc,'entry: spec','nodes:','  spec:     {kind: spec, phase: spec_pending}','  work:     {kind: agent_step, phase: executing, collector: true}','  findings: {kind: findings, phase: verifying}','  done:     {kind: done, disposition: report}'].map(l=>'<span>'+E(l)+'</span>').join('')+'</pre>'
+ const flowParts={'기본 개발':[['준비',['요구사항 정리','작업 계획']],['작업',['개발']],['검증',['자동 검증','코드 리뷰','요구사항 확인','완료']]],'문서 작성':[['준비',['요구사항 정리']],['작업',['문서 쓰기']],['검증',['내용 확인','사람 승인','완료']]],'조사 보고서':[['준비',['요구사항 정리']],['작업',['조사']],['검증',['보고서 확인','사람 승인','완료']]],'주간 소식 쓰기':[['준비',['요구사항 정리']],['작업',['소식 쓰기']],['검증',['내용 확인','사람 승인','완료']]],'게시 준비':[['준비',['요구사항 정리']],['작업',['게시 글 다듬기']],['검증',['내용 확인','사람 승인','완료']]],'기능 만들기':[['준비',['계획']],['작업',['개발']],['검증',['리뷰','승인']]],'모임 후기 쓰기':[['작업',['사진과 메모 모으기','후기 쓰기']],['검증',['빠진 내용과 맞춤법 확인','승인']]]}
+ const flowEnds={'기본 개발':'PR을 만들면 끝나요','문서 작성':'내용을 승인하면 끝나요','조사 보고서':'보고서를 승인하면 끝나요'}
+ const flowLines=name=>flowParts[name]?facts(flowParts[name].map(([t,v])=>[t,v.map(E).join(' → ')])):''
  P.flow={t:'작업 흐름 정하기',d:'',chat:1,body:()=>{const F=S.flow2,K=F.kind
   const steps=l=>'<ol class="afg-steps">'+l.map(t=>'<li>'+t+'</li>').join('')+'</ol>'
   const done={saved:['‘'+F.name+'’ 작업 흐름을 저장했어요','이 순서로 시작했어요. 다음에도 PM이 골라 쓰고, 작업 흐름 화면에서 고칠 수 있어요.','run'],plain:['작업 흐름 없이 시작했어요','PM이 이 대화에서 바로 써요. 결과를 보고 끝낼지 정하면 돼요.','run'],picked:[F.pick===W.plain?'작업 흐름 없이 시작했어요':'‘'+F.pick+'’ 순서로 시작했어요','진행 상황은 이 대화에 나와요.','run'],end:['작업을 끝냈어요','결과는 이 대화에 남아 있어요.','done']}[F.done]
   const views={
-   offer:()=>card('이 순서를 작업 흐름으로 만들까요?','지난 후기 3개를 모두 이 순서로 썼어요. 저장하면 다음부터 골라 쓸 수 있어요.',(F.edit?input('flow2.name','이름','예: 모임 후기 쓰기'):facts([['이름',E(F.name)],['끝나는 때','보고서가 나오면']]))+steps(['사진과 메모 모으기','후기 쓰기','빠진 내용과 맞춤법 확인'])+(F.yaml?yaml('meetup-review',F.name):'')+acts(b('do:flowSaveNew','저장하고 이 순서로 하기','afw-primary'),b('put:flow2.done:plain','이번에는 작업 흐름 없이'),b('flip:flow2.edit',F.edit?'이름 고치기 끝':'고치기'),b('jump:g-stages','단계별 모델'),b('flip:flow2.yaml',F.yaml?'YAML 접기':'YAML 보기')),chip('ask','확인 필요'),'afw-ask'),
-   mine:()=>card('어떤 작업 흐름으로 할까요?','PM은 ‘주간 소식 쓰기’가 맞다고 봤어요.','<div class="afg-cards afg-list1" role="group" aria-label="작업 흐름">'+[...F.mine.map(t=>[t,'내가 만듦']),['문서 작성','내장 · 내용을 확인하고 승인하면 끝나요'],['조사 보고서','내장 · 보고서를 확인하고 승인하면 끝나요'],[W.plain,'이 대화에서 바로 해요']].map(([t,d])=>'<button type="button" class="afg-card" aria-pressed="'+(F.pick===t)+'" data-gap="put:flow2.pick:'+E(t)+'"><b>'+E(t)+'</b><span>'+d+'</span></button>').join('')+'</div>'+acts(b('put:flow2.done:picked','이걸로 시작','afw-primary'),b('do:flowLoad','YAML 파일 불러오기'),b('jump:base-nav1','작업 흐름 관리')),chip('ask','확인 필요'),'afw-ask'),
+   offer:()=>card('이 순서를 작업 흐름으로 만들까요?','지난 후기 3개를 모두 이 순서로 썼어요. 다음부터 골라 쓸 수 있어요.',(F.edit?input('flow2.name','이름','예: 모임 후기 쓰기'):'')+flowLines('모임 후기 쓰기')+(F.edit?rows(row('단계별 모델','',b('jump:g-stages','정하기')),row('YAML','',b('flip:flow2.yaml',F.yaml?'접기':'보기')))+(F.yaml?yaml('meetup-review',F.name):''):'')+acts(b('do:flowSaveNew','저장하고 시작','afw-primary'),b('put:flow2.done:plain','저장하지 않고 시작'),b('flip:flow2.edit',F.edit?'접기':'고치기')),chip('ask','확인 필요'),'afw-ask'),
+   mine:()=>card(F.pick===W.plain?'작업 흐름 없이 시작할까요?':'‘'+E(F.pick)+'’ 순서로 시작할까요?',F.pick===W.plain?'이 대화에서 바로 해요.':flowEnds[F.pick]||'내가 만든 작업 흐름이에요.',flowLines(F.pick)+rows(row('작업 흐름','',pick('flow2.pick','작업 흐름',['기본 개발',...F.mine,'문서 작성','조사 보고서',W.plain])))+(F.all?rows(row('YAML 파일','',b('do:flowLoad','불러오기')),row('작업 흐름 관리','',b('jump:base-nav1','열기'))):'')+acts(b('put:flow2.done:picked','시작','afw-primary'),b('flip:flow2.all',F.all?'접기':'더 보기')),chip('ask','확인 필요'),'afw-ask'),
    none:()=>card('초대 문구 두 문장','맞는 작업 흐름이 없어서 이 대화에서 바로 썼어요.','<p class="afg-quote">토요일 저녁 7시, 모퉁이 책방에서 함께 읽어요. 스무 자리를 준비했으니 오실 분은 미리 알려 주세요.</p>'+acts(b('put:flow2.done:end','작업 끝내기','afw-primary'),b('do:flowKind:offer','이 순서를 작업 흐름으로 만들기')),chip('ask','확인 필요'),'afw-ask'),
    bad:()=>card('이 작업 흐름은 아직 쓸 수 없어요','불러온 YAML의 9번째 줄에서 문제를 찾았어요. 저장하지 않았어요.','<pre class="afg-code afg-yaml" tabindex="0" aria-label="YAML 오류"><span> 8   findings: {kind: findings}</span><del> 9   done:     {kind: finish}</del></pre>'+note('<code>finish</code>는 없는 단계예요. <code>done</code>으로 바꾸면 돼요.','warn')+acts(b('do:flowFix','고쳐서 저장하기','afw-primary'),b('do:flowKind:mine','다른 작업 흐름 고르기'),b('put:flow2.done:plain','작업 흐름 없이 하기')),chip('fail','오류'),'afw-ask')}
   const main=done?W.card({label:'작업 흐름',title:done[0],note:done[1],state:done[2],actions:b('put:flow2.done:','다시 고르기')}):views[K]()
@@ -5181,12 +5184,11 @@ function installGapScreens(){
   h('미리 해 보기')+rows(sel('flow.test','검사 결과를 골라 보세요','실제로 실행하지 않아요.',['검사가 모두 통과하면','검사가 하나라도 실패하면','두 번 고쳐도 실패하면']))+note('이 결과면 <b>'+((S.flow.rules.find(r=>r[0]===S.flow.test)||[])[1]||S.flow.rest)+'</b> 단계로 가요.')+acts(b('do:flowSave','저장','afw-primary'),b('jump:g-stages','단계별 모델'),b('jump:base-flowedit','작업 흐름 편집으로'))}
  const fms={'기능 만들기':['계획','개발','리뷰','승인'],'모임 후기 쓰기':['사진과 메모 모으기','후기 쓰기','빠진 내용과 맞춤법 확인','승인']}
  const fmBad=(m,name)=>m.startsWith('Codex')&&!S.fm.codex?['로그인 필요','Codex 로그인이 풀렸어요. 로그인하거나 다른 모델을 고르세요.']:m.startsWith('로컬 모델')&&name==='개발'?['쓸 수 없음','이 모델은 파일을 바꾸지 못해서 개발 단계에서 쓸 수 없어요.']:null
- P.stages={t:'단계별 모델',d:'내가 만든 작업 흐름도 단계마다 쓸 모델을 고르고, 이대로 시작할 수 있는지 미리 봐요.',at:7,body:()=>{const F=S.fm,names=fms[F.flow],all=F.step[F.flow],used=i=>all[i]==='기본 모델'?F.base:all[i],bad=names.map((n,i)=>all[i]?fmBad(used(i),n):null),wrong=names.filter((n,i)=>bad[i])
-  const one=(n,i)=>!all[i]?row((i+1)+'. '+n,'내가 직접 확인해요. 모델을 쓰지 않아요.'):row((i+1)+'. '+n,bad[i]?chip('ask',bad[i][0]):all[i]==='기본 모델'?F.base:all[i].startsWith('자동')?'PM이 시작할 때 켜 둔 모델 중에서 골라요.':'이 단계만 따로 정했어요.',pick('fm.step.'+F.flow+'.'+i,n+' 모델',modelPick(all[i],'기본 모델','자동 · PM이 고름')))+(bad[i]?'<div class="afg-fix">'+note(bad[i][1],'warn')+acts(...(bad[i][0]==='로그인 필요'?[b('do:fmLogin','Codex 로그인')]:[]),b('do:fmBase:'+i,'기본 모델로 바꾸기'))+'</div>':'')
-  return rows(sel('fm.flow','작업 흐름',names.length+'단계 · 내가 만듦',Object.keys(fms)),sel('fm.base','기본 모델','단계에서 따로 정하지 않으면 이 모델을 써요.',modelPick(F.base)))+
-   h('단계')+rows(...names.map(one))+
-   card(wrong.length?'‘'+wrong.join('’, ‘')+'’ 단계를 고쳐야 시작할 수 있어요':'이대로 시작할 수 있어요',wrong.length?'저장은 할 수 있어요. 고칠 때까지 이 작업 흐름은 시작되지 않아요.':'로그인과 단계마다 쓸 수 있는 모델인지 확인했어요. 모델은 부르지 않았어요.',acts(b('do:fmSave','저장','afw-primary'),b('do:fmCheck','다시 확인')),chip(wrong.length?'ask':'done',wrong.length?'확인 필요':'시작할 수 있음'),wrong.length?'afw-ask':'')+
-   note('진행 중인 작업은 바뀌지 않아요. 다음 작업부터 써요. 대화에서 “이건 Opus로 해”라고 말하면 그 작업에만 그 모델을 써요.')}}
+ P.stages={t:'단계별 모델',d:'따로 고르지 않은 단계는 기본 모델을 써요.',at:7,body:()=>{const F=S.fm,names=fms[F.flow],all=F.step[F.flow],used=i=>all[i]==='기본 모델'?F.base:all[i],bad=names.map((n,i)=>all[i]?fmBad(used(i),n):null),wrong=names.filter((n,i)=>bad[i])
+  const part=n=>flowParts[F.flow].find(x=>x[1].includes(n))[0]
+  const one=(n,i)=>!all[i]?row(n,part(n),'<span class="afg-mute">직접 확인</span>'):row(n,part(n)+(all[i].startsWith('자동')?' · 시작할 때 PM이 골라요':''),pick('fm.step.'+F.flow+'.'+i,n+' 모델',modelPick(all[i],'기본 모델','자동 · PM이 고름')))+(bad[i]?'<div class="afg-fix">'+note(bad[i][1],'warn')+acts(...(bad[i][0]==='로그인 필요'?[b('do:fmLogin','Codex 로그인')]:[]),b('do:fmBase:'+i,'기본 모델로 바꾸기'))+'</div>':'')
+  return rows(sel('fm.flow','작업 흐름','',Object.keys(fms)),sel('fm.base','기본 모델','',modelPick(F.base)))+h('다른 모델을 쓸 단계')+rows(...names.map(one))+
+   note(wrong.length?'저장은 할 수 있지만, 고칠 때까지 이 작업 흐름은 시작되지 않아요.':'이대로 시작할 수 있어요. 진행 중인 작업은 바뀌지 않아요.',wrong.length?'warn':'')+acts(b('do:fmSave','저장','afw-primary'),b('do:fmCheck','다시 확인'))}}
  const withBio=()=>bio()==='지문'?'지문으로':'Face ID로'
  const bio=()=>/Android/.test(new URLSearchParams(location.search).get('p')||new URLSearchParams(location.search).get('d')||new URLSearchParams(location.search).get('device')||document.documentElement.dataset.afPlatform||'')?'지문':'Face ID'
  const looks=(path,label,list,cur)=>'<div class="afg-states" role="group" aria-label="'+label+'">'+list.map(([k,t])=>'<button type="button" data-gap="put:'+path+':'+k+'" aria-pressed="'+(cur===k)+'">'+t+'</button>').join('')+'</div>'
@@ -5448,6 +5450,24 @@ function installGapScreens(){
   if(verb==='do'){const [name,...args]=rest.split(':');out=ops[name](...args);if(out===false)return}
   host.draw(raw);if(out)toast(out)
  },true)
+ const pickHints={'flow2.pick':t=>t===W.plain?'이 대화에서 바로 해요':flowEnds[t]?'내장 · '+flowEnds[t]:'내가 만듦'}
+ const openPick=select=>{
+  if(document.querySelector('dialog.afg-picker'))return
+  const path=select.dataset.gapSet,label=select.getAttribute('aria-label')||'고르기',hint=pickHints[path],box=document.createElement('dialog')
+  box.className='mh-sheet afg-picker';box.dataset.afDepth='sheet';box.setAttribute('aria-label',label)
+  box.innerHTML='<div class="mh-cap"><strong>'+E(label)+'</strong><button type="button" aria-label="닫기" data-close>'+svg('close',18)+'</button></div><div class="afg-picks" role="radiogroup" aria-label="'+E(label)+'">'+[...select.options].map((o,i)=>'<button type="button" role="radio" aria-checked="'+o.selected+'" data-pick="'+i+'"><span class="afg-pick"><span><b>'+E(o.text)+'</b>'+(hint?'<small>'+hint(o.text)+'</small>':'')+'</span>'+(o.selected?svg('check',18):'')+'</span></button>').join('')+'</div>'
+  box.addEventListener('click',e=>{
+   const hit=e.target.closest('[data-pick]')
+   if(hit){select.selectedIndex=+hit.dataset.pick;box.close();select.dispatchEvent(new Event('input',{bubbles:true}));select.dispatchEvent(new Event('change',{bubbles:true}));return}
+   if(e.target===box||e.target.closest('[data-close]'))box.close()
+  })
+  box.addEventListener('close',()=>{box.remove();document.querySelector('select[data-gap-set="'+path+'"]')?.focus({preventScroll:true})})
+  document.body.append(box);box.showModal();box.querySelector('[aria-checked=true]')?.focus()
+ }
+ const phoneSelect=e=>document.documentElement.classList.contains('af-handheld')&&e.target.closest?.('.afg select[data-gap-set]')
+ window.addEventListener('mousedown',e=>{if(phoneSelect(e))e.preventDefault()},true)
+ window.addEventListener('click',e=>{const select=phoneSelect(e);if(select){e.preventDefault();openPick(select)}},true)
+ window.addEventListener('keydown',e=>{const select=phoneSelect(e);if(select&&['Enter',' ','ArrowDown','ArrowUp'].includes(e.key)){e.preventDefault();openPick(select)}},true)
  document.addEventListener('input',e=>{const p=e.target.dataset?.gapSet;if(p)set(p,e.target.value)})
  document.addEventListener('change',e=>{
   if(e.target.dataset?.gapCheck!==undefined){S.git.picked[+e.target.dataset.gapCheck]=e.target.checked;return host.draw()}
@@ -5561,6 +5581,13 @@ function installGapScreens(){
  html body .afg .afw-btn.afw-plain{border-color:transparent;background:none;color:var(--af-fg2)}
  html body :is(.afg,.sheet) .afw-btn.afw-danger{border-color:color-mix(in srgb,var(--af-danger) 40%,var(--af-s1));color:var(--af-danger);background:var(--af-s1)}
  html body .afg .afw-btn.afw-danger svg{color:inherit}
+ html body dialog.afg-picker .afg-picks{display:grid;overflow:auto;overscroll-behavior:contain;padding:0 0 var(--af-s4u)}
+ html body dialog.afg-picker .afg-picks>button{width:100%}
+ html body dialog.afg-picker .afg-pick{display:flex;align-items:center;justify-content:space-between;gap:var(--af-s3u);width:100%;min-height:52px;box-sizing:border-box;padding:var(--af-s2u) var(--af-s1u);border-bottom:1px solid var(--af-line);text-align:start}
+ html body dialog.afg-picker .afg-picks>button:last-child>.afg-pick{border-bottom:0}
+ html body dialog.afg-picker .afg-pick>span{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
+ html body dialog.afg-picker .afg-picks b{font-size:var(--af-type_body);font-weight:550}
+ html body dialog.afg-picker .afg-picks small{color:var(--af-fg2);font-size:var(--af-type_ui)}
  html body .afg .afg-steps{display:grid;gap:0;list-style:none}
  html body .afg .afg-steps li{display:flex;align-items:center;gap:var(--af-s3u);padding:var(--af-s3u) 0;border-bottom:1px solid var(--af-line)}
  html body .afg .afg-steps li:last-child{border-bottom:0}
