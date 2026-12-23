@@ -3,11 +3,42 @@ use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 
 type Pane = gpui::WindowHandle<FactoryIncidentsPane>;
 
-const DESK_REPO: &str = "chonamdoo/agentflow-desk";
+const TEST_REPO: &str = "example/repo";
 const KEPT_SUMMARY: &str = "연결이 끊긴 뒤 답이 오지 않음";
 const UNREPORTED: &str = "아직 등록하지 않은 다른 장애";
 
-pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient) {
+pub(super) fn fake_gh(root: &Path) -> PathBuf {
+    root.join("fake-gh/gh")
+}
+
+fn gh_calls(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join("fake-gh/calls.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
+    let gh = fake_gh(root);
+    let dir = gh.parent().expect("fake gh folder").to_path_buf();
+    std::fs::create_dir_all(&dir).expect("create fake gh folder");
+    let log = dir.join("calls.log");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            log.display()
+        ),
+    )
+    .expect("write fake gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&rest)))
+        .expect("PATH with fake gh")
+}
+
+pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient, root: &Path) {
     let kept = report(client, KEPT_SUMMARY).await;
     let other = report(client, "답이 두 번 보임").await;
     pane.update(cx, |pane, _, cx| {
@@ -124,8 +155,58 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
     })
     .await;
 
+    client
+        .get_setup_status(true)
+        .await
+        .expect("the server looks for gh");
+    assert!(
+        gh_calls(root).iter().any(|call| call == "--version"),
+        "the server did not use the fake gh: {:?}",
+        gh_calls(root)
+    );
+    let before_publish = gh_calls(root).len();
     publish_with_approval(cx, pane, client, &kept).await;
+    let sent: Vec<_> = gh_calls(root)
+        .into_iter()
+        .skip(before_publish)
+        .filter(|call| call != "--version" && !call.starts_with("auth status"))
+        .collect();
+    assert_eq!(
+        sent,
+        Vec::<String>::new(),
+        "pressing publish must not call gh"
+    );
     assert_eq!(draft(client, &kept).await["summary"], KEPT_SUMMARY);
+
+    pane.update(cx, |pane, _, cx| {
+        clear(pane, cx);
+        pane.type_incident("", "acme/app#14");
+        pane.submit_incident_action("link", Some(kept.clone()), cx);
+        pane.sync_project_context(None, None, cx);
+    })
+    .expect("leave the project while the link is being saved");
+    let started = Instant::now();
+    while draft(client, &kept).await["linked_issue"] != "acme/app#14" {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "link not saved"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    pane.read_with(cx, |pane, _| {
+        assert_eq!(pane.status_message(), None);
+        assert_eq!(
+            pane.typed_incident_value(),
+            "acme/app#14",
+            "a late answer changed the screen of another project"
+        );
+    })
+    .expect("read the other project's screen");
 
     let before = draft(client, &kept).await;
     pane.update(cx, |pane, _, cx| {
@@ -152,7 +233,7 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskCli
 async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &DeskClient, id: &str) {
     pane.update(cx, |pane, _, cx| {
         clear(pane, cx);
-        pane.type_incident(UNREPORTED, "");
+        pane.type_incident(UNREPORTED, TEST_REPO);
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
     })
@@ -172,7 +253,7 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
     client
         .post_incident_action(
             "publish-config",
-            &json!({ "enabled": true, "targetRepo": DESK_REPO, "targetEnabled": true }),
+            &json!({ "enabled": true, "targetRepo": TEST_REPO, "targetEnabled": true }),
         )
         .await
         .expect("turn on publishing");
@@ -182,12 +263,12 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, client: &Des
         .await
         .expect("read the approval")
         .expect("the approval is kept");
-    assert_eq!(approval.target_repo, DESK_REPO);
+    assert_eq!(approval.target_repo, TEST_REPO);
     assert!(!approval.used);
     saved(cx, pane, "reassign", id, "core").await;
     refused(cx, pane, "publish", id, "", "다시 승인").await;
     saved(cx, pane, "reassign", id, "desk").await;
-    saved(cx, pane, "approve", id, "").await;
+    saved(cx, pane, "approve", id, TEST_REPO).await;
     refused(cx, pane, "publish", id, "", "연결이 아직 없어").await;
     saved(cx, pane, "link", id, "acme/app#13").await;
     refused(cx, pane, "publish", id, "", "다시 승인").await;
