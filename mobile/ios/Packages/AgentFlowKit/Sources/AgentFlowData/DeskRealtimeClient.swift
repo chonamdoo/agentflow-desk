@@ -758,11 +758,16 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         }
     }
 
-    private func streamWebSocketFrames<Element: Sendable>(
+    private static func isSameDesk(_ bound: RemoteHostProfile, _ active: RemoteHostProfile) -> Bool {
+        bound.id == active.id && bound.baseURL == active.baseURL && bound.environmentId == active.environmentId
+    }
+
+    func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
         emitResyncOnInitialHello: Bool = false,
         trackConnectionId: Bool = false,
+        boundHost: RemoteHostProfile? = nil,
         decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
@@ -782,6 +787,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                 while !Task.isCancelled {
                     connectionIdStore?.clear(owner: streamOwner)
                     guard let profile = await profileStore.activeProfile(),
+                          boundHost.map({ Self.isSameDesk($0, profile) }) ?? true,
                           let wsURL = Self.webSocketURL(for: profile) else {
                         lastConnectionId = nil
                         if !needsReconnectResync, let disconnectItem = onDisconnect?() {
