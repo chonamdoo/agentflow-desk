@@ -4,11 +4,13 @@ import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
 import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.SessionTurnDto
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -22,6 +24,26 @@ import kotlinx.serialization.json.longOrNull
 object CompletionCheckMapper {
     const val CAPABILITY = "sessions.completion_checks"
     private const val KIND = "completion_check"
+    private val PERMISSION_CODES = setOf(
+        "forbidden",
+        "project_forbidden",
+        "mobile_readonly",
+        "mobile_scope_denied",
+        "mobile_forbidden",
+        "readonly_forbidden",
+        "readonly_scope",
+    )
+
+    fun usageRefusalReason(rawBody: String?): String? {
+        val body = runCatching { Json.parseToJsonElement(rawBody.orEmpty()) }.getOrNull() as? JsonObject
+        val error = body?.get("error") as? JsonObject
+        val code = error?.get("code").text()
+        return if (code?.lowercase() in PERMISSION_CODES) {
+            serverErrorMessageKo(code, code)
+        } else {
+            error?.get("message").text()
+        }
+    }
 
     fun isAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
         capabilities?.takeIf { it.schema == 1 }?.items?.get(CAPABILITY)?.state == "available"

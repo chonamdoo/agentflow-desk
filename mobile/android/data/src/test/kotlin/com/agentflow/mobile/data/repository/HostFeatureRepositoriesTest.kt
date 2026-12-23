@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -141,11 +142,25 @@ class HostFeatureRepositoriesTest {
             for (missing in listOf("", ""","completionChecks":null""", ""","completionChecks":[]""", field("null", 0, "observed", priced))) {
                 assertNull(missing, read(missing).getOrThrow())
             }
-            assertNull(read(field("2", 0, "observed", priced), session = "s-2").getOrThrow())
+            fun reason(result: Result<CompletionCheckUsage?>) =
+                (result.exceptionOrNull() as CompletionCheckUsageFailure).reason
+            assertNull(reason(read(field("2", 0, "observed", priced), session = "s-2")))
             assertEquals("/api/usage/sessions/s-1", server.takeRequest().path)
 
-            server.enqueue(MockResponse().setResponseCode(500))
-            assertNull(repo.completionCheckUsage(host, "s-1").getOrThrow())
+            suspend fun refused(status: Int, body: String): String? {
+                server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+                return reason(repo.completionCheckUsage(host, "s-1"))
+            }
+            assertNull(refused(500, ""))
+            assertEquals("usage ledger is busy", refused(500, """{"error":{"code":"internal","message":"usage ledger is busy"}}"""))
+            assertEquals(
+                "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
+                refused(403, """{"error":{"code":"mobile_scope_denied","message":"scope denied"}}"""),
+            )
+            assertEquals(
+                "이 프로젝트에 접근할 권한이 없습니다.",
+                refused(403, """{"error":{"code":"project_forbidden","message":"project forbidden"}}"""),
+            )
             val other = host.copy(id = "other-desk")
             hosts.activeProfile.value = other
             assertTrue(repo.completionCheckUsage(host, "s-1").isFailure)
