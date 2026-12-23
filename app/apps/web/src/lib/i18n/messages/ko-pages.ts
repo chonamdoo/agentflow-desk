@@ -443,7 +443,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.levelHint.read_only": "파일을 읽기만 해요. 고치거나 커밋하지 않아요.",
   "composer.levelHint.supervised":
     "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
-  "composer.levelHint.auto": "작업 공간 안에서 진행하고 위험한 작업만 승인을 요청해요.",
+  "composer.levelHint.auto": "묻지 않고 스스로 진행해요. 무엇을 막는지는 도구마다 달라요.",
   "composer.levelHint.full": "묻지 않고 모두 실행해요.",
   "composer.levelHint.unattended":
     "사람이 보지 않을 때 실행해서 묻지 않아요. 물어봐야 하는 일은 하지 않아요.",

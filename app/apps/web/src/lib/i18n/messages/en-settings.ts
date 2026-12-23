@@ -32,8 +32,8 @@ export const enSettings = {
   "settings.cap.recommended": "recommended",
   "settings.risky.label": "Risky actions",
   "settings.risky.help":
-    "Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto.",
-  "settings.risky.value": "Always ask",
+    "Only Supervised asks first. Some tools do not ask there and only read. Auto and Full do not ask, even for force pushes or deleting branches.",
+  "settings.risky.value": "Asks only in Supervised",
   "settings.cap.openTitle": "Open sessions",
   "settings.cap.differs": "Open sessions that differ from the limit: {count}",
   "settings.cap.namesMore": "{names} and {count} more",

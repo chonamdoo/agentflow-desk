@@ -448,7 +448,7 @@ export const enPages = {
   "composer.levelHint.read_only": "Only reads files. Never edits or commits.",
   "composer.levelHint.supervised":
     "Asks before editing files or running commands. A provider that cannot ask does not edit files instead.",
-  "composer.levelHint.auto": "Works freely in its worktree and asks only for risky actions.",
+  "composer.levelHint.auto": "Works on its own without asking. What it blocks depends on the tool.",
   "composer.levelHint.full": "Runs everything without asking.",
   "composer.levelHint.unattended":
     "Runs while nobody is watching, so it does not ask. It skips anything it would have to ask about.",
