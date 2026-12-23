@@ -1038,7 +1038,10 @@ fn resolve_clone_target_dir(
     if let Some(parent) = parse_optional_clone_path(body, "parentDir")? {
         return Ok(PathBuf::from(parent).join(derive_repo_folder_name(resolved_url)));
     }
-    Ok(data_dir.join("clones").join(new_uuid()))
+    Ok(data_dir
+        .join("clones")
+        .join(new_uuid())
+        .join(derive_repo_folder_name(resolved_url)))
 }
 
 async fn run_non_interactive_git_clone(
