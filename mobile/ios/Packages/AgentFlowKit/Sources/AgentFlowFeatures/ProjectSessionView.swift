@@ -314,12 +314,12 @@ public struct ProjectSessionView: View {
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if let workTasks, let workTaskBoard {
-                    if workTaskBoard.isShown {
-                        WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, resumeBlockedReason: resumeBlockedReason)
-                    }
-                } else if let workTasks, let pmSessionId, workTasks.model.binding == workTasks.binding(pmSessionId: pmSessionId) {
+                if let workTasks, let pmSessionId, workTasks.model.binding == workTasks.binding(pmSessionId: pmSessionId) {
                     WorkTasksUnavailable(model: workTasks.model)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                if let workTasks, let workTaskBoard, workTaskBoard.isShown {
+                    WorkTasksStrip(ui: workTasks, board: workTaskBoard, currentSessionId: sessionId, resumeBlockedReason: resumeBlockedReason)
                 }
                 composerBar(state: state, palette: palette)
             }

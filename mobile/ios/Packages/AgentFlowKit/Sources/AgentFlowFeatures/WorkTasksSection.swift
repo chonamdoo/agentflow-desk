@@ -15,6 +15,7 @@ final class WorkTasksModel {
     private(set) var unreadPmAnswers = 0
     private(set) var resumingTaskId: String?
     private(set) var errorMessage: String?
+    private(set) var loadError: String?
     private(set) var isRefused = false
     private(set) var detail: WorkTaskDetail?
     private(set) var detailError: String?
@@ -70,7 +71,12 @@ final class WorkTasksModel {
             do {
                 let loaded = try await repository.workTasks(sessionId: current.pmSessionId)
                 guard let self, !Task.isCancelled, self.binding == current else { return }
-                if let loaded { self.show(loaded, notice: notice) } else { self.clear() }
+                if let loaded {
+                    self.loadError = nil
+                    self.show(loaded, notice: notice)
+                } else {
+                    self.clear()
+                }
             } catch {
                 guard let self, !Task.isCancelled, self.binding == current else { return }
                 self.failed(error)
@@ -137,8 +143,11 @@ final class WorkTasksModel {
             isRefused = true
             return
         }
-        if case .transportFailure = failure, board == nil { return }
-        errorMessage = UserFacingCopy.errorMessageKo(error)
+        if case .transportFailure = failure {
+            loadError = "연결이 끊겼습니다. 다시 불러오세요."
+        } else {
+            loadError = UserFacingCopy.errorMessageKo(error)
+        }
     }
 
     private func loadDetail(_ board: WorkTaskBoard) {
@@ -200,6 +209,7 @@ final class WorkTasksModel {
         unreadPmAnswers = 0
         resumingTaskId = nil
         errorMessage = nil
+        loadError = nil
     }
 
     private func show(_ next: WorkTaskBoard, notice: String?) {
@@ -247,7 +257,7 @@ struct WorkTasksUnavailable: View {
                 InlineNotice(title: "작업을 볼 수 없어요", detail: "이 휴대폰에는 이 프로젝트의 작업을 볼 권한이 없어요.")
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("work-tasks-refused")
-            } else if let message = model.errorMessage {
+            } else if let message = model.loadError {
                 InlineNotice(title: "작업을 불러오지 못했어요", detail: message)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("work-tasks-failed")
@@ -256,7 +266,6 @@ struct WorkTasksUnavailable: View {
                     .accessibilityIdentifier("work-tasks-retry")
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
     }
 }
 
@@ -347,6 +356,7 @@ struct WorkTaskList: View {
                 Text(board.summary)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg2)
+                WorkTasksUnavailable(model: ui.model)
                 if let message = ui.model.errorMessage {
                     InlineNotice(title: "작업을 확인해 주세요", detail: message)
                 }
