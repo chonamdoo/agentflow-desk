@@ -52,6 +52,7 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
+use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
 };
@@ -1116,6 +1117,15 @@ impl ServerState {
         Self::spawn_tailscale_desired_restore(state);
         if let Some(projector) = &state.af_projector {
             projector.start();
+        }
+        if let (Some(projector), Some(dir)) = (&state.af_projector, &state.data_dir) {
+            let credential = state.publish_credential.clone();
+            spawn_pr_observer(
+                PrObserver::new(dir.clone(), GhCli::new(), credential),
+                Arc::clone(projector),
+                state.host_state.mode_handle(),
+                state.shutdown_tx.subscribe(),
+            );
         }
         state.af_cli_probe.spawn_refresh();
         Ok(())
