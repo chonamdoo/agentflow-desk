@@ -17,6 +17,7 @@ struct Wire {
     closed: bool,
     sockets: Vec<TcpStream>,
     sent: Vec<Vec<u8>>,
+    reroute: Option<(String, String)>,
 }
 
 struct HostRewrite {
@@ -92,8 +93,8 @@ impl HostRewrite {
     }
 }
 
-struct Relay {
-    url: String,
+pub(crate) struct Relay {
+    pub(crate) url: String,
     address: String,
     wire: Arc<Mutex<Wire>>,
     accept: Option<std::thread::JoinHandle<()>>,
@@ -112,7 +113,7 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    fn start(target: &str) -> Result<Self, String> {
+    pub(crate) fn start(target: &str) -> Result<Self, String> {
         let target = target
             .trim_start_matches("http://")
             .trim_end_matches('/')
@@ -183,8 +184,16 @@ impl Relay {
                 }
                 let bytes = match &mut log {
                     Some((wire, slot, rewrite)) => {
-                        let bytes = rewrite.push(&buf[..n]);
-                        wire.lock().expect("wire").sent[*slot].extend_from_slice(&bytes);
+                        let mut bytes = rewrite.push(&buf[..n]);
+                        let mut wire = wire.lock().expect("wire");
+                        if let Some((from, to)) = &wire.reroute
+                            && let Some(at) = bytes
+                                .windows(from.len())
+                                .position(|window| window == from.as_bytes())
+                        {
+                            bytes.splice(at..at + from.len(), to.bytes());
+                        }
+                        wire.sent[*slot].extend_from_slice(&bytes);
                         bytes
                     }
                     None => buf[..n].to_vec(),
@@ -208,7 +217,13 @@ impl Relay {
         }
     }
 
-    fn posts(&self, path: &str) -> usize {
+    pub(crate) fn answer_messages_from(&self, chats: Option<(&str, &str)>) {
+        let request = |id: &str| format!("POST /api/sessions/{id}/messages ");
+        let reroute = chats.map(|(sent_to, moved_to)| (request(sent_to), request(moved_to)));
+        self.wire.lock().expect("wire").reroute = reroute;
+    }
+
+    pub(crate) fn posts(&self, path: &str) -> usize {
         let needle = format!("POST {path}");
         let wire = self.wire.lock().expect("wire");
         wire.sent
@@ -218,7 +233,7 @@ impl Relay {
     }
 }
 
-fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Result<(), String> {
+pub(super) fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Result<(), String> {
     let config = DeskConfig::new(base_url, token).map_err(|e| e.to_string())?;
     win.backend
         .connect_client(DeskClient::new(config).map_err(|e| e.to_string())?);

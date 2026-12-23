@@ -3660,6 +3660,7 @@ impl DeskApp {
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
+        let moved_chat_tx = backend.ui_tx.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let backend_for_work_items = backend.clone();
@@ -3887,6 +3888,9 @@ impl DeskApp {
                 },
             );
             pane.home_mode_active = home_mode_active_slot.clone();
+            pane.set_on_open_moved_chat(Arc::new(move |sid| {
+                let _ = moved_chat_tx.try_send(BackendMsg::SelectSession(sid));
+            }));
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -11166,6 +11170,14 @@ impl DeskApp {
                     Ok(sid) => (sid, Ok(())),
                     Err(failure) => (None, Err(failure)),
                 };
+                if let Some(to) = &created
+                    && let Some(moved) = self
+                        .thread_pane
+                        .update(cx, |pane, cx| pane.finish_moved_send(request, to, cx))
+                {
+                    self.follow_moved_chat(moved, to.clone(), generation, cx);
+                    return;
+                }
                 let sent = status.is_ok();
                 let active = self
                     .thread_pane
@@ -16609,8 +16621,12 @@ impl DeskApp {
             });
         }
 
+        self.thread_pane.update(cx, |pane, _| {
+            pane.note_listed(sessions.iter().map(|s| s.id.as_str()))
+        });
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)
+            && !self.thread_pane.read(cx).awaits_listing(&active_sid)
             && !self
                 .thread_pane
                 .read(cx)
@@ -16657,7 +16673,9 @@ impl DeskApp {
             && !self.new_task_draft_mode
             && !preserve_cli_session
         {
-            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref() {
+            if self.active_session_id.as_deref() != self.orchestrator_session_id.as_deref()
+                && !self.home_chat_moved_here(cx)
+            {
                 if let Some(orch_sid) = self.orchestrator_session_id.clone() {
                     self.active_session_id = Some(orch_sid.clone());
                     *session_slot.lock().expect("sid") = Some(orch_sid.clone());
@@ -19673,6 +19691,37 @@ impl DeskApp {
         self.refresh_thread_slash_commands(cx);
         self.sync_status_bar_usage(true);
         cx.notify();
+    }
+
+    fn follow_moved_chat(
+        &mut self,
+        moved: thread_pane::moved_chat::MovedSend,
+        to: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if !moved
+            .intent
+            .is_some_and(|intent| intent.generation == generation)
+        {
+            return;
+        }
+        if moved.stop {
+            self.backend.interrupt_session(to.clone());
+        }
+        if self.active_session_id.as_deref() == Some(moved.from.as_ref())
+            && !self.show_new_session_modal
+            && self.is_workflow_chat()
+        {
+            self.select_session(to, cx);
+        }
+    }
+
+    fn home_chat_moved_here(&self, cx: &App) -> bool {
+        self.orchestrator_session_id
+            .as_deref()
+            .zip(self.active_session_id.as_deref())
+            .is_some_and(|(home, here)| self.thread_pane.read(cx).chat_leads_to(home, here))
     }
 
     fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {

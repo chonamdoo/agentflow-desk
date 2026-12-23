@@ -524,6 +524,8 @@ pub struct SendMessageResponse {
     pub status: SendMessageStatus,
     #[serde(default)]
     pub queued_message_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[cfg(test)]
