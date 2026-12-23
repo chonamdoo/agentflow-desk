@@ -18,24 +18,24 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "qa.read",
 ];
 
-struct Switch {
-    capability: &'static str,
-    off_field: &'static str,
-    granted_scope: &'static str,
-}
-
-const SWITCHES: [Switch; 2] = [
+static SWITCHES: [Switch; 2] = [
     Switch {
         capability: READ,
-        off_field: "enabled",
-        granted_scope: r#"{"enabled":true}"#,
+        flag: "enabled",
+        first_scope: r#"{"enabled":true}"#,
     },
     Switch {
         capability: INTERACT,
-        off_field: "allowInteract",
-        granted_scope: "{}",
+        flag: "allowInteract",
+        first_scope: "{}",
     },
 ];
+
+struct Switch {
+    capability: &'static str,
+    flag: &'static str,
+    first_scope: &'static str,
+}
 
 impl Switch {
     fn find(capability: &str) -> Option<&'static Self> {
@@ -44,14 +44,21 @@ impl Switch {
             .find(|switch| switch.capability == capability)
     }
 
-    fn is_on(&self, scope: &Value) -> bool {
-        scope.get(self.off_field).and_then(Value::as_bool) != Some(false)
-    }
-
     fn accepts(&self, scope: &Map<String, Value>) -> bool {
         scope
             .iter()
-            .all(|(name, value)| name == self.off_field && value == &Value::Bool(true))
+            .all(|(name, value)| name == self.flag && value == &Value::Bool(true))
+    }
+
+    fn is_on(&self, stored: &BTreeMap<String, String>) -> bool {
+        let blocked = |flag: &str| {
+            SWITCHES
+                .iter()
+                .filter_map(|switch| stored.get(switch.capability))
+                .any(|raw| parse_stored(raw).get(flag) == Some(&Value::Bool(false)))
+        };
+        let reads = stored.contains_key(READ) && !blocked("enabled");
+        reads && stored.contains_key(self.capability) && !blocked(self.flag)
     }
 }
 
@@ -180,22 +187,21 @@ pub(crate) fn apply_capability_list_on_tx(
             check_other_capability(name, requested, stored.get(name))?;
         }
     }
+    let wanted = |switch: &Switch| list.0.contains_key(switch.capability);
+    if SWITCHES
+        .iter()
+        .all(|switch| switch.is_on(&stored) == wanted(switch))
+    {
+        return Ok(());
+    }
     for switch in &SWITCHES {
         let name = switch.capability;
-        let saved = stored.get(name).map(|raw| parse_stored(raw));
-        let was_on = saved.as_ref().is_some_and(|scope| switch.is_on(scope));
-        let turn_on = list.0.contains_key(name);
-        if was_on == turn_on {
-            continue;
-        }
-        let event = if turn_on {
-            let scope = match saved {
-                Some(Value::Object(mut scope)) => {
-                    scope.insert(switch.off_field.to_string(), Value::Bool(true));
-                    Value::Object(scope).to_string()
-                }
-                _ => switch.granted_scope.to_string(),
-            };
+        let saved = stored.get(name);
+        let event = if wanted(switch) {
+            let scope = scope_to_turn_on(switch, saved, wanted);
+            if saved == Some(&scope) {
+                continue;
+            }
             tx.execute(
                 "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
                  VALUES (?1, ?2, ?3) \
@@ -203,12 +209,14 @@ pub(crate) fn apply_capability_list_on_tx(
                 params![bot_id, name, scope],
             )?;
             "bot.capability.updated"
-        } else {
+        } else if saved.is_some() {
             tx.execute(
                 "DELETE FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2",
                 params![bot_id, name],
             )?;
             "bot.capability.deleted"
+        } else {
+            continue;
         };
         append_event_on_conn(
             tx,
@@ -220,15 +228,46 @@ pub(crate) fn apply_capability_list_on_tx(
     Ok(())
 }
 
+fn scope_to_turn_on(
+    switch: &Switch,
+    saved: Option<&String>,
+    wanted: impl Fn(&Switch) -> bool,
+) -> String {
+    let Some(raw) = saved else {
+        return switch.first_scope.to_string();
+    };
+    let Value::Object(mut scope) = parse_stored(raw) else {
+        return switch.first_scope.to_string();
+    };
+    let mut changed = false;
+    for flag in SWITCHES
+        .iter()
+        .filter(|other| wanted(other))
+        .map(|s| s.flag)
+    {
+        if let Some(value) = scope
+            .get_mut(flag)
+            .filter(|value| **value == Value::Bool(false))
+        {
+            *value = Value::Bool(true);
+            changed = true;
+        }
+    }
+    if changed {
+        Value::Object(scope).to_string()
+    } else {
+        raw.clone()
+    }
+}
+
 pub(crate) fn granted_capabilities_on_conn(
     conn: &Connection,
     bot_id: &str,
 ) -> Result<Vec<Value>, DbError> {
-    Ok(stored_capabilities(conn, bot_id)?
-        .into_iter()
-        .filter(|(name, raw)| {
-            Switch::find(name).is_none_or(|switch| switch.is_on(&parse_stored(raw)))
-        })
+    let stored = stored_capabilities(conn, bot_id)?;
+    Ok(stored
+        .iter()
+        .filter(|(name, _)| Switch::find(name).is_none_or(|switch| switch.is_on(&stored)))
         .map(|(name, raw)| json!({ "capability": name, "scopeJson": raw }))
         .collect())
 }

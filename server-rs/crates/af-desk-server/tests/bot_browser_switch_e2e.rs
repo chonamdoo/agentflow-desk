@@ -241,6 +241,14 @@ impl Desk {
             .await
     }
 
+    async fn open_page_code(&self, bot: &str) -> String {
+        self.action_code(
+            bot,
+            json!({ "tool": "browser_open", "url": "https://example.com" }),
+        )
+        .await
+    }
+
     async fn click_code(&self, bot: &str) -> String {
         self.action_code(bot, json!({ "tool": "browser_click", "selector": "#go" }))
             .await
@@ -290,6 +298,11 @@ async fn browser_switch_is_saved_and_checked_at_the_next_action_for_every_provid
         assert_eq!(
             desk.open_code(&bot).await,
             "blocked_ssrf_destination",
+            "{provider}"
+        );
+        assert_eq!(
+            desk.open_page_code(&bot).await,
+            "origin_not_allowed",
             "{provider}"
         );
         assert_eq!(
@@ -391,6 +404,30 @@ async fn browser_switch_keeps_every_other_capability_and_scope() {
     let (status, body) = desk.patch(&bot, json!([read_on()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(desk.stored(&bot).await["browser.read"], read);
+
+    desk.grant(
+        &bot,
+        "browser.read",
+        json!({ "enabled": true, "allowInteract": false }),
+    )
+    .await;
+    let (status, body) = desk.patch(&bot, json!([read_on(), interact_on()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(desk.click_code(&bot).await, "browser_not_open");
+
+    desk.grant(&bot, "browser.read", json!({ "enabled": false }))
+        .await;
+    assert_eq!(desk.shown(&bot).await, ["computer.app", "project.read"]);
+    let (status, body) = desk.patch(&bot, json!([read_on()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        desk.shown(&bot).await,
+        ["browser.read", "computer.app", "project.read"]
+    );
+    assert_eq!(
+        desk.click_code(&bot).await,
+        "browser_interact_capability_required"
+    );
     desk.shutdown().await;
 }
 
