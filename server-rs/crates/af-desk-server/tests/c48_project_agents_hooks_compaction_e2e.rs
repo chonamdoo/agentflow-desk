@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::agent_instructions::{
     ACTIVE_INSTRUCTIONS_CLEARED_LINE, ACTIVE_INSTRUCTIONS_SECTION_HEADER,
-    ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE, NO_COMMENT_POLICY_SECTION_HEADER,
-    RESPONSE_STYLE_SECTION_HEADER, discover_hooks_with_sources,
+    ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE, AUTO_SKILLS_SECTION_HEADER,
+    NO_COMMENT_POLICY_SECTION_HEADER, RESPONSE_STYLE_SECTION_HEADER, discover_hooks_with_sources,
     discover_loaded_session_config_with_context,
 };
 use http::{Method, Request, StatusCode};
@@ -737,6 +737,213 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         !hook_side_effect_marker.exists(),
         "read-only hook discovery/guidance must never execute hook commands"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn run_project_session(
+    port: u16,
+    provider: &str,
+    role: &str,
+    project_id: &str,
+    cwd: &Path,
+) -> (String, Value) {
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": provider,
+            "role": role,
+            "text": "Check the project",
+            "cwd": cwd.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{provider} {role}: {created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_turns_settled(port, &sid, 1).await;
+    (sid, snap)
+}
+
+fn assert_ran_at_real_location(provider: &str, call_file: &Path, real: &Path, link: &Path) {
+    let raw = fs::read_to_string(call_file).expect("captured call");
+    let real = real.display().to_string();
+    let ran_in = raw.lines().find_map(|line| line.strip_prefix("CWD="));
+    assert_eq!(ran_in, Some(real.as_str()), "{provider}: {raw}");
+    let opened_in: Vec<String> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|msg| {
+            msg.pointer("/params/cwd")?
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect();
+    assert_eq!(opened_in.is_empty(), provider != "agy", "{provider}: {raw}");
+    assert!(
+        opened_in.iter().all(|cwd| *cwd == real),
+        "{provider}: {opened_in:?}"
+    );
+    assert!(
+        !raw.contains(&link.display().to_string()),
+        "{provider}: the linked path must not reach the CLI: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn linked_project_folders_get_instructions_and_skills_while_links_inside_stay_blocked() {
+    let root = fs::canonicalize(unique_temp_dir("linked-project")).expect("canonical root");
+    let home = root.join("home");
+    let real = root.join("disk/app");
+    let leaky = root.join("disk/leaky");
+    let outside = root.join("outside");
+    for project in [&real, &leaky, &outside] {
+        fs::create_dir_all(project.join(".agent-flow")).expect("mkdir project");
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"linked\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+    }
+    let rules = |project: &Path| project.join(".agent-flow/INSTRUCTIONS.md");
+    fs::write(rules(&real), "LINKED_PROJECT_RULE_3305\n").expect("project rule");
+    fs::write(rules(&outside), "OUTSIDE_RULE_9914\n").expect("outside rule");
+    std::os::unix::fs::symlink(rules(&outside), rules(&leaky)).expect("rule link");
+    std::os::unix::fs::symlink(&outside, real.join("link-out")).expect("inner link");
+    let app_link = root.join("app");
+    let leaky_link = root.join("leaky");
+    std::os::unix::fs::symlink(&real, &app_link).expect("project link");
+    std::os::unix::fs::symlink(&leaky, &leaky_link).expect("leaky link");
+
+    for (provider, runs_pm, rejects_inner_link) in [
+        ("claude", true, true),
+        ("codex", true, false),
+        ("agy", false, false),
+    ] {
+        let srv_root = root.join(format!("srv-{provider}"));
+        let calls_dir = srv_root.join("calls");
+        fs::create_dir_all(&calls_dir).expect("calls dir");
+        let mode_file = srv_root.join("mode.txt");
+        fs::write(&mode_file, "normal").expect("mode file");
+        let fake_cli = srv_root.join(format!("fake-{provider}"));
+        write_fake_provider(provider, &fake_cli, &calls_dir, &mode_file);
+        let srv = spawn_isolated_server(&srv_root, &home, Some(&fake_cli), None).await;
+        let call_file = |n: usize| calls_dir.join(format!("call-{n}.txt"));
+        let call_count = || {
+            fs::read_to_string(calls_dir.join("count"))
+                .map_or(0, |raw| raw.trim().parse::<usize>().expect("call count"))
+        };
+
+        let mut project_ids = Vec::new();
+        for link in [&app_link, &leaky_link] {
+            let (st, created) = http_req(
+                srv.port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "Linked", "path": link.display().to_string() })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{created}");
+            assert_eq!(
+                created["project"]["path"].as_str(),
+                link.to_str(),
+                "the registered path must stay as the user gave it"
+            );
+            project_ids.push(created["project"]["id"].as_str().expect("pid").to_string());
+        }
+
+        let (sid, snap) =
+            run_project_session(srv.port, provider, "agent", &project_ids[0], &app_link).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        assert_ran_at_real_location(provider, &call_file(1), &real, &app_link);
+        let first = read_captured_turn_text(provider, &call_file(1));
+        assert!(
+            first.contains("LINKED_PROJECT_RULE_3305"),
+            "{provider}: {first}"
+        );
+        assert!(
+            first.contains(AUTO_SKILLS_SECTION_HEADER),
+            "{provider}: {first}"
+        );
+        assert!(
+            first.contains("Detected stacks: rust"),
+            "{provider}: {first}"
+        );
+
+        let (st, sent) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Continue the check" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        let snap = wait_for_turns_settled(srv.port, &sid, 2).await;
+        assert_eq!(
+            snap["turns"][1]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        assert_ran_at_real_location(provider, &call_file(2), &real, &app_link);
+
+        let before = call_count();
+        let (_, snap) =
+            run_project_session(srv.port, provider, "agent", &project_ids[1], &leaky_link).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        let linked_rule = read_captured_turn_text(provider, &call_file(before + 1));
+        assert!(
+            !linked_rule.contains("OUTSIDE_RULE_9914"),
+            "{provider}: a linked instruction file must not be followed: {linked_rule}"
+        );
+
+        let before = call_count();
+        let (_, snap) = run_project_session(
+            srv.port,
+            provider,
+            "agent",
+            &project_ids[0],
+            &app_link.join("link-out"),
+        )
+        .await;
+        if rejects_inner_link {
+            assert_eq!(snap["turns"][0]["status"], "failed", "{provider}: {snap}");
+            assert!(
+                snap.to_string().contains("claude_isolation_path_rejected"),
+                "{provider}: {snap}"
+            );
+            assert_eq!(call_count(), before, "{provider}: the CLI must not start");
+        } else {
+            let inner = read_captured_turn_text(provider, &call_file(before + 1));
+            assert!(
+                inner.contains("LINKED_PROJECT_RULE_3305") && !inner.contains("OUTSIDE_RULE_9914"),
+                "{provider}: only the project's own rule may be loaded: {inner}"
+            );
+        }
+
+        if runs_pm {
+            let before = call_count();
+            let (_, snap) =
+                run_project_session(srv.port, provider, "pm", &project_ids[0], &app_link).await;
+            assert_eq!(
+                snap["turns"][0]["status"], "completed",
+                "{provider}: {snap}"
+            );
+            let pm = read_captured_turn_text(provider, &call_file(before + 1));
+            assert!(pm.contains("LINKED_PROJECT_RULE_3305"), "{provider}: {pm}");
+            assert!(
+                pm.contains(&real.display().to_string())
+                    && !pm.contains(&app_link.display().to_string()),
+                "{provider}: the PM must read the project at its real location: {pm}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
