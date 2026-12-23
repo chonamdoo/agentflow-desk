@@ -5983,10 +5983,6 @@ impl DeskApp {
             self.active_project_id.as_deref(),
             &self.projects,
         );
-        if target_pid.is_none() {
-            let _ = self.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-            return false;
-        }
         let project_name = target_pid
             .as_deref()
             .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
@@ -6004,8 +6000,12 @@ impl DeskApp {
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
-        self.center_mode = CenterMode::Project;
-        self.last_workspace_mode = CenterMode::Project;
+        self.center_mode = if target_pid.is_some() {
+            CenterMode::Project
+        } else {
+            CenterMode::Home
+        };
+        self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
         self.diff_manual_override = None;
         if !self.bench_enabled {

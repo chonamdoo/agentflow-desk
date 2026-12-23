@@ -166,14 +166,12 @@ async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root:
     app.update(cx, |app, cx| {
         assert_eq!(app.center_mode, CenterMode::WorkspaceEmpty);
         assert!(app.projects.is_empty());
-        assert!(!app.begin_new_project_task(None, None, cx));
+        assert!(app.begin_new_project_task(None, None, cx));
+        assert_eq!(app.center_mode, CenterMode::Home);
+        assert_eq!(app.active_project_id, None);
+        assert!(app.new_task_draft_mode && !app.show_add_project_modal);
     })
     .expect("start a task without a project");
-    wait_for(cx, "add project dialog", WAIT, |cx| {
-        app.read_with(cx, |app, _| app.show_add_project_modal)
-            .unwrap_or(false)
-    })
-    .await;
     close(cx, window);
     eprintln!("LAST_CONVERSATION_NO_PROJECT_VERIFIED");
 
