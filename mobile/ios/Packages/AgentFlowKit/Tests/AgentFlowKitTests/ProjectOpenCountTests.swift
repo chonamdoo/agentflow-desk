@@ -57,6 +57,25 @@ final class ProjectOpenCountTests: XCTestCase {
         XCTAssertEqual(resolve(["open"], at: "t", error: "boom").noteText, "이전에 가져온 수")
     }
 
+    func testAFetchedCountSaysHowLongAgoItWasFetched() throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-23T00:00:00Z"))
+        let issues = try list(#"{"connection":{"connected":true},"sync":{"lastSyncAt":"2026-12-20T00:00:00.123456789+00:00"},"issues":[]}"#)
+
+        XCTAssertEqual(try issues.count(.issues).age(now: now), "3일 전 확인")
+        XCTAssertEqual(try issues.count(.issues).valueText, "0")
+        XCTAssertNil(ProjectOpenCount.notFetched.age(now: now))
+        XCTAssertNil(ProjectOpenCount.loading.age(now: now))
+    }
+
+    func testPullingToRefreshReadsTheCountsAgain() {
+        func request(_ refresh: Int) -> ProjectOpenCountsRequest {
+            ProjectOpenCountsRequest(
+                scope: DirectoryScope(ConnectionState()), projectID: "p1", hasRepository: true, active: true, refresh: refresh
+            )
+        }
+        XCTAssertNotEqual(request(0), request(1))
+    }
+
     func testAnotherProjectOrComputerNeverShowsThePreviousNumber() {
         func scope(_ environment: String) -> DirectoryScope {
             let host = RemoteHostProfile(id: "p", label: "Desk", baseURL: URL(fileURLWithPath: "/host"), environmentId: environment)
