@@ -1,5 +1,5 @@
 @testable import AgentFlowData
-import AgentFlowDomain
+@testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
 import XCTest

@@ -1,5 +1,5 @@
 @testable import AgentFlowData
-import AgentFlowDomain
+@testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
 import XCTest
@@ -124,7 +124,7 @@ final class ProjectDefaultModelRealServerTests: XCTestCase {
             XCTAssertEqual(refused, 403)
             _ = try await profileStore.selectProfile(id: phones[1].id)
             let readonly = repo.workspace(for: phones[1])
-            let readonlyCatalog = try await readonly.projectModelCatalog()
+            let readonlyCatalog = try await readonly.projectModelCatalog(conversation: nil)
             XCTAssertEqual(readonlyCatalog.choices, catalog.choices)
             let untouched = try await repo.fetchProjectsWithCapabilities().projects
             XCTAssertEqual(untouched.first { $0.id == projectId }?.defaultModel, "qwen")
