@@ -77,8 +77,8 @@ internal fun EraseMemoButton(editor: ProjectNoteEditor, note: NoteState, locked:
     if (asking) {
         AlertDialog(
             onDismissRequest = { asking = false },
-            title = { Text("메모 지우기") },
-            text = { Text("이 휴대폰에 저장한 메모를 지웁니다. 이미 보낸 대화는 지우지 않습니다.") },
+            title = { Text("메모를 지울까요?") },
+            text = { Text("이 휴대폰에 남긴 메모를 지워요. 이미 보낸 대화는 그대로예요.") },
             confirmButton = {
                 TextButton(
                     onClick = {

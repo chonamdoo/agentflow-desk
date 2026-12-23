@@ -42,7 +42,7 @@ class ThinkMemoViewModel @Inject constructor(
                     }
                     is ThinkStart.Refused -> fail(slot, "생각 정리를 시작하지 못했습니다. ${result.reason}")
                     ThinkStart.NoAnswer -> {
-                        fail(slot, "응답을 받지 못했습니다. 대화가 시작됐을 수 있으니 지난 생각 정리를 확인한 뒤 다시 누르세요.")
+                        fail(slot, "응답을 받지 못했어요. 대화가 시작됐을 수 있으니 지난 생각 정리를 확인해 주세요.")
                         changed()
                     }
                 }
