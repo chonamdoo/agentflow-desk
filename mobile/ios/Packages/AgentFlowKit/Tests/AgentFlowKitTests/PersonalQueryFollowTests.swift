@@ -81,6 +81,12 @@ final class PersonalQueryFollowTests: XCTestCase {
         desk.server.reply(pending, #"{"deviceId":"phone","requests":[\#(requests.joined(separator: ","))]}"#)
     }
 
+    private func held(_ route: String) -> String { "desk.tail.ts.net \(route)" }
+
+    private func isOnline(_ request: ScreenActionRequest) -> Bool? {
+        (try? JSONSerialization.jsonObject(with: Data(request.body.utf8)) as? [String: Any])?["online"] as? Bool
+    }
+
     private func readOnce(_ store: PersonalDeviceStore) async {
         await store.followPendingQueries(pause: { throw CancellationError() })
     }
@@ -220,6 +226,128 @@ final class PersonalQueryFollowTests: XCTestCase {
         XCTAssertTrue(store.endedQueries.isEmpty)
     }
 
+    func testAQuestionExpiresOnTheScreenAfterReceivingWasRefused() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-1"], secondsLeft: 40)
+        await readOnce(store)
+
+        clock.advance(31)
+        desk.server.reply(presence, status: 403, #"{"error":{"code":"readonly_device_forbidden","message":"거절"}}"#)
+        await readOnce(store)
+        XCTAssertFalse(store.isReceivingQueries)
+        XCTAssertEqual(store.pendingQueries.map(\.requestId), ["ask-1"])
+
+        clock.advance(15)
+        let screen = HostedScreen(PersonalDeviceHubView(store: store))
+        defer { screen.close() }
+        await waitForScreen("끝난 질문을 치움") {
+            screen.settle()
+            return screen.element("personal-query-ended-ask-1") != nil
+        }
+        XCTAssertNil(screen.element("personal-query-deny-ask-1"))
+    }
+
+    func testAnAnswerThatArrivesAfterReceivingIsTurnedOffIsDropped() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-1"])
+        await readOnce(store)
+
+        desk.server.hold(held(pending))
+        let late = Task { await self.readOnce(store) }
+        await waitForScreen("읽는 중") { desk.server.waiting(self.held(self.pending)) == 1 }
+        desk.server.reply(presence, #"{"deviceId":"phone","online":false,"supportedKinds":[]}"#)
+        await store.setPresenceOnline(false)
+        desk.server.release(held(pending))
+        await late.value
+
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-1"])
+    }
+
+    func testTurningOffIsTheLastThingSentAfterTheOneRenewal() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        clock.advance(31)
+
+        desk.server.hold(held(presence))
+        let first = follow(store)
+        await waitForScreen("갱신 중") { desk.server.waiting(self.held(self.presence)) == 1 }
+        first.cancel()
+        let second = follow(store)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(desk.server.requests(presence).count, 2)
+
+        desk.server.reply(presence, #"{"deviceId":"phone","online":false,"supportedKinds":[]}"#)
+        let off = Task { await store.setPresenceOnline(false) }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(desk.server.requests(presence).count, 2)
+
+        desk.server.release(held(presence))
+        await off.value
+        await first.value
+        await second.value
+
+        XCTAssertEqual(desk.server.requests(presence).map { self.isOnline($0) }, [true, true, false])
+        XCTAssertFalse(store.isPresenceOnline)
+    }
+
+    func testReadingResumesAfterTheAppWasBrieflyInactive() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        let following = follow(store)
+        defer { following.cancel() }
+        await waitForScreen("읽기 시작") { !desk.server.requests(self.pending).isEmpty }
+
+        store.observeScenePhase(.inactive)
+        try await Task.sleep(for: .milliseconds(50))
+        let reads = desk.server.requests(pending).count
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(desk.server.requests(pending).count, reads)
+
+        store.observeScenePhase(.active)
+        await waitForScreen("같은 읽기가 이어짐") { desk.server.requests(self.pending).count > reads }
+    }
+
+    func testARefreshThatDropsAQuestionClosesItsPreview() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        desk.server.reply("GET /api/snapshot", "{}")
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-1"])
+        await readOnce(store)
+        store.prepareCalendarConsent(for: try XCTUnwrap(store.pendingQueries.first))
+
+        ask(desk, [])
+        await store.refreshOverview()
+
+        XCTAssertNil(store.activeConsentPreview)
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-1"])
+    }
+
+    func testTheEndedNoticeStaysWhileAnotherQuestionIsStillOpen() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-1", "ask-2"])
+        await readOnce(store)
+
+        ask(desk, ["ask-2"])
+        await readOnce(store)
+        await readOnce(store)
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-1"])
+
+        ask(desk, ["ask-2", "ask-3"])
+        await readOnce(store)
+        XCTAssertTrue(store.endedQueries.isEmpty)
+    }
+
     func testOneQuestionIsAnsweredOnlyOnce() async throws {
         let desk = try await ScreenActionDesk()
         let store = makeStore(desk)
@@ -229,14 +357,14 @@ final class PersonalQueryFollowTests: XCTestCase {
         let question = try XCTUnwrap(store.pendingQueries.first)
         store.prepareCalendarConsent(for: question)
 
-        desk.server.hold(respond)
+        desk.server.hold(held(respond))
         let first = Task { await store.confirmConsentAndSend() }
-        await waitForScreen("답을 보내는 중") { desk.server.waiting(self.respond) == 1 }
+        await waitForScreen("답을 보내는 중") { desk.server.waiting(self.held(self.respond)) == 1 }
         await store.confirmConsentAndSend()
         await store.denyPendingQuery(question)
         await readOnce(store)
         XCTAssertEqual(store.pendingQueries.map(\.requestId), ["ask-1"])
-        desk.server.release(respond)
+        desk.server.release(held(respond))
         await first.value
 
         await readOnce(store)

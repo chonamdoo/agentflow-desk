@@ -156,6 +156,7 @@ public struct PersonalDeviceHubView: View {
             store.observeScenePhase(mapped)
         }
         .task(id: store.isReceivingQueries) { await store.followPendingQueries() }
+        .task(id: store.pendingQueries.isEmpty) { await store.expirePendingQueries() }
         .sheet(
             item: Binding(
                 get: { store.activeConsentPreview },
