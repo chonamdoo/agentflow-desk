@@ -49,7 +49,7 @@ use desk_protocol::{
     UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
     UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
     UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
     VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
     WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
     format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
@@ -69,6 +69,7 @@ use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
+use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
@@ -769,6 +770,10 @@ pub enum BackendMsg {
     },
     CloseWorkflowModal,
     WorkflowSaved(Result<String, String>),
+    WorkflowClashed {
+        latest: Box<WorkflowDefinitionRecord>,
+        labels: Vec<&'static str>,
+    },
     WorkflowDryRunResult(Result<WorkflowDryRunResponse, String>),
     WorkflowStepsLoaded {
         select_in_ui: bool,
@@ -1247,6 +1252,7 @@ impl BackendMsg {
                 | Self::RoomCardTriangulated { .. }
                 | Self::RoutineSaved(_)
                 | Self::WorkflowSaved(_)
+                | Self::WorkflowClashed { .. }
                 | Self::BotScopeLoaded { .. }
                 | Self::BotMessagesLoaded { .. }
                 | Self::BotMessagesPageLoaded { .. }
@@ -8832,30 +8838,6 @@ impl BackendController {
         });
     }
 
-    /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
-    pub fn save_usage_settings(&self, settings: UsageSettings) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
-                saved: true,
-                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
-            });
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
-                .put_usage_settings(&settings)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx
-                .send(BackendMsg::UsageSettingsLoaded {
-                    saved: true,
-                    result: res,
-                })
-                .await;
-        });
-    }
-
     /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
     pub fn load_usage_session(
         &self,
@@ -9117,7 +9099,7 @@ impl BackendController {
     pub fn patch_bot_workflow(
         &self,
         bot_id: String,
-        workflow_id: String,
+        saved: Box<WorkflowDefinitionRecord>,
         patch: PatchBotWorkflowRequest,
     ) {
         let (client, tx) = self.scoped_client();
@@ -9129,11 +9111,12 @@ impl BackendController {
         };
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let res = match client
-                .patch_bot_workflow(&bot_id, &workflow_id, &patch)
-                .await
-            {
-                Ok(saved) => {
+            let res = match send_workflow_edits(&client, &saved, &patch).await {
+                Ok(WorkflowEditOutcome::Clash { latest, labels }) => {
+                    let _ = tx.send(BackendMsg::WorkflowClashed { latest, labels }).await;
+                    return;
+                }
+                Ok(WorkflowEditOutcome::Saved) => {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.workflow_id)
                 }
@@ -18152,6 +18135,10 @@ Idle: 2
             BackendMsg::BotImportCommitted(old_result()),
             BackendMsg::RoutineSaved(old_result()),
             BackendMsg::WorkflowSaved(old_result()),
+            BackendMsg::WorkflowClashed {
+                latest: Box::default(),
+                labels: Vec::new(),
+            },
             BackendMsg::BotSkillsLoaded {
                 bot_id: "bot-1".to_string(),
                 skills: Vec::new(),

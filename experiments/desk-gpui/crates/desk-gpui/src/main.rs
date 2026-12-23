@@ -93,6 +93,7 @@ mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
 mod ui_components;
+mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -13810,6 +13811,10 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::WorkflowClashed { latest, labels } => {
+                self.workflow_modal
+                    .update(cx, |modal, cx| modal.show_clash(&latest, &labels, cx));
+            }
             BackendMsg::WorkflowDryRunResult(res) => {
                 self.bots_pane.update(cx, |pane, cx| match res {
                     Ok(dry) => {

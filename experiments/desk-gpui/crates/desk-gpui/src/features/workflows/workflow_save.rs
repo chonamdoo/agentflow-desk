@@ -9,9 +9,9 @@ impl BackendController {
             }
             WorkflowSavePayload::Patch {
                 bot_id,
-                workflow_id,
+                saved,
                 patch,
-            } => self.patch_bot_workflow(bot_id, workflow_id, patch),
+            } => self.patch_bot_workflow(bot_id, saved, patch),
         }
     }
 }

@@ -1,0 +1,649 @@
+use desk_protocol::{AgentConfigMcpResponse, AgentMcpServerItem, DeskClient};
+use gpui::{
+    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, px, rgb,
+};
+use serde_json::{Value, json};
+
+use super::{AgentConfigPane, seeded_buf};
+use crate::theme::{ThemePalette, space, type_scale};
+use crate::ui_components::{render_segmented_toggle_group, render_segmented_toggle_item};
+
+type Scope = (&'static str, &'static str);
+
+const USER: Scope = ("user", "User");
+const PLACES: [(&str, &str, &[Scope]); 3] = [
+    (
+        "claude",
+        "Claude Code",
+        &[
+            USER,
+            ("local", "Local (this project, private)"),
+            ("project", "Project (.mcp.json)"),
+        ],
+    ),
+    ("codex", "Codex", &[("user", "User (config.toml)")]),
+    ("agy", "AGY", &[USER]),
+];
+const NEEDS_PROJECT: &str = "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요.";
+
+fn scopes(provider: &str) -> &'static [Scope] {
+    PLACES
+        .iter()
+        .find(|(id, ..)| *id == provider)
+        .map_or(&[USER], |(_, _, scopes)| scopes)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct McpPlace {
+    provider: String,
+    scope: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct McpForm {
+    name: String,
+    remote: bool,
+    target: String,
+    args: String,
+    enabled: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct McpEditing {
+    project: Option<String>,
+    item: AgentMcpServerItem,
+}
+
+enum McpEditOutcome {
+    Saved(AgentConfigMcpResponse),
+    Clash {
+        current: Box<AgentMcpServerItem>,
+        labels: Vec<&'static str>,
+    },
+}
+
+impl McpForm {
+    fn of(item: &AgentMcpServerItem) -> Self {
+        let remote = item.transport != "stdio";
+        Self {
+            name: item.name.clone(),
+            remote,
+            target: if remote {
+                item.url.clone()
+            } else {
+                item.command.clone()
+            },
+            args: item.args.join(" "),
+            enabled: item.enabled,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("MCP 서버 이름을 입력해 주세요.".to_string());
+        }
+        if self.target.is_empty() {
+            return Err(if self.remote {
+                "MCP 서버 URL을 입력해 주세요.".to_string()
+            } else {
+                "MCP 실행 명령어를 입력해 주세요.".to_string()
+            });
+        }
+        Ok(())
+    }
+
+    fn address(&self) -> (bool, &str) {
+        (self.remote, &self.target)
+    }
+
+    fn changed_elsewhere(&self, shown: &Self, current: &Self) -> Vec<&'static str> {
+        fn clash<T: PartialEq>(mine: T, shown: T, current: T) -> bool {
+            mine != shown && current != shown && current != mine
+        }
+        [
+            (
+                clash(self.address(), shown.address(), current.address()),
+                if self.remote {
+                    "URL"
+                } else {
+                    "실행 명령어"
+                },
+            ),
+            (clash(&self.args, &shown.args, &current.args), "인자"),
+            (clash(self.enabled, shown.enabled, current.enabled), "상태"),
+        ]
+        .into_iter()
+        .filter_map(|(clash, label)| clash.then_some(label))
+        .collect()
+    }
+
+    fn on_top_of(&self, shown: &Self, current: &Self) -> Self {
+        let address = if self.address() == shown.address() {
+            current
+        } else {
+            self
+        };
+        Self {
+            name: self.name.clone(),
+            remote: address.remote,
+            target: address.target.clone(),
+            args: if self.args == shown.args {
+                current.args.clone()
+            } else {
+                self.args.clone()
+            },
+            enabled: if self.enabled == shown.enabled {
+                current.enabled
+            } else {
+                self.enabled
+            },
+        }
+    }
+
+    fn new_spec(&self) -> Value {
+        let mut spec = json!({
+            "type": if self.remote { "http" } else { "stdio" },
+            "enabled": self.enabled,
+        });
+        if self.remote {
+            spec["url"] = json!(self.target);
+        } else {
+            spec["command"] = json!(self.target);
+            spec["args"] = self.args.split_whitespace().collect();
+        }
+        spec
+    }
+
+    fn spec(&self, shown: &Self, latest: &Value) -> Value {
+        let mut spec = latest.as_object().cloned().unwrap_or_default();
+        let moved = self.remote != shown.remote;
+        if moved {
+            for field in ["transport", "url", "command", "args"] {
+                spec.remove(field);
+            }
+            spec.insert(
+                "type".to_string(),
+                json!(if self.remote { "http" } else { "stdio" }),
+            );
+        }
+        if moved || self.target != shown.target {
+            let field = if self.remote { "url" } else { "command" };
+            spec.insert(field.to_string(), json!(self.target));
+        }
+        if !self.remote && (moved || self.args != shown.args) {
+            spec.insert("args".to_string(), self.args.split_whitespace().collect());
+        }
+        if self.enabled != shown.enabled {
+            spec.insert("enabled".to_string(), json!(self.enabled));
+        }
+        Value::Object(spec)
+    }
+}
+
+async fn listed(
+    client: &DeskClient,
+    project: Option<&str>,
+    provider: &str,
+    scope: &str,
+    name: &str,
+) -> Result<Option<AgentMcpServerItem>, String> {
+    Ok(client
+        .get_agent_config_mcp(project)
+        .await
+        .map_err(|err| err.to_string())?
+        .normalized_servers()
+        .into_iter()
+        .find(|item| item.provider == provider && item.scope == scope && item.name == name))
+}
+
+async fn put(
+    client: &DeskClient,
+    project: Option<&str>,
+    provider: &str,
+    scope: &str,
+    name: &str,
+    spec: Value,
+) -> Result<McpEditOutcome, String> {
+    let mut body = json!({"provider": provider, "scope": scope, "name": name, "spec": spec});
+    if scope != "user" {
+        body["projectId"] = json!(project);
+    }
+    client
+        .put_agent_config_mcp(project, &body)
+        .await
+        .map(McpEditOutcome::Saved)
+        .map_err(|err| err.to_string())
+}
+
+fn already_there(name: &str) -> String {
+    format!("{name} 서버가 이미 있어 저장하지 않았습니다. 목록에서 그 서버의 수정을 눌러 주세요.")
+}
+
+async fn save_new(
+    client: DeskClient,
+    project: Option<String>,
+    place: McpPlace,
+    form: McpForm,
+) -> Result<McpEditOutcome, String> {
+    let project = project.as_deref();
+    let McpPlace { provider, scope } = place;
+    if listed(&client, project, &provider, scope, &form.name)
+        .await?
+        .is_some()
+    {
+        return Err(already_there(&form.name));
+    }
+    put(
+        &client,
+        project,
+        &provider,
+        scope,
+        &form.name,
+        form.new_spec(),
+    )
+    .await
+}
+
+async fn save_edit(
+    client: DeskClient,
+    editing: McpEditing,
+    form: McpForm,
+) -> Result<McpEditOutcome, String> {
+    let McpEditing { project, item } = editing;
+    let project = project.as_deref();
+    let shown = McpForm::of(&item);
+    let current = listed(&client, project, &item.provider, &item.scope, &form.name).await?;
+    let latest = match (form.name == item.name, current) {
+        (true, Some(current)) => {
+            let labels = form.changed_elsewhere(&shown, &McpForm::of(&current));
+            if !labels.is_empty() {
+                return Ok(McpEditOutcome::Clash {
+                    current: Box::new(current),
+                    labels,
+                });
+            }
+            current.raw
+        }
+        (true, None) => {
+            return Err(format!(
+                "{} 서버가 다른 곳에서 삭제되어 저장하지 않았습니다.",
+                item.name
+            ));
+        }
+        (false, Some(_)) => return Err(already_there(&form.name)),
+        (false, None) => item.raw,
+    };
+    let spec = form.spec(&shown, &latest);
+    put(
+        &client,
+        project,
+        &item.provider,
+        &item.scope,
+        &form.name,
+        spec,
+    )
+    .await
+}
+
+impl AgentConfigPane {
+    fn typed_mcp_form(&self) -> McpForm {
+        McpForm {
+            name: self.mcp_name.text().trim().to_string(),
+            remote: self.mcp_transport_http,
+            target: self.mcp_target.text().trim().to_string(),
+            args: self.mcp_args.text().trim().to_string(),
+            enabled: self.mcp_enabled,
+        }
+    }
+
+    fn show_mcp_form(&mut self, form: &McpForm) {
+        self.mcp_name = seeded_buf(&form.name);
+        self.mcp_transport_http = form.remote;
+        self.mcp_target = seeded_buf(&form.target);
+        self.mcp_args = seeded_buf(&form.args);
+        self.mcp_enabled = form.enabled;
+    }
+
+    pub(crate) fn edit_mcp_server(&mut self, item: &AgentMcpServerItem, cx: &mut Context<Self>) {
+        self.mcp_form_open = true;
+        self.show_mcp_form(&McpForm::of(item));
+        self.mcp_editing = Some(McpEditing {
+            project: self.selected_project_id.clone(),
+            item: item.clone(),
+        });
+        cx.notify();
+    }
+
+    fn mcp_providers(&self) -> Vec<(String, String)> {
+        if self.registry.is_empty() {
+            return PLACES
+                .iter()
+                .map(|(id, label, _)| (id.to_string(), label.to_string()))
+                .collect();
+        }
+        self.registry
+            .ids()
+            .into_iter()
+            .map(|id| (id.to_string(), self.registry.display_name(id)))
+            .collect()
+    }
+
+    fn new_mcp_place(&self) -> McpPlace {
+        let providers = self.mcp_providers();
+        let listed = |provider: &str| providers.iter().any(|(id, _)| id == provider);
+        if let Some(place) = self
+            .mcp_place
+            .clone()
+            .filter(|place| listed(&place.provider))
+        {
+            return place;
+        }
+        let first = PLACES[0].0;
+        let provider = match providers.first() {
+            Some((other, _)) if !listed(first) => other,
+            _ => first,
+        };
+        McpPlace {
+            provider: provider.to_string(),
+            scope: USER.0,
+        }
+    }
+
+    pub(crate) fn choose_mcp_place(
+        &mut self,
+        provider: &str,
+        scope: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_place = Some(McpPlace {
+            provider: provider.to_string(),
+            scope,
+        });
+        cx.notify();
+    }
+
+    fn mcp_place_needs_project(&self, place: &McpPlace) -> bool {
+        place.scope != USER.0 && self.selected_project_id.is_none()
+    }
+
+    pub(super) fn render_mcp_place(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let place = self.new_mcp_place();
+        let mut providers = render_segmented_toggle_group(palette);
+        for (ix, (provider, label)) in self.mcp_providers().into_iter().enumerate() {
+            providers = providers.child(
+                render_segmented_toggle_item(
+                    ("mcp-provider", ix),
+                    label,
+                    provider == place.provider,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_mcp_place(&provider, USER.0, cx);
+                })),
+            );
+        }
+        let mut choices = render_segmented_toggle_group(palette);
+        for (ix, (scope, label)) in scopes(&place.provider).iter().enumerate() {
+            let provider = place.provider.clone();
+            choices = choices.child(
+                render_segmented_toggle_item(
+                    ("mcp-scope", ix),
+                    *label,
+                    *scope == place.scope,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_mcp_place(&provider, scope, cx);
+                })),
+            );
+        }
+        let row = gpui::div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(providers)
+            .child(choices);
+        if self.mcp_place_needs_project(&place) {
+            row.child(
+                gpui::div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.needs))
+                    .child(NEEDS_PROJECT),
+            )
+        } else {
+            row
+        }
+    }
+
+    pub(crate) fn save_mcp_server(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let form = self.typed_mcp_form();
+        let place = self.new_mcp_place();
+        let editing = self.mcp_editing.clone();
+        let started = form.check().and_then(|()| {
+            if editing.is_none() && self.mcp_place_needs_project(&place) {
+                return Err(NEEDS_PROJECT.to_string());
+            }
+            self.current_client()
+        });
+        let client = match started {
+            Ok(client) => client,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let project = editing
+            .as_ref()
+            .map_or(&self.selected_project_id, |editing| &editing.project)
+            .clone();
+        let saved_for = project.clone();
+        let shown = editing.as_ref().map(|editing| McpForm::of(&editing.item));
+        let sent = form.clone();
+        self.spawn_backend_task(
+            cx,
+            async move {
+                match editing {
+                    Some(editing) => save_edit(client, editing, form).await,
+                    None => save_new(client, project, place, form).await,
+                }
+            },
+            move |view, result, cx| {
+                view.busy = false;
+                match result {
+                    Ok(McpEditOutcome::Saved(saved)) => {
+                        view.close_mcp_form();
+                        view.show_mcp_servers(saved_for, saved, cx);
+                        view.status_banner = Some("MCP 서버 구성을 저장했습니다.".to_string());
+                    }
+                    Ok(McpEditOutcome::Clash { current, labels }) => {
+                        view.error_message = Some(format!(
+                            "편집하는 동안 다른 곳에서 {} 값을 바꿨습니다. 아직 저장하지 않았습니다. 내용을 확인하고 다시 저장하면 이 화면의 값으로 바뀝니다.",
+                            labels.join(", ")
+                        ));
+                        let current_form = McpForm::of(&current);
+                        let shown = shown.as_ref().unwrap_or(&current_form);
+                        view.show_mcp_form(&sent.on_top_of(shown, &current_form));
+                        view.mcp_editing = Some(McpEditing {
+                            project: saved_for,
+                            item: *current,
+                        });
+                    }
+                    Err(err) => view.error_message = Some(err),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn close_mcp_form(&mut self) {
+        self.mcp_form_open = false;
+        self.mcp_editing = None;
+        self.mcp_place = None;
+        self.mcp_name.clear();
+        self.mcp_target.clear();
+        self.mcp_args.clear();
+    }
+
+    fn show_mcp_servers(
+        &mut self,
+        project: Option<String>,
+        saved: AgentConfigMcpResponse,
+        cx: &mut Context<Self>,
+    ) {
+        if project == self.selected_project_id {
+            self.mcp_servers = saved.normalized_servers();
+        } else {
+            self.reload_all(cx);
+        }
+    }
+
+    pub(crate) fn delete_mcp_server(&mut self, item: AgentMcpServerItem, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(client) => client,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let project = self.selected_project_id.clone();
+        let shown_for = project.clone();
+        let name = item.name.clone();
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        self.spawn_backend_task(
+            cx,
+            async move {
+                client
+                    .delete_agent_config_mcp_server(project.as_deref(), &item)
+                    .await
+                    .map_err(|err| err.to_string())
+            },
+            move |view, result, cx| {
+                view.busy = false;
+                match result {
+                    Ok(left) => {
+                        view.show_mcp_servers(shown_for, left, cx);
+                        view.status_banner = Some(format!("MCP 서버 {name}을(를) 제거했습니다."));
+                    }
+                    Err(err) => view.error_message = Some(err),
+                }
+                cx.notify();
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(spec: Value) -> AgentMcpServerItem {
+        AgentConfigMcpResponse {
+            servers: json!([{
+                "provider": "a-new-provider", "scope": "user", "name": "files", "spec": spec
+            }]),
+        }
+        .normalized_servers()
+        .remove(0)
+    }
+
+    #[test]
+    fn only_the_typed_fields_change_and_unknown_ones_stay() {
+        let saved = json!({
+            "type": "stdio", "command": "old", "args": ["--root", "/My Folder"],
+            "env": {"TOKEN": "kept"}, "futureSpecField": 1
+        });
+        let shown = McpForm::of(&item(saved.clone()));
+        assert_eq!(shown.spec(&shown, &saved), saved);
+
+        let mut form = shown.clone();
+        form.target = "new".to_string();
+        let mut expected = saved.clone();
+        expected["command"] = json!("new");
+        assert_eq!(form.spec(&shown, &saved), expected);
+
+        form.args = "-y pkg".to_string();
+        form.enabled = false;
+        expected["args"] = json!(["-y", "pkg"]);
+        expected["enabled"] = json!(false);
+        assert_eq!(form.spec(&shown, &saved), expected);
+    }
+
+    #[test]
+    fn a_new_server_is_written_as_before_and_any_provider_can_be_chosen() {
+        let form = McpForm {
+            name: "fs".to_string(),
+            remote: false,
+            target: "npx".to_string(),
+            args: "-y pkg".to_string(),
+            enabled: true,
+        };
+        assert_eq!(
+            form.new_spec(),
+            json!({"type": "stdio", "command": "npx", "args": ["-y", "pkg"], "enabled": true})
+        );
+        let remote = McpForm {
+            remote: true,
+            target: "https://mcp.example".to_string(),
+            ..form
+        };
+        assert_eq!(
+            remote.new_spec(),
+            json!({"type": "http", "url": "https://mcp.example", "enabled": true})
+        );
+        assert_eq!(scopes("a-new-provider"), [USER]);
+        assert_eq!(scopes(PLACES[0].0).len(), 3);
+    }
+
+    #[test]
+    fn a_remote_server_keeps_its_own_type_until_the_type_is_switched() {
+        let saved = json!({
+            "type": "sse", "url": "https://old.example", "headers": {"X-Key": "kept"}
+        });
+        let shown = McpForm::of(&item(saved.clone()));
+        let mut form = shown.clone();
+        form.target = "https://new.example".to_string();
+        assert_eq!(
+            form.spec(&shown, &saved),
+            json!({"type": "sse", "url": "https://new.example", "headers": {"X-Key": "kept"}})
+        );
+        form.remote = false;
+        form.target = "npx".to_string();
+        assert_eq!(
+            form.spec(&shown, &saved),
+            json!({"type": "stdio", "command": "npx", "args": [], "headers": {"X-Key": "kept"}})
+        );
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_is_shown_before_it_is_replaced() {
+        let shown = McpForm::of(&item(json!({"command": "old", "args": ["a"]})));
+        let current = McpForm::of(&item(json!({"command": "theirs", "args": ["b"]})));
+        let mut form = shown.clone();
+        assert!(form.changed_elsewhere(&shown, &current).is_empty());
+        form.target = "mine".to_string();
+        assert_eq!(form.changed_elsewhere(&shown, &current), ["실행 명령어"]);
+        let next = form.on_top_of(&shown, &current);
+        assert_eq!((next.target.as_str(), next.args.as_str()), ("mine", "b"));
+        assert!(next.changed_elsewhere(&current, &current).is_empty());
+    }
+}

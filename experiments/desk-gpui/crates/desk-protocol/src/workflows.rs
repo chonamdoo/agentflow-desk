@@ -127,8 +127,8 @@ impl WorkflowStepKind {
                 "kind": "decide_rule",
                 "stepName": step_name,
                 "predicate": { "stateKey": "ready", "op": "equals", "expected": true },
-                "thenNextIndex": ordinal + 1,
-                "elseNextIndex": ordinal + 1,
+                "thenNextIndex": ordinal,
+                "elseNextIndex": ordinal,
             }),
             Self::Code => json!({
                 "kind": "code",
@@ -411,6 +411,22 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(envelope.workflows)
+    }
+
+    pub async fn get_bot_workflow(
+        &self,
+        bot_id: &str,
+        workflow_id: &str,
+    ) -> Result<WorkflowDefinitionRecord, DeskError> {
+        let encoded_wf = encode_workflow_segment(workflow_id, "workflow_id")?;
+        let tail = format!("workflows/{encoded_wf}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: WorkflowSingleEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        envelope.workflow.ok_or_else(|| {
+            DeskError::Protocol("workflow definition missing from response".to_string())
+        })
     }
 
     /// Creates a multi-step workflow definition under `bot_id`.

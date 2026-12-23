@@ -69,6 +69,7 @@ pub mod transcript;
 pub mod transcript_repair;
 pub mod types;
 pub mod usage;
+pub mod usage_edit;
 pub mod workflows;
 
 pub use a2ui::{

@@ -326,7 +326,14 @@ async fn switching_the_bot_browser(cx: &mut AsyncApp, desk: &mut Desk) {
             Some(&json!({"capability": capability, "scope": scope})),
         );
     }
-    let before = desk.server.ok("GET", &path, None);
+    let kept = |permissions: Value| {
+        permissions["capabilities"]
+            .as_array()
+            .and_then(|all| all.iter().find(|one| one["capability"] == "qa.read"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let before = kept(desk.server.ok("GET", &path, None));
     for (what, readable) in [
         ("bot permissions when the bot cannot be read", false),
         ("bot permissions when the bot can be read", true),
@@ -336,16 +343,13 @@ async fn switching_the_bot_browser(cx: &mut AsyncApp, desk: &mut Desk) {
         }
         desk.backend
             .update_bot_browser_capabilities(BOT.to_string(), true, true);
-        let said = desk
-            .answer(cx, "the browser permission", |message| match message {
-                BackendMsg::BotsActionResult(result) => Some(result),
-                _ => None,
-            })
-            .await;
+        desk.answer(cx, "the browser permission", |message| {
+            matches!(message, BackendMsg::BotsActionResult(_)).then_some(())
+        })
+        .await;
         desk.relay.allow_all();
-        let after = desk.server.ok("GET", &path, None);
+        let after = kept(desk.server.ok("GET", &path, None));
         desk.judge(what, &before, &after);
-        println!("NOT_SAVED browser.interact: the app said {said:?}, the server has {after}");
     }
 }
 
@@ -366,15 +370,17 @@ fn reports_callbacks(backend: &Arc<BackendController>) -> ReportsPaneCallbacks {
     }
 }
 
-async fn settle_usage(cx: &mut AsyncApp, desk: &Desk, pane: &Entity<ReportsPane>) {
+async fn settle_usage(cx: &mut AsyncApp, desk: &Desk, pane: &Entity<ReportsPane>) -> bool {
     let (saved, result) = desk
         .answer(cx, "the usage settings", |message| match message {
             BackendMsg::UsageSettingsLoaded { saved, result } => Some((saved, result)),
             _ => None,
         })
         .await;
+    let refused = result.is_err();
     pane.update(cx, |pane, cx| pane.apply_settings_result(result, saved, cx))
         .expect("show the usage settings");
+    refused
 }
 
 async fn saving_usage_settings(cx: &mut AsyncApp, desk: &mut Desk) {
@@ -414,6 +420,21 @@ async fn saving_usage_settings(cx: &mut AsyncApp, desk: &mut Desk) {
         assert_eq!(after["rateLimitWarnPercent"], 90, "the new value is saved");
         before["rateLimitWarnPercent"] = json!(90);
         desk.judge(what, &before, &after);
+
+        desk.relay.refuse("GET", "/api/usage/settings");
+        pane.update(cx, |pane, cx| {
+            pane.rate_warn_input = typed("55");
+            pane.save_rate_limit_warn_percent(cx);
+        })
+        .expect("save while the settings cannot be read");
+        let refused = settle_usage(cx, desk, &pane).await;
+        desk.relay.allow_all();
+        assert!(refused, "an unread setting must not be saved");
+        assert_eq!(desk.usage_settings(), before, "nothing was written");
+        let typed_text = pane
+            .read_with(cx, |pane, _| pane.rate_warn_input.text().to_string())
+            .expect("read the warning percent");
+        assert_eq!(typed_text, "55", "the typed value stays on the screen");
     }
 }
 
@@ -502,25 +523,156 @@ async fn saving_an_mcp_server(cx: &mut AsyncApp, desk: &mut Desk, pane: &Entity<
     }
 }
 
+async fn mcp_error(cx: &mut AsyncApp, pane: &Entity<AgentConfigPane>) -> Option<String> {
+    idle_config(cx, pane).await;
+    pane.read_with(cx, |pane, _| pane.error_message.clone())
+        .expect("read the settings screen")
+}
+
+async fn changing_other_mcp_servers(
+    cx: &mut AsyncApp,
+    desk: &mut Desk,
+    pane: &Entity<AgentConfigPane>,
+) {
+    let without = |entries: Value, name: &str| {
+        json!(
+            entries
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry["name"] != name)
+                .collect::<Vec<_>>()
+        )
+    };
+    let fill = |pane: &mut AgentConfigPane, name: &str| {
+        pane.mcp_name = typed(name);
+        pane.mcp_target = typed("added-command");
+    };
+    let before = desk.mcp_entries("proj-other");
+    pane.update(cx, |pane, cx| {
+        pane.choose_mcp_place("codex", "user", cx);
+        fill(pane, "added");
+        pane.save_mcp_server(cx);
+    })
+    .expect("add an MCP server");
+    assert_eq!(mcp_error(cx, pane).await, None);
+    let added = desk.mcp_entries("proj-other");
+    assert_eq!(mcp_entry(&added, "added")["provider"], "codex");
+    desk.judge(
+        "every other MCP server after adding one",
+        &before,
+        &without(added.clone(), "added"),
+    );
+
+    pane.update(cx, |pane, cx| {
+        pane.choose_mcp_place("codex", "user", cx);
+        fill(pane, "docs");
+        pane.save_mcp_server(cx);
+    })
+    .expect("add a server whose name is taken");
+    assert!(mcp_error(cx, pane).await.is_some());
+    desk.judge(
+        "an MCP server with the same name",
+        &added,
+        &desk.mcp_entries("proj-other"),
+    );
+
+    let files = |pane: &AgentConfigPane| {
+        pane.mcp_servers
+            .iter()
+            .find(|item| item.name == "files")
+            .cloned()
+            .expect("the edited MCP server is listed")
+    };
+    desk.relay.refuse("GET", "/api/agent-config/mcp");
+    pane.update(cx, |pane, cx| {
+        let item = files(pane);
+        pane.edit_mcp_server(&item, cx);
+        pane.mcp_target = typed("my-command");
+        pane.save_mcp_server(cx);
+    })
+    .expect("save while the servers cannot be read");
+    assert!(mcp_error(cx, pane).await.is_some());
+    desk.relay.allow_all();
+    desk.judge(
+        "MCP servers that could not be read",
+        &added,
+        &desk.mcp_entries("proj-other"),
+    );
+
+    let mut theirs = mcp_entry(&added, "files")["spec"].clone();
+    theirs["command"] = json!("their-command");
+    theirs["env"]["TOKEN"] = json!("changed elsewhere");
+    desk.server.ok(
+        "PUT",
+        "/api/agent-config/mcp",
+        Some(&json!({"provider": "claude", "scope": "user", "name": "files", "spec": theirs})),
+    );
+    pane.update(cx, |pane, cx| pane.save_mcp_server(cx))
+        .expect("save over a change made elsewhere");
+    let clash = mcp_error(cx, pane)
+        .await
+        .expect("the change is shown first");
+    assert!(clash.contains("실행 명령어"), "{clash}");
+    desk.judge(
+        "an MCP command changed elsewhere",
+        &theirs,
+        &mcp_entry(&desk.mcp_entries("proj-other"), "files")["spec"].clone(),
+    );
+    pane.update(cx, |pane, cx| pane.save_mcp_server(cx))
+        .expect("save again");
+    assert_eq!(mcp_error(cx, pane).await, None);
+    theirs["command"] = json!("my-command");
+    let last = desk.mcp_entries("proj-other");
+    desk.judge(
+        "the rest of an MCP server changed elsewhere",
+        &theirs,
+        &mcp_entry(&last, "files")["spec"].clone(),
+    );
+
+    pane.update(cx, |pane, cx| {
+        let item = files(pane);
+        pane.delete_mcp_server(item, cx);
+    })
+    .expect("delete one MCP server");
+    assert_eq!(mcp_error(cx, pane).await, None);
+    desk.judge(
+        "every other MCP server after deleting one",
+        &without(last, "files"),
+        &desk.mcp_entries("proj-other"),
+    );
+}
+
+async fn open_file(cx: &mut AsyncApp, pane: &Entity<AgentConfigPane>, file: &(String, String)) {
+    pane.update(cx, |pane, cx| {
+        pane.choose_file(file.0.clone(), file.1.clone(), cx);
+    })
+    .expect("press a file");
+    until(cx, "the settings file", |cx| {
+        pane.read_with(cx, |pane, _| {
+            pane.loaded_file
+                .as_ref()
+                .is_some_and(|open| open.root == file.0 && open.path == file.1)
+        })
+        .expect("read the settings screen")
+    })
+    .await;
+}
+
 async fn leaving_an_unsaved_file(
     cx: &mut AsyncApp,
     desk: &mut Desk,
     pane: &Entity<AgentConfigPane>,
 ) {
     let written = "저장하지 않은 글";
-    pane.update(cx, |pane, cx| {
-        pane.choose_file("agentflow".to_string(), "INSTRUCTIONS.md".to_string(), cx);
-    })
-    .expect("open the shared instructions");
-    until(cx, "the shared instructions", |cx| {
-        pane.read_with(cx, |pane, _| {
-            pane.loaded_file
-                .as_ref()
-                .is_some_and(|file| file.path == "INSTRUCTIONS.md")
-        })
-        .expect("read the settings screen")
-    })
-    .await;
+    let shared = ("agentflow".to_string(), "INSTRUCTIONS.md".to_string());
+    let shared_url = "/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md";
+    let draft = |cx: &mut AsyncApp| {
+        pane.read_with(cx, |pane, _| pane.file_draft.text().to_string())
+            .expect("read the draft")
+    };
+    open_file(cx, pane, &shared).await;
     let other = pane
         .read_with(cx, |pane, _| {
             pane.files
@@ -530,23 +682,53 @@ async fn leaving_an_unsaved_file(
         })
         .expect("read the file list")
         .expect("another file is listed");
-    pane.update(cx, |pane, cx| {
-        pane.file_draft = typed(written);
-        pane.choose_file(other.0.clone(), other.1.clone(), cx);
-    })
-    .expect("press another file");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut now = written.to_string();
-    while now == written && Instant::now() < deadline {
-        pause(cx).await;
-        now = pane
-            .read_with(cx, |pane, _| pane.file_draft.text().to_string())
-            .expect("read the draft");
-    }
+    let stored = desk.server.ok("GET", shared_url, None);
+    pane.update(cx, |pane, _| pane.file_draft = typed(written))
+        .expect("write in the shared instructions");
+    open_file(cx, pane, &other).await;
+    assert_ne!(draft(cx), written, "each file shows its own text");
+    open_file(cx, pane, &shared).await;
     desk.judge(
         "text written in a settings file",
         &json!(written),
-        &json!(now),
+        &json!(draft(cx)),
+    );
+    assert_eq!(
+        desk.server.ok("GET", shared_url, None),
+        stored,
+        "changing files writes nothing"
+    );
+    pane.update(cx, |pane, cx| pane.save_current_file(cx))
+        .expect("save the shared instructions");
+    idle_config(cx, pane).await;
+    assert_eq!(
+        desk.server.ok("GET", shared_url, None)["content"],
+        written,
+        "the kept text can be saved"
+    );
+
+    open_file(cx, pane, &other).await;
+    desk.relay.refuse("GET", "/api/agent-config/file");
+    pane.update(cx, |pane, cx| {
+        pane.choose_file(shared.0.clone(), shared.1.clone(), cx);
+    })
+    .expect("press a file that cannot be read");
+    until(cx, "the read error", |cx| {
+        pane.read_with(cx, |pane, _| pane.error_message.is_some())
+            .expect("read the settings screen")
+    })
+    .await;
+    desk.relay.allow_all();
+    pane.update(cx, |pane, cx| {
+        pane.file_draft = typed("읽지 못한 파일에 쓴 글");
+        pane.save_current_file(cx);
+    })
+    .expect("save a file that was not read");
+    idle_config(cx, pane).await;
+    desk.judge(
+        "a settings file that could not be read",
+        &json!(written),
+        &desk.server.ok("GET", shared_url, None)["content"],
     );
 }
 
@@ -611,6 +793,7 @@ pub fn run() {
             saving_usage_settings(cx, &mut desk).await;
             idle_config(cx, &config).await;
             saving_an_mcp_server(cx, &mut desk, &config).await;
+            changing_other_mcp_servers(cx, &mut desk, &config).await;
             leaving_an_unsaved_file(cx, &mut desk, &config).await;
             assert!(desk.lost.is_empty(), "values were lost: {:#?}", desk.lost);
             println!("keep_saved_values_real_server_journey: PASSED");
