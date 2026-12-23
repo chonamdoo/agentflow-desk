@@ -110,7 +110,57 @@ impl BotsPane {
         self.page_viewer.is_some()
     }
 
-    pub(super) fn open_pages(
+    pub(crate) fn page_state(&self) -> Option<(u64, Option<&PageView>)> {
+        self.page_viewer
+            .as_ref()
+            .map(|viewer| (viewer.serial, viewer.result.as_ref()))
+    }
+
+    pub(crate) fn page_changed(
+        &mut self,
+        bot: &str,
+        page_id: &str,
+        revoked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_bot_id() != Some(bot) {
+            return;
+        }
+        let Some(viewer) = self.page_viewer.as_mut() else {
+            return;
+        };
+        match viewer.page_id.as_deref() {
+            Some(open) if open != page_id => {}
+            Some(_) if revoked => {
+                self.page_serial = self.page_serial.wrapping_add(1);
+                viewer.serial = self.page_serial;
+                viewer.result = Some(PageView::Failed(Some(410)));
+                viewer.timer = None;
+                cx.notify();
+            }
+            _ => self.reload_open_page(cx),
+        }
+    }
+
+    pub(crate) fn reload_open_page(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(load) = self.on_pages.clone() else {
+            return;
+        };
+        let Some(viewer) = self.page_viewer.as_mut() else {
+            return;
+        };
+        self.page_serial = self.page_serial.wrapping_add(1);
+        let serial = self.page_serial;
+        viewer.serial = serial;
+        let page_id = viewer.page_id.clone();
+        self.watch_page_expiry(serial, cx);
+        load(bot, page_id, serial);
+    }
+
+    pub(crate) fn open_pages(
         &mut self,
         page_id: Option<String>,
         window: &mut Window,
@@ -179,7 +229,19 @@ impl BotsPane {
         let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
             return;
         };
+        let unreachable = matches!(result, PageView::Failed(None | Some(500..=599)));
+        if unreachable && matches!(viewer.result, Some(PageView::Preview(_))) {
+            return;
+        }
         viewer.result = Some(result);
+        self.watch_page_expiry(serial, cx);
+        cx.notify();
+    }
+
+    fn watch_page_expiry(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+            return;
+        };
         viewer.expire();
         if let Some(mut remaining) = viewer.remaining() {
             viewer.timer = Some(cx.spawn(async move |pane, cx| {
@@ -226,7 +288,7 @@ impl BotsPane {
         }
         match result {
             Ok(()) => {
-                viewer.result = Some(PageView::Expired);
+                viewer.result = Some(PageView::Failed(Some(410)));
                 viewer.timer = None;
             }
             Err(err) => {
@@ -236,7 +298,7 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub(super) fn revoke_active_page(&mut self, serial: u64, cx: &mut Context<Self>) {
+    pub(crate) fn revoke_active_page(&mut self, serial: u64, cx: &mut Context<Self>) {
         let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
             return;
         };
