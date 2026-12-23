@@ -52,7 +52,17 @@ final class BotPageRevocationRealServerTests: XCTestCase {
         return (status, obj)
     }
 
-    private func phone(_ server: RealAfDeskServerHandle, scope: MobileScope) async throws -> Phone {
+    private struct Desk: Sendable {
+        let baseURL: URL
+        let token: String
+
+        init(_ server: RealAfDeskServerHandle) {
+            baseURL = server.baseURL
+            token = server.token
+        }
+    }
+
+    private func phone(_ server: Desk, scope: MobileScope) async throws -> Phone {
         let (pairStatus, pairBody) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/network/mobile-pair"),
@@ -85,7 +95,7 @@ final class BotPageRevocationRealServerTests: XCTestCase {
     }
 
     private func createPage(
-        _ server: RealAfDeskServerHandle,
+        _ server: Desk,
         botId: String,
         pageId: String,
         text: String,
@@ -172,11 +182,11 @@ final class BotPageRevocationRealServerTests: XCTestCase {
             let botId = try XCTUnwrap(
                 ((botBody["bot"] as? [String: Any])?["botId"] as? String) ?? (botBody["botId"] as? String)
             )
-            try await createPage(server, botId: botId, pageId: "page-kept", text: "남는 글")
-            try await createPage(server, botId: botId, pageId: "page-revoked", text: "회수할 글")
+            try await createPage(Desk(server), botId: botId, pageId: "page-kept", text: "남는 글")
+            try await createPage(Desk(server), botId: botId, pageId: "page-revoked", text: "회수할 글")
 
-            let standard = try await phone(server, scope: .standard)
-            let readonly = try await phone(server, scope: .readonly)
+            let standard = try await phone(Desk(server), scope: .standard)
+            let readonly = try await phone(Desk(server), scope: .readonly)
 
             let kept = try await open(standard, botId: botId, pageId: "page-kept", canMutate: true)
             let revoked = try await open(standard, botId: botId, pageId: "page-revoked", canMutate: true)
@@ -210,7 +220,7 @@ final class BotPageRevocationRealServerTests: XCTestCase {
             XCTAssertEqual(viewer.viewModel.pageBundleError, "철회된 문서입니다. 재접근이 거절되었습니다.")
             XCTAssertEqual(kept.viewModel.selectedPageBundle?.bundle.bodyText, "남는 글")
 
-            try await createPage(server, botId: botId, pageId: "page-short", text: "곧 닫힐 글", ttlSeconds: 8)
+            try await createPage(Desk(server), botId: botId, pageId: "page-short", text: "곧 닫힐 글", ttlSeconds: 8)
             let short = try await open(standard, botId: botId, pageId: "page-short", canMutate: true)
             defer { short.window.close() }
             XCTAssertNotNil(short.viewModel.selectedPageBundle?.deadline)
