@@ -269,6 +269,9 @@ impl ThreadPane {
             return;
         }
         if view.signed_in {
+            if let Some(session_id) = self.session_id.clone() {
+                self.login_again.expired(&session_id);
+            }
             self.retry_last_working_prompt(cx);
         } else if let Some(open) = self.on_sign_in_again.clone()
             && let Some(session_id) = self.session_id.clone()

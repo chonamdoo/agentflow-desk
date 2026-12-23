@@ -7885,6 +7885,14 @@ impl DeskApp {
             .filter(|id| !id.is_empty())
     }
 
+    fn session_provider(&self, session_id: &str) -> Option<String> {
+        self.session_providers_slot
+            .lock()
+            .ok()?
+            .get(session_id)
+            .cloned()
+    }
+
     fn setup_lists_provider(&self, provider_id: &str) -> bool {
         let norm = self.provider_registry.normalize_or_raw(provider_id);
         self.setup_state.status.as_ref().is_none_or(|status| {
@@ -7906,10 +7914,8 @@ impl DeskApp {
         if self.pending_auth_expired_sessions.contains_key(&session_id) {
             return;
         }
-        let (expired, sign_in_here) = match (
-            self.session_account(&session_id),
-            self.session_providers.get(&session_id),
-        ) {
+        let provider = self.session_provider(&session_id);
+        let (expired, sign_in_here) = match (self.session_account(&session_id), provider) {
             (Some(id), _) => {
                 let entry = self
                     .provider_accounts_state
@@ -7928,8 +7934,8 @@ impl DeskApp {
                 )
             }
             (None, Some(provider)) => (
-                self.provider_reauth_info(provider).0 || self.setup_unready_for_provider(provider),
-                self.setup_lists_provider(provider),
+                self.provider_reauth_info(&provider).0 || self.setup_unready_for_provider(&provider),
+                self.setup_lists_provider(&provider),
             ),
             (None, None) => return,
         };
@@ -7955,8 +7961,8 @@ impl DeskApp {
             .into_iter()
             .filter(|id| match (self.session_account(id), account_id) {
                 (Some(own), Some(probed)) => own == probed,
-                (None, None) => self.session_providers.get(id).is_some_and(|provider| {
-                    self.provider_registry.normalize_or_raw(provider) == norm
+                (None, None) => self.session_provider(id).is_some_and(|provider| {
+                    self.provider_registry.normalize_or_raw(&provider) == norm
                 }),
                 _ => false,
             })
@@ -14869,11 +14875,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSessionLogin(session_id) => {
-                let provider = self
-                    .session_providers
-                    .get(&session_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let provider = self.session_provider(&session_id).unwrap_or_default();
                 let account = self
                     .session_account(&session_id)
                     .map(str::to_string)
