@@ -4462,7 +4462,7 @@ fn binding_from_acp_command(
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("default:agy");
-    let account_id = acp_account_scope_key(provider, profile_kind, raw_account_id);
+    let account_id = acp_account_scope_key(provider.id(), profile_kind, raw_account_id);
     let auth_generation = crate::providers::agy::current_agy_auth_generation(&account_id);
     let profile_fingerprint = compute_agy_profile_fingerprint(profile_kind, &agy_home, force_file);
     AgyAcpConnectionBinding {
