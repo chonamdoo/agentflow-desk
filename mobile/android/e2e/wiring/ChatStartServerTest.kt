@@ -117,7 +117,9 @@ class ChatStartServerTest : WiringServerCase() {
         val project = newProject("first-file")
         val file = ChatAttachmentDraft("a", "memo.txt", "text/plain", "bm90ZQ==", 4L)
         val phone = quick(MobileScope.MOBILE_STANDARD)
-        val sessionId = runBlocking { phone.startProjectChat(project, "첨부 봐 줘", listOf(file), null).getOrThrow() }
+        var created = 0
+        val sessionId = runBlocking { phone.startProjectChat(project, "첨부 봐 줘", listOf(file), null) { created++ }.getOrThrow() }
+        assertEquals(1, created)
         val saved = call("GET", "/api/sessions/$sessionId")
         val session = saved.getValue("session").jsonObject
         assertEquals("pm", session.text("role"))
@@ -127,8 +129,9 @@ class ChatStartServerTest : WiringServerCase() {
         assertTrue(said, said.contains("첨부 봐 줘") && said.contains("memo.txt"))
         assertEquals(
             sessionId,
-            runBlocking { phone.startProjectChat(project, "한 번 더", listOf(file), null).getOrThrow() },
+            runBlocking { phone.startProjectChat(project, "한 번 더", listOf(file), null) { created++ }.getOrThrow() },
         )
+        assertEquals(1, created)
         val viewer = quick(MobileScope.MOBILE_READONLY)
         assertTrue(runBlocking { viewer.startProjectChat(project, "보기만", listOf(file), null) }.isFailure)
     }

@@ -180,6 +180,7 @@ class ProjectSessionsSyncTest {
             override suspend fun sendSessionMessage(
                 sessionId: String,
                 request: SendMessageRequestDto,
+                computer: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?,
             ): Response<SendMessageResponseDto> {
                 assertEquals("sess-1", sessionId)
                 capturedRequest = request
