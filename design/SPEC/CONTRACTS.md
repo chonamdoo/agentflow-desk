@@ -2223,6 +2223,33 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 
+### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
+
+서버는 프로바이더 차이를 아래 필드로 보낸다. 클라이언트는 프로바이더 이름이나 모델 이름으로 이 차이를 판단하지 않는다. 필드는 추가만 하며 `capabilities.schema`는 `1`을 유지한다.
+
+| 위치 | 필드 | 값 | 뜻 |
+|---|---|---|---|
+| `providers[]` | `limitScope` | `account`, `account_and_model` | 한도 창이 계정 전체만 막는지, 일부 모델만 막는 창도 있는지 |
+| `providers[]` | `usageMode` | `per_turn_delta`, `cumulative_thread`, `deduplicated_acp_session` | 턴 사용량 보고가 이번 턴 값인지, 대화 누적값인지, ACP 세션에서 중복을 뺀 값인지 |
+| `providers[]` | `usageTokens.inputIncludesCacheWrites` | 불리언 | 입력 토큰에 캐시 쓰기 토큰이 이미 들어 있는지 |
+| `providers[]` | `usageTokens.reasoningOutsideOutput` | 불리언 | 추론 토큰이 출력 토큰에 들어 있지 않아 따로 더해야 하는지 |
+| `providers[]` | `minUsageIntervalSecs` | 초(정수) | 같은 계정의 사용량을 다시 조회하기까지 기다릴 최소 시간 |
+| `providers[].capabilities` | `interactiveQuestion` | 불리언 | 실행 중 사용자에게 질문하고 답을 받는지 |
+| `providers[].capabilities` | `subagentStop` | 불리언 | 하위 에이전트 하나만 멈출 수 있는지. 설치된 CLI 판에 따라 실행 때 더 좁아질 수 있다 |
+| `providers[].capabilities` | `historyHide` | 불리언 | CLI가 가진 대화 기록을 숨길 수 있는지 |
+| `providers[].capabilities` | `hooks` | 불리언 | 훅 설정을 읽어 보여줄 수 있는지 |
+| `providers[].capabilities` | `skillSwitches` | 불리언 | 스킬을 하나씩 켜고 끌 수 있는지 |
+| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
+| `runner.providers[].models[]` | `family` | 문자열 | 모델 계열. 프로바이더와 무관하다 |
+| `runner.providers[].models[]` | `visualDecision` | 불리언 | 이 프로바이더에서 이 모델이 화면 판단을 할 수 있는지 |
+
+- **모르는 값.** 서버가 문맥 크기나 계열을 모르면 필드를 생략한다. `null`이나 추측값을 보내지 않는다. 클라이언트는 필드가 없거나 값을 모르면 그 기능이 없는 것으로 보고, 이름으로 되짚어 추측하지 않는다.
+- **예전 앱.** 예전 앱은 모르는 필드를 무시한다. 앱이 모르는 `id`의 프로바이더는 서버가 보낸 `displayName`으로 보여준다.
+- **소비처 교체 전 (`#2590`, `#2591`).** `#2587`은 이 필드들의 이름·뜻·스냅샷 송출만 고정한다. 사용량·한도 소비처 교체는 `#2590`, 실행·기록 숨김(`historyHide`)·훅·스킬 등 서버 소비처 교체와 기능 이름 거절 문구 통일은 `#2591`이 맡는다.
+- **한도 창의 모델 범위.** 모델 하나에만 걸리는 한도 창은 `modelScope`(모델 이름에 들어 있는 낱말, 예: `opus`)로 표시한다. 계정 전체 창이면 필드를 생략한다. 이 필드의 이름과 뜻만 여기서 정한다. 사용량 응답에 싣는 일은 `#2590`이 맡는다.
+- **거절.** 설명자가 없다고 한 기능을 요청받으면 서버는 그 기능의 이름을 담아 거절한다. 다른 프로바이더나 다른 모델로 조용히 바꾸지 않는다. 기존 라우트(예: `historyHide`)의 거절 문구 통일은 소비처 교체 전이며 `#2591`이 맡는다.
+
 ---
 
 ## 29. 로컬 음성 엔진(STT/TTS)과 음성 요약 (`G-55`)
@@ -2294,7 +2321,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`, `P11`–`P13`)
 
 - **끄기의 키.** 경유 프로바이더(실제로 띄우는 런타임 id, 직접 API 런타임은 그 하네스 id)다. 꺼진 경유 프로바이더로 가는 요청은 `provider_disabled`로 거부한다. 같은 계열 모델을 다른 런타임으로 경유하는 조합은 별개의 쌍이며 따로 끈다.
-- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 허용 목록의 `default` 항목은 CLI 자체 기본 모델에 맡기는 기본 모델이다(실행 시 모델 인자를 강제로 붙이지 않으며, `default` 실행의 비용은 관측 전까지 `null`로 추측 가격을 넣지 않고 요청 모델과 관측 모델을 §26.7대로 따로 기록한다). 요청에 모델이 없거나 `default`이면 소유자가 그 경유 프로바이더에 정해 둔 `providers.defaultModels` 값으로, 그것이 없으면 `default` 항목으로 허용 목록을 판정한다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며, 켜져 있는 경유 프로바이더 × (`default` ∪ 설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 기존 출처 카탈로그(모델 탐색 캐시·`models.custom`·가격표)) × (`default` ∪ 등록 계정) 조합으로 구성한다. 소유자가 켜져 있는 프로바이더에 새 계정을 추가하면 그 계정의 기본 조합(`default` ∪ 계정 `defaultModel` ∪ 기존 출처 카탈로그·`providers.defaultModels`, 계정 `defaultModel`은 `default` 계정 조합 포함)을 허용 목록에 함께 추가한다. 소유자가 꺼져 있던 프로바이더를 켤 때(`PATCH /api/providers/:id` `enabled: true` 또는 `PATCH /api/settings`에서 `providers.disabled` 제거·같은 요청에 `providers.allowlist`를 명시한 경우 제외) 그 프로바이더의 기본 조합(`default` ∪ 설정된 고정 모델 ∪ 기존 출처 카탈로그 × (`default` ∪ 등록 계정))을 허용 목록에 자동 추가하고, 소유자가 `PATCH /api/provider-accounts/:id`로 켜져 있는 프로바이더 계정의 `defaultModel`을 바꿀 때 변경된 `defaultModel`의 (`default` ∪ 해당 계정) 조합을 허용 목록에 자동 추가한다(이미 켜져 있던 프로바이더의 무변경 `enabled: true`와 꺼져 있는 프로바이더의 계정 추가·수정은 편입하지 않는다). 비소유자(모바일 `mobile:standard`·`mobile:readonly`의 계정 추가·수정·`defaultModel` 변경은 `#1982`로 §7.6·§26.7에서 `403 forbidden` 사전 차단되며, 프로바이더 켜기 등 비소유자 허용 경로가 남아 있더라도)가 프로바이더를 켜거나 계정을 변경할 때는 허용 목록을 자동 편입하지 않는다(`#668` `m-c`, `#725` D1=A). 이후 소유자가 프로바이더를 다시 켜면 그 시점에 저장된 고정 모델과 등록 계정으로 기본 조합을 산출한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, `providers.httpEndpointHosts`(§26.6 `P22`), `providers.cliAutoUpdate`(§32), `settings.mobile.allowConversationAccountSwitch`(§26.7), 프로젝트 기본 계정(`projects.defaultAccounts`, §26.7), 비객체 `providers`(삭제 우회)에 적용한다. `disabled`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다. 구형 `providers.accountFailover`(`autoSwitchOnLimit`·`backupAccountIds`·`autoDowngradeModelOnLimit`)와 `providers.autoSwitchOnLimit`은 읽기·구형 쓰기 호환을 위해 기존 접근 권한을 유지하되, 서버가 실행 권한을 항상 실효 `false`로 고정한다(`#649`, `#1982`, §26.7).
+- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 허용 목록의 `default` 항목은 CLI 자체 기본 모델에 맡기는 기본 모델이다(실행 시 모델 인자를 강제로 붙이지 않으며, `default` 실행의 비용은 관측 전까지 `null`로 추측 가격을 넣지 않고 요청 모델과 관측 모델을 §26.7대로 따로 기록한다). 요청에 모델이 없거나 `default`이면 소유자가 그 경유 프로바이더에 정해 둔 `providers.defaultModels` 값으로, 그것이 없으면 `default` 항목으로 허용 목록을 판정한다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며(이미 목록이 있는 설치에 새로 등록된 프로바이더는 아래 "새 프로바이더의 한 번 채움"을 따른다), 켜져 있는 경유 프로바이더 × (`default` ∪ 설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 기존 출처 카탈로그(모델 탐색 캐시·`models.custom`·가격표)) × (`default` ∪ 등록 계정) 조합으로 구성한다. 소유자가 켜져 있는 프로바이더에 새 계정을 추가하면 그 계정의 기본 조합(`default` ∪ 계정 `defaultModel` ∪ 기존 출처 카탈로그·`providers.defaultModels`, 계정 `defaultModel`은 `default` 계정 조합 포함)을 허용 목록에 함께 추가한다. 소유자가 꺼져 있던 프로바이더를 켤 때(`PATCH /api/providers/:id` `enabled: true` 또는 `PATCH /api/settings`에서 `providers.disabled` 제거·같은 요청에 `providers.allowlist`를 명시한 경우 제외) 그 프로바이더의 기본 조합(`default` ∪ 설정된 고정 모델 ∪ 기존 출처 카탈로그 × (`default` ∪ 등록 계정))을 허용 목록에 자동 추가하고, 소유자가 `PATCH /api/provider-accounts/:id`로 켜져 있는 프로바이더 계정의 `defaultModel`을 바꿀 때 변경된 `defaultModel`의 (`default` ∪ 해당 계정) 조합을 허용 목록에 자동 추가한다(이미 켜져 있던 프로바이더의 무변경 `enabled: true`와 꺼져 있는 프로바이더의 계정 추가·수정은 편입하지 않는다). 비소유자(모바일 `mobile:standard`·`mobile:readonly`의 계정 추가·수정·`defaultModel` 변경은 `#1982`로 §7.6·§26.7에서 `403 forbidden` 사전 차단되며, 프로바이더 켜기 등 비소유자 허용 경로가 남아 있더라도)가 프로바이더를 켜거나 계정을 변경할 때는 허용 목록을 자동 편입하지 않는다(`#668` `m-c`, `#725` D1=A). 이후 소유자가 프로바이더를 다시 켜면 그 시점에 저장된 고정 모델과 등록 계정으로 기본 조합을 산출한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, `providers.httpEndpointHosts`(§26.6 `P22`), `providers.cliAutoUpdate`(§32), `settings.mobile.allowConversationAccountSwitch`(§26.7), 프로젝트 기본 계정(`projects.defaultAccounts`, §26.7), 비객체 `providers`(삭제 우회)에 적용한다. `disabled`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다. 구형 `providers.accountFailover`(`autoSwitchOnLimit`·`backupAccountIds`·`autoDowngradeModelOnLimit`)와 `providers.autoSwitchOnLimit`은 읽기·구형 쓰기 호환을 위해 기존 접근 권한을 유지하되, 서버가 실행 권한을 항상 실효 `false`로 고정한다(`#649`, `#1982`, §26.7).
+- **새 프로바이더의 한 번 채움 (`#2587`).** 서버는 기동할 때 클라이언트 연결을 받기 전에, 등록된 프로바이더 가운데 채움 기록에 없는 것의 기본 조합을 허용 목록에 한 번만 추가한다. 채움 기록은 DB `desk_flags`의 `provider_allowlist_seeded`(정규 ID 배열)이며 설정 API로 바꿀 수 없다. (1) 기록이 있는 프로바이더는 다시 채우지 않는다. 소유자가 목록에서 뺀 프로바이더는 재기동해도 돌아오지 않는다. (2) 허용 목록은 있고 기록이 없는 예전 설치는 `claude`, `codex`, `agy`, `cursor`를 이미 채운 것으로 본다. (3) 꺼져 있는 프로바이더는 목록에 넣지 않고 기록만 한다. 소유자가 켜면 위 켜기 규칙이 기본 조합을 넣는다. (4) 목록이 상한(`PROVIDER_ALLOWLIST_MAX_ENTRIES`)에 차서 하나도 넣지 못했으면 기록하지 않고 다음 기동에 다시 시도한다.
 - **직접 API 런타임의 예외 (`P11`–`P13`).** 직접 API 런타임(§26.6)에는 위 `default` 규칙과 자동 편입을 적용하지 않는다. (1) 요청에 모델이 없거나 `default`이면 `providers.defaultModels`나 `default` 항목으로 대신 판정하지 않고 `direct_model_required`로 거부한다. 소유자가 허용 목록에 명시한 (런타임, 모델, 계정) 항목의 명시 모델로만 실행한다. (2) 직접 API 항목은 허용 목록에 자동 편입하지 않는다. 프로바이더 켜기, 계정 추가, 계정 `defaultModel` 변경, 초깃값 산출, 경유 프로바이더 사이 fair-share 시드·절단(`PROVIDER_ALLOWLIST_MAX_ENTRIES`)이 직접 API 항목을 만들거나 채우지 않으며, 소유자가 `providers.allowlist`에 명시한 항목만 유효하다. (3) 한도·인증·일시 오류 뒤에도 예비 계정, 다른 계정, 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다. 쓸 수 없으면 `account_unavailable`로 닫는다. 설치형 런타임에는 이 예외가 없으며 위 규칙이 그대로다(`P17`).
 - **대체 금지.** 요청한 (경유 프로바이더, 모델)을 다른 것으로 바꿔 실행하지 않는다. 프로바이더가 꺼져 있을 때, 한도·인증 오류 뒤, 프로바이더가 요청 모델을 거부한 뒤에도 같다. 실패로 닫고 사유를 남긴다. §26.7의 교차 제공자 새 작업 잔량 추천(`GET /api/usage/limits?headroom=new_task`)은 읽기 전용 참고이며 기존 세션·요청된 제공자·모델을 바꾸거나 `409 account_selection_required`를 우회하지 않고, 추천 적용 세션(`startMeta.headroomSelectionConfirmed = true`)은 한도·인증 오류 뒤 자동 재시도와 대체 재전송을 차단한다(`#2408`).
 - **예비 계정 (구독 자동 전환 폐기, `#1982`).** §26.7 개정(`#1982`)에 따라 구독 로그인 프로바이더의 한도·인증 오류 뒤 다른 구독 계정으로의 자동 전환·순환은 전면 금지한다. 구형 `settings.providers.accountFailover` 또는 `settings.providers.autoSwitchOnLimit`이 `true`로 남아 있어도 예비 계정으로 자동 전환하지 않고 즉시 중단하며, 허용 목록 판정도 요청된 단일 (경유 프로바이더, 모델, 계정)에만 적용한다. 사용자가 수동으로 새 대화의 계정을 고른 경우에만 그 계정의 (경유 프로바이더, 모델, 계정) 허용 목록과 권한을 다시 판정한다.
@@ -4311,6 +4339,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
 
 `§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇의 일반적인 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
+
+### 2026-12-22 · #2587 (#2586) 프로바이더 설명자 필드와 새 프로바이더의 한 번 채움
+
+클라이언트와 서버가 프로바이더 이름으로 차이를 판단하던 문제를 막는다. §28.1에 스냅샷의 새 필드 이름과 뜻을 정했다. 기존 필드와 `capabilities.schema`(`1`)는 바꾸지 않는다. §30.4에 새로 등록된 프로바이더를 허용 목록에 한 번만 넣는 규칙을 추가했다. 이전 규칙은 `providers.allowlist`가 이미 있는 설치에 새 프로바이더를 넣지 않아, 새 프로바이더가 `409 model_not_allowed`에 갇혔다. 적용 대상은 `af-policy`(등록부), `af-desk-db`(`settings.rs`, `write.rs`), `af-desk-server`(`providers/`, `model_discovery.rs`)다. 이 필드를 쓰도록 소비처를 바꾸는 일은 `#2586`의 다른 패키지가 맡는다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 
