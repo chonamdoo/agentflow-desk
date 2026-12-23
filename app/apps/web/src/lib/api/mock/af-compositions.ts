@@ -1,7 +1,6 @@
 import {
   AF_COMPOSITION_MAX_BYTES,
   type AfCheckCompositionResponse,
-  type AfCompositionDetailResponse,
   type AfCompositionExpandedEdge,
   type AfCompositionExpandedNode,
   type AfCompositionFinding,
@@ -242,31 +241,6 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
         activeRunCount: status.activeRunCount,
         builtins: toBuiltinItems(status.hasLiveRuns),
         customs,
-      };
-    },
-
-    async getAfComposition(projectId, id): Promise<AfCompositionDetailResponse> {
-      const status = resolveProjectStatus(projectId);
-      const builtin = toBuiltinItems(status.hasLiveRuns).find((item) => item.id === id);
-      if (builtin) {
-        return {
-          project: projectId,
-          kit: status.kit,
-          hasLiveRuns: status.hasLiveRuns,
-          activeRunCount: status.activeRunCount,
-          item: builtin,
-        };
-      }
-      const entry = getProjectMap(projectId).get(id);
-      if (!entry) {
-        throw new ApiRequestError(404, "composition_not_found", `Composition not found: ${id}`);
-      }
-      return {
-        project: projectId,
-        kit: status.kit,
-        hasLiveRuns: status.hasLiveRuns,
-        activeRunCount: status.activeRunCount,
-        item: toCustomItem(id, entry, status.hasLiveRuns),
       };
     },
 

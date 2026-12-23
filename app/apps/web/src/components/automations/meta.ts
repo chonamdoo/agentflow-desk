@@ -173,10 +173,3 @@ export const TRIGGERED_BY: Record<AutomationRun["triggeredBy"], string> = {
   manual: "Manual",
   catch_up: "Catch-up",
 };
-
-/** Session-run actions with provider settings (the others run in the PM's chat). */
-export function isSessionAction(
-  a: Automation["action"],
-): a is Extract<Automation["action"], { type: "start_session" }> {
-  return a.type === "start_session";
-}

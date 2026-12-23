@@ -5404,6 +5404,14 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {roomAudience ? (
+                        <p
+                          data-testid="room-audience"
+                          className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground wrap-anywhere"
+                        >
+                          {t("bots.roomAudienceLabel", { members: roomAudience })}
+                        </p>
+                      ) : null}
                       {activeRoom.replyProgress && (
                         <RoomReplySummary progress={activeRoom.replyProgress} />
                       )}
@@ -6218,19 +6226,6 @@ export function BotWorkspace({
                                   onAttach={() => roomFileInputRef.current?.click()}
                                 />
                               )}
-                              {roomAudience ? (
-                                <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
-                                  <span
-                                    data-testid="room-audience-pill"
-                                    className="inline-flex max-w-full min-w-0 items-center rounded-2xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg3,var(--muted-foreground))]"
-                                    title={roomAudience}
-                                  >
-                                    <span className="max-h-24 min-w-0 overflow-y-auto wrap-anywhere">
-                                      {t("bots.roomAudienceLabel", { members: roomAudience })}
-                                    </span>
-                                  </span>
-                                </div>
-                              ) : null}
                               <div className="relative min-w-24 flex-1">
                                 <button
                                   ref={roomReplyTriggerRef}

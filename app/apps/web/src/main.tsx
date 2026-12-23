@@ -10,7 +10,6 @@ import { createAppQueryClient } from "@/lib/app-query-client";
 import { installClipboardFallback } from "@/lib/clipboard";
 import { notifyCopyFailed } from "@/lib/copy";
 import { syncDraftRevocation } from "@/lib/draft-revocation";
-import { platform } from "@/lib/platform";
 import { startRealtime } from "@/lib/realtime";
 import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
@@ -30,8 +29,6 @@ startRealtime(client, queryClient);
 // Phones on the LAN use plain http, where browsers hide the Clipboard API; code block copy
 // buttons in rendered markdown call it directly.
 installClipboardFallback(notifyCopyFailed);
-// `codeden://` links opened while the desktop app runs (§17).
-platform.onNavigate((path) => router.history.push(path));
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <StrictMode>

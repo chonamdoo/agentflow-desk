@@ -233,10 +233,6 @@ export const WIP_HELP =
 export const PROVIDER_WAIT_HELP =
   "Work that failed for a reason outside its code, such as its agent's provider being signed out or at its usage limit, goes back by itself once that provider can work again. Until then its pull request doesn't count toward PRs open at most, so new work carries on with the other providers. Sign the provider in (or wait for its limit to reset) to let it continue.";
 
-/** Who gets a free agent first. */
-export const SLOT_ORDER_HELP =
-  "A free agent goes to reviews first (PRs whose CI passed, then rebases and revise rounds, then PRs whose CI still runs), then to builds, and to the scout last. Work in progress is never interrupted.";
-
 /** "Finishing open work (2 of 2 PRs open)". */
 export function wipLabel(wip: { openPrs: number; limit: number }): string {
   return `Finishing open work (${wip.openPrs} of ${wip.limit} PRs open)`;

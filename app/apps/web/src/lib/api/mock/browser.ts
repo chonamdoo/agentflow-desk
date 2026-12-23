@@ -130,7 +130,6 @@ export function mockBrowserApi(): BrowserApi {
     },
     open: () => ok({ cdpUrl: null, tabs: b.tabs() }),
     close: () => ok(undefined),
-    tabs: () => ok({ open: true, tabs: b.tabs() }),
     newTab: (_id, url) => ok({ tab: b.newTab(url) }),
     closeTab: (_id, tabId) => ok(b.closeTab(tabId)),
     activateTab: (_id, tabId) => ok(b.activate(tabId)),
@@ -139,7 +138,6 @@ export function mockBrowserApi(): BrowserApi {
       return ok({ url, status: 200 });
     },
     history: () => ok({ url: b.tabs()[0]?.url ?? "" }),
-    viewport: () => ok(undefined),
     openDevServer: (_id, port, path) =>
       ok({ tab: b.newTab(`http://localhost:${port}${path ?? "/"}`) }),
     devServers: () =>

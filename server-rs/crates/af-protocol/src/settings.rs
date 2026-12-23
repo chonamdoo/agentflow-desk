@@ -78,30 +78,6 @@ impl Default for AfAttachBackoffSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct AfProgressSettings {
-    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
-    pub provider_backoff_deadline_ms: u64,
-    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
-    pub ci_deadline_ms: u64,
-    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
-    pub worker_turn_deadline_ms: u64,
-    pub max_retries: u32,
-}
-
-impl Default for AfProgressSettings {
-    fn default() -> Self {
-        Self {
-            provider_backoff_deadline_ms: 30 * 60_000,
-            ci_deadline_ms: 60 * 60_000,
-            worker_turn_deadline_ms: 30 * 60_000,
-            max_retries: 3,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

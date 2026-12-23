@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BotSkillHealthSummary,
   HealthStudioPage,
@@ -13,6 +13,8 @@ import {
   translateStudioErrorMessage,
 } from "@/components/health-studio";
 import { createMockClient } from "@/lib/api/mock";
+import { MESSAGES, translate } from "@/lib/i18n";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const SAMPLE_HEALTH_7D: BotSkillHealthSummary = {
@@ -247,6 +249,8 @@ const SAMPLE_HILL_CLIMB: HillClimbRunsResponse = {
     },
   ],
 };
+
+beforeEach(() => useLocaleStore.setState({ language: "ko" }));
 
 afterEach(() => {
   cleanup();
@@ -744,9 +748,22 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
       ["path_escape", 403, "작업 폴더"],
       ["hill_climb_exec_failed", 400, "시험 실행"],
     ] as const) {
-      const msg = translateStudioErrorMessage(code, status);
+      const msg = translateStudioErrorMessage(code, status, (key, params) =>
+        translate("ko", key, params),
+      );
       expect(msg).not.toContain(code);
       expect(msg).toContain(expected);
+    }
+  });
+
+  it("has every server error in English without Korean text", () => {
+    const codes = Object.keys(MESSAGES.en).filter((key) => key.startsWith("studio.err."));
+    expect(codes.length).toBeGreaterThan(40);
+    for (const key of codes) {
+      const shown = translateStudioErrorMessage(key.slice("studio.err.".length), 400, (k, params) =>
+        translate("en", k, params),
+      );
+      expect(shown).not.toMatch(/[가-힣]|studio\.err|\(/);
     }
   });
 
