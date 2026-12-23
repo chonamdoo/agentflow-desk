@@ -167,10 +167,10 @@ impl Desk {
         Self { child, port, root }
     }
 
-    fn restart(&mut self) {
+    fn restart(&mut self, class_b_off: bool) {
         let _ = self.child.kill();
         self.child.wait().expect("reap server");
-        (self.child, self.port) = launch(&self.root, false);
+        (self.child, self.port) = launch(&self.root, class_b_off);
     }
 
     fn finish(self) {
@@ -490,7 +490,7 @@ async fn idle_setting_saves_compacts_once_and_the_next_turn_continues_the_new_se
     assert!(third.contains("--resume cl-idle-2"), "{third}");
     assert_counts(&desk.compaction(&sid).await, 1, 1, 0, 1);
 
-    desk.restart();
+    desk.restart(false);
     let reloaded = desk.ok(Method::GET, "/api/settings", None).await;
     assert_eq!(reloaded["compaction"], saved["compaction"]);
     assert_counts(&desk.compaction(&sid).await, 1, 1, 0, 1);
@@ -531,6 +531,43 @@ async fn idle_setting_off_and_class_b_off_keep_the_session_and_the_response_shap
         assert_eq!(stored, 0, "{label}");
         desk.finish();
     }
+}
+
+#[tokio::test]
+async fn class_b_off_after_use_stops_only_idle_compaction_and_keeps_the_data() {
+    let mut desk = Desk::start("switched-off", false);
+    desk.set_compaction(json!({ "idleCompactEnabled": true, "idleCompactMinUsedPercent": 45 }))
+        .await;
+    let sid = desk.new_session().await;
+    desk.say(&sid, "tokens-120000 first", 1).await;
+    desk.age(&sid, 61 * MINUTE_MS);
+    let compacted = desk.say(&sid, "tokens-120000 second", 2).await;
+    assert!(!compacted.contains("--resume"), "{compacted}");
+    let used = desk.compaction(&sid).await;
+    assert_eq!(used["idle"]["idleCompactCount"], 1, "{used}");
+    desk.age(&sid, 61 * MINUTE_MS);
+
+    desk.restart(true);
+    let off = desk.compaction(&sid).await;
+    assert!(off.get("idle").is_none(), "{off}");
+    assert_eq!(off["deskCompactCount"], used["deskCompactCount"], "{off}");
+    let kept = desk.say(&sid, "tokens-120000 third", 3).await;
+    assert!(kept.contains("--resume cl-idle-2"), "{kept}");
+    assert!(!kept.contains(HANDOFF_MARKER), "{kept}");
+    desk.set_compaction(json!({ "autoCompactThresholdPercent": 55 }))
+        .await;
+    let over_threshold = desk.say(&sid, "tokens-20000 fourth", 4).await;
+    assert!(!over_threshold.contains("--resume"), "{over_threshold}");
+    assert!(over_threshold.contains(HANDOFF_MARKER), "{over_threshold}");
+
+    desk.restart(false);
+    let settings = desk.ok(Method::GET, "/api/settings", None).await;
+    let section = &settings["compaction"];
+    assert_eq!(section["idleCompactEnabled"], true, "{section}");
+    assert_eq!(section["idleCompactMinUsedPercent"], 45, "{section}");
+    let back = desk.compaction(&sid).await;
+    assert_eq!(back["idle"]["idleCompactCount"], 1, "{back}");
+    desk.finish();
 }
 
 #[tokio::test]
