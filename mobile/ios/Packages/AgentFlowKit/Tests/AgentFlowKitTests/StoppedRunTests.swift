@@ -28,11 +28,12 @@ final class StoppedRunTests: XCTestCase {
         source: String = "needs_you_run",
         actionClass: String = "resume_run",
         options: String = "[]",
-        runId: String = "r1"
+        runId: String = "r1",
+        tool: String = "local-llm"
     ) -> String {
         """
         {"cardId":"\(approvalId)","approvalId":"\(approvalId)","kind":"question","botId":"bot-1","botName":"처음 보는 봇",\
-        "runId":"\(runId)","descriptor":{"tool":"local-llm","actionClass":"\(actionClass)","target":"\(runId)"},\
+        "runId":"\(runId)","descriptor":{"tool":"\(tool)","actionClass":"\(actionClass)","target":"\(runId)"},\
         "payloadSha256":"\(String(repeating: "0", count: 64))","policyEpoch":1,"status":"pending",\
         "createdAt":1764115200000,"expiresAt":"2020-01-01T00:00:00Z","source":"\(source)","questionOptions":\(options)}
         """
@@ -132,6 +133,33 @@ final class StoppedRunTests: XCTestCase {
         XCTAssertEqual(BoardState(cards: board.cards).titleCount, 3)
     }
 
+    func testStoppedRunsOfEveryProviderAreListed() async throws {
+        let tools = ["claude", "codex", "agy", "local-llm"]
+        let desk = try await desk(listing: list(tools.map { card("needs_you:run-\($0)", runId: "run-\($0)", tool: $0) }))
+
+        let approvals = try await desk.repository.fetchPendingApprovals()
+
+        XCTAssertEqual(approvals.map(\.authorityTool).sorted(), tools.sorted())
+        XCTAssertEqual(approvals.map(\.source), tools.map { _ in ApprovalSource.stoppedRun })
+    }
+
+    func testAnAcceptedCancelLeavesNoButtonWhenTheListCannotBeReadAgain() async throws {
+        let desk = try await desk()
+        let store = inbox(desk, CountingFace())
+        let screen = await opened(store, scope: .standard)
+        defer { screen.close() }
+
+        desk.server.reply("GET /api/bots/approvals", status: 500, #"{"error":{"code":"internal","message":"읽지 못함"}}"#)
+        XCTAssertTrue(screen.press("stopped-run-cancel"))
+        await waitForScreen("접수 표시") {
+            screen.settle()
+            return store.state.errorMessage != nil && screen.element("stopped-run-progress") != nil
+        }
+
+        XCTAssertEqual(store.state.approvals.map(\.id), [id])
+        XCTAssertNil(screen.element("stopped-run-cancel"))
+    }
+
     func testARunWithAnApprovalRecordShowsOnlyCancel() async throws {
         let listing = list(
             [card("ask-3", options: #"["a"]"#, runId: "r3")],
@@ -200,6 +228,15 @@ final class StoppedRunTests: XCTestCase {
         await waitForScreen("거절 까닭") { store.state.refusals[self.id] != nil }
 
         XCTAssertEqual(store.state.refusals[id]?.message, "No matching NEEDS_YOU bot run found")
+        XCTAssertEqual(
+            UserFacingCopy.refusalMessageKo(code: "needs_you_run_not_found", fallback: "No matching NEEDS_YOU bot run found"),
+            "No matching NEEDS_YOU bot run found"
+        )
+        await waitForScreen("화면의 거절 까닭") {
+            screen.settle()
+            return screen.element("stopped-run-refusal") != nil
+        }
+        XCTAssertTrue(screen.isEnabled("stopped-run-cancel"))
         XCTAssertEqual(store.state.approvals.map(\.id), [id])
         XCTAssertNil(store.state.acceptedMessages[id])
     }

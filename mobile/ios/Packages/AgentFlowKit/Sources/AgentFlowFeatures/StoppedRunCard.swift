@@ -52,15 +52,18 @@ struct StoppedRunCard: View {
                     title: english ? "The request was not processed" : "요청이 처리되지 않았습니다",
                     detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
                 )
+                .accessibilityIdentifier("stopped-run-refusal")
             }
 
             if viewOnly {
                 InlineNotice(tone: .needs, icon: "lock.fill", title: copy.viewOnlyTitle, detail: copy.viewOnlyDetail)
             }
 
-            if case .working = phase {
+            switch phase {
+            case .working, .accepted, .awaitingSnapshot:
                 ResultButton(title: copy.cancel, phase: phase) {}
-            } else {
+                    .accessibilityIdentifier("stopped-run-progress")
+            case .idle, .refused:
                 Button(action: cancel) {
                     Label(copy.cancel, systemImage: "xmark")
                         .frame(maxWidth: .infinity)
