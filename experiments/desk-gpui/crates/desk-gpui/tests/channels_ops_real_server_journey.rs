@@ -260,6 +260,18 @@ fn seed_real_pairings_and_verify_501(
             })
             .await
             .expect("register the webhook connector");
+        client
+            .upsert_unified_connector(&UpsertConnectorRequest {
+                id: "telegram-primary".to_string(),
+                kind: ExternalConnectorKind::Telegram,
+                label: "Journey Telegram".to_string(),
+                transport_mode: ConnectorTransportMode::Polling,
+                account_label: None,
+                allowlist: None,
+                secrets: Some(serde_json::json!({ "botToken": "synthetic-bot-value" })),
+            })
+            .await
+            .expect("register a connector the way the Mac wizard does");
         let ingress = client
             .get_channel_ingress()
             .await
@@ -520,9 +532,15 @@ pub fn run() {
                     assert_eq!(view.pending_pairings()[0].effective_id(), pending_id);
                     assert_eq!(view.ticket_record_id_text(), confirmed_id);
                     let addresses = view.webhook_addresses();
-                    assert_eq!(addresses.len(), 1, "{addresses:?}");
-                    assert_eq!(addresses[0].provider, "slack");
-                    assert_eq!(addresses[0].url.as_deref(), Some(webhook_url.as_str()));
+                    let shown = |provider: &str| {
+                        addresses
+                            .iter()
+                            .find(|address| address.provider == provider)
+                            .map(|address| address.url.as_deref())
+                    };
+                    assert_eq!(addresses.len(), 2, "{addresses:?}");
+                    assert_eq!(shown("slack"), Some(Some(webhook_url.as_str())));
+                    assert_eq!(shown("telegram"), Some(None));
                     assert_eq!(view.tickets().len(), 1, "expected 1 created ticket");
                     assert!(
                         matches!(view.tickets_load_state(), TicketsLoadState::Loaded),

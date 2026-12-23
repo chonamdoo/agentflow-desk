@@ -16403,11 +16403,6 @@ impl DeskApp {
                 pane.set_registry(snap_registry.clone());
                 pane.set_snapshot_context(report_projects, report_sessions, cx);
             });
-            if let Some(snap) = &state.snapshot {
-                let recent = studios_think_pane::recent_think_sessions(&snap.sessions);
-                self.studios_think_pane
-                    .update(cx, |pane, cx| pane.set_recent_sessions(recent, cx));
-            }
             let starter_project_meta: HashMap<String, StarterProjectMeta> = state
                 .snapshot
                 .as_ref()
@@ -16445,6 +16440,14 @@ impl DeskApp {
                 cx.notify();
             });
         }
+
+        let recent = state
+            .snapshot
+            .as_ref()
+            .map(|snap| studios_think_pane::recent_think_sessions(&snap.sessions))
+            .unwrap_or_default();
+        self.studios_think_pane
+            .update(cx, |pane, cx| pane.set_recent_sessions(recent, cx));
 
         self.orchestrator_session_id = state
             .snapshot
@@ -19659,6 +19662,7 @@ impl DeskApp {
                 | CenterMode::Schedule
                 | CenterMode::HealthStudio
                 | CenterMode::Reports
+                | CenterMode::StudiosThink
                 | CenterMode::Settings
         ) {
             self.center_mode = CenterMode::Home;

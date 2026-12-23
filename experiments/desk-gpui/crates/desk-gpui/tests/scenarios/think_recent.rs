@@ -42,6 +42,13 @@ pub(super) async fn run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(),
     })
     .await?;
     for id in &started {
+        win.handle
+            .update(cx, |_, window, cx| {
+                win.app.update(cx, |app, cx| {
+                    app.switch_session_submode(CenterMode::StudiosThink, window, cx);
+                });
+            })
+            .map_err(|e| e.to_string())?;
         win.app
             .read_with(cx, |app, cx| {
                 app.studios_think_pane.read(cx).open_recent(id)
@@ -50,7 +57,8 @@ pub(super) async fn run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(),
         wait_for_condition(cx, LIMIT, "the chosen think session on screen", |cx| {
             win.app
                 .read_with(cx, |app, _| {
-                    app.active_session_id.as_deref() == Some(id.as_str())
+                    app.center_mode == CenterMode::Home
+                        && app.active_session_id.as_deref() == Some(id.as_str())
                 })
                 .map_err(|e| e.to_string())
         })

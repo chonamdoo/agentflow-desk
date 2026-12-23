@@ -15,22 +15,40 @@ use crate::ui_components::render_wrap_row_between_fit;
 
 pub(crate) type FindConnectors = Rc<dyn Fn(&mut Window, &mut App)>;
 
+const SIGNING_KEYS: [&str; 3] = ["webhookSecret", "signingSecret", "appSecret"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receives {
+    Yes,
+    Paused,
+    NoSigningSecret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WebhookPath {
+    provider: String,
+    path: String,
+    receives: Receives,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WebhookAddress {
     pub(crate) provider: String,
     path: String,
+    receives: Receives,
     pub(crate) url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WebhookIngress {
-    paths: Vec<(String, String)>,
+    paths: Vec<WebhookPath>,
     signature: String,
     limits: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WebhookState {
+    Loading,
     Unreadable,
     Unregistered,
     Ready(WebhookIngress),
@@ -44,25 +62,68 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_webhook(ingress: Option<&ChannelIngressResponse>) -> WebhookState {
-    ingress
-        .and_then(|response| response.webhook_ingress.as_ref())
-        .and_then(parse_webhook)
+fn read_webhook(ingress: Option<&ChannelIngressResponse>, loading: bool) -> WebhookState {
+    let Some(response) = ingress else {
+        return if loading {
+            WebhookState::Loading
+        } else {
+            WebhookState::Unreadable
+        };
+    };
+    response
+        .webhook_ingress
+        .as_ref()
+        .and_then(|value| parse_webhook(value, &response.channels))
         .unwrap_or(WebhookState::Unreadable)
 }
 
-fn parse_webhook(value: &Value) -> Option<WebhookState> {
+fn receives(channels: &[Value], provider: &str) -> Receives {
+    let (paused, running): (Vec<&Value>, Vec<&Value>) = channels
+        .iter()
+        .filter(|channel| text(channel, "kind") == Some(provider))
+        .partition(|channel| text(channel, "state") == Some("paused"));
+    if running.is_empty() && !paused.is_empty() {
+        return Receives::Paused;
+    }
+    let signed = running.iter().any(|channel| {
+        channel
+            .get("configuredSecretKeys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| {
+                keys.iter()
+                    .filter_map(Value::as_str)
+                    .any(|key| SIGNING_KEYS.contains(&key))
+            })
+    });
+    if signed {
+        Receives::Yes
+    } else {
+        Receives::NoSigningSecret
+    }
+}
+
+fn parse_webhook(value: &Value, channels: &[Value]) -> Option<WebhookState> {
     if !value.get("configured")?.as_bool()? {
         return Some(WebhookState::Unregistered);
     }
     let base = text(value, "endpointBasePath")?.trim_end_matches('/');
-    let paths: Vec<(String, String)> = value
+    let mut paths: Vec<WebhookPath> = Vec::new();
+    for provider in value
         .get("configuredProviders")?
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
-        .map(|provider| (provider.to_string(), format!("{base}/{provider}")))
-        .collect();
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    {
+        if paths.iter().all(|path| path.provider != provider) {
+            paths.push(WebhookPath {
+                provider: provider.to_string(),
+                path: format!("{base}/{provider}"),
+                receives: receives(channels, provider),
+            });
+        }
+    }
     if paths.is_empty() {
         return None;
     }
@@ -87,20 +148,22 @@ impl ChannelsOpsView {
     }
 
     pub(crate) fn webhook_addresses(&self) -> Vec<WebhookAddress> {
-        let WebhookState::Ready(webhook) = read_webhook(self.ingress.as_ref()) else {
+        let WebhookState::Ready(webhook) = read_webhook(self.ingress.as_ref(), self.loading) else {
             return Vec::new();
         };
         let client = self.current_client().ok();
         webhook
             .paths
             .into_iter()
-            .map(|(provider, path)| WebhookAddress {
+            .map(|entry| WebhookAddress {
                 url: client
                     .as_ref()
-                    .and_then(|client| client.config().http_url(&path).ok())
+                    .filter(|_| entry.receives == Receives::Yes)
+                    .and_then(|client| client.config().http_url(&entry.path).ok())
                     .map(|url| url.to_string()),
-                provider,
-                path,
+                provider: entry.provider,
+                path: entry.path,
+                receives: entry.receives,
             })
             .collect()
     }
@@ -113,11 +176,20 @@ impl ChannelsOpsView {
         if !self.is_capability_available(CapabilityId::ChannelsWebhookBotWake) {
             return None;
         }
-        let state = read_webhook(self.ingress.as_ref());
+        let state = read_webhook(self.ingress.as_ref(), self.loading);
         let (glyph, label, tone) = match &state {
+            WebhookState::Loading => ("●", "확인 중", StatusTone::Idle),
             WebhookState::Unreadable => ("●", "확인 필요", StatusTone::Idle),
             WebhookState::Unregistered => ("●", "등록 안 됨", StatusTone::Idle),
-            WebhookState::Ready(_) => ("✓", "등록됨", StatusTone::Done),
+            WebhookState::Ready(webhook)
+                if webhook
+                    .paths
+                    .iter()
+                    .any(|path| path.receives == Receives::Yes) =>
+            {
+                ("✓", "등록됨", StatusTone::Done)
+            }
+            WebhookState::Ready(_) => ("●", "받을 수 없음", StatusTone::Idle),
         };
         let card = card_surface(palette)
             .w_full()
@@ -137,6 +209,7 @@ impl ChannelsOpsView {
                     .child(status_pill(palette, glyph, label, tone)),
             );
         Some(match state {
+            WebhookState::Loading => card.child(note(palette, "웹훅 정보를 불러오는 중입니다.")),
             WebhookState::Unreadable => card.child(note(
                 palette,
                 "웹훅 정보를 불러오지 못했습니다. 새로고침해 주세요.",
@@ -161,7 +234,13 @@ impl ChannelsOpsView {
                 let mut card = card;
                 for (ix, address) in self.webhook_addresses().into_iter().enumerate() {
                     let label = format!("주소 · {}", address.provider);
-                    let shown = address.url.clone().unwrap_or(address.path);
+                    let shown = match address.receives {
+                        Receives::Yes => address.url.clone().unwrap_or(address.path),
+                        Receives::Paused => "멈춘 연결이라 받지 않습니다.".to_string(),
+                        Receives::NoSigningSecret => {
+                            "서명 비밀 값이 없어 받지 못합니다.".to_string()
+                        }
+                    };
                     let line = row(palette, label, shown).when_some(address.url, |line, url| {
                         line.child(render_small_pill(
                             ("webhook-copy", ix),
@@ -234,6 +313,25 @@ mod tests {
         }
     }
 
+    fn channel(kind: &str, state: &str, keys: &[&str]) -> Value {
+        json!({ "kind": kind, "state": state, "configuredSecretKeys": keys })
+    }
+
+    fn answers(providers: &[&str], channels: Vec<Value>) -> Vec<(String, Receives)> {
+        let response = ChannelIngressResponse {
+            channels,
+            ..ingress(registered(providers))
+        };
+        let WebhookState::Ready(webhook) = read_webhook(Some(&response), false) else {
+            return Vec::new();
+        };
+        webhook
+            .paths
+            .into_iter()
+            .map(|path| (path.provider, path.receives))
+            .collect()
+    }
+
     fn registered(providers: &[&str]) -> Value {
         json!({
             "configured": true,
@@ -248,23 +346,80 @@ mod tests {
 
     #[test]
     fn every_registered_provider_gets_its_own_address() {
-        let state = read_webhook(Some(&ingress(registered(&[
-            "slack",
-            "provider-not-seen-before",
-        ]))));
+        let response = ChannelIngressResponse {
+            channels: vec![
+                channel("slack", "active", &["botToken", "signingSecret"]),
+                channel("provider-not-seen-before", "active", &["webhookSecret"]),
+            ],
+            ..ingress(registered(&["slack", "provider-not-seen-before"]))
+        };
+        let state = read_webhook(Some(&response), false);
+        let path = |provider: &str| WebhookPath {
+            provider: provider.into(),
+            path: format!("/api/webhooks/{provider}"),
+            receives: Receives::Yes,
+        };
         assert_eq!(
             state,
             WebhookState::Ready(WebhookIngress {
-                paths: vec![
-                    ("slack".into(), "/api/webhooks/slack".into()),
-                    (
-                        "provider-not-seen-before".into(),
-                        "/api/webhooks/provider-not-seen-before".into()
-                    ),
-                ],
+                paths: vec![path("slack"), path("provider-not-seen-before")],
                 signature: "x-agentflow-signature · hmac-sha256".into(),
                 limits: "256KB · 300초".into(),
             })
+        );
+    }
+
+    #[test]
+    fn a_connection_the_server_would_refuse_is_not_called_registered() {
+        let kind = "provider-not-seen-before";
+        for (channels, expected) in [
+            (
+                vec![channel(kind, "active", &["botToken", "appToken"])],
+                Receives::NoSigningSecret,
+            ),
+            (
+                vec![channel(kind, "paused", &["webhookSecret"])],
+                Receives::Paused,
+            ),
+            (
+                vec![
+                    channel(kind, "paused", &["webhookSecret"]),
+                    channel(kind, "active", &["botToken"]),
+                ],
+                Receives::NoSigningSecret,
+            ),
+            (
+                vec![
+                    channel(kind, "active", &["botToken"]),
+                    channel(kind, "active", &["appSecret"]),
+                ],
+                Receives::Yes,
+            ),
+            (Vec::new(), Receives::NoSigningSecret),
+        ] {
+            assert_eq!(answers(&[kind], channels), vec![(kind.into(), expected)]);
+        }
+    }
+
+    #[test]
+    fn two_connections_of_one_kind_share_one_address() {
+        let channels = vec![
+            channel("slack", "active", &["signingSecret"]),
+            channel("slack", "active", &["botToken"]),
+        ];
+        assert_eq!(
+            answers(&["slack", "slack"], channels),
+            vec![("slack".into(), Receives::Yes)]
+        );
+    }
+
+    #[test]
+    fn waiting_for_the_first_answer_is_not_a_failure() {
+        assert_eq!(read_webhook(None, true), WebhookState::Loading);
+        assert_eq!(read_webhook(None, false), WebhookState::Unreadable);
+        assert_eq!(
+            read_webhook(Some(&ingress(json!({ "configured": false }))), true),
+            WebhookState::Unregistered
         );
     }
 
@@ -274,7 +429,15 @@ mod tests {
         for key in ["webhookSecret", "signingSecret", "appSecret"] {
             webhook[key] = json!("synthetic-value");
         }
-        let state = read_webhook(Some(&ingress(webhook)));
+        let response = ChannelIngressResponse {
+            channels: vec![json!({
+                "kind": "slack",
+                "configuredSecretKeys": ["signingSecret"],
+                "signingSecret": "synthetic-value"
+            })],
+            ..ingress(webhook)
+        };
+        let state = read_webhook(Some(&response), false);
         assert!(matches!(state, WebhookState::Ready(_)));
         assert!(!format!("{state:?}").contains("synthetic-value"));
     }
@@ -282,7 +445,7 @@ mod tests {
     #[test]
     fn nothing_registered_differs_from_an_unreadable_answer() {
         assert_eq!(
-            read_webhook(Some(&ingress(json!({ "configured": false })))),
+            read_webhook(Some(&ingress(json!({ "configured": false }))), false),
             WebhookState::Unregistered
         );
         for unreadable in [
@@ -290,8 +453,12 @@ mod tests {
             Some(ChannelIngressResponse::default()),
             Some(ingress(json!({}))),
             Some(ingress(registered(&[]))),
+            Some(ingress(registered(&["  "]))),
         ] {
-            assert_eq!(read_webhook(unreadable.as_ref()), WebhookState::Unreadable);
+            assert_eq!(
+                read_webhook(unreadable.as_ref(), false),
+                WebhookState::Unreadable
+            );
         }
     }
 }
