@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
@@ -468,6 +469,72 @@ describe("ProjectGroup sidebar narrow layout", () => {
       expect(screen.queryByTestId("delete-task-dialog-sess-del-active")).toBeNull();
     });
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+  });
+
+  it.each([
+    [
+      "shows the server's sentence for a kept folder",
+      { message: "Pull request acme/demo#7 is still open, so the worktree was kept" },
+      "Pull request acme/demo#7 is still open, so the worktree was kept",
+    ],
+    [
+      "shows the server's sentence for unpushed work",
+      {
+        message: "The worktree has commits that were not pushed, so it was kept",
+        unpushed: { current: "feat/x", uncommitted: 0, branches: [], stashes: 0 },
+      },
+      "The worktree has commits that were not pushed, so it was kept",
+    ],
+    [
+      "keeps its own sentence when the server gives none",
+      { message: null },
+      "안전상 워크트리 폴더를 보존했습니다.",
+    ],
+  ])("after archiving %s", async (_name, answer, shown) => {
+    useLocaleStore.getState().setLanguage("ko");
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const project: Project = {
+      ...(baseSnap.projects[0] as Project),
+      id: "proj-kept",
+      name: "Payments",
+      slug: "payments",
+      archivedAt: null,
+      pinned: false,
+    };
+    const session = makeAgentSession(baseSnap.sessions[0] as Session, {
+      id: "sess-kept",
+      projectId: project.id,
+      title: "정산 API 점검",
+      status: "idle",
+    });
+    const archiveSession = vi.fn(async () => ({
+      session: { ...session, archivedAt: "2026-11-27T07:00:00Z" },
+      worktree: { status: "kept_changes" as const, reason: "unsafe_worktree" as const, ...answer },
+    }));
+    const success = vi.spyOn(toast, "success");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        sessions: [session],
+        inbox: [],
+        af: undefined,
+      }),
+      archiveSession,
+    };
+
+    renderAtPath(
+      <ProjectGroup project={project} sessions={[session]} position={{ index: 0, count: 1 }} />,
+      client,
+      `/projects/${project.id}`,
+    );
+    fireEvent.click(await screen.findByTestId("sidebar-project-task-delete-sess-kept"));
+    fireEvent.click(await screen.findByTestId("confirm-task-delete-btn"));
+
+    await waitFor(() => expect(success).toHaveBeenCalled());
+    expect(success.mock.calls[0]?.[1]).toMatchObject({ description: shown });
   });
 
   it("deletes an af-registered project via project-remove confirmation dialog and navigates to /", async () => {

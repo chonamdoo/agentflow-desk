@@ -344,9 +344,11 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         setConfirming(false);
         const { worktree } = archived;
         const description =
-          worktree.status === "skipped_external" ||
-          (worktree.status === "kept_changes" && !worktree.unpushed)
-            ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
+          worktree.status === "skipped_external" || worktree.status === "kept_changes"
+            ? worktree.message ||
+              (worktree.unpushed
+                ? undefined
+                : describeWorktreePreservationReason(worktree.status, worktree.reason, t))
             : undefined;
         toast.success(t("sidebar.archiveChatDone"), {
           description,
