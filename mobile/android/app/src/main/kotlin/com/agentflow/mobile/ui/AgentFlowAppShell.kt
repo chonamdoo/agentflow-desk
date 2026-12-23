@@ -98,7 +98,10 @@ import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.ui.screens.approvalCard
+import com.agentflow.mobile.ui.screens.botApprovalCards
 import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
+import com.agentflow.mobile.ui.screens.outboundSendReadState
 import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.ui.screens.visibleApprovals
 import com.agentflow.mobile.ui.screens.visibleBoardCards
@@ -361,7 +364,15 @@ fun AgentFlowAppShell(
                         duration = SnackbarDuration.Short,
                     )
                 }
-                is InboxUiEffect.ExecuteDecision -> Unit
+                is InboxUiEffect.OpenApproval -> {
+                    homeViewModel.refresh()
+                    push(AppDestination.Approval(effect.approvalId))
+                }
+                InboxUiEffect.RefreshApprovals -> homeViewModel.refresh()
+                is InboxUiEffect.ExecuteDecision,
+                is InboxUiEffect.ExecuteOutboundSend,
+                is InboxUiEffect.CheckOutboundSend,
+                -> Unit
             }
         }
     }
@@ -1352,8 +1363,9 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Approval> { key ->
+                    val listedApprovals = snapshot?.approvals.orEmpty()
                     ApprovalScreen(
-                        item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
+                        item = approvalCard(listedApprovals, inboxState, key.approvalId),
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,
@@ -1361,7 +1373,13 @@ fun AgentFlowAppShell(
                         scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
-                        readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
+                        readStateOverride = outboundSendReadState(
+                            base = resolveApprovalDetailReadState(inboxState.readState, homeState),
+                            inbox = inboxState,
+                            approvalId = key.approvalId,
+                            isRefreshing = homeState.isLoading,
+                            isListed = listedApprovals.any { it.approvalId == key.approvalId },
+                        ),
                         onRetry = homeViewModel::refresh,
                         onReconnect = { push(AppDestination.Pairing) },
                     )
@@ -1420,8 +1438,8 @@ fun AgentFlowAppShell(
                             botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
                         }
                     }
-                    val botApprovals = remember(visibleApprovals, key.botId) {
-                        visibleApprovals.filter { it.botId == key.botId }.toImmutableList()
+                    val botApprovals = remember(visibleApprovals, inboxState.outboundSends, key.botId) {
+                        botApprovalCards(visibleApprovals, inboxState, key.botId)
                     }
                     val botQaRequests = remember(qaState.requests, key.botId, bot?.activeRunId) {
                         val allQa = (qaState.requests as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value.orEmpty()

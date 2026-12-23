@@ -65,9 +65,11 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
 
 private val KOREAN_SENTENCE = Regex("^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)")
 
+fun serverErrorReasonKo(code: String): String? = SERVER_ERROR_REASONS_KO[code.lowercase()]
+
 fun serverErrorMessageKo(code: String?, message: String?): String? {
     val text = message?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     if (KOREAN_SENTENCE.containsMatchIn(text)) return text
     val cleanCode = code?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    return SERVER_ERROR_REASONS_KO[cleanCode.lowercase()] ?: "처리하지 못했습니다 ($cleanCode)"
+    return serverErrorReasonKo(cleanCode) ?: "처리하지 못했습니다 ($cleanCode)"
 }
