@@ -196,7 +196,7 @@ fun ProjectSessionScreen(
             },
         )
     }
-    val lastQuestionId = state.messages.lastOrNull { it.role == BotChatRole.USER }?.id
+    val lastQuestionId = state.messages.lastOrNull { it.role == BotChatRole.USER }?.messageId
     val noticeQuestionId = remember(
         parityState.approvalNotice,
         parityState.approvalsError,
