@@ -71,6 +71,9 @@ describe("password access turned off", () => {
       tailscale.url,
     ]);
     expect(screen.getByText(/Open the Tailscale address on your phone/)).toBeTruthy();
+    expect(
+      screen.getByText(/appears here when you turn on Tailscale mobile ingress\./),
+    ).toBeTruthy();
   });
 
   it("does not offer a Wi-Fi address even when the stored switch is on", async () => {
@@ -98,6 +101,9 @@ describe("password access turned off", () => {
       screen.getByText("비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요."),
     ).toBeTruthy();
     expect(screen.getByText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.")).toBeTruthy();
+    expect(
+      screen.getByText(/Tailscale 모바일 인그레스를 켜면 Tailscale 주소가 여기에 표시돼요\./),
+    ).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/Wi-Fi|비밀번호로 로그인|한 번만 로그인/);
   });
 });

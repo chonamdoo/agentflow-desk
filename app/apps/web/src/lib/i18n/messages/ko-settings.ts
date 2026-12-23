@@ -583,7 +583,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.addressesOffDesc":
     "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.vpnTip":
-    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
+    "Tailscale 모바일 인그레스를 켜면 Tailscale 주소가 여기에 표시돼요. 팁: 휴대폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",

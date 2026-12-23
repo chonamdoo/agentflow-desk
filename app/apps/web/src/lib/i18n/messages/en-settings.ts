@@ -594,7 +594,7 @@ export const enSettings = {
   "settings.network.addressesOffDesc":
     "Right now only this computer can open these. Connect your phone over Tailscale.",
   "settings.network.vpnTip":
-    "A Tailscale address appears here by itself when Tailscale is on. Tip: on your phone, open AgentFlow and use 'Add to Home Screen'.",
+    "A Tailscale address appears here when you turn on Tailscale mobile ingress. Tip: on your phone, open AgentFlow and use 'Add to Home Screen'.",
   "settings.network.signedInDevices": "Signed-in devices",
   "settings.network.signedInDevicesDesc":
     "Each device stays signed in for 90 days, or until you sign it out.",

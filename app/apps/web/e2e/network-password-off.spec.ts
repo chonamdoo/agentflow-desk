@@ -53,6 +53,9 @@ test("password access stays off on a real server and nothing is sent", async ({ 
 
     const addresses = page.getByTestId("network-address");
     await expect(addresses).toHaveCount(1);
+    await expect(settings).toContainText(
+      "Tailscale 모바일 인그레스를 켜면 Tailscale 주소가 여기에 표시돼요.",
+    );
     await page.getByTestId("tailscale-toggle").click();
     await expect(page.getByTestId("tailscale-toggle")).toBeChecked();
     await page.reload();
