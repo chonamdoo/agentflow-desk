@@ -108,7 +108,7 @@ fun BotParitySection(
         }
         if (state.selectedPageBundle != null) {
             val bundle = state.selectedPageBundle
-            OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage)
+            OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage, bundle.deadline)
             AlertDialog(
                 onDismissRequest = onClosePage,
                 title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },

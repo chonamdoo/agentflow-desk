@@ -17,12 +17,15 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BotPageDeadline
+import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.OpenBotPageGuard
 import com.agentflow.mobile.ui.screens.PageClock
 import com.agentflow.mobile.ui.screens.pageTimeLeftMs
 import com.agentflow.mobile.viewmodel.BotParityViewModel
+import com.agentflow.mobile.viewmodel.markedNow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -62,10 +65,10 @@ class OpenBotPageScreenTest {
         compose.waitForIdle()
     }
 
-    private fun guard(expiresAt: Long?) {
+    private fun guard(expiresAt: Long?, deadline: BotPageDeadline? = null) {
         compose.setContent {
             CompositionLocalProvider(LocalLifecycleOwner provides owner) {
-                OpenBotPageGuard(page(expiresAt), { expired += it }, { shownAgain++ }) { now }
+                OpenBotPageGuard(page(expiresAt), { expired += it }, { shownAgain++ }, deadline) { now }
             }
         }
         move(Lifecycle.State.RESUMED)
@@ -108,7 +111,7 @@ class OpenBotPageScreenTest {
         assertEquals(emptyList<String>(), expired)
     }
 
-    private fun openViewer(desk: BotPageDesk): BotParityViewModel {
+    private fun openViewer(desk: BotPageDesk, beforeOpening: () -> Unit = {}): BotParityViewModel {
         val viewModel = BotParityViewModel(desk, desk)
         compose.setContent {
             val state by viewModel.state.collectAsState()
@@ -134,14 +137,42 @@ class OpenBotPageScreenTest {
         }
         compose.runOnIdle { viewModel.bind(botPageHost, "b1") }
         compose.onNodeWithText("자료").performClick()
+        compose.runOnIdle { beforeOpening() }
         compose.onNodeWithText("열기").performScrollTo().performClick()
         return viewModel
     }
 
     @Test
+    fun aDeadlineMarkedOnArrivalOutlivesARebuiltScreenAndAClockSetBack() {
+        now = PageClock(-2_600_000L, 45_000L)
+        guard(expiresAt = 1_030_000L, deadline = BotPageDeadline(1_030_000L, 1_000_000L, 5_000L))
+        assertEquals(listOf("p1"), expired)
+    }
+
+    @Test
+    fun theServersLifetimeSetsTheDeadlineOnThePhoneClock() {
+        val bundle = BotPageBundle(page(expiresAt = 500L), "page_blocks_v1", emptyList(), null, serverLifetimeMs = 720_000L)
+        assertEquals(BotPageDeadline(1_720_000L, 1_000_000L, 5_000L), bundle.markedNow(1_000_000L, 5_000L).deadline)
+        val silent = bundle.copy(serverLifetimeMs = null)
+        assertEquals(BotPageDeadline(500L, 1_000_000L, 5_000L), silent.markedNow(1_000_000L, 5_000L).deadline)
+    }
+
+    @Test
+    fun theOpenViewerTrustsTheServersClockOverAFastPhoneClock() {
+        val desk = BotPageDesk().apply {
+            expiresAt = System.currentTimeMillis() + 600_000L
+            serverLifetimeMs = 720_000L
+        }
+        val viewModel = openViewer(desk) { desk.expiresAt = System.currentTimeMillis() - 1 }
+        compose.waitForIdle()
+        assertEquals(null, viewModel.state.value.pagesError)
+        compose.onNodeWithText("처음 본문").assertExists()
+    }
+
+    @Test
     fun theOpenViewerClosesAPageWhoseTimeHasRunOut() {
-        val desk = BotPageDesk().apply { expiresAt = System.currentTimeMillis() - 1 }
-        val viewModel = openViewer(desk)
+        val desk = BotPageDesk().apply { expiresAt = System.currentTimeMillis() + 600_000L }
+        val viewModel = openViewer(desk) { desk.expiresAt = System.currentTimeMillis() - 1 }
         compose.waitUntil(5_000) { viewModel.state.value.pagesError != null }
         compose.onNodeWithText("처음 본문").assertDoesNotExist()
         compose.onNodeWithText("만료된 자료라 화면에서 지웠습니다.").assertExists()

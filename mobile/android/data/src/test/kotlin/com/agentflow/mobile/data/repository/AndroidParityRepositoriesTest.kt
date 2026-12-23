@@ -108,6 +108,26 @@ class AndroidParityRepositoriesTest {
     }
 
     @Test
+    fun aBotPageLifetimeIsMeasuredOnTheServersClock() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            val body = """{"page":{"pageId":"p1","botId":"b1","title":"보고","sourceKind":"page_blocks_v1","currentVersion":1,""" +
+                """"visibility":"private","expiresAt":1893456060000,"createdAt":1,"updatedAt":1},"bundle":{"blocks":[]}}"""
+            server.enqueue(MockResponse().setHeader("Date", "Tue, 01 Jan 2030 00:00:00 GMT").setBody(body))
+            val dated = h.botRepo.loadPageBundle(h.host, "b1", "p1").getOrThrow()
+            val lifetime = requireNotNull(dated.serverLifetimeMs)
+            assertTrue("lifetime $lifetime", lifetime in 49_000L..59_000L)
+
+            server.enqueue(MockResponse().setBody(body))
+            assertNull(h.botRepo.loadPageBundle(h.host, "b1", "p1").getOrThrow().serverLifetimeMs)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun checklistGatesCapabilityAndRejectsReadonlyPatchAndSurfaces409() = runTest {
         val server = MockWebServer()
         server.start()

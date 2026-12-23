@@ -9,6 +9,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.agentflow.mobile.core.model.BotPageDeadline
 import com.agentflow.mobile.core.model.BotPageSummary
 import kotlinx.coroutines.delay
 
@@ -26,22 +27,25 @@ internal fun OpenBotPageGuard(
     page: BotPageSummary,
     onExpired: (String) -> Unit,
     onShownAgain: () -> Unit,
+    deadline: BotPageDeadline? = null,
     clock: () -> PageClock = ::deviceClock,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val opened = remember(page.pageId, page.expiresAt) { clock() }
+    val anchor = deadline?.let { PageClock(it.markedWallMs, it.markedMonotonicMs) } ?: opened
+    val endsAt = deadline?.endsAtMs ?: page.expiresAt
     val expired by rememberUpdatedState(onExpired)
     val shownAgain by rememberUpdatedState(onShownAgain)
-    LaunchedEffect(lifecycle, page.pageId, page.expiresAt) {
+    LaunchedEffect(lifecycle, page.pageId, endsAt, anchor) {
         var shownBefore = false
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             if (shownBefore) shownAgain()
             shownBefore = true
-            val expiresAt = page.expiresAt ?: return@repeatOnLifecycle
-            var left = pageTimeLeftMs(expiresAt, opened, clock())
+            val end = endsAt ?: return@repeatOnLifecycle
+            var left = pageTimeLeftMs(end, anchor, clock())
             while (left > 0) {
                 delay(minOf(left, EXPIRY_CHECK_MS))
-                left = pageTimeLeftMs(expiresAt, opened, clock())
+                left = pageTimeLeftMs(end, anchor, clock())
             }
             expired(page.pageId)
         }

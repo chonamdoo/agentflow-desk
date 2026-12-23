@@ -39,6 +39,7 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
     var body = "처음 본문"
     var revokedInList = false
     var expiresAt: Long? = null
+    var serverLifetimeMs: Long? = null
 
     override fun observeEvents(): Flow<DeskRealtimeEvent> = events
 
@@ -68,7 +69,9 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
 
     override suspend fun loadPageBundle(host: HostProfile, botId: String, pageId: String): Result<BotPageBundle> =
         refusal?.let { Result.failure(it) }
-            ?: Result.success(BotPageBundle(summary(), "page_blocks_v1", listOf(BotPageBlock.Text(body)), null))
+            ?: Result.success(
+                BotPageBundle(summary(), "page_blocks_v1", listOf(BotPageBlock.Text(body)), null, serverLifetimeMs),
+            )
 
     override suspend fun loadTone(host: HostProfile, botId: String): Result<BotToneSnapshot> = Result.success(BotToneSnapshot(botId, null))
     override suspend fun updateTone(host: HostProfile, botId: String, fileName: String, content: String): Result<BotToneSnapshot> =

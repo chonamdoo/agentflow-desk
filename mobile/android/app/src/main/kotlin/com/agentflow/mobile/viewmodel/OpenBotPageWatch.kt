@@ -1,5 +1,8 @@
 package com.agentflow.mobile.viewmodel
 
+import android.os.SystemClock
+import com.agentflow.mobile.core.model.BotPageBundle
+import com.agentflow.mobile.core.model.BotPageDeadline
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.BotParityRepository
@@ -57,7 +60,8 @@ internal class OpenBotPageWatch(
         val result = repository.loadPageBundle(page.host, page.botId, page.pageId)
         if (watched != page || state.value.selectedPageBundle?.page?.pageId != page.pageId) return
         result.onSuccess { bundle ->
-            state.update { it.copy(selectedPageBundle = bundle) }
+            val marked = bundle.markedNow()
+            state.update { it.copy(selectedPageBundle = marked) }
         }.onFailure { error ->
             val failure = error as? ParityFailureException
             if (failure?.isGone == true) {
@@ -87,6 +91,15 @@ internal class OpenBotPageWatch(
             }
         }
     }
+}
+
+internal fun BotPageBundle.markedNow(
+    wallMs: Long = System.currentTimeMillis(),
+    monotonicMs: Long = SystemClock.elapsedRealtime(),
+): BotPageBundle {
+    val expiresAt = page.expiresAt ?: return this
+    val endsAtMs = serverLifetimeMs?.let { wallMs + it } ?: expiresAt
+    return copy(deadline = BotPageDeadline(endsAtMs, wallMs, monotonicMs))
 }
 
 internal fun closedPageReason(code: String) = when (code) {

@@ -275,7 +275,8 @@ class BotParityViewModel private constructor(
             try {
                 repository.loadPageBundle(host, botId, pageId).onSuccess { bundle ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
-                        _state.update { it.copy(selectedPageBundle = bundle, pagesError = null) }
+                        val marked = bundle.markedNow()
+                        _state.update { it.copy(selectedPageBundle = marked, pagesError = null) }
                         pageWatch.watch(host, botId, pageId)
                     }
                 }.onFailure { err ->
