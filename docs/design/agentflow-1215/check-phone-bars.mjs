@@ -53,15 +53,25 @@ async function popups(page, name) {
   }
 }
 
-async function relink(page, id, name) {
+const notice = {
+  iOS: { "d-relink": "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요.", "base-relink": "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요." },
+  Android: { "d-relink": "연결이 만료됐어요. 쓰던 글은 지워졌어요. 다시 연결한 뒤 써 주세요.", "base-relink": "연결이 만료됐어요. 다시 연결해 주세요." },
+};
+
+async function relink(page, device, id, name) {
   const frame = page.frameLocator("#viewport iframe").first().frameLocator("#product");
   const line = frame.locator(".af-relink");
   await line.waitFor();
   assert.equal(await line.count(), 1, `${name} one notice`);
-  assert.equal(await line.locator("p").innerText(), "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요.", name);
+  assert.equal(await line.locator("p").innerText(), notice[device][id], name);
   const box = await line.locator("button").evaluate(el => [el.offsetWidth, el.offsetHeight]);
-  assert.ok(Math.min(...box) >= (name.startsWith("iOS") ? 44 : 48), `${name} button ${box}`);
+  assert.ok(Math.min(...box) >= (device === "iOS" ? 44 : 48), `${name} button ${box}`);
   assert.equal(await frame.locator("header button.device").getAttribute("aria-label"), "연결 만료, 다시 연결", name);
+  if (device === "Android" && id === "d-relink") {
+    assert.equal(await frame.locator(".composer").isVisible(), false, `${name} no input until reconnect`);
+    assert.equal(await frame.locator(".afw-say").first().isVisible(), false, `${name} cleared chat`);
+    return;
+  }
   const blocked = id === "d-relink" ? frame.locator(".composer .send") : frame.locator(".afw-actions .afw-btn").filter({ hasText: /승인|거절/ });
   assert.ok(await blocked.count(), `${name} actions`);
   for (const button of await blocked.all()) assert.equal(await button.isDisabled(), true, `${name} blocked action`);
@@ -80,7 +90,7 @@ try {
       await preview(page, device, mode, id, false);
       await match(page, [device, id, mode].join(" "));
       if (id === "approve-normal") await popups(page, [device, id, mode].join(" "));
-      if (id.endsWith("-relink")) await relink(page, id, [device, id, mode].join(" "));
+      if (id.endsWith("-relink")) await relink(page, device, id, [device, id, mode].join(" "));
     }
     await page.close();
   }));
