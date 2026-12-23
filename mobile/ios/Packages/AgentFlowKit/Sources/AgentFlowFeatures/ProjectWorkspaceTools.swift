@@ -11,22 +11,57 @@ final class ProjectNotes {
         let generation: UUID
     }
 
-    let vault: URL
-    let thinking: ProjectNoteThinking
+    let thinking = ProjectNoteThinking()
     private var generation = UUID()
     private var scope: DirectoryScope?
     private var saved: [String: String] = [:]
-
-    init(vault: URL = ProjectNoteVault.directory) {
-        self.vault = vault
-        thinking = ProjectNoteThinking()
-    }
+    private var settled: Set<String> = []
+    private var unread: Set<String> = []
+    @ObservationIgnored private var lastStep: Task<Void, Never>?
 
     func select(_ next: DirectoryScope) {
         guard next != scope else { return }
         generation = UUID()
         saved.removeAll()
+        settled.removeAll()
+        unread.removeAll()
         scope = next
+    }
+
+    func inOrder<Value: Sendable>(_ step: @escaping @MainActor () async throws -> Value) -> Task<Value, Error> {
+        let previous = lastStep
+        let task: Task<Value, Error> = Task {
+            await previous?.value
+            return try await step()
+        }
+        lastStep = Task { _ = await task.result }
+        return task
+    }
+
+    func isCurrent(_ editor: Editor) -> Bool {
+        editor.generation == generation && editor.scope == scope
+    }
+
+    func isSettled(_ editor: Editor) -> Bool {
+        !isCurrent(editor) || settled.contains(editor.project)
+    }
+
+    func isUnread(_ editor: Editor) -> Bool {
+        isCurrent(editor) && unread.contains(editor.project)
+    }
+
+    func markUnread(_ isUnread: Bool, for editor: Editor) {
+        guard isCurrent(editor) else { return }
+        if isUnread {
+            unread.insert(editor.project)
+        } else {
+            unread.remove(editor.project)
+        }
+    }
+
+    func forget(_ sent: String, from editor: Editor) {
+        guard let scope, scope.profile == editor.scope.profile, saved[editor.project] == sent else { return }
+        save("", for: editor.project, in: scope)
     }
 
     func editor(for project: String, in source: DirectoryScope) -> Editor {
@@ -46,6 +81,7 @@ final class ProjectNotes {
     func save(_ text: String, for project: String, in source: DirectoryScope) {
         guard source == scope, source.profile != nil else { return }
         saved[project] = text.isEmpty ? nil : text
+        settled.insert(project)
     }
 }
 
@@ -73,11 +109,11 @@ struct ProjectWorkspaceTools: View {
         let editor = notes.editor(for: project.id, in: scope)
         let note = notes.value(for: project.id, in: scope)
         VStack(spacing: AgentFlowSpace.u2) {
-            Button { panel = .note(editor, note) } label: {
+            Button { openNote(in: scope) } label: {
                 NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
             }
             .accessibilityIdentifier("project-local-note")
-            if let failure = notes.thinking.failure(editor) {
+            if let failure = notes.failure(editor) {
                 Text(failure)
                     .font(.footnote)
                     .accessibilityIdentifier("project-local-note-failure")
@@ -112,6 +148,15 @@ struct ProjectWorkspaceTools: View {
             }
         }
     }
+
+    private func openNote(in scope: DirectoryScope) {
+        let editor = notes.editor(for: project.id, in: scope)
+        Task {
+            await notes.restore(project.id, in: scope, from: connection.state.workspace)
+            guard editor == notes.editor(for: project.id, in: DirectoryScope(connection.state)) else { return }
+            panel = .note(editor, notes.value(for: project.id, in: scope))
+        }
+    }
 }
 
 struct ProjectScratchpad: View {
@@ -131,12 +176,13 @@ struct ProjectScratchpad: View {
     func erase() {
         draft = ""
         erased = true
-        save("")
+        notes.thinking.erase(from: editor, notes: notes, connection: connection)
     }
 
     var body: some View {
         let sending = notes.thinking.isSending(editor)
         let kept = notes.value(for: editor.project, in: editor.scope)
+        let unread = notes.isUnread(editor)
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -156,7 +202,7 @@ struct ProjectScratchpad: View {
                         }
                     )
                     ProjectNoteEraseButton(
-                        hasMemo: !draft.isEmpty || !kept.isEmpty, sending: sending, erase: erase
+                        hasMemo: !draft.isEmpty || !kept.isEmpty || unread, sending: sending, erase: erase
                     )
                     ProjectNotePastThoughts(sessions: projects?.state.thinkSessions ?? []) { sessionId in
                         if draft != original && !draft.isEmpty { save(draft) }
@@ -169,7 +215,7 @@ struct ProjectScratchpad: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") { save(draft); dismiss() }.disabled(draft == original)
+                    Button("저장") { save(draft); dismiss() }.disabled(draft == original || unread)
                 }
             }
         }

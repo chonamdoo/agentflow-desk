@@ -6,6 +6,7 @@ import Foundation
 public actor RemoteProfileStore: ConnectionRepository {
     private let defaultsKey = "agentflow.remote.profiles.v1"
     let roomOutbox: RoomOutbox
+    let noteVault: ProjectNoteVault
     private let activeKey = "agentflow.remote.activeProfileId.v1"
     private let tokenStore: any SecureTokenStore
     private let apiClient: AgentFlowAPIClient
@@ -22,6 +23,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         self.apiClient = apiClient
         self.vpnMonitor = vpnMonitor
         self.roomOutbox = RoomOutbox()
+        self.noteVault = ProjectNoteVault()
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode([RemoteHostProfile].self, from: data) {
             self.profiles = decoded
@@ -35,12 +37,14 @@ public actor RemoteProfileStore: ConnectionRepository {
         tokenStore: any SecureTokenStore,
         apiClient: AgentFlowAPIClient,
         vpnMonitor: TailscaleNetworkMonitor = TailscaleNetworkMonitor(),
-        roomOutbox: RoomOutbox
+        roomOutbox: RoomOutbox,
+        noteVault: ProjectNoteVault = ProjectNoteVault()
     ) {
         self.tokenStore = tokenStore
         self.apiClient = apiClient
         self.vpnMonitor = vpnMonitor
         self.roomOutbox = roomOutbox
+        self.noteVault = noteVault
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode([RemoteHostProfile].self, from: data) {
             self.profiles = decoded
@@ -59,6 +63,10 @@ public actor RemoteProfileStore: ConnectionRepository {
             return match
         }
         return profiles.first
+    }
+
+    func savedProfile(id: String) -> RemoteHostProfile? {
+        profiles.first { $0.id == id }
     }
 
     func roomCredentials() throws -> (profile: RemoteHostProfile, token: String?) {
@@ -97,6 +105,9 @@ public actor RemoteProfileStore: ConnectionRepository {
         if activeId == profile.id && (tokenChanged || routeChanged || scopeChanged || profile.scope != .standard) {
             apiClient.connectionIdStore.clearAll()
         }
+        if let oldProfile, tokenChanged || routeChanged {
+            try? noteVault.clear(profile: oldProfile)
+        }
         if let oldProfile, let oldToken, (tokenChanged || routeChanged) {
             try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: oldProfile, token: oldToken))
         }
@@ -125,6 +136,9 @@ public actor RemoteProfileStore: ConnectionRepository {
             apiClient.connectionIdStore.clearAll()
         }
         persist()
+        if let previous {
+            try? noteVault.clear(profile: previous)
+        }
         if let previous, let token {
             try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: previous, token: token))
         }

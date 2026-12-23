@@ -4,26 +4,48 @@ import AgentFlowDomain
 import SwiftUI
 
 extension ProjectNotes {
-    func restore(_ project: String, in source: DirectoryScope, from workspace: WorkspaceClient?) async {
-        guard let workspace, value(for: project, in: source).isEmpty else { return }
-        let opened = editor(for: project, in: source)
-        guard let text = try? await workspace.projectNote(project, in: vault),
-              value(for: project, in: source).isEmpty else { return }
-        save(text, from: opened)
+    func failure(_ editor: Editor) -> String? {
+        isUnread(editor) ? "저장된 메모를 읽지 못했어요. 새로 쓰려면 먼저 지워 주세요." : thinking.failure(editor)
     }
 
-    func keep(_ text: String, from editor: Editor, to workspace: WorkspaceClient?) async throws {
+    func restore(_ project: String, in source: DirectoryScope, from workspace: WorkspaceClient?) async {
+        let opened = editor(for: project, in: source)
+        guard let workspace, !isSettled(opened) else { return }
+        let stored = await inOrder { try await workspace.projectNote(project) }.result
+        guard !isSettled(opened) else { return }
+        switch stored {
+        case .success(let text):
+            markUnread(false, for: opened)
+            if !text.isEmpty { save(text, from: opened) }
+        case .failure(let error):
+            if (error as? DomainError) != .noActiveProfile { markUnread(true, for: opened) }
+        }
+    }
+
+    func keep(_ text: String, from editor: Editor, to workspace: WorkspaceClient?) -> Task<Void, Error> {
         save(text, from: editor)
-        try await workspace?.saveProjectNote(text, for: editor.project, in: vault)
+        return inOrder { [self] in
+            guard !isUnread(editor) else { throw ProjectNoteUnreadable() }
+            do {
+                try await workspace?.saveProjectNote(text, for: editor.project)
+            } catch let unreadable as ProjectNoteUnreadable {
+                markUnread(true, for: editor)
+                throw unreadable
+            }
+        }
+    }
+
+    func erase(from editor: Editor, in workspace: WorkspaceClient?) -> Task<Void, Error> {
+        save("", from: editor)
+        return inOrder { [self] in
+            try await workspace?.eraseProjectNote(editor.project)
+            markUnread(false, for: editor)
+        }
     }
 
     func clear(ifStill sent: String, from editor: Editor, to workspace: WorkspaceClient) async {
-        if value(for: editor.project, in: editor.scope) == sent {
-            save("", from: editor)
-        }
-        if (try? await workspace.projectNote(editor.project, in: vault)) == sent {
-            try? await workspace.saveProjectNote("", for: editor.project, in: vault)
-        }
+        forget(sent, from: editor)
+        _ = await inOrder { try await workspace.eraseProjectNote(editor.project, ifStill: sent) }.result
     }
 }
 
@@ -54,13 +76,19 @@ final class ProjectNoteThinking {
 
     func keep(_ text: String, from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
         guard editor.scope == DirectoryScope(connection.state) else { return }
-        let slot = Slot(editor)
-        let client = workspace(connection)
-        notes.save(text, from: editor)
+        report(notes.keep(text, from: editor, to: workspace(connection)), for: Slot(editor))
+    }
+
+    func erase(from editor: ProjectNotes.Editor, notes: ProjectNotes, connection: ConnectionStore) {
+        guard editor.scope == DirectoryScope(connection.state) else { return }
+        report(notes.erase(from: editor, in: workspace(connection)), for: Slot(editor))
+    }
+
+    private func report(_ step: Task<Void, Error>, for slot: Slot) {
         failures[slot] = nil
         Task {
             do {
-                try await notes.keep(text, from: editor, to: client)
+                try await step.value
             } catch {
                 failures[slot] = Self.unsaved
             }
@@ -81,10 +109,11 @@ final class ProjectNoteThinking {
               let client = workspace(connection),
               sending.insert(slot).inserted else { return }
         failures[slot] = nil
+        let stored = notes.keep(text, from: editor, to: client)
         Task {
             defer { sending.remove(slot) }
             do {
-                try await notes.keep(text, from: editor, to: client)
+                try await stored.value
             } catch {
                 failures[slot] = Self.unsaved
                 return
@@ -131,12 +160,13 @@ struct ProjectNoteThinkButton: View {
 
     var body: some View {
         let sending = notes.thinking.isSending(editor)
+        let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             Button(sending ? "시작하는 중" : "생각 정리 시작") {
                 notes.thinking.start(text, from: editor, notes: notes, connection: connection, opened: opened)
             }
             .buttonStyle(AchromaticPrimaryButtonStyle())
-            .disabled(sending || blocked != nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(sending || blocked != nil || notes.isUnread(editor) || blank)
             .accessibilityIdentifier("project-note-think")
             Text("프로젝트와 분리된 임시 작업 공간")
                 .font(.footnote)
@@ -145,7 +175,7 @@ struct ProjectNoteThinkButton: View {
                     .font(.footnote)
                     .accessibilityIdentifier("project-note-think-reason")
             }
-            if let failure = notes.thinking.failure(editor) {
+            if let failure = notes.failure(editor) {
                 Text(failure)
                     .font(.footnote)
                     .accessibilityIdentifier("project-note-think-failure")
