@@ -23,6 +23,7 @@ use crate::models::{
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
+use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
     DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
     read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
@@ -777,26 +778,13 @@ impl DeskDb {
 
     pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, project_id FROM sessions
-                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
             let mut orchestrator = None;
             let mut pms = BTreeMap::new();
-            for row in rows {
-                let (id, role, project_id) = row?;
-                if role == "orchestrator" {
-                    orchestrator = Some(id);
-                } else if let Some(pid) = project_id {
-                    pms.insert(pid, id);
+            for session in open_role_sessions_newest_first(conn)? {
+                if session.role == "orchestrator" {
+                    orchestrator.get_or_insert(session.id);
+                } else if let Some(project_id) = session.project_id {
+                    pms.entry(project_id).or_insert(session.id);
                 }
             }
             Ok((orchestrator, pms))
