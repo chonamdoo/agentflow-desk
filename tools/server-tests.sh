@@ -11,9 +11,8 @@ MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate)
-SERVER_THREADS="${SERVER_TEST_THREADS_SERVER:-}"
-OTHER_THREADS="${SERVER_TEST_THREADS_OTHER:-}"
-NESTED_THREADS="${SERVER_TEST_THREADS_NESTED:-1}"
+FALLBACK_CPUS=4
+COUNT_PATTERN='^[1-9][0-9]*$'
 NEXTEST_EXTRA_TESTS=(
   "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 )
@@ -488,11 +487,9 @@ build_group() {
 
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
-  local -a limit=()
-  [ -z "$threads" ] || limit=(--test-threads "$threads")
   cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
     --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
-    --profile "$group" --retries 0 --no-tests fail ${limit[@]+"${limit[@]}"} || rc=$?
+    --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
   if [ -f "$report/$group/junit.xml" ]; then
     mkdir -p "$report/default"
     cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"
@@ -592,8 +589,34 @@ finish_job() {
   kill -0 -- "-${!group}" 2>/dev/null || printf -v "$group" '%s' ""
 }
 
+resolve_threads() {
+  local cpus reason="" name variable value
+  cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || reason="getconf _NPROCESSORS_ONLN 이 실패했습니다"
+  if [ -z "$reason" ] && ! [[ "$cpus" =~ $COUNT_PATTERN ]]; then
+    reason="getconf _NPROCESSORS_ONLN 의 값이 1 이상의 정수가 아닙니다: '$cpus'"
+  fi
+  if [ -n "$reason" ]; then
+    cpus="$FALLBACK_CPUS"
+    echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
+  fi
+  SERVER_THREADS=$((cpus * 2 / 3))
+  OTHER_THREADS=$((cpus / 3))
+  NESTED_THREADS=1
+  [ "$SERVER_THREADS" -ge 1 ] || SERVER_THREADS=1
+  [ "$OTHER_THREADS" -ge 1 ] || OTHER_THREADS=1
+  for name in SERVER OTHER NESTED; do
+    variable="SERVER_TEST_THREADS_$name"
+    [ -n "${!variable+x}" ] || continue
+    value="${!variable}"
+    [[ "$value" =~ $COUNT_PATTERN ]] || die "$variable 는 1 이상의 정수여야 합니다: '$value'"
+    printf -v "${name}_THREADS" '%s' "$value"
+  done
+  echo "==> 시험 스레드: server=$SERVER_THREADS other=$OTHER_THREADS nested=$NESTED_THREADS (CPU $cpus)"
+}
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest"
+  resolve_threads
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done

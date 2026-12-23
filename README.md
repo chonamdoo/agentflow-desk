@@ -190,7 +190,7 @@ bash tools/server-tests.sh verify
   - `server` 빌드가 끝나면 `server` 시험과 `other` 빌드를 함께 시작합니다.
   - `other` 빌드와 기능 없는 `af-desk-server`가 준비되면 `other`와 `nested`를 함께 시작합니다.
   - 각 단계의 로그는 그 단계가 끝날 때 한 번에 출력합니다. 한 단계가 실패해도 나머지는 끝까지 실행하고 종료값은 0이 아닙니다. 중단하면 하위 프로세스를 모두 멈춥니다.
-- `server`, `other`의 시험 스레드 수는 nextest 기본값이고 `nested`는 1입니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`로 바꿉니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다.
+- 시험 스레드 수는 `server`가 CPU 수의 2/3, `other`가 CPU 수의 1/3(둘 다 내림, 최소 1), `nested`가 1입니다. CPU 18개면 12, 6, 1입니다. CPU 수는 `getconf _NPROCESSORS_ONLN`으로 얻고, 얻지 못하면 4로 계산하고 까닭을 출력합니다. `SERVER_TEST_THREADS_SERVER`, `SERVER_TEST_THREADS_OTHER`, `SERVER_TEST_THREADS_NESTED`에 1 이상의 정수를 넣으면 그 값을 씁니다. 묶음이 동시에 돌므로 부하는 세 값의 합에 따라 커집니다. `run`은 시작할 때 쓰는 값을 출력합니다.
 - `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.
 - `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
 - 시험 중에 `cargo`를 부르는 `settings_effect_gate`와 `release_audit_gate`는 `nested`에서 실행합니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.

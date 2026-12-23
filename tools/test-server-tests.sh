@@ -229,6 +229,14 @@ esac
 SH
 chmod +x "$FAKE_BIN/cargo"
 
+cat > "$FAKE_BIN/getconf" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "_NPROCESSORS_ONLN" ] || exit 2
+[ -z "${FAKE_CPUS_FAIL:-}" ] || exit 1
+echo "${FAKE_CPUS-18}"
+SH
+chmod +x "$FAKE_BIN/getconf"
+
 artifact() {
   printf '{"reason":"compiler-artifact","target":{"kind":["%s"],"name":"%s"},"executable":"/t/debug/deps/%s"}\n' "$1" "$2" "$3"
 }
@@ -368,6 +376,14 @@ runner() {
   return "$rc"
 }
 
+threads_are() {
+  local pair
+  for pair in "server=$1" "other=$2" "nested=$3"; do
+    grep -qE -- "^nextest run ${pair%%=*} .* --test-threads ${pair#*=}\$" "$CALLS" \
+      || fail "thread count for ${pair%%=*}: want ${pair#*=}"
+  done
+}
+
 before() {
   local first second
   first="$(grep -n -m1 -x "end $1" "$FAKE_DIR/timeline" | cut -d: -f1)"
@@ -499,8 +515,10 @@ for SHELL_BIN in "${shells[@]}"; do
   [ "$(grep -c '^nextest build ' "$CALLS")" = 2 ] || fail "test executables must be built once per selection"
   has "$CALLS" "/server.binaries.json -E $server_expr --profile server $tail_args"
   has "$CALLS" "/other.binaries.json -E $other_expr & not $nested_expr --profile other $tail_args"
-  has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args --test-threads 1"
-  [ "$(grep -c -- '--test-threads' "$CALLS")" = 1 ] || fail "only the nested group may be serial"
+  has "$CALLS" "/other.binaries.json -E $other_expr & $nested_expr --profile nested $tail_args"
+  threads_are 12 6 1
+  has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
+  lacks "$OUT" "CPU 수를 알 수 없어"
   [ "$(ran_in server)" = 'af-desk-server one::lib_test
 af-desk-server::all alpha::a_test
 af-desk-server::all qa_codemode_mcp_e2e::codemode_test
@@ -691,12 +709,45 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   has "$CALLS" "--target-dir $real_repo/reltarget/plain"
   rm -rf "$FAKE_REPO/reltarget"
 
+  for case_spec in '4 2 1' '1 1 1' '2 1 1'; do
+    read -r cpus server_threads other_threads <<< "$case_spec"
+    CASE="default thread counts on $cpus CPUs"
+    reset_fixtures
+    run_ok FAKE_CPUS="$cpus" "${run[@]}" run
+    threads_are "$server_threads" "$other_threads" 1
+    has "$OUT" "server=$server_threads other=$other_threads nested=1 (CPU $cpus)"
+  done
+
+  for broken in FAKE_CPUS_FAIL=1 FAKE_CPUS=many FAKE_CPUS=0 FAKE_CPUS=; do
+    CASE="CPU count is unknown ($broken)"
+    reset_fixtures
+    run_ok "$broken" "${run[@]}" run
+    has "$OUT" "CPU 수를 알 수 없어 4 로 계산합니다: getconf _NPROCESSORS_ONLN"
+    has "$OUT" "server=2 other=1 nested=1 (CPU 4)"
+    threads_are 2 1 1
+  done
+
   CASE="thread counts can be set per group"
   reset_fixtures
   run_ok SERVER_TEST_THREADS_SERVER=7 SERVER_TEST_THREADS_OTHER=5 SERVER_TEST_THREADS_NESTED=2 "${run[@]}" run
-  for expected_threads in server=7 other=5 nested=2; do
-    grep -qE -- "^nextest run ${expected_threads%%=*} .* --test-threads ${expected_threads#*=}\$" "$CALLS" \
-      || fail "thread count for ${expected_threads%%=*}"
+  threads_are 7 5 2
+  has "$OUT" "server=7 other=5 nested=2 (CPU 18)"
+
+  CASE="one thread count can be set alone"
+  reset_fixtures
+  run_ok SERVER_TEST_THREADS_OTHER=9 "${run[@]}" run
+  threads_are 12 9 1
+
+  for group in SERVER OTHER NESTED; do
+    for value in 0 -1 1.5 08 many num-cpus ''; do
+      CASE="thread count is rejected: SERVER_TEST_THREADS_$group='$value'"
+      reset_fixtures
+      run_blocked "SERVER_TEST_THREADS_$group=$value" "${run[@]}" run
+      has "$OUT" "SERVER_TEST_THREADS_$group 는 1 이상의 정수여야 합니다: '$value'"
+      lacks "$CALLS" "metadata"
+      lacks "$CALLS" "build "
+      lacks "$CALLS" "nextest run"
+    done
   done
 
   CASE="interrupt during the first builds"
