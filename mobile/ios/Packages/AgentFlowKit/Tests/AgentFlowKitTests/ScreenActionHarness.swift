@@ -167,6 +167,11 @@ final class HostedScreen {
         return true
     }
 
+    func labels() -> [String] {
+        settle()
+        return elements().compactMap { ($0 as AnyObject).accessibilityLabel?() }
+    }
+
     func identifiers() -> [String] {
         elements().compactMap { ($0 as AnyObject).accessibilityIdentifier?() }.filter { !$0.isEmpty }
     }

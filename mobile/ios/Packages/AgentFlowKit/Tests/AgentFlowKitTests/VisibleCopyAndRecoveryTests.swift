@@ -325,8 +325,8 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertNil(BotLiveRunView.headerBadge(for: .idle, isKnownBot: false))
         XCTAssertEqual(BotLiveRunView.headerBadge(for: .idle, isKnownBot: true), .idle)
         XCTAssertEqual(BotLiveRunView.headerBadge(for: .working, isKnownBot: false), .working)
-        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "봇 대화", isKnownBot: false), "봇에게 말하기")
-        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "주간 보고 봇", isKnownBot: true), "주간 보고 봇에게 말하기")
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "봇 대화", isKnownBot: false), "봇에게 메시지 입력…")
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "주간 보고 봇", isKnownBot: true), "주간 보고 봇에게 메시지 입력…")
     }
 
     #if os(macOS)
