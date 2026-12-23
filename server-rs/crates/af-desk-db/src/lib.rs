@@ -69,6 +69,7 @@ pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
 pub(crate) mod settings_contract;
+pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod skill_script_approvals;
 pub mod starter_issues;
@@ -232,6 +233,7 @@ pub use settings::{
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
 };
+pub use settings_names::{validate_usage_budget, validate_usage_percent, validate_usage_price};
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
     MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,
