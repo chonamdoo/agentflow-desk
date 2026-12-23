@@ -247,6 +247,37 @@ async fn probe_hidden_folder(port: u16, repo: &Path) {
     );
 }
 
+async fn probe_lost_settings_folder(port: u16, home: &Path) {
+    let folder = home.join(".codex");
+    let _ = fs::remove_dir_all(&folder);
+    std::os::unix::fs::symlink(&folder, &folder).expect("self link");
+    for (endpoint, refusal) in [
+        (
+            "/api/agent-config/file",
+            "Credential or daemon state files cannot be modified",
+        ),
+        (
+            "/api/files",
+            "Writing protected or credential files is not allowed",
+        ),
+    ] {
+        let (status, written) = call(
+            port,
+            Method::PUT,
+            endpoint,
+            Some(json!({ "root": "codex", "path": "notes.md", "content": "lost" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{endpoint}: {written}");
+        let written: Value = serde_json::from_str(&written).expect("error json");
+        assert_eq!(
+            (&written["error"]["code"], &written["error"]["message"]),
+            (&json!("forbidden_file"), &json!(refusal)),
+            "{endpoint}"
+        );
+    }
+}
+
 async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
     let home = fs::canonicalize(home).expect("canonicalize home");
     let root = fs::canonicalize(root).expect("canonicalize root");
@@ -370,6 +401,7 @@ async fn probe_running_server(root: &Path) {
     probe_config_api(port, &repo).await;
     #[cfg(target_os = "macos")]
     probe_hidden_folder(port, &repo).await;
+    probe_lost_settings_folder(port, &home).await;
     server.shutdown().await;
 }
 

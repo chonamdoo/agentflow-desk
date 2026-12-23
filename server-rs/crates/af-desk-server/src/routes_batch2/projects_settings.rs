@@ -808,6 +808,7 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
             "forbidden_file",
             super::network_mobile_config::forbidden_config_message(
                 &base_dir,
+                root_kind == "project",
                 "Writing protected or credential files is not allowed",
             ),
             ctx.csp_host,
