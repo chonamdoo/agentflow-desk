@@ -41,10 +41,15 @@ data class CompletionCheck(
     val autoTurnIds: ImmutableList<String> = persistentListOf(),
     val afterMessageId: String? = null,
     val usage: CompletionCheckUsage? = null,
+    val isUsageLoading: Boolean = false,
 )
 
-fun ImmutableList<CompletionCheck>.withUsage(usage: CompletionCheckUsage?): ImmutableList<CompletionCheck> {
-    val owner = singleOrNull { it.autoTurnIds.isNotEmpty() }
-    if (owner == null || usage == null || usage.turns != owner.autoTurnIds.distinct().size) return this
-    return map { if (it.id == owner.id) it.copy(usage = usage) else it }.toImmutableList()
+fun ImmutableList<CompletionCheck>.withUsage(
+    usage: CompletionCheckUsage?,
+    isLoading: Boolean = false,
+): ImmutableList<CompletionCheck> {
+    val owner = singleOrNull { it.autoTurnIds.isNotEmpty() } ?: return this
+    val own = usage?.takeIf { it.turns == owner.autoTurnIds.distinct().size }
+    val waits = isLoading && own?.totalTokens == null
+    return map { if (it.id == owner.id) it.copy(usage = own, isUsageLoading = waits) else it }.toImmutableList()
 }
