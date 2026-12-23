@@ -1,9 +1,20 @@
 use rusqlite::{Connection, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::models::SessionRecord;
 use crate::write::append_event_on_conn;
 use crate::write_sessions::finalize_aborted_subagents_on_conn;
+use crate::write_usage::UsageInitiatorKind;
+
+pub const ROLE_SESSIONS_CHANGED_CODE: &str = "role_sessions_changed";
+
+pub(crate) fn role_sessions_changed(role: &str) -> DbError {
+    DbError::Conflict {
+        code: ROLE_SESSIONS_CHANGED_CODE,
+        message: format!("another {role} session opened before the open ones were archived"),
+    }
+}
 
 pub(crate) fn end_running_turns_on_conn(
     conn: &Connection,
@@ -73,13 +84,25 @@ impl DeskDb {
     ) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| open_role_session_ids_on_conn(conn, role, project_id))
     }
+
+    pub fn replace_held_role_sessions(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+        held: &[String],
+        body: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
+        self.start_role_session(role, project_id, true, Some(held), body, initiator)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use crate::migrate::DeskDb;
+    use super::ROLE_SESSIONS_CHANGED_CODE;
+    use crate::migrate::{DbError, DeskDb};
     use crate::test_support::migrations_dir;
     use crate::write_sessions::TurnOrigin;
     use crate::write_usage::UsageInitiatorKind;
@@ -181,5 +204,57 @@ mod tests {
         );
         assert_eq!(turn_statuses(&db, &other_role), ["running", "queued"]);
         assert!(cancelled_events(&db, &other_role).is_empty());
+    }
+
+    #[test]
+    fn start_fresh_archives_nothing_when_an_open_session_is_not_held() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let held = [answering_session(&db, "orchestrator")];
+        let opened_since = answering_session(&db, "orchestrator");
+        let body = json!({ "provider": "codex", "cwd": "/tmp" });
+        let start_fresh = |held: &[String]| {
+            db.replace_held_role_sessions(
+                "orchestrator",
+                None,
+                held,
+                &body,
+                UsageInitiatorKind::Unknown,
+            )
+        };
+
+        let refused = start_fresh(&held).expect_err("an open session is not held");
+        assert!(
+            matches!(
+                refused,
+                DbError::Conflict { code, .. } if code == ROLE_SESSIONS_CHANGED_CODE
+            ),
+            "{refused}"
+        );
+        for session_id in [&held[0], &opened_since] {
+            assert_eq!(turn_statuses(&db, session_id), ["running", "queued"]);
+            assert!(cancelled_events(&db, session_id).is_empty());
+        }
+        let mut open = db
+            .open_role_session_ids("orchestrator", None)
+            .expect("open role sessions");
+        let mut both = [held[0].clone(), opened_since];
+        open.sort();
+        both.sort();
+        assert_eq!(open, both);
+
+        let (fresh, _, mut archived) = start_fresh(&both).expect("every open session is held");
+        archived.sort();
+        assert_eq!(archived, both);
+        assert_eq!(
+            db.open_role_session_ids("orchestrator", None)
+                .expect("open role sessions"),
+            [fresh.id.clone()]
+        );
+
+        db.set_session_archived(&fresh.id, true)
+            .expect("archive the held session first");
+        let (_, _, archived) =
+            start_fresh(&[fresh.id]).expect("a held session that is already archived is fine");
+        assert!(archived.is_empty());
     }
 }

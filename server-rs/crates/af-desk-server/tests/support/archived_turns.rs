@@ -489,6 +489,62 @@ async fn starting_fresh_archives_only_while_it_holds_the_session() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn starting_fresh_waits_for_a_role_session_opened_after_it_took_the_others() {
+    let root = unique_temp_dir("fresh-late");
+    let srv = spawn_test_server(&root, None).await;
+    let project_id = create_project(&srv, &root, "late").await;
+
+    for provider in role_providers(&root) {
+        for (role, path) in role_paths(&project_id) {
+            let id = provider.id();
+            let label = format!("{role}-{id}");
+            let (late, _) = start_fresh(&srv, &path, id).await;
+            let (first, _) = start_fresh(&srv, &path, id).await;
+            let first_pids = answer_slowly(&srv, &root, &first, &format!("{label}-1")).await;
+            let held_first = srv.hold_test_session_lock(&first).await;
+            let mut request = Box::pin(post(&srv, &path, json!({ "provider": id })));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), &mut request)
+                    .await
+                    .is_err(),
+                "{label}: archived without holding the first session"
+            );
+
+            post_ok(&srv, &format!("/api/sessions/{late}/unarchive"), json!({})).await;
+            let late_pids = answer_slowly(&srv, &root, &late, &format!("{label}-2")).await;
+            let held_late = srv.hold_test_session_lock(&late).await;
+            drop(held_first);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), &mut request)
+                    .await
+                    .is_err(),
+                "{label}: archived without holding the late session"
+            );
+            for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
+                let snap = snapshot(&srv, sid).await;
+                assert!(snap["session"]["archivedAt"].is_null(), "{label}");
+                assert_eq!(turn_statuses(&snap), ["running"], "{label}");
+                assert!(pids.iter().all(|pid| is_alive(pid)), "{label}");
+            }
+
+            drop(held_late);
+            let (status, fresh) = request.await;
+            assert_eq!(status, StatusCode::OK, "{label}: {fresh}");
+            for (sid, pids) in [(&first, &first_pids), (&late, &late_pids)] {
+                let snap = snapshot(&srv, sid).await;
+                assert!(snap["session"]["archivedAt"].is_string(), "{label}");
+                assert_eq!(turn_statuses(&snap), ["interrupted"], "{label}");
+                wait_exited(pids, &label).await;
+            }
+            assert_eq!(srv.active_turn_count(), 0, "{label}");
+        }
+    }
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn seed_running_turn(db: &DeskDb, input: &Value, provider: &str) -> String {
     let (session, _) = db
         .create_session(input, UsageInitiatorKind::Unknown)

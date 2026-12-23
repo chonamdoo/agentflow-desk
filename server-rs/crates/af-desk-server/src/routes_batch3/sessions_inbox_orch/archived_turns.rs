@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use af_desk_db::archived_turns::ROLE_SESSIONS_CHANGED_CODE;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use tokio::sync::OwnedMutexGuard;
 
@@ -17,23 +18,35 @@ pub(super) async fn start_fresh_role_session<F>(
     start: F,
 ) -> Result<RoleSessionStarted, DbError>
 where
-    F: FnOnce(&DeskDb) -> Result<RoleSessionStarted, DbError> + Send + 'static,
+    F: Fn(&DeskDb, Option<&[String]>) -> Result<RoleSessionStarted, DbError>
+        + Send
+        + Sync
+        + 'static,
 {
     let (db, state, realtime) = (
         Arc::clone(ctx.db),
         Arc::clone(ctx.state),
         Arc::clone(ctx.realtime),
     );
+    let start = Arc::new(start);
     let work = tokio::spawn(async move {
-        let leases = lock_open_role_sessions(&db, &state, role, project_id).await?;
-        let started = run_db(&db, move |db| {
-            let started = start(db)?;
-            for session_id in &started.2 {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, session_id);
+        let (started, leases) = loop {
+            let (held, leases) =
+                lock_open_role_sessions(&db, &state, role, project_id.clone()).await?;
+            let start = Arc::clone(&start);
+            let started = run_db(&db, move |db| {
+                let started = start(db, Some(&held))?;
+                for session_id in &started.2 {
+                    crate::policy_shadow::clear_queued_turn_provenance_db(db, session_id);
+                }
+                Ok(started)
+            })
+            .await;
+            match started {
+                Err(DbError::Conflict { code, .. }) if code == ROLE_SESSIONS_CHANGED_CODE => {}
+                started => break (started?, leases),
             }
-            Ok(started)
-        })
-        .await?;
+        };
         for session_id in &started.2 {
             cancel_active_turn(&state, session_id);
             state.clear_queued_turn_wakes(session_id);
@@ -51,28 +64,15 @@ async fn lock_open_role_sessions(
     state: &Batch3State,
     role: &'static str,
     project_id: Option<String>,
-) -> Result<Vec<OwnedMutexGuard<()>>, DbError> {
-    loop {
-        let open = open_role_sessions(db, role, project_id.clone()).await?;
-        let mut leases = Vec::with_capacity(open.len());
-        for session_id in &open {
-            leases.push(state.session_lock(session_id).lock_owned().await);
-        }
-        if open_role_sessions(db, role, project_id.clone()).await? == open {
-            return Ok(leases);
-        }
-    }
-}
-
-async fn open_role_sessions(
-    db: &Arc<DeskDb>,
-    role: &'static str,
-    project_id: Option<String>,
-) -> Result<Vec<String>, DbError> {
+) -> Result<(Vec<String>, Vec<OwnedMutexGuard<()>>), DbError> {
     let mut open = run_db(db, move |db| {
         db.open_role_session_ids(role, project_id.as_deref())
     })
     .await?;
     open.sort();
-    Ok(open)
+    let mut leases = Vec::with_capacity(open.len());
+    for session_id in &open {
+        leases.push(state.session_lock(session_id).lock_owned().await);
+    }
+    Ok((open, leases))
 }

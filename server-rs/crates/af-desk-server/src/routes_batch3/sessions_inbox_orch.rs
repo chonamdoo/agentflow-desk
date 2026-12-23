@@ -1370,8 +1370,8 @@ fn find_last_user_prompt(
 }
 
 #[derive(Clone, Copy)]
-struct RoleSessionStart {
-    force_new: bool,
+struct RoleSessionStart<'a> {
+    replacing: Option<&'a [String]>,
     is_write_request: bool,
     initiator: af_desk_db::UsageInitiatorKind,
 }
@@ -1382,14 +1382,14 @@ fn ensure_role_session_with_enabled_provider(
     role: &str,
     project_id: Option<&str>,
     body: &Value,
-    start: RoleSessionStart,
+    start: RoleSessionStart<'_>,
 ) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
     let RoleSessionStart {
-        force_new,
+        replacing,
         is_write_request,
         initiator,
     } = start;
-    if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
+    if replacing.is_none() && db.active_role_session_id(role, project_id)?.is_some() {
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
@@ -1411,7 +1411,10 @@ fn ensure_role_session_with_enabled_provider(
     ) {
         return Err(agy_ro_conflict_err());
     }
-    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved, initiator)
+    match replacing {
+        Some(held) => db.replace_held_role_sessions(role, project_id, held, &resolved, initiator),
+        None => db.ensure_role_session_with_archived(role, project_id, false, &resolved, initiator),
+    }
 }
 
 struct RouteRoleWakePort<'a, 'b> {
@@ -1441,7 +1444,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator,
                     },
@@ -1515,7 +1518,7 @@ impl RoleWakePort for EnvRoleWakePort {
                     project_id.as_deref(),
                     &json!({}),
                     RoleSessionStart {
-                        force_new: false,
+                        replacing: None,
                         is_write_request: true,
                         initiator: af_desk_db::UsageInitiatorKind::Agent,
                     },
@@ -5022,7 +5025,7 @@ async fn handle_orchestration(
         let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
-        let start = move |db: &DeskDb| {
+        let start = move |db: &DeskDb, replacing: Option<&[String]>| {
             ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
@@ -5030,7 +5033,7 @@ async fn handle_orchestration(
                 None,
                 &body,
                 RoleSessionStart {
-                    force_new,
+                    replacing,
                     is_write_request: is_post,
                     initiator: orch_initiator,
                 },
@@ -5039,7 +5042,7 @@ async fn handle_orchestration(
         let res = if force_new {
             archived_turns::start_fresh_role_session(ctx, "orchestrator", None, start).await
         } else {
-            run_db(ctx.db, start).await
+            run_db(ctx.db, move |db| start(db, None)).await
         };
         if let Ok((_, seq, _)) = &res
             && *seq > 0
@@ -5135,7 +5138,7 @@ async fn handle_orchestration(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
             let fresh_project_id = project_id.clone();
-            let start = move |db: &DeskDb| {
+            let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
                     db,
@@ -5144,7 +5147,7 @@ async fn handle_orchestration(
                     Some(&project_id),
                     &body,
                     RoleSessionStart {
-                        force_new,
+                        replacing,
                         is_write_request: is_post,
                         initiator: pm_initiator,
                     },
@@ -5154,7 +5157,7 @@ async fn handle_orchestration(
                 archived_turns::start_fresh_role_session(ctx, "pm", Some(fresh_project_id), start)
                     .await
             } else {
-                run_db(ctx.db, start).await
+                run_db(ctx.db, move |db| start(db, None)).await
             };
             if let Ok((_, seq, _)) = &res
                 && *seq > 0

@@ -5398,6 +5398,18 @@ impl DeskDb {
         body: &Value,
         initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
+        self.start_role_session(role, project_id, force_new, None, body, initiator)
+    }
+
+    pub(crate) fn start_role_session(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+        force_new: bool,
+        held: Option<&[String]>,
+        body: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64, Vec<String>), DbError> {
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("role".to_string(), Value::String(role.to_string()));
@@ -5435,6 +5447,9 @@ impl DeskDb {
                     &role_owned,
                     pid_owned.as_deref(),
                 )?;
+                if held.is_some_and(|held| stale_ids.iter().any(|sid| !held.contains(sid))) {
+                    return Err(crate::archived_turns::role_sessions_changed(&role_owned));
+                }
                 for sid in &stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
