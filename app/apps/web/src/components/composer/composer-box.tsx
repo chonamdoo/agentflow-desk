@@ -94,6 +94,7 @@ export function ComposerBox({
   pinnedBanner,
   hasOverflow = false,
   contextSession,
+  toolItems,
   options,
   actions,
   footer,
@@ -117,6 +118,7 @@ export function ComposerBox({
   pinnedBanner?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
+  toolItems?: ReactNode;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -448,6 +450,7 @@ export function ComposerBox({
                 source={{ session: contextSession }}
                 recording={activeVoice}
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   hasOverflow && narrow
                     ? {
@@ -460,6 +463,7 @@ export function ComposerBox({
             ) : (
               <ComposerToolsMenu
                 onAttach={() => fileInput.current?.click()}
+                items={toolItems}
                 overflow={
                   !activeVoice && hasOverflow && narrow
                     ? {

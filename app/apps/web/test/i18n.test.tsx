@@ -325,7 +325,7 @@ describe("Shell and page controls", () => {
     const listbox = screen.getByRole("listbox", { name: "명령어 및 스킬" });
     expect(within(listbox).getByRole("group", { name: "명령어" })).toBeTruthy();
     expect(within(listbox).getByRole("group", { name: "스킬" })).toBeTruthy();
-    expect(within(listbox).getByText("첫 응답 이후에 사용할 수 있습니다.")).toBeTruthy();
+    expect(within(listbox).getByText("첫 답변을 받은 뒤에 쓸 수 있어요.")).toBeTruthy();
     menu.unmount();
 
     const sideChat = renderWithClient(
@@ -333,8 +333,8 @@ describe("Shell and page controls", () => {
       createMockClient(),
       { withRouter: true },
     );
-    expect(await screen.findByText("메인 화면에서 열기")).toBeTruthy();
-    expect(screen.getByText("읽기 전용 사이드 채팅")).toBeTruthy();
+    expect(await screen.findByText("크게 열기")).toBeTruthy();
+    expect(screen.getByText("읽기만 하고 파일은 바꾸지 않아요")).toBeTruthy();
     sideChat.unmount();
 
     const setup = renderWithClient(<SetupChecklist />, createMockClient(), { withRouter: true });
