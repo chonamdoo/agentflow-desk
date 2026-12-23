@@ -81,6 +81,13 @@ impl VaultLoadReport {
     }
 }
 
+pub struct ForgottenSecret {
+    key: String,
+    value: Zeroizing<String>,
+    file_before: Option<Vec<u8>>,
+    file_after: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct VaultState {
     memory: BTreeMap<String, Zeroizing<String>>,
@@ -300,17 +307,43 @@ impl SecretVault {
         Ok(())
     }
 
-    pub fn forget_persisted(&self, key: &str) -> Result<(), VaultError> {
+    pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.persisted.clone();
-        if next.remove(key).is_none() {
-            return Ok(());
-        }
+        let Some(value) = next.remove(key) else {
+            return Ok(None);
+        };
+        let mut file_before = None;
+        let mut file_after = None;
         if let Some(ref path) = self.vault_path {
+            file_before = read_file_no_symlink(path)?;
             self.flush_persisted_map(path, &next)?;
+            file_after = read_file_no_symlink(path).ok().flatten();
         }
         guard.persisted = next;
-        Ok(())
+        Ok(Some(ForgottenSecret {
+            key: key.to_string(),
+            value,
+            file_before,
+            file_after,
+        }))
+    }
+
+    pub fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.persisted.contains_key(&forgotten.key) {
+            return Ok(());
+        }
+        guard.persisted.insert(forgotten.key, forgotten.value);
+        let Some(ref path) = self.vault_path else {
+            return Ok(());
+        };
+        match forgotten.file_before {
+            Some(before) if read_file_no_symlink(path)? == forgotten.file_after => {
+                write_file_atomic_0600(path, &before)
+            }
+            _ => self.flush_persisted_map(path, &guard.persisted),
+        }
     }
 
     pub fn replace_protected(

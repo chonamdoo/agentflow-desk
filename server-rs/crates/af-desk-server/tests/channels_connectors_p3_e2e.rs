@@ -2787,3 +2787,178 @@ async fn resaving_without_a_storage_choice_keeps_the_choice_made_before() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a_save_that_cannot_remove_the_remembered_value_changes_nothing() {
+    let root = temp_root("forget-refused");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let row = |id: &str| -> (String, String, Option<String>, i64) {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT kind, config_json_nonsecret, vault_ref, updated_at \
+                 FROM external_connectors WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(Into::into)
+        })
+        .expect("connector row")
+    };
+    let file = || fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file");
+    let remember = |id: &str, token: &str| {
+        json!({
+            "id": id,
+            "kind": "slack",
+            "secrets": { "botToken": token },
+            "persistenceMode": "remember",
+        })
+    };
+    let post = |port: u16, body: Value| async move {
+        let (st, _, answer) = http_req(port, Method::POST, "/api/connectors", Some(body)).await;
+        (st, answer)
+    };
+    let kept = json!({ "botToken": "kept-token-one" });
+    let port = srv.port();
+    for body in [
+        remember("first", "kept-token-one"),
+        remember("second", "kept-token-two"),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    let removals = [
+        json!({ "id": "first", "persistenceMode": "memory_only" }),
+        json!({ "id": "first", "persistenceMode": "memory_only", "secrets": { "botToken": "new-token" } }),
+        json!({ "id": "first", "kind": "discord" }),
+        json!({ "id": "first", "kind": "discord", "secrets": { "botToken": "new-token" } }),
+    ];
+    let (before_file, before_row) = (file(), row("first"));
+
+    ks.set_read_failure(Some(KeyStoreError::Unavailable("locked".to_string())));
+    let replacing = json!({
+        "id": "first",
+        "kind": "discord",
+        "secrets": { "botToken": "new-token" },
+        "persistenceMode": "remember",
+    });
+    for body in removals.iter().cloned().chain([replacing]) {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_eq!(answer["error"]["code"], "vault_write_failed", "{body}");
+        let message = answer["error"]["message"].as_str().expect("message");
+        assert!(message.contains("다시 저장해 주세요"), "{message}");
+        assert!(message.contains("locked"), "{message}");
+        assert!(!answer.to_string().contains("token"), "{answer}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(file(), before_file, "{body}");
+        assert_eq!(row("first"), before_row, "{body}");
+    }
+    for body in [
+        json!({ "id": "never", "kind": "slack", "secrets": { "botToken": "memory-token" } }),
+        json!({ "id": "never", "persistenceMode": "memory_only" }),
+        json!({ "id": "never", "kind": "discord" }),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    assert_eq!(file(), before_file);
+    ks.set_read_failure(None);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let port = srv.port();
+    assert_eq!(saved_secrets(&vault, "first"), kept);
+    assert_eq!(file(), before_file);
+    assert_eq!(row("first"), before_row);
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_conn_save BEFORE UPDATE ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_save_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install save fail trigger");
+    for body in &removals {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_ne!(answer["error"]["code"], "vault_write_failed", "{body}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(row("first"), before_row, "{body}");
+        srv_reload_matches(&ks, &data_dir, "first", &kept);
+        srv_reload_matches(
+            &ks,
+            &data_dir,
+            "second",
+            &json!({ "botToken": "kept-token-two" }),
+        );
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_conn_save;")?;
+        Ok(())
+    })
+    .expect("drop save fail trigger");
+
+    let (st, answer) = post(port, removals[0].clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{answer}");
+    srv.shutdown().await;
+    let (srv, vault, _) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let port = srv.port();
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    assert_eq!(
+        saved_secrets(&vault, "second"),
+        json!({ "botToken": "kept-token-two" })
+    );
+
+    for body in [
+        json!({ "id": "second", "persistenceMode": "memory_only" }),
+        remember("first", "kept-token-one"),
+    ] {
+        let (st, answer) = post(port, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+    }
+    let only = file();
+    ks.set_read_failure(Some(KeyStoreError::Unavailable("locked".to_string())));
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_conn_save BEFORE UPDATE ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_save_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install save fail trigger");
+    for body in &removals {
+        let (st, answer) = post(port, body.clone()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body} {answer}");
+        assert_eq!(saved_secrets(&vault, "first"), kept, "{body}");
+        assert_eq!(file(), only, "{body}");
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_conn_save;")?;
+        Ok(())
+    })
+    .expect("drop save fail trigger");
+    ks.set_read_failure(None);
+    let (st, answer) = post(port, removals[2].clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{answer}");
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    srv.shutdown().await;
+
+    let (srv, vault, _) = spawn_test_server(&root, ks).await;
+    assert_eq!(saved_secrets(&vault, "first"), Value::Null);
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn srv_reload_matches(ks: &Arc<InMemoryKeyStore>, data_dir: &Path, id: &str, expected: &Value) {
+    let reopened = ServerVault::with_backends(
+        Some(data_dir.to_path_buf()),
+        ks.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    reopened.load_persisted().expect("load vault file");
+    assert_eq!(&saved_secrets(&reopened, id), expected, "{id} on disk");
+}

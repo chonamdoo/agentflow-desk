@@ -18,10 +18,10 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
     self, build_connector_gate_state, check_opt_connector_urls, connector_is_remembered,
-    delete_connector_secrets, delete_connector_secrets_checked, drop_values_sent_outside_secrets,
-    forget_remembered_secrets, hydrate_connector_status, merge_connector_secrets,
-    oauth_configured_providers, requested_persistence_mode, require_connector_gate_open,
-    resave_connector_secrets, resolve_vault, store_connector_secrets, vault_write_failed,
+    delete_connector_secrets, drop_values_sent_outside_secrets, forget_remembered_secrets,
+    hydrate_connector_status, merge_connector_secrets, oauth_configured_providers,
+    requested_persistence_mode, require_connector_gate_open, resave_connector_secrets,
+    resolve_vault, restore_remembered_secrets, store_connector_secrets,
 };
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{PersistenceMode, ServerVault};
@@ -1232,6 +1232,18 @@ async fn upsert_connector_with_vault(
         Some(sent) if !sent.is_null() => Some(merge_connector_secrets(&saved, sent)),
         _ => (replaced_outside && !saved.is_empty()).then_some(Value::Object(saved)),
     };
+    let leaves_disk = was_remembered
+        && persistence_mode == PersistenceMode::MemoryOnly
+        && (kept.is_some() || requested_mode.is_some());
+    let drops_secrets = changes_kind && kept.is_none();
+    let forgotten = if leaves_disk || (was_remembered && drops_secrets) {
+        match forget_remembered_secrets(&vault, &resolved_id) {
+            Ok(forgotten) => forgotten,
+            Err((st, code, msg)) => return ctx.err(st, code, &msg),
+        }
+    } else {
+        None
+    };
     let (vault_ref, fingerprint, configured_keys) = match kept {
         Some(kept) => {
             match resave_connector_secrets(&vault, &resolved_id, &kept, persistence_mode) {
@@ -1243,14 +1255,14 @@ async fn upsert_connector_with_vault(
                         Some(meta.configured_keys),
                     )
                 }
-                Err((st, code, msg)) => return ctx.err(st, code, &msg),
+                Err((st, code, msg)) => {
+                    restore_remembered_secrets(&vault, forgotten);
+                    return ctx.err(st, code, &msg);
+                }
             }
         }
         None => (None, None, None),
     };
-    let leaves_disk = was_remembered
-        && persistence_mode == PersistenceMode::MemoryOnly
-        && (vault_ref.is_some() || requested_mode.is_some());
 
     let vref = vault_ref.clone();
     let fp = fingerprint.clone();
@@ -1263,17 +1275,8 @@ async fn upsert_connector_with_vault(
     match res {
         Ok(rec) => {
             ctx.state.personal_reads.clear_connector(&rec.id);
-            let forgotten = if changes_kind && vault_ref.is_none() {
-                delete_connector_secrets_checked(&vault, &resolved_id)
-                    .map(|_| ())
-                    .map_err(|err| vault_write_failed(&err))
-            } else if leaves_disk {
-                forget_remembered_secrets(&vault, &resolved_id)
-            } else {
-                Ok(())
-            };
-            if let Err((st, code, msg)) = forgotten {
-                return ctx.err(st, code, &msg);
+            if drops_secrets {
+                delete_connector_secrets(&vault, &resolved_id);
             }
             let status_json = match channel_provider {
                 Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
@@ -1310,6 +1313,7 @@ async fn upsert_connector_with_vault(
                     delete_connector_secrets(&vault, &resolved_id);
                 }
             }
+            restore_remembered_secrets(&vault, forgotten);
             db_error_response(err, &b1)
         }
     }

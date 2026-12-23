@@ -27,7 +27,8 @@ use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 use crate::vault::{
-    PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
+    ForgottenSecret, PersistenceMode, ServerVault, VaultError, VaultWarning, Zeroizing,
+    scrub_child_command_env,
 };
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
@@ -220,10 +221,16 @@ pub(crate) fn merge_connector_secrets(saved: &Map<String, Value>, sent: &Value) 
 pub(crate) fn vault_write_failed(
     err: &crate::vault::VaultError,
 ) -> (StatusCode, &'static str, String) {
+    let message = match err {
+        VaultError::ProtectedStorageUnavailable(cause) | VaultError::IoFailure(cause) => format!(
+            "비밀 값 파일을 바꾸지 못해 저장하지 않았어요. 열쇠 보관함 잠금과 파일 권한을 확인하고 다시 저장해 주세요. 열쇠를 잃었다면 vault.enc.json을 옮기고 앱을 다시 켠 뒤 비밀 값을 다시 입력해 주세요. 까닭: {cause}"
+        ),
+        _ => err.to_string(),
+    };
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "vault_write_failed",
-        af_redact::redact_sensitive_text(&err.to_string()),
+        af_redact::redact_sensitive_text(&message),
     )
 }
 
@@ -262,12 +269,18 @@ pub(crate) fn resave_connector_secrets(
 pub(crate) fn forget_remembered_secrets(
     vault: &ServerVault,
     connector_id: &str,
-) -> Result<(), (StatusCode, &'static str, String)> {
-    match connector_vault_key(connector_id) {
-        Ok(key) => vault
-            .forget_persisted(&key)
-            .map_err(|err| vault_write_failed(&err)),
-        Err(_) => Ok(()),
+) -> Result<Option<ForgottenSecret>, (StatusCode, &'static str, String)> {
+    let Ok(key) = connector_vault_key(connector_id) else {
+        return Ok(None);
+    };
+    vault
+        .forget_persisted(&key)
+        .map_err(|err| vault_write_failed(&err))
+}
+
+pub(crate) fn restore_remembered_secrets(vault: &ServerVault, forgotten: Option<ForgottenSecret>) {
+    if let Some(forgotten) = forgotten {
+        let _ = vault.restore_persisted(forgotten);
     }
 }
 

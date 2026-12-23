@@ -7,8 +7,8 @@ pub use af_vault::keystore::{
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
-    PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
-    VaultLoadReport, VaultWarning, VaultWarningCode,
+    ForgottenSecret, PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome,
+    VaultEntryMeta, VaultLoadReport, VaultWarning, VaultWarningCode,
 };
 pub use af_vault::{
     AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
@@ -92,8 +92,15 @@ impl ServerVault {
         self.inner.replace_in_memory(key, value)
     }
 
-    pub(crate) fn forget_persisted(&self, key: &str) -> Result<(), VaultError> {
+    pub(crate) fn forget_persisted(
+        &self,
+        key: &str,
+    ) -> Result<Option<ForgottenSecret>, VaultError> {
         self.inner.forget_persisted(key)
+    }
+
+    pub(crate) fn restore_persisted(&self, forgotten: ForgottenSecret) -> Result<(), VaultError> {
+        self.inner.restore_persisted(forgotten)
     }
 
     pub(crate) fn store_personal_grant(

@@ -533,3 +533,53 @@ fn a_remembered_secret_is_not_changed_when_it_cannot_be_encrypted() {
     assert_eq!(value(&reopened), None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_forgotten_secret_returns_to_disk_even_when_the_key_cannot_be_read() {
+    let dir = temp_dir("restore-forgotten");
+    let keystore = Arc::new(InMemoryKeyStore::new());
+    let open = || {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keystore.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    let path = dir.join(VAULT_FILE_NAME);
+    let vault = open();
+    vault
+        .set_secret("connector.one", "kept", PersistenceMode::Remember)
+        .expect("remember");
+    let before = fs::read(&path).expect("vault file");
+    let locked = Some(KeyStoreError::Unavailable("locked".to_string()));
+
+    keystore.set_read_failure(locked);
+    let forgotten = vault
+        .forget_persisted("connector.one")
+        .expect("forget")
+        .expect("was remembered");
+    assert!(!path.exists());
+    vault.restore_persisted(forgotten).expect("restore");
+    assert_eq!(fs::read(&path).expect("vault file"), before);
+    assert!(vault.is_persisted("connector.one"));
+
+    keystore.set_read_failure(None);
+    let forgotten = vault
+        .forget_persisted("connector.one")
+        .expect("forget")
+        .expect("was remembered");
+    vault
+        .set_secret("connector.two", "other", PersistenceMode::Remember)
+        .expect("remember another");
+    vault.restore_persisted(forgotten).expect("restore");
+    let reopened = open();
+    assert_eq!(reopened.load_persisted().expect("load").loaded_count, 2);
+    assert_eq!(
+        reopened
+            .get_secret("connector.one")
+            .map(|v| v.to_string())
+            .as_deref(),
+        Some("kept")
+    );
+    fs::remove_dir_all(dir).expect("cleanup");
+}
