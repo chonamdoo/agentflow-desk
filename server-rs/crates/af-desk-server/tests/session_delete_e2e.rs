@@ -304,6 +304,11 @@ async fn conversation_with_unfinished_work_is_not_deleted() {
                      '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
             "session_has_pending_approval",
         ),
+        (
+            "s-bound",
+            "UPDATE sessions SET af_run = 'run-1' WHERE id = 's-bound';",
+            "session_has_af_run",
+        ),
         ("s-parent", "", "session_has_children"),
     ];
     for (id, setup, _) in cases {
