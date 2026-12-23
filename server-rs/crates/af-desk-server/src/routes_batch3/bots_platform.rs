@@ -6144,7 +6144,9 @@ async fn handle_bot_subroute(
                 }
                 if mode
                     != (if selection.as_ref().is_some_and(|m| {
-                        m.provider == crate::providers::SupportedProvider::Agy.id()
+                        crate::providers::feature_flags::chooses_screen_action_by_move_calls(
+                            &m.provider,
+                        )
                     }) {
                         "boxing"
                     } else {
