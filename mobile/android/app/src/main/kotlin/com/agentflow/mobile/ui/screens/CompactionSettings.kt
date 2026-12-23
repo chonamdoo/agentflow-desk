@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -60,7 +61,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
         var failure by remember { mutableStateOf<String?>(null) }
         var attempt by remember { mutableIntStateOf(0) }
         var saving by remember { mutableStateOf(false) }
-        var editor by remember { mutableStateOf<CompactionEditor?>(null) }
+        var editor by rememberSaveable { mutableStateOf<CompactionEditor?>(null) }
         val scope = rememberCoroutineScope()
         LaunchedEffect(attempt) {
             workspace.compaction(host)
@@ -173,8 +174,8 @@ private fun PercentSheet(
     close: () -> Unit,
     save: suspend (Int?) -> Result<String>,
 ) {
-    var selected by remember { mutableStateOf(initial) }
-    var typed by remember { mutableStateOf(initial?.takeIf { it !in presets }?.toString().orEmpty()) }
+    var selected by rememberSaveable { mutableStateOf(initial) }
+    var typed by rememberSaveable { mutableStateOf(initial?.takeIf { it !in presets }?.toString().orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()

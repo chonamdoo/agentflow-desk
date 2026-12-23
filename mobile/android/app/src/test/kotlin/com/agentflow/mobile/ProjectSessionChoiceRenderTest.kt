@@ -288,6 +288,9 @@ class ProjectSessionChoiceRenderTest {
         scope: String = MobileScope.MOBILE_STANDARD.wire,
         onQuoteAnswer: ((String) -> Unit)? = null,
         onReturnToDraft: ((String) -> Unit)? = null,
+        estopActive: Boolean = false,
+        keepsReturnButton: Boolean = MobileScope.isMobileOwner(scope),
+        isOffline: Boolean = false,
     ) {
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -297,7 +300,9 @@ class ProjectSessionChoiceRenderTest {
                         scope = scope,
                         onQuoteAnswer = onQuoteAnswer,
                         onReturnToDraft = onReturnToDraft,
-                        estopActive = false,
+                        estopActive = estopActive,
+                        keepsReturnButton = keepsReturnButton,
+                        isOffline = isOffline,
                         hostMode = HostMode.NORMAL,
                         onEditInput = {},
                         onSendMessage = {},
@@ -371,6 +376,43 @@ class ProjectSessionChoiceRenderTest {
         setScreen({ screenState("idle", unsentMessages) }, mutableListOf(), MobileScope.MOBILE_READONLY.wire, onReturnToDraft = {})
         composeRule.onNodeWithTag("message-unsent-u2").assertExists()
         composeRule.onAllNodesWithText("입력창에 넣기").assertCountEquals(0)
+    }
+
+    @Test
+    fun aHaltedConversationKeepsTheReturnButtonAndItCannotBePressed() {
+        setScreen({ screenState("idle", unsentMessages) }, mutableListOf(), onReturnToDraft = {}, estopActive = true)
+
+        composeRule.onNodeWithTag("message-return-u2").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun anOwnerPhoneKeepsTheReturnButtonOfflineAndItCannotBePressed() {
+        setScreen(
+            { screenState("idle", unsentMessages) },
+            mutableListOf(),
+            MobileScope.MOBILE_READONLY.wire,
+            onReturnToDraft = {},
+            keepsReturnButton = true,
+            isOffline = true,
+        )
+
+        composeRule.onNodeWithTag("message-return-u2").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun unsentMessagesReadTheSameForEveryProvider() {
+        var provider by mutableStateOf("claude")
+        setScreen(
+            { screenState("idle", unsentMessages).let { it.copy(session = it.session?.copy(provider = provider)) } },
+            mutableListOf(),
+            onReturnToDraft = {},
+        )
+
+        listOf("claude", "codex", "agy", "local-llm").forEach { name ->
+            composeRule.runOnIdle { provider = name }
+            composeRule.onNodeWithTag("message-unsent-u2").assertTextEquals("보내지 않은 말이에요.")
+            composeRule.onAllNodesWithText("입력창에 넣기").assertCountEquals(1)
+        }
     }
 
     @Test
