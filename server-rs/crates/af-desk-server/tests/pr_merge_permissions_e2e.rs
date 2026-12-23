@@ -18,7 +18,7 @@ const OWNER_TOKEN: &str = "pr-merge-permissions-owner-0123456789abcdef";
 const HEAD_SHA: &str = "deadbeef11112222333344445555666677778888";
 const OTHER_SHA: &str = "0000000011112222333344445555666677778888";
 const FORWARD_HOST: &str = "127.0.0.1:54328";
-const PR_NUMBERS: [i64; 3] = [7, 8, 9];
+const PR_NUMBERS: [i64; 5] = [7, 8, 9, 10, 11];
 
 struct Desk {
     child: Child,
@@ -267,7 +267,7 @@ async fn post(
 }
 
 #[tokio::test]
-async fn only_owner_connections_merge_pull_requests() {
+async fn phones_merge_pull_requests_in_allowed_projects() {
     let desk = Desk::start().await;
     let any_project = desk.phone("mobile:standard", None).await;
     let only_a = desk
@@ -281,14 +281,7 @@ async fn only_owner_connections_merge_pull_requests() {
     let before = desk.gh_calls();
     let forbidden = StatusCode::FORBIDDEN;
     for (who, token, status, code) in [
-        (
-            "any project",
-            &any_project,
-            forbidden,
-            "owner_approval_required",
-        ),
-        ("only proj-a", &only_a, forbidden, "owner_approval_required"),
-        ("only proj-b", &only_b, forbidden, "owner_approval_required"),
+        ("only proj-a", &only_a, forbidden, "project_forbidden"),
         ("readonly", &readonly, forbidden, "forbidden"),
         (
             "no token",
@@ -311,13 +304,13 @@ async fn only_owner_connections_merge_pull_requests() {
         }
     }
 
-    let (status, stale) = desk
-        .merge(OWNER_TOKEN, 7, json!({ "sha": OTHER_SHA }))
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
-    assert_eq!(stale["error"]["code"], "head_sha_mismatch", "{stale}");
-    assert!(desk.merges().is_empty(), "{:?}", desk.merges());
-    assert_eq!(desk.state(7), "open");
+    for token in [OWNER_TOKEN, &any_project, &only_b] {
+        let (status, stale) = desk.merge(token, 7, json!({ "sha": OTHER_SHA })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["error"]["code"], "head_sha_mismatch", "{stale}");
+        assert!(desk.merges().is_empty(), "{:?}", desk.merges());
+        assert_eq!(desk.state(7), "open");
+    }
 
     let (status, merged) = desk.merge(OWNER_TOKEN, 7, json!({ "sha": HEAD_SHA })).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
@@ -351,6 +344,15 @@ async fn only_owner_connections_merge_pull_requests() {
     let (status, _, merged) = post(desk.attach_port, &path, &ssh_owner, body).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
 
+    for (token, number, body) in [
+        (&any_project, 10, json!({ "sha": HEAD_SHA })),
+        (&only_b, 11, json!({ "projectId": desk.project_b })),
+    ] {
+        let (status, merged) = desk.merge(token, number, body).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+        assert_eq!(merged["merged"], true, "{merged}");
+    }
+
     let repo = "--repo example/proj-b --squash";
     assert_eq!(
         desk.merges(),
@@ -358,6 +360,8 @@ async fn only_owner_connections_merge_pull_requests() {
             format!("pr merge 7 {repo} --match-head-commit {HEAD_SHA}"),
             format!("pr merge 8 {repo}"),
             format!("pr merge 9 {repo} --match-head-commit {HEAD_SHA}"),
+            format!("pr merge 10 {repo} --match-head-commit {HEAD_SHA}"),
+            format!("pr merge 11 {repo}"),
         ]
     );
     for number in PR_NUMBERS {

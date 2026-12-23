@@ -63,6 +63,23 @@ fn phone_access(actor: &str, method: &Method, route: &str) -> Option<PhoneAccess
     }
 }
 
+pub(crate) async fn refuse_phone_outside_project(
+    project: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if ctx.actor != SCOPE_MOBILE_STANDARD {
+        return None;
+    }
+    let scope = match ctx.as_batch1().recall_scope {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+    require_allowed(&scope, project, ctx)
+        .await
+        .err()
+        .map(|refusal| *refusal)
+}
+
 pub(crate) async fn refuse(
     method: &Method,
     path: &str,
