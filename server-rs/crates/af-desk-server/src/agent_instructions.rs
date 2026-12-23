@@ -3740,7 +3740,7 @@ fn discover_loaded_mcp_entries(
                 .filter(|(name, _)| !entry_user_names.contains(*name))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            if !remaining.is_empty() {
+            if !remaining.is_empty() && !norm_provider.is_empty() {
                 push_mcp_map_entries(
                     &remaining,
                     norm_provider,

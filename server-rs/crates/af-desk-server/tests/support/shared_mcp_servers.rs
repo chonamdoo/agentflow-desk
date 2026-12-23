@@ -229,6 +229,7 @@ async fn every_provider_gets_the_shared_servers_even_one_never_seen_before() {
             "{loaded:?}"
         );
     }
+    assert_eq!(desk.loaded("  "), Vec::<Value>::new());
     desk.stop().await;
 }
 
@@ -431,6 +432,18 @@ async fn the_diff_of_a_removal_shows_what_the_removal_does_when_a_part_is_left_o
             compute_unified_diff(&before, &desk.stored_text(), "agent-config-mcp.json"),
             "{query}"
         );
+    }
+    for part in ["provider", "scope"] {
+        let mut body = json!({ "provider": last, "scope": "user", "name": "alpha" });
+        body[part] = json!(1);
+        let (status, answer) = http_req(
+            desk.server.port(),
+            Method::POST,
+            "/api/agent-config/mcp/diff",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{part}: {answer}");
     }
     desk.stop().await;
 }

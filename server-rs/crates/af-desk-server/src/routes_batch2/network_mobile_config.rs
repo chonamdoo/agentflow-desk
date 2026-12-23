@@ -2403,6 +2403,13 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         );
     };
     let Some(spec) = body_obj.get("spec").filter(|spec| !spec.is_null()) else {
+        if let Some(field) = ["provider", "scope"].into_iter().find(|field| {
+            body_obj
+                .get(*field)
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+        }) {
+            return Err(format!("Field `{field}` must be a string"));
+        }
         return apply_scoped_mcp_remove(
             old_val,
             text("provider").unwrap_or(SupportedProvider::Claude.id()),
