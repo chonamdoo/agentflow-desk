@@ -3138,12 +3138,16 @@ impl DeskDb {
                     },
                 }
             };
+            let completion_checks = crate::completion_checks::session_check_usage_on_conn(
+                conn, session_id, &range, &overrides,
+            )?;
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
+                completion_checks,
             })
         })
     }
@@ -4542,7 +4546,7 @@ struct SessionReportMetadata {
     pr: Option<Value>,
 }
 
-fn empty_totals() -> TokenCountsSummary {
+pub(crate) fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
         output_tokens: 0,
@@ -4577,15 +4581,15 @@ fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
     }
 }
 
-struct UsageSample<'a> {
-    provider: &'a str,
-    inp: i64,
-    outp: i64,
-    cr: i64,
-    cw: i64,
-    reas: i64,
-    cost: Option<f64>,
-    cost_source: &'static str,
+pub(crate) struct UsageSample<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) inp: i64,
+    pub(crate) outp: i64,
+    pub(crate) cr: i64,
+    pub(crate) cw: i64,
+    pub(crate) reas: i64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) cost_source: &'static str,
 }
 
 fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
@@ -4596,7 +4600,7 @@ fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
         + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
-fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
+pub(crate) fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.input_tokens += sample.inp;
     target.output_tokens += sample.outp;
     target.cache_read_tokens += sample.cr;
@@ -4633,7 +4637,7 @@ fn round_usd(value: f64) -> f64 {
     }
 }
 
-fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+pub(crate) fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
     let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
@@ -5265,18 +5269,18 @@ fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, D
     Ok(out)
 }
 
-struct UsageDateRange {
+pub(crate) struct UsageDateRange {
     start_utc: Option<DateTime<Utc>>,
     end_utc: Option<(DateTime<Utc>, bool)>,
     offset: FixedOffset,
 }
 
 impl UsageDateRange {
-    fn has_bounds(&self) -> bool {
+    pub(crate) fn has_bounds(&self) -> bool {
         self.start_utc.is_some() || self.end_utc.is_some()
     }
 
-    fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
+    pub(crate) fn contains(&self, dt_utc: DateTime<Utc>) -> bool {
         if let Some(start) = self.start_utc
             && dt_utc < start
         {

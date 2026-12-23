@@ -2807,18 +2807,29 @@ pub async fn handle(
             .ok()
             .map(|()| ctx.actor.to_owned());
         let headroom_data_dir = ctx.data_dir.to_path_buf();
+        let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
         let created_res = run_db(ctx.db, move |db| {
             if let Some(applied) = &applied_headroom {
                 applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
             }
-            db.create_checked_session(
+            let start = db.create_checked_session(
                 &resolved,
                 create_initiator,
                 &original_start,
                 owner.as_deref(),
                 create_force.as_ref(),
                 has_initial_turn,
-            )
+            )?;
+            let CheckedStart::Created(session, seq) = start else {
+                return Ok(start);
+            };
+            let shown = crate::completion_checks::show_approved_commands_on_db(
+                db,
+                checks_enabled,
+                &headroom_data_dir,
+                *session,
+            );
+            Ok(CheckedStart::Created(Box::new(shown), seq))
         })
         .await;
         let (mut session, mut seq) = match created_res {
@@ -3125,6 +3136,7 @@ pub async fn handle(
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
@@ -3258,6 +3270,12 @@ pub async fn handle(
                         _ => Ok(()),
                     },
                 )?;
+                session = crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir_patch,
+                    session,
+                );
                 registry.session(&mut session);
                 Ok(session)
             })
