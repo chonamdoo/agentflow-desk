@@ -106,7 +106,7 @@ final class ReadAloudRealServerTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    private func startServer(script: String) throws -> RealAfDeskServerHandle {
+    private func startServer(script: String) throws -> sending RealAfDeskServerHandle {
         guard let binary = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               FileManager.default.isExecutableFile(atPath: binary) else {
@@ -142,7 +142,17 @@ final class ReadAloudRealServerTests: XCTestCase {
         return (status, obj)
     }
 
-    private func pairedToken(_ server: RealAfDeskServerHandle, scope: MobileScope) async throws -> String {
+    private struct Desk: Sendable {
+        let baseURL: URL
+        let token: String
+
+        init(_ server: RealAfDeskServerHandle) {
+            baseURL = server.baseURL
+            token = server.token
+        }
+    }
+
+    private func pairedToken(_ server: Desk, scope: MobileScope) async throws -> String {
         let (pairStatus, pairBody) = try await Self.requestJSON(
             method: "POST",
             url: server.baseURL.appendingPathComponent("/api/network/mobile-pair"),
@@ -162,7 +172,7 @@ final class ReadAloudRealServerTests: XCTestCase {
     }
 
     private func signedIn(
-        _ server: RealAfDeskServerHandle
+        _ server: Desk
     ) async throws -> (RemoteProfileStore, LiveAgentFlowRepository) {
         let (setupStatus, _) = try await Self.requestJSON(
             method: "POST",
@@ -221,7 +231,7 @@ final class ReadAloudRealServerTests: XCTestCase {
     private func readOneProjectAnswer(script: String, expected: String) async throws {
         let server = try startServer(script: script)
         do {
-            let (_, repository) = try await signedIn(server)
+            let (_, repository) = try await signedIn(Desk(server))
             let projectDir = server.rootDir.appendingPathComponent("read-project", isDirectory: true)
             try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
             try "# read\n".write(to: projectDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
@@ -275,7 +285,7 @@ final class ReadAloudRealServerTests: XCTestCase {
             screen.settle()
             XCTAssertEqual(driver.spoken.count, spokenBeforeSending + 1)
 
-            let readonly = try await pairedToken(server, scope: .readonly)
+            let readonly = try await pairedToken(Desk(server), scope: .readonly)
             let (deniedStatus, _) = try await Self.requestJSON(
                 method: "POST",
                 url: server.baseURL.appendingPathComponent("/api/sessions/\(sessionId)/messages"),
@@ -294,7 +304,7 @@ final class ReadAloudRealServerTests: XCTestCase {
     func testABotAnswerAndItsDoneNoticeFromTheServerAreReadOnce() async throws {
         let server = try startServer(script: Self.providerScript)
         do {
-            let (profiles, repository) = try await signedIn(server)
+            let (profiles, repository) = try await signedIn(Desk(server))
             let (botStatus, botBody) = try await Self.requestJSON(
                 method: "POST",
                 url: server.baseURL.appendingPathComponent("/api/bots"),
