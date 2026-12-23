@@ -1519,6 +1519,10 @@ async fn handle_connectors(
                     );
                 }
                 Some("send-execute") => {
+                    if let Some(resp) = crate::approved_send::refuse_other_projects(ctx, &cid).await
+                    {
+                        return Some(resp);
+                    }
                     let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
                     let _conn_guard = conn_lock.lock().await;
                     if let Err(resp) = require_connector_gate_open(ctx).await {

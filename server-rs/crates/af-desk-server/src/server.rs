@@ -4090,8 +4090,16 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp =
-        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
+    let dispatched =
+        if crate::approved_send::is_send_execute(&args.parts.method, &args.decoded_path) {
+            let state = Arc::clone(state);
+            tokio::spawn(async move { dispatch_authenticated(args, &state).await })
+                .await
+                .map_err(std::io::Error::other)??
+        } else {
+            dispatch_authenticated(args, state).await?
+        };
+    let resp = crate::auth::enforce_cors_credentials_guard(dispatched);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);

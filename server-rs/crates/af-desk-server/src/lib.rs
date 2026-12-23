@@ -7,6 +7,7 @@ pub mod agy_account;
 pub mod agy_acp;
 pub mod agy_routing;
 pub mod approved_recall;
+mod approved_send;
 pub mod artifact_security;
 pub mod auth;
 pub mod automation_engine;
