@@ -790,6 +790,7 @@ fun AgentFlowAppShell(
                             online = homeState.errorMessage == null,
                             scope = actionScope,
                             workspace = workspace,
+                            readProjectNames = afParityViewModel::projectNamesAwait,
                             onRefresh = homeViewModel::refresh,
                             onSearch = { push(AppDestination.Search) },
                             onRequest = { id ->

@@ -95,6 +95,9 @@ internal fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
+    readProjectNames: suspend () -> Result<Map<String, String>> = {
+        Result.failure(IllegalStateException("이 화면에 목록 읽기가 연결되지 않았습니다."))
+    },
     selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
     overview: ProjectOverviewViewModel? = null,
@@ -110,6 +113,7 @@ internal fun WorkspaceScreen(
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var nameNotice by remember(host.id) { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf(0) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
@@ -118,6 +122,7 @@ internal fun WorkspaceScreen(
         tab = ProjectTab.OVERVIEW
         managing = false
         error = null
+        nameNotice = null
     }
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
         target = session
@@ -131,11 +136,13 @@ internal fun WorkspaceScreen(
         coroutine.launch {
             try {
                 val result = if (change is WorkspaceEdit.Add && onAddProjectAf != null) {
-                    onAddProjectAf(change.path)
+                    addNamedProject(change.name, readProjectNames, { onAddProjectAf(change.path) }) { id, name ->
+                        workspace.apply(host, WorkspaceEdit.Name(id, name))
+                    }
                 } else {
-                    workspace.apply(host, change)
+                    workspace.apply(host, change).map { NamedProject(it, null) }
                 }
-                result.onSuccess { id ->
+                result.onSuccess { (id, notice) ->
                     show(null)
                     revision++
                     onRefresh()
@@ -144,6 +151,7 @@ internal fun WorkspaceScreen(
                         is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
                         else -> Unit
                     }
+                    if (change is WorkspaceEdit.Add) nameNotice = notice
                 }.onFailure { error = it.message }
             } finally {
                 busy = false
@@ -238,6 +246,7 @@ internal fun WorkspaceScreen(
                                 onAllWork = onAllWork,
                             )
                         }
+                        nameNotice?.let { item { NoticeBox("이름이 저장되지 않았습니다", it) } }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
                             return@ScreenList

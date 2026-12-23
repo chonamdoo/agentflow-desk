@@ -721,6 +721,17 @@ class AfParityRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun projectNames(host: HostProfile): Result<Map<String, String>> =
+        guard.execute(host) { binding ->
+            guard.unwrap(api.projectsWithArchived(binding), "프로젝트 목록을 받지 못했습니다")
+                .associate { project ->
+                    project.id to (
+                        project.name?.takeIf { it.isNotBlank() }
+                            ?: project.path.trimEnd('/').substringAfterLast('/').ifBlank { project.id }
+                        )
+                }
+        }
+
     override suspend fun addProject(
         host: HostProfile,
         path: String,
