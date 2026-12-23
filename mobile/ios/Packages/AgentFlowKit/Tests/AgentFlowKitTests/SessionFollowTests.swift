@@ -193,6 +193,28 @@ final class SessionFollowTests: XCTestCase {
         XCTAssertEqual(opened.store.state.composerText, "남길 글")
     }
 
+    func testTheCardSaysWhereTheLastMessageWentInTheDecidedWords() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        XCTAssertTrue(opened.screen.shows("새 대화에서 이어졌어요"))
+        XCTAssertTrue(opened.screen.shows("마지막에 보낸 말은 새 대화로 이어졌어요. 여기 있던 대화와 쓰던 글은 그대로 남아 있어요."))
+    }
+
+    func testMovingOnAgainPointsTheCardAtTheLatestConversation() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        opened.desk.server.reply(send, receipt("u"))
+        opened.store.send(.updateComposer("한 번 더"))
+        opened.store.send(.sendMessage)
+        await waitForScreen("또 넘어간 보내기") {
+            opened.screen.settle()
+            return opened.followed.ids == ["t", "u"]
+        }
+        XCTAssertEqual(opened.store.state.movedToBySessionId, ["s": "u"])
+        XCTAssertTrue(opened.screen.press(card))
+        XCTAssertEqual(opened.followed.ids, ["t", "u", "u"])
+    }
+
     func testTheCardIsOnlyOnTheConversationThatMoved() async throws {
         let opened = try await moved()
         defer { opened.screen.close() }
