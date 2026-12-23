@@ -20,6 +20,7 @@ import {
   Monitor,
   QrCode as QrCodeIcon,
   Radio,
+  RefreshCw,
   Smartphone,
   Wifi,
   X,
@@ -27,12 +28,13 @@ import {
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { QrCode } from "@/components/common/qr-code";
+import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
-import { ago } from "@/lib/format";
+import { ago, messageTimestamp } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -263,6 +265,113 @@ function DeviceRow({
   );
 }
 
+function PairingCard({
+  pairing,
+  deeplink,
+  renewing,
+  onRenew,
+  onHide,
+}: {
+  pairing: TailscalePairResponse;
+  deeplink: string | null;
+  renewing: boolean;
+  onRenew: () => void;
+  onHide: () => void;
+}) {
+  const { t } = useI18n();
+  const now = useNow(1000);
+  if (now >= Date.parse(pairing.expiresAt)) {
+    return (
+      <div
+        role="status"
+        className="flex flex-wrap items-center gap-2 rounded-[var(--r-lg)] border border-border bg-card p-4"
+        data-testid="tailscale-pairing-expired"
+      >
+        <span className="t-ui min-w-0 flex-1">{t("settings.network.tsExpired")}</span>
+        <Button size="sm" disabled={renewing} onClick={onRenew}>
+          <QrCodeIcon /> {t("settings.network.tsRenew")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onHide}>
+          <X /> {t("settings.network.tsHide")}
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div
+      className="flex flex-col gap-4 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] p-4 shadow-[var(--lift-2)] sm:flex-row sm:items-center"
+      data-testid="tailscale-pairing-card"
+    >
+      <QrCode
+        value={pairing.qrUri}
+        label="Tailscale mobile pairing QR code"
+        className="size-36 shrink-0 p-1.5"
+      />
+      <div className="min-w-0 flex-1 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="t-ui font-semibold">{t("settings.network.tsScanHeading")}</span>
+          <span className="chip t-3xs px-2 py-[var(--s0_5u)]">
+            {(() => {
+              const scopeKey = TAILSCALE_SCOPE_KEY[pairing.scope];
+              return scopeKey ? t(scopeKey) : pairing.scope;
+            })()}
+          </span>
+        </div>
+        <p className="text-2xs text-muted-foreground" data-testid="tailscale-pair-expiry">
+          {t("settings.network.tsExpiresAt", { time: messageTimestamp(pairing.expiresAt) })}
+        </p>
+        <dl className="kv">
+          <dt>{t("settings.network.tsHost")}</dt>
+          <dd>{pairing.host}</dd>
+        </dl>
+        <code className="cmd block select-all" data-testid="tailscale-pair-uri">
+          {pairing.qrUri}
+        </code>
+        {deeplink && (
+          <code
+            className="cmd block select-all text-muted-foreground"
+            data-testid="tailscale-mobile-deeplink"
+          >
+            {deeplink}
+          </code>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="tailscale-copy-uri"
+            onClick={() =>
+              void copyWithFeedback(pairing.qrUri, t("settings.network.tsCopyUriToast"))
+            }
+          >
+            <Copy /> {t("settings.network.tsCopyUri")}
+          </Button>
+          {deeplink && (
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="tailscale-copy-deeplink"
+              onClick={() =>
+                void copyWithFeedback(deeplink, t("settings.network.tsCopyMobileLinkToast"))
+              }
+            >
+              <Copy /> {t("settings.network.tsCopyMobileLink")}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="tailscale-dismiss-pairing"
+            onClick={onHide}
+          >
+            <X /> {t("settings.network.tsHide")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TailscaleMobileSection({
   remote,
   devices,
@@ -281,7 +390,11 @@ function TailscaleMobileSection({
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
   const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
 
-  const { data: tsStatus, error: tsError } = useQuery({
+  const {
+    data: tsStatus,
+    error: tsError,
+    refetch: recheckStatus,
+  } = useQuery({
     queryKey: TAILSCALE_KEY,
     queryFn: () => client.network.tailscale.status(),
     enabled: !remote,
@@ -289,11 +402,16 @@ function TailscaleMobileSection({
     retry: false,
   });
 
-  const { data: vpnProbe } = useQuery({
+  const { data: vpnProbe, refetch: recheckVpn } = useQuery({
     queryKey: TAILSCALE_PROBE_KEY,
     queryFn: ({ signal }) => fetchTailscaleProbe(signal),
     enabled: !remote && client.kind === "http",
     retry: false,
+  });
+
+  const recheck = useMutation({
+    mutationFn: () =>
+      Promise.all([recheckStatus(), client.kind === "http" ? recheckVpn() : undefined]),
   });
 
   const applyTailscale = (next: TailscaleStatus) => queryClient.setQueryData(TAILSCALE_KEY, next);
@@ -424,7 +542,7 @@ function TailscaleMobileSection({
               : t("settings.network.tsOffHelp")
           }
         >
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
             <span
               className="badge"
               style={{ "--tone": badgeMeta.tone } as CSSProperties}
@@ -436,6 +554,16 @@ function TailscaleMobileSection({
               />
               {t(TAILSCALE_STATE_KEY[tsStatus.state])}
             </span>
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="tailscale-recheck"
+              disabled={recheck.isPending}
+              onClick={() => recheck.mutate()}
+            >
+              <RefreshCw className={recheck.isPending ? "animate-spin" : undefined} />
+              {t("settings.network.tsRecheck")}
+            </Button>
             <Switch
               aria-label={t("settings.network.tsToggleAria")}
               data-testid="tailscale-toggle"
@@ -542,79 +670,13 @@ function TailscaleMobileSection({
               </div>
 
               {pairing && (
-                <div
-                  className="flex flex-col gap-4 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] p-4 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))] sm:flex-row sm:items-center"
-                  data-testid="tailscale-pairing-card"
-                >
-                  <QrCode
-                    value={pairing.qrUri}
-                    label="Tailscale mobile pairing QR code"
-                    className="size-36 shrink-0 p-1.5"
-                  />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="t-ui font-semibold">
-                        {t("settings.network.tsScanHeading")}
-                      </span>
-                      <span className="chip t-3xs py-px px-2">
-                        {(() => {
-                          const scopeKey = TAILSCALE_SCOPE_KEY[pairing.scope];
-                          return scopeKey ? t(scopeKey) : pairing.scope;
-                        })()}
-                      </span>
-                    </div>
-                    <dl className="kv">
-                      <dt>{t("settings.network.tsHost")}</dt>
-                      <dd>{pairing.host}</dd>
-                    </dl>
-                    <code className="cmd block select-all" data-testid="tailscale-pair-uri">
-                      {pairing.qrUri}
-                    </code>
-                    {mobilePairUri && (
-                      <code
-                        className="cmd block select-all text-muted-foreground"
-                        data-testid="tailscale-mobile-deeplink"
-                      >
-                        {mobilePairUri}
-                      </code>
-                    )}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        data-testid="tailscale-copy-uri"
-                        onClick={() =>
-                          void copyWithFeedback(pairing.qrUri, t("settings.network.tsCopyUriToast"))
-                        }
-                      >
-                        <Copy /> {t("settings.network.tsCopyUri")}
-                      </Button>
-                      {mobilePairUri && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          data-testid="tailscale-copy-deeplink"
-                          onClick={() =>
-                            void copyWithFeedback(
-                              mobilePairUri,
-                              t("settings.network.tsCopyMobileLinkToast"),
-                            )
-                          }
-                        >
-                          <Copy /> {t("settings.network.tsCopyMobileLink")}
-                        </Button>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        data-testid="tailscale-dismiss-pairing"
-                        onClick={() => setPairing(null)}
-                      >
-                        <X /> {t("settings.network.tsHide")}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
+                <PairingCard
+                  pairing={pairing}
+                  deeplink={mobilePairUri}
+                  renewing={createPairing.isPending}
+                  onRenew={() => createPairing.mutate(scope)}
+                  onHide={() => setPairing(null)}
+                />
               )}
             </div>
           </SettingRow>

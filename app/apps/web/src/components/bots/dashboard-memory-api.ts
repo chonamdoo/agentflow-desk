@@ -41,6 +41,8 @@ import {
   BotMemoryReceiptSchema,
 } from "./dashboard-memory-schemas";
 
+const DECISION_LIMIT = 64;
+
 export class BotDashboardMemoryError extends Error {
   readonly status: number;
   readonly code: string;
@@ -164,6 +166,23 @@ export function upsertBotDashboardDecisions(
     method: "POST",
     body: validated,
     signal,
+  });
+}
+
+export async function addBotDashboardDecision(
+  botId: string,
+  decision: { title: string; reason?: string | undefined },
+): Promise<BotDashboardDecisionsResponse> {
+  const latest = await fetchBotDashboard(botId);
+  const saved = latest.state === "deleted" ? [] : latest.decisionItems;
+  if (saved.length >= DECISION_LIMIT) {
+    throw new BotDashboardMemoryError(400, "decision_limit", "Decision limit reached");
+  }
+  return upsertBotDashboardDecisions(botId, {
+    decisionItems: [
+      ...saved.map(({ updatedAt: _updatedAt, ...item }) => item),
+      { ...decision, itemId: crypto.randomUUID(), status: "open" },
+    ],
   });
 }
 

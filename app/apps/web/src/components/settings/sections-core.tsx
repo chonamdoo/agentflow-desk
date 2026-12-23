@@ -433,7 +433,7 @@ export function ProviderSettings({
                     {disabled ? (
                       <CircleMinus className="size-[var(--s3_5u)]" />
                     ) : availability.ready ? (
-                      <CheckCircle2 className="size-[var(--s3_5u)]" />
+                      <CheckCircle2 className="size-[var(--s4u)]" />
                     ) : (
                       <AlertTriangle className="size-[var(--s3_5u)]" />
                     )}

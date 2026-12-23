@@ -92,13 +92,7 @@ function StartFreshProbe({
   );
 }
 
-function ScheduleCardHarness({
-  item,
-  projectId,
-}: {
-  item: AutomationListItem;
-  projectId: string;
-}) {
+function ScheduleCardHarness({ item, projectId }: { item: AutomationListItem; projectId: string }) {
   const actions = useAutomationActions(projectId);
   return <ScheduleCard item={item} projectId={projectId} actions={actions} />;
 }
@@ -226,7 +220,6 @@ describe("session archive active-route redirect and snapshot invalidations", () 
           id: target.id,
           sessionId: target.id,
           projectId,
-          role: "agent",
           title: target.title ?? target.purpose,
           tooltip: target.title ?? target.purpose,
           tone: "idle",
@@ -477,7 +470,12 @@ describe("deleted active project and active room recovery", () => {
             headers: { "content-type": "application/json" },
           });
         if (url.endsWith("/api/bots/status")) {
-          return json({ estop: false, estopEpoch: 1, runDriverRunning: true, classBEnabled: false });
+          return json({
+            estop: false,
+            estopEpoch: 1,
+            runDriverRunning: true,
+            classBEnabled: false,
+          });
         }
         if (url.endsWith("/api/bots")) {
           return json({ bots: [] });
@@ -540,7 +538,12 @@ describe("deleted active project and active room recovery", () => {
             headers: { "content-type": "application/json" },
           });
         if (url.endsWith("/api/bots/status")) {
-          return json({ estop: false, estopEpoch: 1, runDriverRunning: true, classBEnabled: false });
+          return json({
+            estop: false,
+            estopEpoch: 1,
+            runDriverRunning: true,
+            classBEnabled: false,
+          });
         }
         if (url.endsWith("/api/bots")) {
           return json({ bots: [] });
@@ -715,11 +718,12 @@ describe("mutation invalidations and config file delete cleanup", () => {
   it("invalidates agent-config-mcp when ConnectorCatalog upserts an MCP server", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify({}), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({}), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
       ),
     );
     const client = createMockClient();

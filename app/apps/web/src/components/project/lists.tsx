@@ -6,7 +6,7 @@ import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useArchivedSessions } from "@/lib/archived-sessions";
-import { ageShort, statusLabel } from "@/lib/format";
+import { ageShort } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSessionActions } from "@/lib/session-actions";
 
@@ -86,6 +86,7 @@ export function ArchivedSessionsList({ projectId }: { projectId: string }) {
 }
 
 export function SessionsList({ sessions }: { sessions: Session[] }) {
+  const { t } = useI18n();
   return (
     <div className="lst">
       {sessions.map((s) => (
@@ -116,7 +117,7 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
           </span>
           <span className="flex shrink-0 items-center gap-3">
             <span className="hidden text-2xs text-[var(--fg3)] sm:inline">
-              {statusLabel[s.status]}
+              {t(`details.status.${s.status}`)}
             </span>
             <span className="hidden items-center gap-1.5 text-2xs text-[var(--fg4)] md:flex">
               <ProviderMark provider={s.provider} /> {startedBy[s.startedBy.kind]}
