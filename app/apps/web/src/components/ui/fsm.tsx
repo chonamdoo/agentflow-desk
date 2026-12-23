@@ -84,7 +84,7 @@ export const BOT_RUN_STATES: Readonly<
   FAILED: { labelKo: "실패 · 종결", terminal: true, cardState: "BLOCKED", tone: "failed" },
   CANCELLED: { labelKo: "종료됨 · 종결", terminal: true, cardState: "CANCELLED", tone: "idle" },
   ESTOPPED: {
-    labelKo: "전체 정지 · 종결",
+    labelKo: "전체 봇 멈춤 · 종결",
     terminal: true,
     cardState: "CANCELLED",
     tone: "failed",
@@ -109,7 +109,7 @@ export const ROOM_STATES: Readonly<Record<RoomState, { labelKo: string; tone: Ds
   AWAITING_OWNER: { labelKo: "주인 결정 대기", tone: "needs" },
   HALTED_LOOP: { labelKo: "순환 감지로 멈춤", tone: "refusal" },
   HALTED_BUDGET: { labelKo: "예산 소진으로 멈춤", tone: "refusal" },
-  ESTOPPED: { labelKo: "전체 정지", tone: "failed" },
+  ESTOPPED: { labelKo: "전체 봇 멈춤", tone: "failed" },
 };
 
 export const ACTION_CLASS_SPEC: Readonly<

@@ -467,7 +467,7 @@ export function ConnectWizardModal({
             data-testid="wizard-gate-banner"
             className="rounded-[12px] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3 py-2 text-xs font-medium text-foreground"
           >
-            전체 정지 또는 재개 대기 상태에서는 연결이 일시 멈춤 상태로 저장됩니다.
+            전체 봇 멈춤 또는 재개 대기 상태에서는 연결이 일시 멈춤 상태로 저장됩니다.
           </div>
         ) : null}
 

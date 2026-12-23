@@ -12,9 +12,8 @@ import type { BotCardItem } from "@/components/bots/bot-cards";
 import { MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
-import { StopAllDialog } from "@/components/shell/stop-all-dialog";
 import { createMockClient } from "@/lib/api/mock";
-import { dispatchBotEvent, startRealtime } from "@/lib/realtime";
+import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -505,11 +504,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       if (method === "POST" && path === "/api/bots/estop") {
         const body = parsedBody as { active: boolean };
         estopState = body.active;
-        dispatchBotEvent({
-          type: "bot.estop_changed",
-          payload: { active: estopState, estopEpoch: 3, reason: "owner" },
-          ts: new Date().toISOString(),
-        });
         return jsonResponse({ estop: estopState, estopEpoch: 3 });
       }
       if (method === "POST" && path === "/api/bots/packs/preview") {
@@ -798,18 +792,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       vi.useRealTimers();
     }
 
-    renderWithClient(<StopAllDialog live={false} />);
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
-    expect(estopState).toBe(false);
-    fireEvent.click(await screen.findByTestId("ambient-estop-confirm"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 정지 중");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });
-    await waitFor(() => expect(screen.queryByTestId("ambient-estop-dialog")).toBeNull());
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
-    fireEvent.click(await screen.findByTestId("ambient-estop-step1"));
-    expect(estopState).toBe(true);
-    fireEvent.click(screen.getByTestId("ambient-estop-step2"));
     await waitFor(() => {
       expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
     });
@@ -982,7 +969,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:00.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 정지 중");
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
       });
 
       const fetchesAfterEstop = statusFetchCount;
@@ -1185,7 +1172,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
       emitEstop(true, 2);
       await waitFor(() => {
-        expect(statusBar.textContent).toContain("전체 정지 중");
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       });
       const diagnostics = within(statusBar).getByText("문제 해결 정보");
       expect(diagnostics.tagName).toBe("SUMMARY");
@@ -1204,7 +1191,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(document.activeElement).toBe(createBot);
       emitEstop(true, 4);
       await waitFor(() => {
-        expect(statusBar.textContent).toContain("전체 정지 중");
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       });
       expect(document.activeElement).not.toBe(within(statusBar).getByText("문제 해결 정보"));
       expect(document.activeElement).not.toBe(screen.getByTestId("estop-toggle-btn"));

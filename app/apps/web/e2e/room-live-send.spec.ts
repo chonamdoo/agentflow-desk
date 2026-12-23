@@ -345,54 +345,18 @@ for (const [width, height] of [
           browserName === "webkit" || height === 320
             ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(height === 320 ? 40 : 120)
             : undefined;
+        const outage = proxy.holdUnavailable(longError);
         await page.mouse.up();
-        const dialog = page.getByTestId("ambient-estop-dialog");
-        const cancel = dialog.getByRole("button", { name: "취소" });
-        await expect(cancel).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(dialog).toHaveCount(0);
+        await expect.poll(() => outage.firstPost, { timeout: 3_000 }).toBe("/api/bots/estop");
+        await expect(stop).toHaveAttribute("aria-busy", "true");
         await expect(stop).toBeFocused();
-        expect(estopPosts).toHaveLength(0);
-
-        await page.keyboard.press("Enter");
-        const engage = page.getByTestId("ambient-estop-confirm");
-        await expect(cancel).toBeFocused();
-        const stopOutage = proxy.holdUnavailable();
-        await engage.press("Enter");
-        await expect.poll(() => stopOutage.firstPost, { timeout: 3_000 }).toBe("/api/bots/estop");
-        await expect(engage).toHaveAttribute("aria-busy", "true");
-        await expect(engage).toBeFocused();
+        await expect(input).toBeEnabled();
         await expect(page.getByTestId("bots-status-bar")).toContainText("정상 동작 중");
         const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"), {
           timeout: 5_000,
         });
-        stopOutage.restore();
-        expect((await failure).status()).toBe(503);
-        await expect(dialog.getByRole("alert")).toBeVisible();
-        await expect(engage).toBeFocused();
-        const postsBeforeRetry = estopPosts.length;
-        await page.keyboard.press("Enter");
-        await expect(dialog).toHaveCount(0);
-        await expect(stop).toHaveAccessibleName("자동 실행 다시 켜기");
-        await expect(stop).toBeFocused();
-        await expect(input).toBeDisabled();
-        expect(estopPosts.length - postsBeforeRetry).toBe(1);
-
-        await page.keyboard.press("Enter");
-        await expect(cancel).toBeFocused();
-        await page.getByTestId("ambient-estop-step1").press("Enter");
-        await expect(cancel).toBeFocused();
-        await expect(input).toBeDisabled();
-        await page.getByTestId("ambient-estop-step2").press("Enter");
-        await expect(dialog).toHaveCount(0);
-        await expect(more).toBeFocused();
-        await expect(input).toBeEnabled();
-        await expect(input).toHaveValue("유지할 초안");
-
-        const outage = proxy.holdUnavailable(longError);
-        await input.press("Enter");
-        await expect.poll(() => outage.firstPost, { timeout: 3_000 }).not.toBeNull();
         outage.restore();
+        expect((await failure).status()).toBe(503);
         const alert = page.getByTestId("bots-dispatch-error");
         await expect(alert).toBeInViewport({ ratio: 1 });
         const showAll = page.getByTestId("bots-dispatch-error-more");
@@ -411,10 +375,11 @@ for (const [width, height] of [
               Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
             expect(visibleContent).toBeGreaterThanOrEqual(64);
           }
-          await showAll.focus();
+          await page.keyboard.press(tabKeys.next);
+          await expect(showAll).toBeFocused();
           await page.keyboard.press("Enter");
           const alertText = page.getByTestId("bots-dispatch-error-text");
-          await expect(alertText).toHaveValue(longError.trim());
+          await expect(alertText).toHaveValue(longError);
           await expect(page.getByTestId("action-sheet-close-btn")).toBeFocused();
           await page.keyboard.press("Tab");
           await expect(alertText).toBeFocused();
@@ -429,18 +394,34 @@ for (const [width, height] of [
             .toBeLessThanOrEqual(1);
           await page.keyboard.press("Escape");
           await expect(showAll).toBeFocused();
+          await page.keyboard.press(tabKeys.previous);
         } else {
           await expect(alert).toBeVisible();
           await expect(showAll).toHaveCount(0);
         }
+        await expect(stop).toBeFocused();
+        await expect(stop).toBeEnabled();
         await expect(input).toBeEnabled();
         await expect(input).toHaveValue("유지할 초안");
+        const postsBeforeRetry = estopPosts.length;
+        await page.keyboard.down("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeEnabled();
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeFocused();
+        await expect(input).toBeDisabled();
+        expect(estopPosts.length - postsBeforeRetry).toBe(1);
+        await page.keyboard.press("Enter");
+        await expect(more).toBeFocused();
+        await expect(input).toBeEnabled();
 
         await more.press("Enter");
         await page.keyboard.press(tabKeys.next);
         await expect(stop).toBeFocused();
         expect((await post("bots/estop", { active: true })).ok()).toBe(true);
-        await expect(stop).toHaveAccessibleName("자동 실행 다시 켜기");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
         await expect(stop).toBeFocused();
         expect((await post("bots/estop", { active: false })).ok()).toBe(true);
         await expect(more).toBeFocused();

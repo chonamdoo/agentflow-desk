@@ -51,7 +51,7 @@ xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destinatio
 |---|---|---|---|
 | **B6** | 봇 승인 대기열 조회 및 생체 서명 티켓 발행/디스패치 | `GET /api/bots/approvals`, `ApprovalRepositoryImplTest`, `HostFeatureRepositoriesTest` | PASS |
 | **B7** | 외부 채널 커넥터 목록/상태 조회 및 발신 정책 | `GET /api/connectors` | PASS |
-| **B8** | 전체 정지(E-Stop) 시 루틴 실행/재개 차단 및 해제 후 복구 | `POST /api/bots/estop` (`enabled: true` → `run` `403` → `enabled: false`). 해제(`enabled: false`)는 #225 뒤 `desktop_owner:`·`ssh_attach:` 주체(루프백 설치 토큰 Bearer·쿠키, SSH attach)만 되고, 그 밖의 세션은 403 `biometric_required`다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`의 `/estop`, `oncall_repro.rs`의 `is_owner_approval_actor`) | PASS |
+| **B8** | 전체 봇 멈춤(E-Stop) 시 루틴 실행/재개 차단 및 해제 후 복구 | `POST /api/bots/estop` (`enabled: true` → `run` `403` → `enabled: false`). 해제(`enabled: false`)는 #225 뒤 `desktop_owner:`·`ssh_attach:` 주체(루프백 설치 토큰 Bearer·쿠키, SSH attach)만 되고, 그 밖의 세션은 403 `biometric_required`다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`의 `/estop`, `oncall_repro.rs`의 `is_owner_approval_actor`) | PASS |
 | **B9** | `HostMode` (`normal` / `boot_hold`) 상태 조회 및 부트 홀드 차단·재개 | `GET /api/host/status`, `host_boot_hold_and_adopt` | PASS |
 | **B10** | `mobile:readonly` 스코프 읽기 허용 및 모든 쓰기 경로 `403` 차단 (8개 경로) | `GET /api/schedules/calendar` (`200`), `POST parse/routine/run/room`, `PATCH routine`, `DELETE routine/bot` (전부 `403`) | PASS (`8/8`) |
 

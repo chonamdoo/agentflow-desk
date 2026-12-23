@@ -757,7 +757,7 @@ export function RoutineEditor({
           style={toneSurfaceStyle("refusal")}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--refusal)]"
         >
-          전체 정지가 켜져 있어 예약 실행을 새로 켤 수 없습니다.
+          전체 봇 멈춤이 켜져 있어 예약 실행을 새로 켤 수 없습니다.
         </div>
       ) : null}
 

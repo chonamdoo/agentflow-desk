@@ -2,7 +2,6 @@ import type { ScenarioPackV1 } from "@codeden/contracts/bots";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRunSummaryRow } from "@/components/bots/bots-api";
-import { StopAllDialog } from "@/components/shell/stop-all-dialog";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
@@ -152,22 +151,12 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       if (method === "POST" && path === "/api/bots/estop") {
         const body = parsedBody as { active: boolean };
         estopState = body.active;
-        dispatchBotEvent({
-          type: "bot.estop_changed",
-          payload: { active: estopState, estopEpoch: 2, reason: "owner" },
-          ts: new Date().toISOString(),
-        });
         return jsonResponse({ estop: estopState, estopEpoch: 2 });
       }
       return jsonResponse({});
     });
 
-    renderWithClient(
-      <>
-        <BotsPage />
-        <StopAllDialog live={false} />
-      </>,
-    );
+    renderWithClient(<BotsPage />);
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
@@ -264,10 +253,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     });
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
-    expect(estopState).toBe(false);
-    fireEvent.click(await screen.findByTestId("ambient-estop-confirm"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 정지 중");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });
 
     fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
@@ -360,8 +347,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
   it("returns focus to the error preview when a short error replaces the long one while the full error dialog is open", async () => {
     const longError = "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40).trim();
-    const shortError = "Pause unavailable";
-    let releasePause: (res: Response) => void = () => {};
+    const shortError = "E-Stop unavailable";
+    let releaseEstop: (res: Response) => void = () => {};
     vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
       return this.getAttribute("data-testid") === "bots-dispatch-error" &&
         (this.textContent ?? "").length > shortError.length
@@ -371,9 +358,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const method = init?.method ?? "GET";
       const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
-      if (method === "PATCH" && path === "/api/bots/bot-err") {
+      if (method === "POST" && path === "/api/bots/estop") {
         return new Promise<Response>((resolve) => {
-          releasePause = resolve;
+          releaseEstop = resolve;
         });
       }
       if (method === "POST") {
@@ -413,8 +400,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     renderWithClient(<BotsPage />);
     const promptInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "/pause" } });
-    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     fireEvent.change(promptInput, { target: { value: "long failure" } });
     fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
 
@@ -427,7 +413,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     );
 
     await act(async () => {
-      releasePause(jsonResponse({ error: { message: shortError } }, 503));
+      releaseEstop(jsonResponse({ error: { message: shortError } }, 503));
     });
     await waitFor(() => {
       expect(screen.getByTestId("bots-dispatch-error").textContent).toBe(shortError);

@@ -415,14 +415,13 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expectSeparateRegions();
     await expect(more).toBeInViewport();
     await more.press("Enter");
-    await expect(estopBtn).toHaveAccessibleName("전체 정지");
+    await expect(estopBtn).toHaveAccessibleName("전체 봇 멈춤");
     await expect(estopBtn).toBeVisible();
     await page.keyboard.press("Tab");
     await expect(estopBtn).toBeFocused();
     await estopBtn.press("Enter");
-    await page.getByTestId("ambient-estop-confirm").press("Enter");
-    await expect(statusBar).toContainText("전체 정지 중");
-    await expect(estopBtn).toHaveAccessibleName("자동 실행 다시 켜기");
+    await expect(statusBar).toContainText("전체 봇 멈춤 활성");
+    await expect(estopBtn).toHaveAccessibleName("전체 봇 다시 켜기");
     await expect(estopBtn).toBeVisible();
     await expect(page.getByTestId("open-create-bot-btn")).toBeDisabled();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
@@ -431,8 +430,6 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(estopBtn).toBeFocused();
     await expect(estopBtn).toBeEnabled();
     await estopBtn.press("Enter");
-    await page.getByTestId("ambient-estop-step1").press("Enter");
-    await page.getByTestId("ambient-estop-step2").press("Enter");
     await expect(statusBar).toContainText("정상 동작 중");
     await expect(more).toBeFocused();
     await expect(estopBtn).toBeHidden();
@@ -667,14 +664,10 @@ koQA(
     const hold = Promise.withResolvers<void>();
     const palette = page.getByRole("dialog", { name: "명령 팔레트" });
     const waiting = page.getByTestId("initial-connection");
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
-        await hold.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await page.route("**/api/snapshot*", async (route) => {
+      await hold.promise;
+      await route.continue();
+    });
     try {
       await page.goto(`${env("CODEDEN_E2E_URL")}/`);
       await expect(waiting).toBeVisible();

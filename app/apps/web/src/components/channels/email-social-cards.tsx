@@ -129,7 +129,7 @@ export function EmailSocialCards({
           <ShieldAlert className="size-4 shrink-0 text-[var(--ember)]" />
           <span>
             {gate.code === "estop_active"
-              ? "전체 정지가 켜져 있어 모든 커넥터 수신·발신이 일시 멈춤 상태입니다."
+              ? "전체 봇 멈춤이 켜져 있어 모든 커넥터 수신·발신이 일시 멈춤 상태입니다."
               : "재개 대기(boot-hold) 모드에서는 커넥터 실행과 외부 전송이 잠겨 있습니다."}
           </span>
         </div>
