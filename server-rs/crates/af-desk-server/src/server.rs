@@ -52,6 +52,7 @@ use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
+use crate::features::af_cli::periodic_reconcile::PeriodicReconcile;
 use crate::features::af_cli::pr_observer::{PrObserver, spawn_pr_observer};
 use crate::features::af_cli::projector::{
     AfProjector, refresh_projection_once_for_publish_startup,
@@ -280,7 +281,19 @@ impl ServerState {
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
         state.init_factory_supervisor(None);
+        state.spawn_periodic_reconcile();
         Ok(state)
+    }
+
+    fn spawn_periodic_reconcile(&self) {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        if self.config.headless_host || self.config.legacy_upstream.is_some() {
+            return;
+        }
+        PeriodicReconcile::new(dir.clone(), self.publish_credential.clone())
+            .spawn(self.shutdown_tx.subscribe());
     }
 
     #[cfg(feature = "skills-sync")]
