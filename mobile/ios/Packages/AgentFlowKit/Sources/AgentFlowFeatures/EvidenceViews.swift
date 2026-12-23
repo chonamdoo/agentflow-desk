@@ -102,7 +102,7 @@ public struct EvidenceListView: View {
         #endif
         .sheet(isPresented: $choosing) {
             if let projects {
-                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false, allowsAll: !work) { project in
+                ProjectChooser(store: projects, connection: connection, selected: activeSelection, allowsAll: !work) { project in
                     select(project)
                 }
             }

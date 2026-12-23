@@ -1800,6 +1800,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var selectedProjectName: String?
     public var needsTargetReselection: Bool
     public var pickedHomeBot: RoomMentionParser.MentionCandidate?
+    public var newChatAccount: NewChatAccount?
     public var projectRequestState: HomeProjectRequestUiState
     public var messages: [OrchestratorMessage]
     public var persistedMessages: [OrchestratorMessage]
@@ -1969,6 +1970,7 @@ public enum OrchestratorIntent: Sendable, Equatable {
     case applyPendingStarter(StarterApplyMode)
     case cancelPendingStarter
     case undoStarterDraft
+    case chooseNewChatAccount(NewChatAccount?)
     case submitPrompt
     case submitChoice(String, blockId: String? = nil)
     case promptAccepted(
@@ -2142,7 +2144,7 @@ public struct OrchestratorReducer: MviReducer {
                 next.pendingStarterPrompt = nil
             } else {
                 next.needsTargetReselection = true
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
             }
             return ReduceResult(state: next)
 
@@ -2294,11 +2296,15 @@ public struct OrchestratorReducer: MviReducer {
                 effects: [.sendPrompt(text: trimmed, attachments: [], model: next.selectedModel, sendToken: token)]
             )
 
+        case .chooseNewChatAccount(let account):
+            next.newChatAccount = account
+            return ReduceResult(state: next)
+
         case .submitPrompt:
             guard !next.isSending else { return ReduceResult(state: next) }
             if next.needsTargetReselection {
                 next.errorKind = .send
-                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요."
+                next.errorMessage = "선택한 프로젝트가 목록에 없습니다. 위쪽 제목에서 프로젝트를 다시 선택하세요."
                 return ReduceResult(state: next)
             }
             let rawText = next.composerText
@@ -2307,20 +2313,20 @@ public struct OrchestratorReducer: MviReducer {
             let targetProjectId = next.selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasSelectedProject = targetProjectId?.isEmpty == false
             let parsedDirective = hasSelectedProject ? nil : parseHomeProjectDirective(trimmed)
-            if (hasSelectedProject || parsedDirective != nil) && !next.attachments.isEmpty {
+            if parsedDirective != nil && !next.attachments.isEmpty {
                 next.errorKind = .send
-                next.errorMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+                next.errorMessage = "첨부 파일은 위쪽 제목에서 프로젝트를 고른 뒤 보내 주세요."
                 return ReduceResult(state: next)
             }
             if hasSelectedProject, let targetProjectId {
-                guard !trimmed.isEmpty else { return ReduceResult(state: next) }
                 next.nextSendToken += 1
                 let token = next.nextSendToken
                 next.activeSendToken = token
                 next.activeSendIsChoice = false
                 next.activeSendDefaultReset = false
                 next.pendingChoiceBlockId = nil
-                next.pendingSentAttachments = []
+                let submittedAttachments = next.attachments
+                next.pendingSentAttachments = submittedAttachments
                 next.pendingSentMaterialRef = next.attachedMaterial?.ref
                 next.materialSendRefusal = nil
                 next.pendingStarterPrompt = nil
@@ -2338,7 +2344,9 @@ public struct OrchestratorReducer: MviReducer {
                             input: HomeProjectRequestInput(
                                 content: rawText,
                                 targetProjectId: targetProjectId,
-                                materialRef: next.attachedMaterial?.ref
+                                materialRef: next.attachedMaterial?.ref,
+                                attachments: submittedAttachments,
+                                account: next.newChatAccount
                             ),
                             rawInput: rawText,
                             fallbackTargetName: targetLabel,
@@ -2556,6 +2564,12 @@ public struct OrchestratorReducer: MviReducer {
             next.isSending = false
             switch result {
             case .delivered(let bindingId, _, let projectId, let sessionId):
+                let submittedIds = Set(next.pendingSentAttachments.map(\.id))
+                next.pendingSentAttachments = []
+                if !submittedIds.isEmpty {
+                    next.attachments.removeAll { submittedIds.contains($0.id) }
+                    next.draftsByTarget.setDraft(next.currentDraftSnapshot, for: next.activeDraftTarget)
+                }
                 if let sentMaterial = next.pendingSentMaterialRef {
                     next.pendingSentMaterialRef = nil
                     if next.attachedMaterial?.ref == sentMaterial {
@@ -2588,6 +2602,7 @@ public struct OrchestratorReducer: MviReducer {
             guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
             next.activeSendToken = nil
             next.activeSendDefaultReset = false
+            next.pendingSentAttachments = []
             next.pendingSentMaterialRef = nil
             next.isSending = false
             if next.composerText.isEmpty {

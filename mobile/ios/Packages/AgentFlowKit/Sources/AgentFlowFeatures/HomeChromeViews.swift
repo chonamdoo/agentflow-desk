@@ -34,9 +34,89 @@ struct WorkspaceMenuButton: View {
     }
 }
 
+struct ConversationTitle: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    let subtitle: String?
+    var focus: AccessibilityFocusState<Bool>.Binding?
+    let onSwitchProject: () -> Void
+
+    var body: some View {
+        if let focus {
+            button.accessibilityFocused(focus)
+        } else {
+            button
+        }
+    }
+
+    private var button: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return Button(action: onSwitchProject) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: AgentFlowSpace.u1) {
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.bold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.down")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([title, subtitle ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityHint("프로젝트를 바꿉니다.")
+        .accessibilityAddTraits([.isButton, .isHeader])
+        .accessibilityIdentifier("home-project-target")
+    }
+}
+
+struct ConversationStatusButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let pillState: HomeConnectionPillState
+    let estopActive: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Button(action: action) {
+            ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
+                .foregroundStyle(palette.fg)
+                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                .background(palette.s2, in: Circle())
+                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .overlay {
+                    Circle()
+                        .fill(estopActive ? palette.failed : palette.color(for: pillState.tone))
+                        .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
+                        .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
+                        .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(TactilePillButtonStyle())
+        .accessibilityLabel(pillState.accessibilityLabel)
+        .accessibilityIdentifier("home-status-pill")
+    }
+}
+
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
     var title: String = "AgentFlow"
+    var subtitle: String?
     let pillState: HomeConnectionPillState
     let hasAttentionDot: Bool
     let estopActive: Bool
@@ -48,32 +128,12 @@ struct HomeTopChrome: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let pillTint = palette.color(for: pillState.tone)
         HStack(spacing: AgentFlowSpace.u2) {
             WorkspaceMenuButton(hasAttentionDot: hasAttentionDot, estopActive: estopActive, onOpenDrawer: onOpenDrawer)
 
-            if let onChooseProject, let projectFocus {
-                Button(action: onChooseProject) {
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        Text(title)
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(AgentFlowFont.xxs)
-                            .fixedSize()
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(targetDisabled)
-                .accessibilityFocused(projectFocus)
-                .accessibilityLabel(Text(title))
-                .accessibilityHint("프로젝트 선택 목록을 엽니다.")
-                .accessibilityIdentifier("home-project-target")
+            if let onChooseProject {
+                ConversationTitle(title: title, subtitle: subtitle, focus: projectFocus, onSwitchProject: onChooseProject)
+                    .disabled(targetDisabled)
             } else {
                 Text(title)
                     .font(AgentFlowFont.title.weight(.bold))
@@ -84,36 +144,11 @@ struct HomeTopChrome: View {
                     .accessibilityIdentifier("home-header-title")
             }
 
-            Button(action: onTapPill) {
-                ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
-                    .foregroundStyle(palette.fg)
-                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                    .background(palette.s2, in: Circle())
-                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                    .overlay {
-                        Circle()
-                            .fill(estopActive ? palette.failed : pillTint)
-                            .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
-                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
-                            .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
-                    }
-                    .contentShape(Circle())
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(pillState.accessibilityLabel)
-            .accessibilityIdentifier("home-status-pill")
+            ConversationStatusButton(pillState: pillState, estopActive: estopActive, action: onTapPill)
         }
         .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u1)
-        .background(
-            LinearGradient(
-                colors: [palette.homeCanvas.opacity(0.92), palette.homeCanvas.opacity(0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
     }
 }
 

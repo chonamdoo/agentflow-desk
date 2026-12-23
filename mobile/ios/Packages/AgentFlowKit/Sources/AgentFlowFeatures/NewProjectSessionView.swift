@@ -1210,21 +1210,10 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
-            let resolvedAccountOverride: (provider: String?, accountId: String?) = {
-                guard connection.state.canEditWorkspace else { return (nil, nil) }
-                let project = projectsStore?.state.projects.first { $0.id == startProjectId }
-                if let rawProvider = project?.defaultProvider,
-                   let provider = AccountFailoverProvider(wire: rawProvider),
-                   let accountId = selectedNewChatAccounts[provider] {
-                    return (rawProvider, accountId)
-                }
-                if project?.defaultProvider == nil,
-                   selectedNewChatAccounts.count == 1,
-                   let only = selectedNewChatAccounts.first {
-                    return (only.key.rawValue, only.value)
-                }
-                return (nil, nil)
-            }()
+            let account = connection.state.canEditWorkspace ? NewChatAccount.resolve(
+                defaultProvider: projectsStore?.state.projects.first { $0.id == startProjectId }?.defaultProvider,
+                selected: selectedNewChatAccounts
+            ) : nil
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,
@@ -1233,8 +1222,8 @@ public struct NewProjectSessionView: View {
                 client: activeClient,
                 quoteRefs: verifiedQuoteRefs,
                 excludeMemoryIds: verifiedExcludes,
-                provider: resolvedAccountOverride.provider,
-                accountId: resolvedAccountOverride.accountId
+                provider: account?.provider,
+                accountId: account?.accountId
             ) {
                 recallController.clearQuotesAfterSend()
                 onCreatedSession(created)

@@ -192,8 +192,11 @@ struct ProjectChooser: View {
     let store: ProjectsStore
     let connection: ConnectionStore
     let selected: String?
-    let home: Bool
+    var title = "프로젝트 선택"
     var allowsAll = true
+    var allTitle = "모든 프로젝트"
+    var allDetail: String?
+    var allSelected: Bool?
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
@@ -245,7 +248,7 @@ struct ProjectChooser: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .screenBackground(palette)
-            .navigationTitle(home ? "받는 곳" : "프로젝트 선택")
+            .navigationTitle(title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -287,15 +290,17 @@ struct ProjectChooser: View {
     }
 
     private func row(_ project: ProjectSummary?, palette: AgentFlowPalette) -> some View {
-        let current = selected == project?.id
+        let current = project == nil ? allSelected ?? (selected == nil) : selected == project?.id
         return Button { select(project) } label: {
             HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: project == nil ? "house" : project?.pinned == true ? "pin" : "folder").accessibilityHidden(true)
+                Image(systemName: project == nil ? "square.grid.2x2" : project?.pinned == true ? "pin" : "folder").accessibilityHidden(true)
                 VStack(alignment: .leading) {
-                    Text(project?.name ?? (home ? "홈 전체" : "모든 프로젝트"))
+                    Text(project?.name ?? allTitle)
                         .font(.body.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     if let project, !project.path.isEmpty {
                         Text(project.path).font(.caption).foregroundStyle(palette.fg3).lineLimit(1).truncationMode(.middle)
+                    } else if project == nil, let allDetail {
+                        Text(allDetail).font(.caption).foregroundStyle(palette.fg3)
                     }
                 }
                 Spacer(minLength: 0)

@@ -21,6 +21,12 @@ public enum HomeConnectionPillAction: Sendable, Equatable {
     case openSettings
 }
 
+extension ConnectionState {
+    var isUnreachable: Bool {
+        activeProfile != nil && !requiresRepair && health == nil && !isCheckingHealth && errorMessage != nil
+    }
+}
+
 public struct HomeConnectionPillState: Sendable, Equatable {
     public let title: String
     public let tone: StatusTone
@@ -37,6 +43,15 @@ public struct HomeConnectionPillState: Sendable, Equatable {
         self.tone = tone
         self.action = action
         self.accessibilityLabel = accessibilityLabel
+    }
+
+    static func resolve(_ connection: ConnectionState, pendingConfirmations: Int) -> HomeConnectionPillState {
+        resolve(
+            isConnected: connection.activeProfile != nil,
+            pendingConfirmations: pendingConfirmations,
+            requiresRepair: connection.requiresRepair,
+            isUnreachable: connection.isUnreachable
+        )
     }
 
     public static func resolve(
@@ -136,11 +151,19 @@ public enum HomeStartCopy {
     public static let editBeforeSendHint = "보내기 전에 내용을 고칠 수 있어요."
     public static let loadingTitle = "이전 대화를 불러오고 있어요."
 
-    static func recipientTitle(_ state: OrchestratorState) -> String {
-        if state.needsTargetReselection { return "받는 곳 · 다시 선택" }
+    static let newChat = "새 대화"
+    static let overallChat = "전체 프로젝트"
+    static let overallChatDetail = "총괄에게 요청"
+
+    static func subtitle(_ state: OrchestratorState) -> String {
+        state.selectedProjectId == nil && !state.needsTargetReselection ? overallChatDetail : newChat
+    }
+
+    static func projectTitle(_ state: OrchestratorState) -> String {
+        if state.needsTargetReselection { return "프로젝트 다시 선택" }
         let name = state.selectedProjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let name, !name.isEmpty else { return "받는 곳 · 프로젝트 선택" }
-        return "받는 곳 · " + name
+        guard let name, !name.isEmpty else { return overallChat }
+        return name
     }
 }
 
@@ -326,12 +349,6 @@ public enum HomeComposerStateHelper {
         }
     }
 
-    static func targetTitle(_ state: OrchestratorState) -> String? {
-        if state.needsTargetReselection { return "받는 곳 다시 선택" }
-        guard let id = state.selectedProjectId else { return nil }
-        return state.selectedProjectName ?? id
-    }
-
     public static func trimmedPrompt(_ rawText: String) -> String {
         rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -352,43 +369,7 @@ public enum HomeComposerStateHelper {
     ) -> Bool {
         let hasProject = selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let hasDirective = !hasProject && parseHomeProjectDirective(composerText) != nil
-        return (!hasProject && !hasDirective) || !attachments.isEmpty
-    }
-
-    public static func footerStyle(
-        selectedProjectName: String?,
-        hasDirective: Bool,
-        needsTarget: Bool,
-        estopActive: Bool,
-        canEditWorkspace: Bool
-    ) -> ComposerFooterStyle {
-        guard !needsTarget, !estopActive, canEditWorkspace else {
-            return .status
-        }
-        if let selectedProjectName,
-           !selectedProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .workspace
-        }
-        return hasDirective ? .workspace : .status
-    }
-
-    public static func footerAccessibilityLabel(
-        footerText: String,
-        selectedProjectName: String?,
-        hasDirective: Bool,
-        needsTarget: Bool,
-        estopActive: Bool,
-        canEditWorkspace: Bool
-    ) -> String {
-        let clean = footerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let style = footerStyle(
-            selectedProjectName: selectedProjectName,
-            hasDirective: hasDirective,
-            needsTarget: needsTarget,
-            estopActive: estopActive,
-            canEditWorkspace: canEditWorkspace
-        )
-        return style.accessibilityLabel(for: clean)
+        return !hasDirective || !attachments.isEmpty
     }
 
     public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {
