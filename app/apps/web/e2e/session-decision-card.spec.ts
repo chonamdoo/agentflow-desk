@@ -31,6 +31,22 @@ const DECISION = {
   },
 };
 
+const CHECKLIST = {
+  kind: "form",
+  title: "준비한 것",
+  fields: [
+    { id: "place", label: "장소 예약", type: "checkbox", defaultValue: true },
+    { id: "notice", label: "안내문", type: "checkbox" },
+    { id: "food", label: "다과", type: "checkbox" },
+    { id: "count", label: "몇 명이 오나요", placeholder: "예: 12명" },
+  ],
+};
+
+const EXPRESS_CHOICE = `<a2ui>
+$/selected = ""
+root = Card(Column([Text("배포 전략 선택", "h2"), ChoicePicker([{ id: "canary", label: "카나리 배포" }, { id: "bluegreen", label: "블루그린 배포" }], $/selected), Button(Text("계속"), action=Event("choice.submit", { selected: $/selected }))]))
+</a2ui>`;
+
 const CONV_REF_DECISION = {
   kind: "choice_list",
   title: "예산 반영 방식",
@@ -178,6 +194,12 @@ if (input.includes("skeptical refuter stance")) {
   }
   await callMcpTool(afdesk, 1, "propose_next_actions", ${JSON.stringify(ROOM_CONV_REF_PROPOSAL)});
   text = ${JSON.stringify(ROOM_CONV_REF_REPLY_TEXT)};
+} else if (input.includes("장소 예약: 예")) {
+  text = "ACK_CHECKED";
+} else if (input.includes("배포 카드 요청")) {
+  text = ${JSON.stringify(`골라 주세요.\n\n${EXPRESS_CHOICE}\n`)};
+} else if (input.includes("준비 카드 요청")) {
+  text = ${JSON.stringify(`알려 주세요.\n\n\`\`\`a2ui\n${JSON.stringify(CHECKLIST)}\n\`\`\`\n`)};
 } else if (input.includes("안 A")) {
   text = "ACK_PICKED";
 } else if (input.includes("이번 분기 예산은 월 5만원을 넘으면 안 돼요")) {
@@ -262,6 +284,9 @@ test.describe("session decision card on a real server", () => {
     await expect(unverified).toContainText("없는 파일 근거");
     await expect(unverified).toContainText("(파일 없음)");
 
+    await card.getByRole("button", { name: "직접 쓸게요" }).click();
+    await expect(page.getByRole("main").getByRole("combobox")).toBeFocused();
+
     const confirm = card.getByRole("button", { name: "선택", exact: true });
     await expect(confirm).toBeDisabled();
     await card.getByRole("button", { name: /안 A/ }).click();
@@ -271,6 +296,66 @@ test.describe("session decision card on a real server", () => {
     await expect(page.getByText("ACK_PICKED")).toBeVisible({ timeout: 30_000 });
     await expect(card.getByRole("button", { name: /안 A/ })).toBeDisabled();
     expect(pageErrors).toEqual([]);
+  });
+
+  test("a checklist card is ticked with check boxes and sent as yes or no", async ({
+    page,
+  }, info) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "codex",
+      purpose: "Checklist card e2e",
+      input: { text: "준비 카드 요청" },
+    });
+    await page.goto(`${server.url}/sessions/${started.sessionId}`);
+    const card = page.getByTestId("session-inline-decision");
+    await expect(card.getByRole("checkbox", { name: "장소 예약" })).toBeChecked();
+    await expect(card.getByRole("checkbox", { name: "다과" })).not.toBeChecked();
+    await card.getByText("안내문", { exact: true }).click();
+    await expect(card.getByRole("checkbox", { name: "안내문" })).toBeChecked();
+    await expect(card.getByRole("checkbox", { name: "안내문" })).toHaveCSS("width", "20px");
+    await expect(card.getByRole("checkbox", { name: "안내문" })).toHaveCSS("height", "20px");
+    await card.getByRole("textbox").fill("12명");
+    await page.screenshot({ path: info.outputPath("checklist.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.screenshot({ path: info.outputPath("checklist-narrow.png") });
+    await card.getByRole("button", { name: "보내기", exact: true }).click();
+    await expect(page.getByText("ACK_CHECKED")).toBeVisible({ timeout: 30_000 });
+    const sent = JSON.stringify(await api("GET", `/sessions/${started.sessionId}`));
+    expect(sent).toContain("장소 예약: 예\\n안내문: 예\\n다과: 아니요\\n몇 명이 오나요: 12명");
+    await expect(card.getByRole("checkbox", { name: "다과" })).toBeDisabled();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("a choice card written in Express can be answered in the chat box instead", async ({
+    page,
+  }) => {
+    const api = makeApi(page);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "codex",
+      purpose: "Express choice card e2e",
+      input: { text: "배포 카드 요청" },
+    });
+    await page.goto(`${server.url}/sessions/${started.sessionId}`);
+    const card = page.getByTestId("session-inline-decision");
+    await expect(card.getByRole("button", { name: "카나리 배포" })).toBeVisible();
+    await card.getByRole("button", { name: "직접 쓸게요" }).click();
+    await expect(page.getByRole("main").getByRole("combobox")).toBeFocused();
   });
 
   test("session conversation_ref populates host messageId, rejects forged quotes, and renders quote chips and suffix", async ({
