@@ -89,7 +89,7 @@ function HitRow({
 }) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const locationLabel = hitKindLabel(hit);
   return (
     <Link
@@ -124,7 +124,7 @@ function HitRow({
           className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
           title={hit.createdAt}
         >
-          {ago(hit.createdAt)}
+          {ago(hit.createdAt, lang)}
         </span>
       </div>
       <div className="mt-2 flex min-w-0 items-center gap-2.5 text-2xs leading-relaxed">
