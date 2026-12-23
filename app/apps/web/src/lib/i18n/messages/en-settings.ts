@@ -566,6 +566,32 @@ export const enSettings = {
   "settings.network.passwordSetHelp": "Set {ago}. Phones and tablets sign in with it once.",
   "settings.network.passwordUnsetHelp":
     "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy.",
+  "settings.network.pw.title": "Network access password",
+  "settings.network.pw.new": "New password",
+  "settings.network.pw.choose": "Choose a password",
+  "settings.network.pw.change": "Change",
+  "settings.network.pw.set": "Set password",
+  "settings.network.pw.generate": "Generate",
+  "settings.network.pw.yours": "Your new password (shown once)",
+  "settings.network.pw.copy": "Copy",
+  "settings.network.pw.copied": "Copied",
+  "settings.network.pw.copiedToast": "Password copied",
+  "settings.network.pw.saveNow":
+    "Save it in your password manager now: AgentFlow keeps only a scrambled copy and can't show it again.",
+  "settings.network.pw.saved": "I've saved it",
+  "settings.network.pw.setToast": "Password set",
+  "settings.network.pw.changedToast": "Password changed, every device signed out",
+  "settings.network.pw.failed": "Password not saved",
+  "settings.network.pw.signsOut": "Changing it signs out every phone and tablet.",
+  "settings.network.pw.rule":
+    "Use at least {min} characters. A short sentence or a few random words works well. Very common passwords, repeated characters and simple sequences such as abcdef… or 12345… are refused.",
+  "settings.network.pw.tooShort": "Use at least {min} characters (this one has {count}).",
+  "settings.network.pw.tooLong": "Use at most {max} characters.",
+  "settings.network.pw.repeats":
+    "That repeats the same few characters. Try a few random words instead.",
+  "settings.network.pw.sequence": "That is a simple sequence. Try a few random words instead.",
+  "settings.network.pw.common":
+    "That is too close to a very common password. Try a few random words instead.",
   "settings.network.addresses": "Addresses",
   "settings.network.addressesOnDesc":
     "Scan a code with your phone's camera, or type the address into its browser.",

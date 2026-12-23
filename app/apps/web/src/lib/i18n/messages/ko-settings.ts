@@ -558,6 +558,31 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.passwordSetHelp": "{ago} 설정됨. 스마트폰·태블릿은 한 번만 로그인하면 됩니다.",
   "settings.network.passwordUnsetHelp":
     "스마트폰·태블릿은 한 번만 로그인하면 됩니다. AgentFlow는 해시된 사본만 저장합니다.",
+  "settings.network.pw.title": "네트워크 접근 비밀번호",
+  "settings.network.pw.new": "새 비밀번호",
+  "settings.network.pw.choose": "비밀번호를 정하세요",
+  "settings.network.pw.change": "바꾸기",
+  "settings.network.pw.set": "비밀번호 설정",
+  "settings.network.pw.generate": "자동 만들기",
+  "settings.network.pw.yours": "새 비밀번호(한 번만 보여 줍니다)",
+  "settings.network.pw.copy": "복사",
+  "settings.network.pw.copied": "복사됨",
+  "settings.network.pw.copiedToast": "비밀번호를 복사했습니다",
+  "settings.network.pw.saveNow":
+    "지금 비밀번호 관리자에 저장하세요. AgentFlow는 해시된 사본만 저장하므로 다시 보여 줄 수 없습니다.",
+  "settings.network.pw.saved": "저장했어요",
+  "settings.network.pw.setToast": "비밀번호를 설정했습니다",
+  "settings.network.pw.changedToast": "비밀번호를 바꿨고 모든 기기를 로그아웃했습니다",
+  "settings.network.pw.failed": "비밀번호를 저장하지 못했습니다",
+  "settings.network.pw.signsOut": "바꾸면 모든 스마트폰과 태블릿이 로그아웃됩니다.",
+  "settings.network.pw.rule":
+    "{min}자 이상으로 정하세요. 짧은 문장이나 아무 단어 몇 개를 이으면 좋습니다. 아주 흔한 비밀번호, 반복되는 글자, abcdef… 나 12345… 같은 단순한 순서는 쓸 수 없습니다.",
+  "settings.network.pw.tooShort": "{min}자 이상이어야 합니다(지금 {count}자).",
+  "settings.network.pw.tooLong": "{max}자 이하여야 합니다.",
+  "settings.network.pw.repeats": "같은 글자 몇 개가 반복됩니다. 아무 단어 몇 개를 이어 보세요.",
+  "settings.network.pw.sequence": "단순한 순서입니다. 아무 단어 몇 개를 이어 보세요.",
+  "settings.network.pw.common":
+    "아주 흔한 비밀번호와 너무 비슷합니다. 아무 단어 몇 개를 이어 보세요.",
   "settings.network.addresses": "접속 주소",
   "settings.network.addressesOnDesc":
     "스마트폰 카메라로 QR 코드를 스캔하거나 브라우저에 주소를 입력하세요.",
