@@ -39,10 +39,15 @@ struct Room {
 
 impl Room {
     fn create(base_url: String) -> Self {
-        let bots = ["first", "second", "third"].map(|slug| {
+        let bots = [
+            ("first", "claude"),
+            ("second", "a-new-provider"),
+            ("third", "codex"),
+        ]
+        .map(|(slug, provider)| {
             let body = json!({
                 "slug": slug, "displayName": slug, "kind": "specialist", "role": "review",
-                "autonomyLevel": 1, "agentHarness": "claude",
+                "autonomyLevel": 1, "agentHarness": provider,
             });
             let reply = ok(&base_url, "POST", "/api/bots", body);
             let bot = reply.get("bot").unwrap_or(&reply);
