@@ -24,7 +24,6 @@ import {
   isSideChatSession,
   ListSessionsQuery,
   LoginCommandResponse,
-  LoginToolId,
   ProviderInfo,
   REVIEW_FOCUS_MAX,
   RefreshModelsResponse,
@@ -42,7 +41,7 @@ import {
   SessionSnapshotQuery,
   SessionTranscriptExport,
   SetupCheck,
-  SetupToolId,
+  SetupStatus,
   SIDE_CHAT_QUESTION_MAX,
   StartSessionRequest,
   StartSessionResponse,
@@ -286,8 +285,38 @@ describe("api schemas", () => {
     expect(SetupCheck.parse(base).broken).toBeUndefined();
   });
 
+  it.each(["claude", "codex", "agy", "local-llm", "brand-new-cli"])(
+    "keeps the setup check, warning and sign-in command of %s",
+    (id) => {
+      const status = roundTrip(SetupStatus, {
+        checkedAt: "2026-12-23T00:00:00.000Z",
+        setupCompleted: true,
+        ready: true,
+        checks: ["gh", id].map((tool) => ({
+          id: tool,
+          label: tool,
+          state: "ok" as const,
+          installed: true,
+          version: "1.0.0",
+          executablePath: `/usr/local/bin/${tool}`,
+          loggedIn: true,
+          authMethod: null,
+          account: null,
+          loginExpiresAt: null,
+          message: "Signed in",
+          fix: null,
+          durationMs: 1,
+        })),
+        warnings: [{ id, message: "sign-in expires soon" }],
+      });
+      expect(status.checks.map((c) => c.id)).toEqual(["gh", id]);
+      expect(roundTrip(LoginCommandResponse, { tool: id, command: id, args: ["login"] }).tool).toBe(
+        id,
+      );
+    },
+  );
+
   it("round-trips Cursor's setup check and sign-in command", () => {
-    expect(SetupToolId.options).toContain("cursor");
     const check = roundTrip(SetupCheck, {
       id: "cursor",
       label: "Cursor",
@@ -309,9 +338,7 @@ describe("api schemas", () => {
     ).toBe("cursor");
   });
 
-  it("round-trips Antigravity (agy) setup check and sign-in command and omits retired gemini", () => {
-    expect(SetupToolId.options).toContain("agy");
-    expect(SetupToolId.options).not.toContain("gemini");
+  it("round-trips Antigravity (agy) setup check and sign-in command", () => {
     const check = roundTrip(SetupCheck, {
       id: "agy",
       label: "Antigravity (agy)",
@@ -338,9 +365,6 @@ describe("api schemas", () => {
   });
 
   it("round-trips OpenCode's setup check, sign-in command and provider info", () => {
-    expect(SetupToolId.options).toContain("opencode");
-    expect(SetupToolId.options).toContain("agy");
-    expect(LoginToolId.options).toEqual(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
     expect(
       roundTrip(LoginCommandResponse, {
         tool: "agy",

@@ -1952,7 +1952,10 @@ export function BotWorkspace({
         : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
     : "read_only";
 
-  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope);
+  const readOnlyProviders = (
+    useOptionalSnapshotData((s) => s.providers, undefined) ?? []
+  ).flatMap((p) => (p.capabilities?.readOnly ? [p.displayName ?? p.id] : []));
+  const writeScopeLine = describeWriteScope(activeBot?.effectiveWriteScope, readOnlyProviders);
 
   const handleSelectWriteMode = useCallback(
     (botId: string, writeMode: BotWriteMode) => {

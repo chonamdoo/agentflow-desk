@@ -486,7 +486,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     auth: httpAuthApi(origin),
 
     getSetupStatus: (o) => get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, parseSetupStatus),
-    loginCommand: (tool) => post(`/setup/login/${tool}`, {}, parseLoginCommandResponse),
+    loginCommand: (tool) =>
+      post(`/setup/login/${encodeURIComponent(tool)}`, {}, parseLoginCommandResponse),
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
