@@ -7,18 +7,19 @@ import { InboxSpecDecision } from "@/components/factory/spec-approval";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
-import { InboxActions, PrReviewStatus } from "./inbox-actions";
+import { PrReviewStatus } from "./inbox-actions";
 
 const DIGEST = "inbox:factory-digest:";
-const ESCALATED = "inbox:factory-escalated:";
 const SERVER_ITEM = "factory:";
 
 /** Which factory inbox item this is (§10.1), from the ids the factory gives them. */
 export function factoryInboxKind(item: InboxItem): "digest" | "escalated" | "spec" | null {
   if (item.id.startsWith(DIGEST)) return "digest";
-  if (item.id.startsWith(ESCALATED)) return "escalated";
-  if (item.kind === "spec_approval" && item.id.startsWith(SERVER_ITEM)) return "spec";
+  if (!item.id.startsWith(SERVER_ITEM)) return null;
+  if (item.kind === "spec_approval") return "spec";
+  if (item.kind === "conflict") return "escalated";
   return null;
 }
 
@@ -94,9 +95,9 @@ function DigestCard({ item }: { item: InboxItem }) {
   );
 }
 
-/** A factory PR that touches a protected area: the factory never merges it; you decide. */
+/** Work the factory held back (a protected path, a red check, a budget): you decide. */
 function EscalationCard({ item }: { item: InboxItem }) {
-  const itemId = item.id.slice(ESCALATED.length);
+  const { t } = useI18n();
   const open = item.status === "open";
   return (
     <div
@@ -105,26 +106,32 @@ function EscalationCard({ item }: { item: InboxItem }) {
     >
       <Header
         icon={<ShieldAlert className="size-3.5" />}
-        label="Protected area · needs you"
+        label={t("inbox.factory.held")}
         tone="border-status-waiting/20 bg-status-waiting/[0.06] text-status-waiting"
       />
       <div className="space-y-3 px-4 py-3">
-        <h3 className="text-[14px] font-medium">
-          {item.title.replace(/^Factory PR needs you: /, "")}
-        </h3>
+        <h3 className="t-body font-medium">{item.title}</h3>
         {item.body && (
-          <p className="text-[13px] leading-relaxed text-muted-foreground">{item.body}</p>
+          <p className="t-ui leading-relaxed whitespace-pre-wrap text-muted-foreground">
+            {item.body}
+          </p>
         )}
         {open && <PrReviewStatus item={item} />}
         <div className="flex flex-wrap items-center gap-1.5">
-          {open && <InboxActions item={item} />}
-          {item.projectId && (
+          {item.pr && (
+            <Button size="sm" variant="outline" asChild>
+              <a href={item.pr.url} target="_blank" rel="noreferrer">
+                {t("inbox.factory.openPr")}
+              </a>
+            </Button>
+          )}
+          {item.projectId && item.itemId && (
             <Button size="sm" variant="ghost" asChild>
               <Link
                 to="/projects/$projectId/factory/$itemId"
-                params={{ projectId: item.projectId, itemId }}
+                params={{ projectId: item.projectId, itemId: item.itemId }}
               >
-                Merge checks
+                {t("inbox.factory.openItem")}
               </Link>
             </Button>
           )}

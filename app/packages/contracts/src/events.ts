@@ -545,7 +545,13 @@ export const PersonalAssistNoticeEnvelope = z.object({
 });
 export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEnvelope>;
 
+export const TurnProgressEnvelope = z.object({
+  type: z.literal("agent.turn.progress"),
+  payload: z.object({ sessionId: Id, turnId: z.string().min(1).max(128) }),
+});
+
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
+  "agent.turn.progress",
   "bot.chat.progress",
   ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
 ]);

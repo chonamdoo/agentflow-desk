@@ -14,6 +14,7 @@ import {
   PersonalAssistNoticeEnvelope as PersonalAssistNoticeEnvelopeSchema,
   type RawEventEnvelope,
   type Snapshot,
+  TurnProgressEnvelope as TurnProgressEnvelopeSchema,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import {
@@ -67,6 +68,7 @@ import {
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, sessionToolApprovalsKey } from "./tool-approvals";
+import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
@@ -419,6 +421,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (reconnected && !stopped) {
       useTranscriptsStore.getState().clearSubagentControls();
       resetBotChatProgressStore();
+      resetTurnProgress();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
@@ -446,6 +449,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {
         conn().setSeq(roomCardUpdate.seq);
       }
+      return;
+    }
+    const turnProgress = TurnProgressEnvelopeSchema.safeParse(raw);
+    if (turnProgress.success) {
+      recordTurnProgress(turnProgress.data.payload.sessionId, turnProgress.data.payload.turnId);
       return;
     }
     const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
@@ -774,6 +782,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "resync":
           useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
+          resetTurnProgress();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
             if (!restartInProgress) {
@@ -836,5 +845,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     unsubscribe?.();
     clearLiveControls();
     resetBotChatProgressStore();
+    resetTurnProgress();
   };
 }
