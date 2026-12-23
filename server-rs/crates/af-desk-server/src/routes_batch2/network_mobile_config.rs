@@ -2260,20 +2260,25 @@ fn edit_stored_mcp_entries(
     if let Some(entries) = next_val.get_mut("entries").and_then(Value::as_array_mut) {
         edit(entries);
         if let Some(spec) = shared.filter(Value::is_object) {
-            for other in SupportedProvider::ALL.map(SupportedProvider::id) {
-                let slot = mcp_entry_identity(other, scope, None, name);
-                if other != provider && !entries.iter().any(|e| stored_mcp_slot_identity(e) == slot)
-                {
-                    entries.push(json!({
-                        "provider": other,
-                        "scope": scope,
-                        "name": name,
+            let copies: Vec<Value> = SupportedProvider::ALL
+                .map(|other| mcp_entry_identity(other.id(), scope, None, name))
+                .into_iter()
+                .filter(|slot| {
+                    slot.0 != *provider
+                        && !entries.iter().any(|e| stored_mcp_slot_identity(e) == *slot)
+                })
+                .map(|slot| {
+                    json!({
+                        "provider": slot.0,
+                        "scope": slot.1,
+                        "name": slot.3,
                         "spec": spec,
                         "file": STORED_MCP_FILE_NAME,
                         "projectId": Value::Null,
-                    }));
-                }
-            }
+                    })
+                })
+                .collect();
+            entries.splice(0..0, copies);
         }
     }
     next_val
@@ -2385,35 +2390,14 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         }
         return Ok(body.clone());
     }
-    if body_obj.contains_key("provider") && body_obj.contains_key("scope") {
-        return match body_obj.get("spec") {
-            Some(spec) if !spec.is_null() => apply_scoped_mcp_upsert(old_val, body).map(|(v, _)| v),
-            _ => {
-                let provider = body_obj
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Field `provider` is required".to_string())?;
-                let scope = body_obj
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Field `scope` is required".to_string())?;
-                let name = body_obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Field `name` must be non-empty".to_string())?;
-                let pid = body_obj.get("projectId").and_then(Value::as_str);
-                apply_scoped_mcp_remove(old_val, provider, scope, pid, name)
-            }
-        };
-    }
-    let Some(name) = body_obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let text = |field: &str| {
+        body_obj
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let Some(name) = text("name") else {
         return Err(
             "Expected `servers` object or non-empty `name` in MCP diff request".to_string(),
         );
@@ -2421,12 +2405,15 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
     let Some(spec) = body_obj.get("spec").filter(|spec| !spec.is_null()) else {
         return apply_scoped_mcp_remove(
             old_val,
-            SupportedProvider::Claude.id(),
-            "user",
-            None,
+            text("provider").unwrap_or(SupportedProvider::Claude.id()),
+            text("scope").unwrap_or("user"),
+            text("projectId"),
             name,
         );
     };
+    if body_obj.contains_key("provider") && body_obj.contains_key("scope") {
+        return apply_scoped_mcp_upsert(old_val, body).map(|(next, _)| next);
+    }
     if !spec.is_object() {
         return Err("Field `spec` must be a JSON object".to_string());
     }
