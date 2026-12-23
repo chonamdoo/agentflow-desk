@@ -431,6 +431,7 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/bot_capability_switches.rs", "event"),
     ("af-desk-db/src/bot_workflows.rs", "ev_n"),
     ("af-desk-db/src/channel_tickets.rs", "event_type"),
+    ("af-desk-db/src/completion_checks.rs", "ev_name"),
     ("af-desk-db/src/connectors.rs", "event_kind"),
     (
         "af-desk-db/src/personal_connections/actions.rs",
