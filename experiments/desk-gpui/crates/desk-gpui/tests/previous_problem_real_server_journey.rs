@@ -348,7 +348,7 @@ impl Screen<'_> {
 
 async fn reasons(screen: &mut Screen<'_>, journey: &Journey, id: &str) -> Result<(), String> {
     screen
-        .card_says(Some("로그인이 만료돼 작업이 멈췄어요"))
+        .card_says(Some("로그인이나 키를 확인해야 해서 작업이 멈췄어요"))
         .await?;
     journey.send(id, "limit")?;
     screen
@@ -380,7 +380,7 @@ async fn hidden(screen: &mut Screen<'_>, journey: &Journey, id: &str) -> Result<
     same("the conversation", journey.conversation(id)?, before)?;
     journey.send(id, "login")?;
     screen
-        .card_says(Some("로그인이 만료돼 작업이 멈췄어요"))
+        .card_says(Some("로그인이나 키를 확인해야 해서 작업이 멈췄어요"))
         .await
 }
 

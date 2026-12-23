@@ -6320,6 +6320,7 @@ impl DeskApp {
         self.task_pane.update(cx, |pane, _| {
             pane.sessions.retain(|s| s.id != session_id);
         });
+        self.previous_problems.forget(session_id);
         prune_pending_delete_confirm(&mut self.pending_delete_confirm, &self.projects);
         if self.active_session_id.as_deref() == Some(session_id) {
             let next_for_view = remaining_session.or_else(|| {
@@ -14270,6 +14271,7 @@ impl DeskApp {
                     self.provider_accounts_state.host_kind = list.host_kind;
                     self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
+                    self.previous_problems.set_off(list.is_b_off);
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     if let Some(probed_account_id) = self.pending_account_reauth_recheck.take() {
                         apply_probed_account_recovery(
@@ -20201,7 +20203,10 @@ impl DeskApp {
                         let app_starter = cx.entity();
                         let app_resume = cx.entity();
                         let app_hide = cx.entity();
-                        let problem_key = problem.as_ref().map(|problem| problem.key.clone());
+                        let problem_key = problem
+                            .as_ref()
+                            .filter(|_| self.previous_problems.can_hide())
+                            .map(|problem| problem.key.clone());
                         let app_undo = cx.entity();
                         chat_col = chat_col.child(
                             div()

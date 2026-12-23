@@ -88,8 +88,17 @@ impl Conversation {
     }
 }
 
+fn status_mark(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Waiting => "waiting",
+        SessionStatus::Failed => "failed",
+        _ => "",
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PreviousProblems {
+    off: bool,
     file: Option<PathBuf>,
     hidden: Vec<String>,
     conversations: Vec<Conversation>,
@@ -114,7 +123,14 @@ impl PreviousProblems {
 
     pub(crate) fn remember<'a>(&mut self, sessions: impl Iterator<Item = (&'a Session, String)>) {
         self.conversations = sessions
-            .filter(|(session, _)| !matches!(session.role.as_str(), "side_chat" | "orchestrator"))
+            .filter(|(session, _)| {
+                session.role != "orchestrator"
+                    && session
+                        .forked_from
+                        .as_ref()
+                        .and_then(|origin| origin.kind.as_deref())
+                        != Some("side_chat")
+            })
             .map(|(session, title)| Conversation {
                 id: session.id.clone(),
                 project_id: session.project_id.clone(),
@@ -130,6 +146,31 @@ impl PreviousProblems {
                     .iter()
                     .any(|known| known.id == *id && known.updated_at == *updated_at)
         });
+        let before = self.hidden.len();
+        self.hidden.retain(|key| match key.split_once('@') {
+            Some((id, mark)) => conversations
+                .iter()
+                .find(|known| known.id == id)
+                .is_none_or(|known| status_mark(known.status) == mark),
+            None => true,
+        });
+        if self.hidden.len() != before
+            && let Err(err) = self.save()
+        {
+            eprintln!("could not save the hidden problems: {err}");
+        }
+    }
+
+    pub(crate) fn forget(&mut self, session_id: &str) {
+        self.conversations.retain(|known| known.id != session_id);
+    }
+
+    pub(crate) fn set_off(&mut self, off: bool) {
+        self.off = off;
+    }
+
+    pub(crate) fn can_hide(&self) -> bool {
+        !self.off
     }
 
     pub(crate) fn next(&self, project_id: &str, leading_session: Option<&str>) -> Next {
@@ -143,6 +184,18 @@ impl PreviousProblems {
             .collect();
         here.sort_by(|left, right| right.moment().cmp(&left.moment()));
         let with = |status: SessionStatus| here.iter().filter(move |known| known.status == status);
+        if self.off {
+            return with(SessionStatus::Failed)
+                .chain(with(SessionStatus::Waiting))
+                .next()
+                .map_or(Next::Nothing, |known| {
+                    let reason = format!(
+                        "문제 상태 · {}",
+                        crate::task_pane::session_status_label(status_mark(known.status))
+                    );
+                    Next::Show(known.problem(known.id.clone(), &reason))
+                });
+        }
         let latest = here
             .first()
             .filter(|known| known.status == SessionStatus::Idle);
@@ -158,7 +211,10 @@ impl PreviousProblems {
     }
 
     fn check(&self, known: &Conversation) -> Option<Next> {
-        let marker = format!("{}@{}", known.id, known.updated_at);
+        let marker = format!("{}@{}", known.id, status_mark(known.status));
+        if known.status == SessionStatus::Failed && self.hidden.contains(&marker) {
+            return None;
+        }
         let (key, reason) = if known.status == SessionStatus::Waiting {
             (marker, "확인을 기다리고 있어요")
         } else {
@@ -246,7 +302,7 @@ pub(crate) fn last_turn(snapshot: &SessionSnapshot) -> LastTurn {
 
 fn reason_line(code: Option<&str>) -> &'static str {
     match code.map(str::trim).unwrap_or_default() {
-        "auth_required" => "로그인이 만료돼 작업이 멈췄어요",
+        "auth_required" => "로그인이나 키를 확인해야 해서 작업이 멈췄어요",
         "usage_limit_reached" => "사용 한도에 도달해 작업이 멈췄어요",
         "account_unavailable" => "연결한 계정을 쓸 수 없어 작업이 멈췄어요",
         "context_full" => "대화가 너무 길어져 작업이 멈췄어요",
@@ -402,7 +458,10 @@ mod tests {
     #[test]
     fn different_failures_read_differently_and_an_unknown_one_stays_general() {
         for (code, words) in [
-            (Some("auth_required"), "로그인이 만료돼 작업이 멈췄어요"),
+            (
+                Some("auth_required"),
+                "로그인이나 키를 확인해야 해서 작업이 멈췄어요",
+            ),
             (
                 Some("usage_limit_reached"),
                 "사용 한도에 도달해 작업이 멈췄어요",
@@ -445,6 +504,55 @@ mod tests {
             answer(&mut stopped, "one", turn);
             assert_eq!(shown(&stopped), Some(("one".into(), UNKNOWN_REASON.into())));
         }
+    }
+
+    #[test]
+    fn a_side_chat_neither_covers_nor_becomes_the_earlier_problem() {
+        let side: Session = serde_json::from_value(json!({
+            "id": "side", "projectId": PROJECT, "role": "agent", "status": "idle",
+            "updatedAt": "2026-12-23T05:09:00+00:00",
+            "forkedFrom": {"kind": "side_chat", "sessionId": "one"},
+        }))
+        .expect("side chat");
+        let mut problems = problems(&[session("one", "idle", 1), side.clone()]);
+        answer(&mut problems, "one", failed("turn", None));
+        assert_eq!(
+            shown(&problems),
+            Some(("one".into(), UNKNOWN_REASON.into()))
+        );
+        let waiting = Session {
+            status: SessionStatus::Waiting,
+            ..side
+        };
+        remember(&mut problems, &[waiting]);
+        assert_eq!(shown(&problems), None);
+    }
+
+    #[test]
+    fn a_hidden_status_problem_survives_a_rename_and_returns_after_it_was_solved() {
+        let mut problems = problems(&[session("one", "waiting", 1)]);
+        let Next::Show(problem) = problems.next(PROJECT, None) else {
+            panic!("no card");
+        };
+        problems.hide(problem.key).expect("hide");
+        remember(&mut problems, &[session("one", "waiting", 2)]);
+        assert_eq!(shown(&problems), None);
+        remember(&mut problems, &[session("one", "running", 3)]);
+        remember(&mut problems, &[session("one", "waiting", 4)]);
+        assert!(shown(&problems).is_some());
+    }
+
+    #[test]
+    fn switched_off_it_only_names_the_status_and_reads_nothing() {
+        let mut problems = problems(&[session("old", "waiting", 1), session("new", "failed", 2)]);
+        problems.set_off(true);
+        assert!(!problems.can_hide());
+        assert_eq!(
+            shown(&problems),
+            Some(("new".into(), "문제 상태 · 오류".into()))
+        );
+        remember(&mut problems, &[session("one", "idle", 3)]);
+        assert_eq!(shown(&problems), None);
     }
 
     #[test]
