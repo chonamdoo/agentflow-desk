@@ -341,10 +341,20 @@ fn git_ok(root: &Path, args: &[&str]) {
     );
 }
 
+fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
+    std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
+        af_desk_tools::test_binaries::TestBinaries::load(&files).expect("AFDESK_TEST_BINARIES")
+    })
+}
+
 #[test]
 fn live_workspace_settings_effect_gate_passes() {
     let root = workspace_root();
-    let report = check_repo(&root, None);
+    let report = af_desk_tools::settings_effect_gate::check_repo_with_test_binaries(
+        &root,
+        &GateOptions::default(),
+        listed_test_binaries().as_ref(),
+    );
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
     assert_eq!(report.total_keys, 26);
     assert_eq!(report.verified_count + report.pending_count, 26);

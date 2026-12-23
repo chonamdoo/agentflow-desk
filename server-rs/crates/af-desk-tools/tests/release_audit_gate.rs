@@ -208,6 +208,12 @@ fn count_pending_entries(root: &Path, rel: &str) -> usize {
         .count()
 }
 
+fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
+    std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
+        af_desk_tools::test_binaries::TestBinaries::load(&files).expect("AFDESK_TEST_BINARIES")
+    })
+}
+
 #[test]
 fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     let ws = workspace_root();
@@ -219,7 +225,14 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
         "expected g1 and g3 pending items to be resolved"
     );
 
-    let pre = check_repo(&ws, Some("HEAD"), false);
+    let pre = af_desk_tools::release_audit_gate::check_repo_with_test_binaries(
+        &ws,
+        &af_desk_tools::release_audit_gate::AuditOptions {
+            base_ref: Some("HEAD".to_string()),
+            ..Default::default()
+        },
+        listed_test_binaries().as_ref(),
+    );
     assert!(pre.ok, "expected pre-release pass, got {:?}", pre.errors);
     assert!(pre.g2_ok);
     assert!(pre.g3_ok);

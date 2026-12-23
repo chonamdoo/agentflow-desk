@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::feature_map::is_rust_test_file;
+use crate::test_binaries::{TestBinaries, remove_cargo_package_env};
 
 pub const DEFAULT_SETTINGS_SOURCE_PATH: &str = "server-rs/crates/af-desk-db/src/settings.rs";
 pub const DEFAULT_SETTINGS_FN_NAME: &str = "default_settings_json";
@@ -219,6 +220,14 @@ pub fn check_repo(repo_root: &Path, base_ref: Option<&str>) -> GateReport {
 }
 
 pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateReport {
+    check_repo_with_test_binaries(repo_root, options, None)
+}
+
+pub fn check_repo_with_test_binaries(
+    repo_root: &Path,
+    options: &GateOptions,
+    test_binaries: Option<&TestBinaries>,
+) -> GateReport {
     let mut report = GateReport {
         ok: false,
         total_keys: 0,
@@ -281,7 +290,7 @@ pub fn check_repo_with_options(repo_root: &Path, options: &GateOptions) -> GateR
                 _ => None,
             })
             .collect();
-        rust_cache = run_cargo_tests(&canon_root, &cases);
+        rust_cache = run_cargo_tests(&canon_root, &cases, test_binaries);
         for entry in &reg.entries {
             if !seen_keys.insert(entry.key.clone()) {
                 errors.push(format!("{REGISTRY_PATH}: duplicate entry `{}`", entry.key));
@@ -582,7 +591,11 @@ pub(crate) fn rust_test_path_matches_target(canon_rel: &str, target_name: &str) 
     matches!(file_name, Some("main.rs" | "mod.rs")) && parent_name == Some(target_name)
 }
 
-pub(crate) fn run_cargo_tests(canon_root: &Path, cases: &BTreeSet<RustCase>) -> RustCache {
+pub(crate) fn run_cargo_tests(
+    canon_root: &Path,
+    cases: &BTreeSet<RustCase>,
+    test_binaries: Option<&TestBinaries>,
+) -> RustCache {
     let mut groups: BTreeMap<(&str, CargoTargetKind, Option<&str>), Vec<&str>> = BTreeMap::new();
     for (package, kind, target_name, test_id) in cases {
         groups
@@ -592,8 +605,15 @@ pub(crate) fn run_cargo_tests(canon_root: &Path, cases: &BTreeSet<RustCase>) -> 
     }
     let mut results = RustCache::new();
     for ((package, kind, target_name), test_ids) in groups {
-        let verdicts = run_cargo_test_group(canon_root, package, kind, target_name, &test_ids)
-            .unwrap_or_else(|e| vec![Err(e); test_ids.len()]);
+        let verdicts = run_cargo_test_group(
+            canon_root,
+            package,
+            kind,
+            target_name,
+            &test_ids,
+            test_binaries,
+        )
+        .unwrap_or_else(|e| vec![Err(e); test_ids.len()]);
         for (test_id, verdict) in test_ids.into_iter().zip(verdicts) {
             let case = (
                 package.to_string(),
@@ -620,6 +640,7 @@ fn run_cargo_test_group(
     target_kind: CargoTargetKind,
     target_name: Option<&str>,
     test_ids: &[&str],
+    test_binaries: Option<&TestBinaries>,
 ) -> Result<Vec<Result<(), String>>, String> {
     let manifest_path = canon_root.join("server-rs/Cargo.toml");
     let merged_module = match (target_kind, target_name) {
@@ -635,50 +656,36 @@ fn run_cargo_test_group(
     if !manifest_path.is_file() {
         return Err(format!("missing `{}`", manifest_path.display()));
     }
-    let mut cmd = Command::new("cargo");
-    cmd.arg("test")
-        .arg("--manifest-path")
-        .arg(&manifest_path)
-        .arg("--locked")
-        .arg("-p")
-        .arg(package);
-    if package == "af-desk-server" {
-        cmd.args(["--features", "test-support"]);
-    }
-    match target_kind {
-        CargoTargetKind::Lib => {
-            cmd.arg("--lib");
-        }
-        CargoTargetKind::Test => {
-            let name = target_name.ok_or("missing target name")?;
-            cmd.arg("--test").arg(if merged_module.is_some() {
-                MERGED_TARGET
-            } else {
-                name
-            });
-        }
-    }
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(|n| n.starts_with("CARGO_MANIFEST_") || n.starts_with("CARGO_PKG_"))
-        {
-            cmd.env_remove(name);
-        }
-    }
+    let test_target = match target_kind {
+        CargoTargetKind::Lib => None,
+        CargoTargetKind::Test if merged_module.is_some() => Some(MERGED_TARGET),
+        CargoTargetKind::Test => Some(target_name.ok_or("missing target name")?),
+    };
+    let prebuilt = test_binaries.and_then(|list| list.find(package, test_target));
+    let (mut cmd, runner, launcher) = match prebuilt {
+        Some(binary) => (
+            binary.command(&canon_root.join("server-rs/crates").join(package))?,
+            "test binary",
+            "test binary",
+        ),
+        None => (
+            cargo_test_command(&manifest_path, package, test_target),
+            "cargo",
+            "cargo test",
+        ),
+    };
     let out = cmd
-        .arg("--")
         .arg("--exact")
         .arg("--test-threads=1")
         .args(&filters)
         .env_remove("RUST_TEST_NOCAPTURE")
         .output()
-        .map_err(|e| format!("cargo test exec failed: {e}"))?;
+        .map_err(|e| format!("{launcher} exec failed: {e}"))?;
     let exit_error = (!out.status.success()).then(|| {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
         format!(
-            "cargo exited {} for `{package}`: {}",
+            "{runner} exited {} for `{package}`: {}",
             out.status,
             tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
         )
@@ -694,6 +701,26 @@ fn run_cargo_test_group(
         .zip(filter_refs.iter().zip(test_ids))
         .map(|(verdict, (filter, id))| verdict.map_err(|message| message.replace(filter, id)))
         .collect())
+}
+
+fn cargo_test_command(manifest_path: &Path, package: &str, test_target: Option<&str>) -> Command {
+    let mut cmd = Command::new("cargo");
+    remove_cargo_package_env(&mut cmd);
+    cmd.arg("test")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("--locked")
+        .arg("-p")
+        .arg(package);
+    if package == "af-desk-server" {
+        cmd.args(["--features", "test-support"]);
+    }
+    match test_target {
+        None => cmd.arg("--lib"),
+        Some(name) => cmd.arg("--test").arg(name),
+    };
+    cmd.arg("--");
+    cmd
 }
 
 fn merged_test_modules(canon_root: &Path, package: &str) -> Result<BTreeSet<String>, String> {
