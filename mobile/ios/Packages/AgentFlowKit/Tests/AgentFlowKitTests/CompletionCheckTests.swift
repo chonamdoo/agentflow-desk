@@ -9,9 +9,9 @@ import AppKit
 #endif
 
 final class CompletionCheckTests: XCTestCase {
-    private func row(_ position: Int, _ turnId: String, _ item: String) -> String {
+    private func row(_ position: Int, _ turnId: String, _ item: String, sessionId: String = "s-1") -> String {
         """
-        {"sessionId":"s-1","threadId":"th-1","turnId":"\(turnId)","position":\(position),"item":\(item),
+        {"sessionId":"\(sessionId)","threadId":"th-1","turnId":"\(turnId)","position":\(position),"item":\(item),
          "createdAt":"2026-12-22T04:00:00.000Z","updatedAt":"2026-12-22T04:00:00.000Z"}
         """
     }
@@ -41,11 +41,13 @@ final class CompletionCheckTests: XCTestCase {
         status: String? = nil,
         reason: String? = nil,
         returned: Int = 1,
-        autoTurnIds: String = #"["t-2"]"#
+        autoTurnIds: String = #"["t-2"]"#,
+        chainId: String = "cc_1",
+        itemId: String? = nil
     ) -> String {
         func quoted(_ value: String?) -> String { value.map { "\"\($0)\"" } ?? "null" }
         return """
-        {"id":"cc_1","kind":"completion_check","chainId":"cc_1","sessionId":"s-1","projectId":"proj-1","originTurnId":"t-1",
+        {"id":"\(itemId ?? chainId)","kind":"completion_check","chainId":"\(chainId)","sessionId":"s-1","projectId":"proj-1","originTurnId":"t-1",
          "state":"\(state)","status":\(quoted(status)),"reason":\(quoted(reason)),"stoppedBy":null,"stopDetail":null,
          "returnedCount":\(returned),"maxReturns":3,"commandsHash":"aaaa",
          "failures":[{"index":0,"command":"pnpm test","exitCode":1,"timedOut":false,"logTailBytes":8192},
@@ -171,6 +173,30 @@ final class CompletionCheckTests: XCTestCase {
         ])
         XCTAssertEqual(bare.messages.map(\.id), ["u-1"])
         XCTAssertEqual(bare.completionChecks, [CompletionCheck(id: "cc_2", afterMessageId: "u-1")])
+    }
+
+    func testTheSameChainIdReplacesTheEarlierValueUnderAnotherItemId() throws {
+        let loaded = try detail([
+            row(1, "t-1", check("retry_running", itemId: "item-1")),
+            row(2, "t-1", check("reported", status: "passed", itemId: "item-2"))
+        ])
+        XCTAssertEqual(loaded.completionChecks.map(\.id), ["cc_1"])
+        XCTAssertEqual(loaded.completionChecks.map(\.state), ["reported"])
+    }
+
+    func testAnotherConversationsResultIsNotShownAndNeitherHidesNorNumbersAMessage() throws {
+        let other = check("retry_running", autoTurnIds: #"["t-3","t-2"]"#, chainId: "cc_9")
+        let loaded = try detail([
+            row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+            row(2, "t-1", check("retry_running")),
+            row(3, "t-2", userMessage("u-2", "실패 로그", origin: "completion_check")),
+            row(4, "t-3", userMessage("u-3", "이어서 해 줘")),
+            row(5, "t-9", other, sessionId: "s-9"),
+            row(6, "t-9", userMessage("u-9", "다른 대화의 로그", origin: "completion_check"), sessionId: "s-9")
+        ])
+        XCTAssertEqual(loaded.completionChecks.map(\.id), ["cc_1"])
+        XCTAssertEqual(loaded.messages.map(\.id), ["u-1", "u-3"])
+        XCTAssertEqual(loaded.automaticReturns, [AutomaticReturn(id: "u-2", number: 1, afterMessageId: "u-1")])
     }
 
     func testOnlyAnAvailableCapabilityOpensTheResults() throws {
@@ -442,6 +468,17 @@ final class CompletionCheckTests: XCTestCase {
         XCTAssertEqual(limited.title, "검사 실패")
         XCTAssertEqual(limited.tone, .idle)
         XCTAssertEqual(limited.detail, "자동으로 고치지 않았어요. 이어서 말하면 고칠 수 있어요.")
+    }
+
+    func testACommandThatFailedStaysMarkedFailedWhenTheCardIsNotRed() {
+        let limited = reported(
+            "failed",
+            reason: "retry_unavailable",
+            stopDetail: "unattended_write_unavailable",
+            failures: [CompletionCheckFailure(command: "pnpm test", exitCode: 1)]
+        )
+        XCTAssertEqual(limited.tone, .idle)
+        XCTAssertEqual(limited.failures, [CompletionCheckRow("pnpm test", note: "마지막 결과 · 종료 코드 1", value: "실패")])
     }
 
     func testEveryReasonAndEveryStopHasItsOwnWords() {

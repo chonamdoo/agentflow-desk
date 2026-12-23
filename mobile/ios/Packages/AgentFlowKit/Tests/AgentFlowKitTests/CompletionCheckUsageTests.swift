@@ -165,7 +165,14 @@ final class CompletionCheckUsageTests: XCTestCase {
             (nil, unread),
             ((500, "{}"), unread),
             (body("", sessionId: "s-2"), unread),
-            (refusal(500, "internal", "usage ledger is busy"), "usage ledger is busy"),
+            (refusal(500, "internal", "usage ledger is busy"), "처리하지 못했습니다 (internal)"),
+            (refusal(500, "internal", "사용량 기록이 잠겨 있어요."), "사용량 기록이 잠겨 있어요."),
+            ((500, #"{"error":{"message":"usage ledger is busy"}}"#), unread),
+            (
+                refusal(404, "session_not_found", "session s-1 not found"),
+                "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
+            ),
+            (refusal(409, "estop_active", "estop is active"), "전체 봇 멈춤이 켜져 있어 실행할 수 없습니다."),
             (
                 refusal(403, "mobile_scope_denied", "scope denied"),
                 "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요."
@@ -350,7 +357,83 @@ final class CompletionCheckUsageTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOnlyAFailedReadIsAskedForAgain() async throws {
+        let known = one
+        let asked = AskedSessions()
+        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { scope in
+            await asked.add(scope.sessionID)
+            if await asked.ids.count == 1 { throw URLError(.networkConnectionLost) }
+            return known
+        })
+        let reading = CompletionCheckUsageReading()
+        func request() -> CompletionCheckUsageRequest {
+            CompletionCheckUsageRequest(
+                source: source, sessionId: "s-1", checks: [check("cc_1", "t-2")], attempt: reading.attempt
+            )
+        }
+        await reading.read(request(), from: source)
+        XCTAssertNil(reading.current(for: request()))
+        XCTAssertFalse(reading.isReading(request()))
+        reading.retryIfFailed()
+        XCTAssertTrue(reading.isReading(request()))
+        await reading.read(request(), from: source)
+        XCTAssertEqual(reading.current(for: request()), known)
+        reading.retryIfFailed()
+        XCTAssertFalse(reading.isReading(request()))
+    }
+
     #if os(macOS)
+    @MainActor
+    func testComingBackToTheAppReadsAFailedAmountOnceMore() async throws {
+        let known = one
+        let asked = AskedSessions()
+        let source = ComposerUsageSource(profile: try host(), repository: UsageReader { scope in
+            await asked.add(scope.sessionID)
+            if await asked.ids.count == 1 { throw URLError(.networkConnectionLost) }
+            return known
+        })
+        let projects = ProjectsStore(
+            initialState: ProjectsState(serverCapabilities: .allAvailable), reducer: ProjectsReducer()
+        ) { _, _ in }
+        let store = ProjectSessionStore(
+            initialState: state("s-1", [check("cc_1", "t-2")]), reducer: ProjectSessionReducer()
+        ) { _, _ in }
+        func view(_ phase: ScenePhase) -> some View {
+            ProjectSessionView(sessionId: "s-1", projectName: "", initialTitle: "", store: store, projectsStore: projects)
+                .environment(\.composerUsageSource, source)
+                .environment(\.scenePhase, phase)
+                .frame(width: 390, height: 640)
+        }
+        let hosted = NSHostingView(rootView: view(.active))
+        hosted.frame = NSRect(x: 0, y: 0, width: 390, height: 640)
+        let window = NSWindow(contentRect: hosted.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosted
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        func show(_ phase: ScenePhase, expecting total: Int) async throws -> Int {
+            hosted.rootView = view(phase)
+            hosted.layoutSubtreeIfNeeded()
+            let deadline = Date(timeIntervalSinceNow: 5)
+            while await asked.ids.count < total, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            return await asked.ids.count
+        }
+        let opened = try await show(.active, expecting: 1)
+        XCTAssertEqual(opened, 1)
+        _ = try await show(.background, expecting: 1)
+        let returned = try await show(.active, expecting: 2)
+        XCTAssertEqual(returned, 2)
+        _ = try await show(.background, expecting: 2)
+        let again = try await show(.active, expecting: 2)
+        XCTAssertEqual(again, 2)
+    }
+
     @MainActor
     private func state(_ session: String, _ checks: [CompletionCheck], messages: [String] = ["a-1"]) -> ProjectSessionState {
         var state = ProjectSessionState(
