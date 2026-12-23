@@ -2583,7 +2583,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
         .send(
             "POST",
             &format!("/api/bots/{bot_id}/messages"),
-            Some(&json!({ "content": "should fail pricing", "effort": "low", "clientMessageId": "cm-pa-exec" })),
+            Some(&json!({ "content": "should fail pricing", "clientMessageId": "cm-pa-exec" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{sent}");
