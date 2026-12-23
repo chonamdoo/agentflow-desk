@@ -2328,3 +2328,234 @@ async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
     .await;
     assert!(fx.af_calls("resume").is_empty());
 }
+
+fn a_workflow_now_and_one_after_a_choice() -> Value {
+    json!([
+        slice(
+            "now",
+            "claude",
+            json!({
+                "completion": "checks", "composition": "bugfix",
+                "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test"
+            })
+        ),
+        slice("look", "claude", json!({ "completion": "human_choice" })),
+        slice(
+            "later",
+            "claude",
+            json!({
+                "completion": "checks", "composition": "bugfix", "dependsOn": ["look"],
+                "ownedPaths": ["src/b.rs"], "acceptanceCommand": "cargo test"
+            })
+        ),
+    ])
+}
+
+#[tokio::test]
+async fn a_work_plan_with_a_workflow_waits_for_a_screen_that_shows_it() {
+    let fx = Fx::start("workflow-shown").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let options = json!([
+        { "title": "첫째 안", "format": "svg", "content": "<svg id='first'/>" },
+        { "title": "둘째 안", "format": "svg", "content": "<svg id='second'/>" }
+    ]);
+    fx.rule(
+        "# look",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "안을 골라 주세요", "options": options })
+        )]),
+    );
+    let plan = fx
+        .plan(&desk, a_workflow_now_and_one_after_a_choice())
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(3),
+        "{plan}"
+    );
+    let pending = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    let chosen: Vec<Option<&str>> = pending["batches"][0]["slices"]
+        .as_array()
+        .expect("slices")
+        .iter()
+        .map(|slice| slice["composition"]["selector"].as_str())
+        .collect();
+    assert_eq!(chosen, [Some("bugfix"), None, Some("bugfix")], "{pending}");
+
+    let approve = format!(
+        "/api/projects/{}/swarm/batches/{}/approve",
+        desk.project_id,
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let sha = &plan["data"]["plan_sha"];
+    for body in [
+        json!({ "planSha": sha }),
+        json!({ "planSha": sha, "compositionsShown": false }),
+    ] {
+        fx.refused(
+            Method::POST,
+            &approve,
+            Some(body),
+            (StatusCode::CONFLICT, "composition_not_shown"),
+        )
+        .await;
+    }
+    let held_back = fx
+        .until_status(
+            &desk,
+            &[
+                ("now", "not_started", Some("plan_not_approved")),
+                ("look", "not_started", Some("plan_not_approved")),
+                ("later", "not_started", Some("plan_not_approved")),
+            ],
+        )
+        .await;
+    assert!(
+        fx.af_calls("start").is_empty(),
+        "{:?}",
+        fx.af_calls("start")
+    );
+    assert!(
+        held_back["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .all(|task| task["sessionId"].is_null()),
+        "{held_back:#}"
+    );
+
+    fx.ok(
+        Method::POST,
+        &approve,
+        Some(json!({ "planSha": sha, "compositionsShown": true })),
+    )
+    .await;
+    let chosen_next = fx
+        .until_status(
+            &desk,
+            &[
+                ("now", "running", None),
+                ("look", "needs_review", Some("result")),
+                ("later", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    assert_eq!(fx.af_calls("start").len(), 1, "{:?}", fx.af_calls("start"));
+    let (status, answered) = fx
+        .answer(
+            &task(&chosen_next, "look"),
+            json!({ "kind": "answer", "answers": { "choice": ["option-1"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let all = fx.until_status(&desk, &[("later", "running", None)]).await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for (start, slice_ref) in starts.iter().zip(["now", "later"]) {
+        let origin = format!(
+            "--origin card:{} ",
+            task(&all, slice_ref)["id"].as_str().expect("task id")
+        );
+        assert!(start.contains(&origin), "{slice_ref}: {start}");
+        assert!(start.contains(" --composition bugfix "), "{start}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
+    let fx = Fx::start("workflow-no-checks").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let approval = |name: &str, extra: Value| {
+        let mut fields = json!({ "completion": "human_approval" });
+        for (key, value) in extra.as_object().expect("extra") {
+            fields[key] = value.clone();
+        }
+        slice(name, "claude", fields)
+    };
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let says_what_to_do = |refused: &Value| {
+        let message = refused["error"]["message"].as_str().expect("message");
+        assert!(message.contains("remove `composition`"), "{message}");
+        assert!(message.contains("check"), "{message}");
+    };
+
+    let refused = fx
+        .plan(
+            &desk,
+            json!([
+                approval("one", json!({ "composition": "bugfix" })),
+                approval("two", json!({}))
+            ]),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
+    says_what_to_do(&refused);
+    let saved = fx.ok(Method::GET, &batches, None).await;
+    assert_eq!(saved["batches"], json!([]), "{saved}");
+    assert_eq!(fx.tasks(&desk).await["tasks"], json!([]));
+
+    let plan = fx
+        .plan(
+            &desk,
+            json!([approval("one", json!({})), approval("two", json!({}))]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let before = fx.ok(Method::GET, &batches, None).await;
+    let edited = |name: &str, extra: Value| {
+        let mut body = json!({
+            "ref": name,
+            "task": format!("{name} 작업을 해요"),
+            "ownedPaths": [],
+            "acceptanceCommand": "",
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+        });
+        for (key, value) in extra.as_object().expect("extra") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let refused = fx
+        .refused(
+            Method::PATCH,
+            &format!(
+                "{batches}/{}",
+                plan["data"]["plan_id"].as_str().expect("plan id")
+            ),
+            Some(json!({
+                "planSha": plan["data"]["plan_sha"],
+                "slices": [
+                    edited("one", json!({ "composition": "bugfix" })),
+                    edited("two", json!({})),
+                ],
+            })),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+        )
+        .await;
+    says_what_to_do(&refused);
+    let after = fx.ok(Method::GET, &batches, None).await;
+    assert_eq!(after["batches"][0]["planSha"], plan["data"]["plan_sha"]);
+    assert_eq!(
+        after["batches"][0]["slices"],
+        before["batches"][0]["slices"]
+    );
+    assert!(
+        fx.af_calls("start").is_empty(),
+        "{:?}",
+        fx.af_calls("start")
+    );
+}
