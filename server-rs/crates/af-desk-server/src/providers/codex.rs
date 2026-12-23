@@ -221,6 +221,7 @@ impl ProviderAdapter for CodexAdapter {
             dir: ".codex",
             blocked_files: &["auth.json"],
         }),
+        login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
             subscription_env_removals: &[

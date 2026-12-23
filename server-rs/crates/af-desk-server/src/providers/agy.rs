@@ -43,10 +43,11 @@ use crate::providers::drivers::{
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport,
+    UsageMode,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -126,6 +127,10 @@ impl ProviderAdapter for AgyAdapter {
             project_legacy_file: None,
         }),
         config_root: None,
+        login_store: Some(LoginStoreSpec {
+            home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
+            files: &["oauth_creds.json"],
+        }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::AgyHome,
             subscription_env_removals: &[

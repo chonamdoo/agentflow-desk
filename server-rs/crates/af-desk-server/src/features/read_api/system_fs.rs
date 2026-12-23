@@ -75,7 +75,7 @@ pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
             }
         }
     }
-    af_protocol::policy::is_forbidden_config_filename(&rel.to_string_lossy())
+    crate::policy_shadow::is_forbidden_config_filename(&rel.to_string_lossy())
 }
 
 pub(crate) fn is_forbidden_read_config_target(
