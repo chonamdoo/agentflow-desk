@@ -8,7 +8,7 @@ use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::request::Parts;
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::approved_recall::{
     RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_for_request,
@@ -21,7 +21,8 @@ use crate::mobile_project_scope::{
     Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
     project_binding, room_binding, session_binding,
 };
-use crate::routes_batch1::run_db;
+use crate::mobile_project_writes::{Refusal, foreign_write_refusal};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_error_opts;
@@ -64,6 +65,7 @@ pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
 pub(crate) struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
+    pub body: &'a Bytes,
     pub actor: &'a str,
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
@@ -72,10 +74,32 @@ pub(crate) struct GuardedRequest<'a> {
     pub skip_csp: bool,
 }
 
+impl GuardedRequest<'_> {
+    fn deny(&self, refusal: &Refusal) -> Box<Response<Full<Bytes>>> {
+        Box::new(json_error_opts(
+            refusal.status,
+            refusal.code,
+            &refusal.message,
+            self.csp_host,
+            self.skip_csp,
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Authorized {
     pub scope: RecallProjectScope,
     pub strip_foreign_items: bool,
+}
+
+fn pass(
+    scope: RecallProjectScope,
+    strip_foreign_items: bool,
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+    Ok(Authorized {
+        scope,
+        strip_foreign_items,
+    })
 }
 
 pub(crate) async fn authorize(
@@ -93,24 +117,9 @@ pub(crate) async fn authorize(
         }
     })
     .map_err(|err| Box::new(err.into_response(req.csp_host, req.skip_csp)))?;
-    let pass = |scope, strip_foreign_items| {
-        Ok(Authorized {
-            scope,
-            strip_foreign_items,
-        })
-    };
     if !scope.is_restricted() || !req.path.starts_with("/api/") {
         return pass(scope, false);
     }
-    let deny = |status, code, message: &str| {
-        Box::new(json_error_opts(
-            status,
-            code,
-            message,
-            req.csp_host,
-            req.skip_csp,
-        ))
-    };
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     let policy = classify_mobile_read_route(req.path).map(|entry| entry.policy);
     let denied = match policy {
@@ -121,12 +130,55 @@ pub(crate) async fn authorize(
         Some(_) => false,
     };
     if denied {
-        return Err(deny(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "This endpoint is not permitted for a project-scoped mobile session.",
-        ));
+        return Err(req.deny(&Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
+            message: "This endpoint is not permitted for a project-scoped mobile session."
+                .to_string(),
+        }));
     }
+    let authorized = authorize_resource(&req, scope, policy, is_read).await?;
+    if !is_read {
+        refuse_foreign_write(&req, &authorized.scope).await?;
+    }
+    Ok(authorized)
+}
+
+async fn refuse_foreign_write(
+    req: &GuardedRequest<'_>,
+    scope: &RecallProjectScope,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let Some(db) = req.db else {
+        return Ok(());
+    };
+    let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
+    let query = json!(parse_query_map(req.parts.uri.query()));
+    let refusal = run_db(db, move |db| {
+        foreign_write_refusal(db, &scope, &path, query, &body)
+    })
+    .await;
+    let refusal = match refusal {
+        Ok(None) => return Ok(()),
+        Ok(Some(refusal)) => refusal,
+        Err(_) => scope_unknown(),
+    };
+    Err(req.deny(&refusal))
+}
+
+fn scope_unknown() -> Refusal {
+    Refusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "internal_error",
+        message: "The project scope of this request could not be checked.".to_string(),
+    }
+}
+
+async fn authorize_resource(
+    req: &GuardedRequest<'_>,
+    scope: RecallProjectScope,
+    policy: Option<MobileReadScopePolicy>,
+    is_read: bool,
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let must_be_visible = policy == Some(MobileReadScopePolicy::ProjectScopedResource);
     if (is_read && !must_be_visible) || (!is_read && handler_checks_write_scope(req.path)) {
         return pass(scope, is_orchestrator_path(req.path));
@@ -136,18 +188,23 @@ pub(crate) async fn authorize(
     };
     let is_shared = matches!(resource, BoundResource::Bot(_) | BoundResource::Room(_));
     let quote_gated = is_quote_gated_path(req.path, is_read);
-    let (status, code, message) = if quote_gated {
-        (
-            StatusCode::FORBIDDEN,
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-            "This session is not permitted to access this conversation.".to_string(),
-        )
+    let refusal = if quote_gated {
+        Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+            message: "This session is not permitted to access this conversation.".to_string(),
+        }
+    } else if !is_read && is_session_git_path(req.path) {
+        Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: "project_forbidden",
+            message: "This session is not permitted to access this project.".to_string(),
+        }
     } else {
-        let (code, message) = resource.not_found();
-        (StatusCode::NOT_FOUND, code, message)
+        resource.not_found()
     };
     let Some(db) = req.db else {
-        return Err(deny(status, code, &message));
+        return Err(req.deny(&refusal));
     };
     let check_scope = scope.clone();
     let binding = run_db(db, move |db| {
@@ -158,13 +215,17 @@ pub(crate) async fn authorize(
         Ok(Binding::Visible) => pass(scope, is_shared),
         Ok(Binding::Projectless) => pass(scope, true),
         Ok(Binding::Missing) if !is_read && !quote_gated => pass(scope, false),
-        Ok(_) => Err(deny(status, code, &message)),
-        Err(_) => Err(deny(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The project scope of this request could not be checked.",
-        )),
+        Ok(_) => Err(req.deny(&refusal)),
+        Err(_) => Err(req.deny(&scope_unknown())),
     }
+}
+
+fn is_session_git_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "sessions", _, "git", "commit" | "push"]
+    )
 }
 
 fn handler_checks_write_scope(path: &str) -> bool {
@@ -227,7 +288,7 @@ fn is_quote_gated_path(path: &str, is_read: bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BoundResource {
+pub(crate) enum BoundResource {
     Project(String),
     Session(String),
     Bot(String),
@@ -265,16 +326,17 @@ impl BoundResource {
         }
     }
 
-    fn not_found(&self) -> (&'static str, String) {
-        match self {
+    pub(crate) fn not_found(&self) -> Refusal {
+        let (code, message) = match self {
             Self::Project(id) => ("project_not_found", format!("No project {id}")),
             Self::Session(id) => ("session_not_found", format!("No such session {id}")),
             Self::Bot(id) => ("bot_not_found", format!("Bot {id} not found")),
             Self::Room(id) => ("room_not_found", format!("No room {id}")),
-        }
+        };
+        Refusal::missing(code, message)
     }
 
-    fn binding(
+    pub(crate) fn binding(
         &self,
         db: &DeskDb,
         aliases: &Registry,
@@ -359,6 +421,18 @@ mod tests {
             ("/api/sessions/s1/items/i1/output", true, false),
         ] {
             assert_eq!(is_quote_gated_path(path, is_read), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_session_commits_and_pushes_answer_project_forbidden() {
+        for (path, expected) in [
+            ("/api/sessions/s1/git/commit", true),
+            ("/api/sessions/s1/git/push", true),
+            ("/api/sessions/s1/git/status", false),
+            ("/api/sessions/s1", false),
+        ] {
+            assert_eq!(is_session_git_path(path), expected, "{path}");
         }
     }
 

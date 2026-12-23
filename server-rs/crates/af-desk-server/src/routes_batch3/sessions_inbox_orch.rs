@@ -1696,6 +1696,7 @@ async fn handle_home_project_request(
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
     let sha = raw_sha256.clone();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
     let planned = run_db(ctx.db, move |db| {
         let registry = Registry::aliases(db)?;
         let resolution = match target_project_id {
@@ -1708,7 +1709,9 @@ async fn handle_home_project_request(
                     target_epoch: epoch,
                 })
             }
-            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default(), |id| {
+                scope.allows(Some(id), &registry)
+            })?,
         };
         match resolution {
             TargetResolution::Exact(target) => {

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 use af_desk_db::{AutomationRecord, BotOwned, DbError, DeskDb, EventRecord, InboxItemRecord};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::EphemeralEvent;
@@ -1564,6 +1564,10 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
         policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
     },
     RealtimeFramePolicyEntry {
+        frame_type: "work_tasks",
+        policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
+    },
+    RealtimeFramePolicyEntry {
         frame_type: "inbox",
         policy: RealtimeFrameScopePolicy::ScopedInboxItems,
     },
@@ -1641,7 +1645,7 @@ impl Binding {
     }
 }
 
-fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
+pub(crate) fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
     match res {
         Ok(value) => Ok(Some(value)),
         Err(DbError::NotFound { .. }) => Ok(None),
@@ -1719,7 +1723,7 @@ pub(crate) fn room_binding(
     Ok(Binding::of_owners(bindings, aliases, scope))
 }
 
-fn automation_binding(
+pub(crate) fn automation_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1766,7 +1770,7 @@ pub(crate) fn retain_automations(
     Ok(())
 }
 
-fn automation_run_binding(
+pub(crate) fn automation_run_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1788,6 +1792,67 @@ pub(crate) fn automation_run_in_scope(
     run_id: &str,
 ) -> Result<bool, DbError> {
     Ok(!scope.is_restricted() || automation_run_binding(db, aliases, scope, run_id)?.permits())
+}
+
+pub(crate) fn default_project_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+) -> Result<String, DbError> {
+    db.list_projects(false)?
+        .into_iter()
+        .map(|project| project.id)
+        .find(|id| scope.allows(Some(id), aliases))
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: "No project is available to this session".to_string(),
+        })
+}
+
+pub(crate) fn keep_automation_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    automation: &mut Value,
+) -> Result<(), DbError> {
+    if !scope.is_restricted()
+        || !crate::automation_engine::runs_in_every_project(&automation["target"])
+    {
+        return Ok(());
+    }
+    let project_id = default_project_in_scope(db, aliases, scope)?;
+    if let Some(fields) = automation.as_object_mut() {
+        fields.insert(
+            "target".to_string(),
+            json!({ "type": "project", "projectId": project_id }),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_settings_projects(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    settings: &Value,
+) -> Result<(), DbError> {
+    let Value::Object(fields) = settings else {
+        return Ok(());
+    };
+    for (key, child) in fields {
+        if key == "projects"
+            && let Value::Object(by_project) = child
+            && let Some(id) = by_project
+                .keys()
+                .find(|id| !scope.allows(Some(id), aliases))
+        {
+            return Err(DbError::NotFound {
+                code: "project_not_found",
+                message: format!("No project {id}"),
+            });
+        }
+        check_settings_projects(aliases, scope, child)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn owner_bot_in_scope(
@@ -1904,6 +1969,25 @@ pub(crate) fn filter_settings_value(
             }
         }
         _ => {}
+    }
+}
+
+pub(crate) fn keep_hidden_budgets(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    stored: &Value,
+    change: &mut Value,
+) {
+    if !scope.is_restricted() {
+        return;
+    }
+    let hidden = stored["budgets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)));
+    if let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) {
+        budgets.extend(hidden.cloned());
     }
 }
 
@@ -2203,7 +2287,7 @@ fn retain_automations_in_scope(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum OwnerKind {
+pub(crate) enum OwnerKind {
     Project,
     NamedProject,
     Session,
@@ -2212,7 +2296,7 @@ enum OwnerKind {
 }
 
 impl OwnerKind {
-    fn of_key(key: &str) -> Option<Self> {
+    pub(crate) fn of_key(key: &str) -> Option<Self> {
         let key = key.replace('_', "").to_ascii_lowercase();
         let key = key.strip_suffix('s').unwrap_or(&key);
         if key == "project" {

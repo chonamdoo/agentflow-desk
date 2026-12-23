@@ -25,6 +25,7 @@ use crate::artifact_security::{
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -646,7 +647,8 @@ pub async fn handle(
         return Some(crate::routes_batch1::usage::handle_usage_breakdown(&b1, params).await);
     }
     if path == "/usage/settings" && *method == Method::PUT {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let b1 = ctx.as_batch1();
+        let mut body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -659,6 +661,18 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let aliases = match run_db(ctx.db, Registry::aliases).await {
+            Ok(aliases) => aliases,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if scope.is_restricted() {
+            if body.get("budgets").is_none() {
+                body["budgets"] = json!([]);
+            }
+            let stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
+            crate::mobile_project_scope::keep_hidden_budgets(&aliases, &scope, &stored, &mut body);
+        }
         if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -668,12 +682,16 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let b1 = ctx.as_batch1();
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| Ok(db.usage_settings(Some(&data_dir)))).await;
         return Some(match res {
-            Ok(settings) => {
-                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+            Ok(mut saved) => {
+                crate::mobile_project_scope::filter_settings_value(
+                    &aliases,
+                    &scope,
+                    &mut saved.settings,
+                );
+                json_response_opts(StatusCode::OK, &saved, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -1163,6 +1181,7 @@ fn automation_response(
     data_dir: Option<&Path>,
     mut auto: AutomationRecord,
     project: Option<&str>,
+    scope: &RecallProjectScope,
 ) -> Result<Value, DbError> {
     if let Some(dir) = data_dir {
         let mut items = crate::automation_engine::build_automation_list_items(
@@ -1170,6 +1189,7 @@ fn automation_response(
             Some(dir),
             std::slice::from_ref(&auto),
             project,
+            scope,
         )?;
         let mut item = items.pop().unwrap_or_else(|| json!({}));
         public_automation_item(aliases, &mut item);
@@ -1227,6 +1247,7 @@ async fn handle_automations(
                             Some(&data_dir),
                             &list,
                             project_filter.as_deref(),
+                            &scope,
                         )?;
                         for item in &mut items {
                             public_automation_item(&aliases, item);
@@ -1270,11 +1291,20 @@ async fn handle_automations(
                     };
                 let create_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     storage_automation_target(&aliases, &mut resolved);
+                    keep_automation_in_scope(db, &aliases, &scope, &mut resolved)?;
                     let auto = db.create_automation_with_actor(&resolved, &create_actor)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 Some(match res {
@@ -1332,9 +1362,15 @@ async fn handle_automations(
                 None => None,
             };
             let import_actor = ctx.actor.to_string();
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
-                let pid = storage_filter(&aliases, pid);
+                let pid = match storage_filter(&aliases, pid) {
+                    None if scope.is_restricted() => {
+                        Some(default_project_in_scope(db, &aliases, &scope)?)
+                    }
+                    pid => pid,
+                };
                 let (mut created, failed) = crate::automation_engine::import_sharing_source(
                     db,
                     &source,
@@ -1387,11 +1423,13 @@ async fn handle_automations(
             }
         };
         let import_actor = ctx.actor.to_string();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let mut items = items;
             for item in &mut items {
                 storage_automation_target(&aliases, item);
+                keep_automation_in_scope(db, &aliases, &scope, item)?;
             }
             let mut imported = db.import_automations_with_actor(&items, &import_actor)?;
             for auto in &mut imported {
@@ -1550,10 +1588,17 @@ async fn handle_automations(
     }
     if path == "/automations/reload" && *method == Method::POST {
         let data_dir = ctx.data_dir.to_path_buf();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
-            let (count, mut items) =
-                crate::automation_engine::build_automation_list_response(db, Some(&data_dir))?;
+            let mut list = db.list_automations()?;
+            crate::mobile_project_scope::retain_automations(db, &aliases, &scope, &mut list)?;
+            let (count, mut items) = crate::automation_engine::build_automation_list_response(
+                db,
+                Some(&data_dir),
+                &list,
+                &scope,
+            )?;
             for item in &mut items {
                 public_automation_item(&aliases, item);
             }
@@ -1613,11 +1658,13 @@ async fn handle_automations(
                 realtime: Arc::clone(&server_state.batch4_state),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
-            let mut runs = crate::automation_engine::dispatch_automation_event(
+            let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+            let (mut runs, _) = crate::automation_engine::dispatch_automation_event_with_outcome(
                 &runtime,
                 event_type,
                 pid.as_deref(),
                 &payload,
+                &scope,
             )
             .await;
             for run in &mut runs {
@@ -1941,7 +1988,14 @@ async fn handle_automations(
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let auto = automation_for_phone(db, &aliases, &scope, &id)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -1981,13 +2035,24 @@ async fn handle_automations(
                 let patch_actor = ctx.actor.to_string();
                 let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let mut body = body;
                     storage_automation_target(&aliases, &mut body);
+                    if body.get("target").is_some() {
+                        keep_automation_in_scope(db, &aliases, &scope, &mut body)?;
+                    }
                     let auto =
                         db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -2038,6 +2103,7 @@ async fn handle_automations(
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let project_id = storage_filter(&aliases, project_id);
@@ -2058,6 +2124,7 @@ async fn handle_automations(
                         format_list.then_some(&data_dir),
                         auto,
                         project_id.as_deref(),
+                        &scope,
                     )
                 })
                 .await;
@@ -2091,6 +2158,16 @@ async fn handle_automations(
                         .map(str::trim)
                         .map(ToString::to_string),
                 );
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+                let run_id = id.clone();
+                let pid = match run_db(ctx.db, move |db| {
+                    crate::automation_engine::automation_run_project(db, &scope, &run_id, pid)
+                })
+                .await
+                {
+                    Ok(pid) => pid,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
                 let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
                 let conflict = body.get("conflict").filter(|v| !v.is_null()).cloned();
                 let context = body.get("context").filter(|v| !v.is_null()).cloned();
@@ -2246,6 +2323,7 @@ async fn handle_automations(
                     .map(str::to_owned);
                 let data_dir = ctx.data_dir.to_path_buf();
                 let action_kind = sub.unwrap_or_default().to_string();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let pid = storage_filter(&aliases, pid);
@@ -2290,8 +2368,14 @@ async fn handle_automations(
                             Ok(json!({ "ok": true, "next": matched }))
                         }
                     } else {
-                        let mut out =
-                            automation_response(db, &aliases, Some(&data_dir), auto, scope_pid)?;
+                        let mut out = automation_response(
+                            db,
+                            &aliases,
+                            Some(&data_dir),
+                            auto,
+                            scope_pid,
+                            &scope,
+                        )?;
                         if let Some(obj) = out.as_object_mut() {
                             obj.insert("ok".to_string(), json!(true));
                         }
@@ -2330,22 +2414,29 @@ async fn handle_automations(
             (&Method::POST, Some("duplicate")) => {
                 let dup_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
+                let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let orig = db.get_automation(&id)?;
-                    let auto = db.create_automation_with_actor(
-                        &json!({
-                            "name": format!("{} (copy)", orig.name),
-                            "description": orig.description,
-                            "enabled": false,
-                            "trigger": orig.trigger,
-                            "action": orig.action,
-                            "target": orig.target,
-                            "guards": orig.guards,
-                        }),
-                        &dup_actor,
-                    )?;
-                    automation_response(db, &aliases, format_list.then_some(&data_dir), auto, None)
+                    let mut copy = json!({
+                        "name": format!("{} (copy)", orig.name),
+                        "description": orig.description,
+                        "enabled": false,
+                        "trigger": orig.trigger,
+                        "action": orig.action,
+                        "target": orig.target,
+                        "guards": orig.guards,
+                    });
+                    keep_automation_in_scope(db, &aliases, &scope, &mut copy)?;
+                    let auto = db.create_automation_with_actor(&copy, &dup_actor)?;
+                    automation_response(
+                        db,
+                        &aliases,
+                        format_list.then_some(&data_dir),
+                        auto,
+                        None,
+                        &scope,
+                    )
                 })
                 .await;
                 return Some(match res {

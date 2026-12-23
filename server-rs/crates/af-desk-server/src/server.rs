@@ -4208,6 +4208,7 @@ async fn dispatch_authenticated(
         crate::mobile_project_guard::authorize(crate::mobile_project_guard::GuardedRequest {
             parts: &args.parts,
             path: &args.decoded_path,
+            body: &args.body_bytes,
             actor: &args.actor,
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),

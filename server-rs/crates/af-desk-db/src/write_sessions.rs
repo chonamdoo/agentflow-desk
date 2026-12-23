@@ -628,6 +628,27 @@ pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
+impl DeskDb {
+    pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
+        let folders = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, path FROM projects \
+                 UNION SELECT project_id, worktree_path FROM sessions \
+                 WHERE project_id IS NOT NULL AND worktree_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(folders
+            .into_iter()
+            .filter(|(_, folder)| project_path_covers_cwd(folder, candidate))
+            .max_by_key(|(_, folder)| Path::new(folder).components().count())
+            .map(|(project_id, _)| project_id))
+    }
+}
+
 pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),

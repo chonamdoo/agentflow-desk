@@ -44,6 +44,7 @@ pub mod mcp_marketplace_runtime;
 pub mod mcp_schema_compat;
 mod mobile_project_guard;
 pub mod mobile_project_scope;
+mod mobile_project_writes;
 pub mod model_discovery;
 pub mod oncall_repro;
 pub mod oncall_repro_switch;
