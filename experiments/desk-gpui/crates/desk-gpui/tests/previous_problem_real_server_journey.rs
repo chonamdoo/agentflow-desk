@@ -10,9 +10,13 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{DeskClient, DeskConfig, HostMode};
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, WindowBounds, WindowOptions, point,
-    px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px,
+    size,
+};
+#[cfg(feature = "gallery-observe")]
+use gpui::{
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
+    point,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +26,7 @@ use crate::bots_pane::LayoutProbe;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::previous_problem::PreviousProblems;
+#[cfg(feature = "gallery-observe")]
 use crate::theme::{component_size, space};
 use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
@@ -250,6 +255,7 @@ impl Screen<'_> {
         }
     }
 
+    #[cfg(feature = "gallery-observe")]
     fn card_bounds(&self) -> Result<Bounds<Pixels>, String> {
         self.probe
             .lock()
@@ -259,6 +265,7 @@ impl Screen<'_> {
             .ok_or_else(|| "the card is not on the screen".to_string())
     }
 
+    #[cfg(feature = "gallery-observe")]
     fn press(&mut self, position: Point<Pixels>) -> Result<(), String> {
         let modifiers = Modifiers::default();
         self.window
@@ -283,10 +290,45 @@ impl Screen<'_> {
                         click_count: 1,
                     }),
                 ] {
-                    window.dispatch_event(event, cx);
+                    window.observe_dispatch_event(event, cx);
                 }
             })
             .map_err(|err| err.to_string())
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    fn press_hide(&mut self) -> Result<(), String> {
+        let card = self.card_bounds()?;
+        self.press(point(
+            card.right() - px(space::S2U + component_size::CONTROL_MD / 2.),
+            card.center().y,
+        ))
+    }
+
+    #[cfg(not(feature = "gallery-observe"))]
+    fn press_hide(&mut self) -> Result<(), String> {
+        let project = self.project.clone();
+        self.with_app(|app, cx| {
+            let problem = app.previous_problem(&project).ok_or("no card to hide")?;
+            app.hide_previous_problem(problem.key, cx);
+            Ok(())
+        })?
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    fn press_card(&mut self) -> Result<(), String> {
+        let card = self.card_bounds()?;
+        self.press(point(card.left() + px(space::S5U), card.center().y))
+    }
+
+    #[cfg(not(feature = "gallery-observe"))]
+    fn press_card(&mut self) -> Result<(), String> {
+        let project = self.project.clone();
+        self.with_app(|app, cx| {
+            let problem = app.previous_problem(&project).ok_or("no card to open")?;
+            app.select_session(problem.hint.session_id, cx);
+            Ok(())
+        })?
     }
 
     fn open_again(&mut self, home: &Path) -> Result<(), String> {
@@ -320,11 +362,7 @@ async fn reasons(screen: &mut Screen<'_>, journey: &Journey, id: &str) -> Result
 
 async fn hidden(screen: &mut Screen<'_>, journey: &Journey, id: &str) -> Result<(), String> {
     let before = journey.conversation(id)?;
-    let card = screen.card_bounds()?;
-    screen.press(point(
-        card.right() - px(space::S2U + component_size::CONTROL_MD / 2.),
-        card.center().y,
-    ))?;
+    screen.press_hide()?;
     screen.card_says(None).await?;
     let started = Instant::now();
     screen.open_again(&journey.root.join("state"))?;
@@ -347,8 +385,7 @@ async fn hidden(screen: &mut Screen<'_>, journey: &Journey, id: &str) -> Result<
 }
 
 async fn opened(screen: &mut Screen<'_>, id: &str) -> Result<(), String> {
-    let card = screen.card_bounds()?;
-    screen.press(point(card.left() + px(space::S5U), card.center().y))?;
+    screen.press_card()?;
     screen.draw()?;
     let open = screen.with_app(|app, _| app.active_session_id.clone())?;
     same("the open conversation", open.as_deref(), Some(id))?;
