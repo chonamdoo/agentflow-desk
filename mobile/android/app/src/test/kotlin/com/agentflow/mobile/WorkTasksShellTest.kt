@@ -47,6 +47,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,6 +82,8 @@ class WorkTasksShellTest {
     @Volatile private var proposed = false
     @Volatile private var plansStatus = 200
     @Volatile private var tasksStatus = 200
+    @Volatile private var dropTasks = false
+    @Volatile private var noTasks = false
     @Volatile private var alreadyDone = false
     @Volatile private var archived = false
     @Volatile private var stopFails = true
@@ -189,6 +192,11 @@ class WorkTasksShellTest {
                            "capabilities":{"schema":1,"items":{"sessions.pm_work_tasks":{"state":"$capability"}}}}""",
                     )
                     path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
+                    path == "/api/sessions/s-pm/work-tasks" && dropTasks ->
+                        MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    path == "/api/sessions/s-pm/work-tasks" && noTasks -> MockResponse().setBody(
+                        """{"schema":"desk-work-tasks/1","sessionId":"s-pm","projectId":"p","revision":"$revision","pm":{"answerCount":0},"tasks":[]}""",
+                    )
                     path == "/api/sessions/s-pm/work-tasks" -> if (tasksStatus == 200) {
                         MockResponse().setBody(if (archiveBoard) archiveTasks() else tasks())
                     } else {
@@ -354,6 +362,49 @@ class WorkTasksShellTest {
         composeRule.onNodeWithTag("work-tasks-retry").performClick()
         awaitText("확인 필요 2 · 작업 5개")
         composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
+    }
+
+    @Test
+    fun aFirstLoadThatLosesTheConnectionSaysWhyAndCanBeRetried() {
+        dropTasks = true
+        launch()
+        awaitText("연결이 끊겼습니다. 다시 불러오세요.")
+        composeRule.onNodeWithTag("work-tasks-failed").assertExists()
+        composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
+        dropTasks = false
+        composeRule.onNodeWithTag("work-tasks-retry").performClick()
+        awaitText("확인 필요 2 · 작업 5개")
+        composeRule.onNodeWithTag("work-tasks-failed").assertDoesNotExist()
+    }
+
+    @Test
+    fun aRereadThatFailsKeepsTheListAndOffersToLoadAgain() {
+        launch()
+        awaitText("확인 필요 2 · 작업 5개")
+        composeRule.waitUntil(10_000) { socket != null }
+        dropTasks = true
+        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        awaitText("연결이 끊겼습니다. 다시 불러오세요.")
+        composeRule.onNodeWithTag("work-tasks-strip").assertExists()
+        dropTasks = false
+        composeRule.onNodeWithTag("work-tasks-retry").performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("work-tasks-failed").fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    @Test
+    fun aFailedRereadOfAnEmptyListIsNotShownAsNothing() {
+        noTasks = true
+        launch()
+        composeRule.waitUntil(10_000) { socket != null && "GET /api/sessions/s-pm/work-tasks" in requests }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("work-tasks-strip").assertDoesNotExist()
+        dropTasks = true
+        socket!!.send("""{"type":"work_tasks","action":"updated","projectId":"p","sessionId":"s-pm","revision":"0000000000000009","at":"2026-12-23T00:00:00Z"}""")
+        awaitText("작업을 불러오지 못했어요")
+        composeRule.onNodeWithTag("work-tasks-retry").assertExists()
     }
 
     @Test
