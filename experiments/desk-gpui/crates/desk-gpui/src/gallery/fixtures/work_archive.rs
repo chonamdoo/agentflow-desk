@@ -12,7 +12,7 @@ use crate::work_archive::{
 };
 use crate::work_board::WorkTask;
 
-const SOURCES: &[&str] = &["work_archive.rs"];
+const SOURCES: &[&str] = &["work_archive.rs", "work_archive_host.rs"];
 const NOW_MS: i64 = 1_798_002_360_000;
 const LONG_TITLE: &str = "신청 화면에 모집 기간과 남은 자리를 함께 보여 주고 마감된 뒤에는 다음 모집 일정을 안내하도록 바꾸는 작업";
 
