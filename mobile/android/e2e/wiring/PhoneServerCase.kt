@@ -50,7 +50,9 @@ abstract class PhoneServerCase : WiringServerCase() {
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
     }
 
-    protected fun onPhone(last: LastChat, journey: (HostProfile) -> Unit) {
+    protected fun onPhone(last: LastChat, journey: (HostProfile) -> Unit) = onPhoneApp(last) { _, host -> journey(host) }
+
+    protected fun onPhoneApp(last: LastChat, journey: (ActivityScenario<MainActivity>, HostProfile) -> Unit) {
         Security.addProvider(SoftwareAndroidKeyStore)
         val context = RuntimeEnvironment.getApplication()
         val token = pairedToken(MobileScope.MOBILE_STANDARD)
@@ -62,7 +64,7 @@ abstract class PhoneServerCase : WiringServerCase() {
         }
         DevicePrefs(context).setLastChat(host.id, last)
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { journey(host) }
+            ActivityScenario.launch(MainActivity::class.java).use { journey(it, host) }
         } finally {
             runBlocking {
                 store.saveProfiles(emptyList())

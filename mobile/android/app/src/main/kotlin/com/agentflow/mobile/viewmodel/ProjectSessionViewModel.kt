@@ -38,6 +38,7 @@ import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.recall.ConversationRecallRepository
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
@@ -171,6 +172,7 @@ data class ProjectSessionUiState(
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
+    val isUnavailable: Boolean = false,
     val submittedChoiceMessageId: String? = null,
     val followSessionId: String? = null,
     val continuedSessionId: String? = null,
@@ -3056,6 +3058,10 @@ class ProjectSessionViewModel internal constructor(
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            if (error is ConversationUnavailableException) {
+                mutableState.value = mutableState.value.copy(isLoading = false, isUnavailable = true, errorMessage = null)
+                return LoadOutcome.FAILED
+            }
             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
             val clearedSubagents = if (offlineError || error is UnauthorizedSessionException) {
                 cancelSubagentStopJobs()
@@ -3164,6 +3170,7 @@ class ProjectSessionViewModel internal constructor(
             awaitingRefresh = false,
             resumesAtMessageId = detail.resumesAtMessageId,
             hasEarlierTurns = detail.hasEarlierTurns,
+            isUnavailable = false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,

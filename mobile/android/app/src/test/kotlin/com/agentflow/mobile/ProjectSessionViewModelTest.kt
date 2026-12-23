@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -129,6 +130,46 @@ class ProjectSessionViewModelTest {
         assertEquals("상태 알려줘", vm.state.value.messages.last().content)
 
         vm.closeSession("sess-1")
+        runCurrent()
+    }
+
+    @Test
+    fun aConversationThisPhoneMayNoLongerSeeKeepsWhatWasReadAndTheDraft() = runTest(testDispatcher) {
+        var visible = true
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                if (!visible) return Result.failure(ConversationUnavailableException())
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "비공개 계획", status = "idle"),
+                        messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "저장된 내용")).toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("Unexpected sendMessage($sessionId)")
+        }
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("s-1", projectName = "비공개")
+        runCurrent()
+        vm.editInput("쓰던 글")
+        visible = false
+        advanceTimeBy(5_001L)
+        runCurrent()
+        assertTrue(vm.state.value.isUnavailable)
+        assertEquals("저장된 내용", vm.state.value.messages.single().content)
+        assertEquals("비공개 계획", vm.state.value.session?.title)
+        assertEquals("쓰던 글", vm.state.value.inputText)
+        assertNull(vm.state.value.errorMessage)
+
+        visible = true
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isUnavailable)
+        assertEquals("저장된 내용", vm.state.value.messages.single().content)
+        assertEquals("쓰던 글", vm.state.value.inputText)
+        vm.closeSession("s-1")
         runCurrent()
     }
 

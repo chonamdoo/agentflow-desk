@@ -251,6 +251,20 @@ internal fun ProjectSessionScreen(
             onSwitchProject = onSwitchProject,
             trailing = headerStatus,
         )
+        if (state.isUnavailable) {
+            Column(
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u)
+                    .testTag("conversation-unavailable"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                NoticeBox(
+                    title = "대화를 새로 불러오지 못했어요",
+                    body = "이 휴대폰에서 볼 수 없거나 없어진 대화예요.",
+                    tone = NoticeTone.WARN,
+                )
+                SecondaryActionButton("다시 확인", onRetry, Modifier.fillMaxWidth())
+            }
+        }
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -335,7 +349,7 @@ internal fun ProjectSessionScreen(
                         color = tokens.fg3,
                     )
                 }
-            } else if (state.messages.isEmpty() && state.errorMessage == null) {
+            } else if (state.messages.isEmpty() && state.errorMessage == null && !state.isUnavailable) {
                 if (session?.isArchived == true) {
                     item(key = "archived-empty-state") {
                         EmptyStateCard(

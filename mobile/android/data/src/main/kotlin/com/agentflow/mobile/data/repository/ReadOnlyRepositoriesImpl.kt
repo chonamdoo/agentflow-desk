@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.domain.repository.ConversationUnavailableException
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import android.content.Context
 import com.agentflow.mobile.core.model.ApprovalOutcome
@@ -751,6 +752,16 @@ internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
     Result.failure(e)
 }
 
+private val RECONNECT_CODES = setOf("token_revoked", "unauthorized", "sign_in_required")
+
+private val AUTH_LOSS_CODES = RECONNECT_CODES + setOf("mobile_readonly", "readonly_forbidden", "forbidden_origin")
+
+private fun isConversationUnavailable(status: Int, code: String?): Boolean = when (status) {
+    403 -> code !in AUTH_LOSS_CODES
+    404 -> code == "session_not_found" || code == "project_not_found"
+    else -> false
+}
+
 private suspend fun fetchSessionDetailWithSnapshot(
     hostRepository: HostConnectionRepository,
     api: AgentFlowApiService,
@@ -766,6 +777,10 @@ private fun <T> sessionBody(response: retrofit2.Response<T>): T {
     val body = response.body()
     if (!response.isSuccessful || body == null) {
         val err = parseApiError(response.errorBody()?.string())
+        if (isConversationUnavailable(response.code(), err?.code)) throw ConversationUnavailableException()
+        if (response.code() == 403 && err?.code in RECONNECT_CODES) {
+            throw IllegalStateException("인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.")
+        }
         throw IllegalStateException(
             err?.message?.takeIf { it.isNotBlank() }
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
