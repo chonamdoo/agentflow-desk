@@ -7,17 +7,18 @@ use af_desk_db::write::now_iso;
 use af_desk_db::{InboxItemRecord, ProjectionReader};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::config::HostMode;
 use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
-use crate::orchestration::scope_runtime::{measure_run_path_conflicts, released_runs_from_board};
+use crate::orchestration::scope_runtime::{measure_run_path_conflicts, released_runs_in_project};
 use crate::routes_wave0::HostModeHandle;
 
 pub const CONFLICT_KIND: &str = "conflict";
 const BOARD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REMEASURE_INTERVAL: Duration = Duration::from_secs(30);
-const BODY_PATH_LIMIT: usize = 5;
+const BODY_NAME_LIMIT: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveCard {
@@ -103,12 +104,12 @@ fn read_board(data_dir: &Path) -> Option<BoardSnapshot> {
 }
 
 fn cards_to_compare(board: &BoardSnapshot) -> BoardCards {
-    let released = released_runs_from_board(board);
     let mut out = BoardCards::new();
     for project in &board.projects {
         let Some(root) = project.path.as_deref() else {
             continue;
         };
+        let released = released_runs_in_project(project);
         let worktrees: BTreeMap<&str, &str> = project
             .runs
             .iter()
@@ -200,7 +201,13 @@ fn build_items(
             if other_runs.is_empty() {
                 continue;
             }
-            let item = conflict_item(project, run, card, &other_runs, &paths);
+            let other_cards: BTreeSet<String> = other_runs
+                .iter()
+                .filter_map(|other| cards.by_run.get(other))
+                .map(|other| other.card_key.clone())
+                .collect();
+            let body = conflict_body(&other_cards, &paths);
+            let item = conflict_item(project, run, card, body, &other_runs, &paths);
             let item = keep_times(item, previous);
             items.insert(item.id.clone(), item);
         }
@@ -221,19 +228,24 @@ fn keep_times(
     item
 }
 
-fn conflict_body(other_runs: usize, paths: &BTreeSet<String>) -> String {
-    let listed = paths
+fn shortened(names: &BTreeSet<String>) -> String {
+    let listed = names
         .iter()
-        .take(BODY_PATH_LIMIT)
+        .take(BODY_NAME_LIMIT)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let rest = match paths.len().saturating_sub(BODY_PATH_LIMIT) {
-        0 => String::new(),
-        n => format!(" 외 {n}개"),
-    };
+    match names.len().saturating_sub(BODY_NAME_LIMIT) {
+        0 => listed,
+        n => format!("{listed} 외 {n}개"),
+    }
+}
+
+fn conflict_body(other_cards: &BTreeSet<String>, paths: &BTreeSet<String>) -> String {
     format!(
-        "다른 작업 {other_runs}개와 같은 파일을 고쳤습니다: {listed}{rest}. 작업은 멈추지 않았습니다. 한쪽에서 겹치는 변경을 빼거나, 어느 작업을 먼저 합칠지 정하세요."
+        "다른 작업과 같은 파일을 고쳤습니다. 겹친 작업: {}. 겹친 파일: {}. 작업은 멈추지 않았습니다. 한쪽에서 겹치는 변경을 빼거나, 어느 작업을 먼저 합칠지 정하세요.",
+        shortened(other_cards),
+        shortened(paths)
     )
 }
 
@@ -241,6 +253,7 @@ fn conflict_item(
     project: &str,
     run: &str,
     card: &LiveCard,
+    body: String,
     other_runs: &BTreeSet<String>,
     paths: &BTreeSet<String>,
 ) -> InboxItemRecord {
@@ -252,7 +265,7 @@ fn conflict_item(
         priority: "high".to_string(),
         notify: "needs_you".to_string(),
         title: format!("같은 파일을 고치는 작업: {}", card.card_key),
-        body: Some(conflict_body(other_runs.len(), paths)),
+        body: Some(body),
         project_id: Some(project.to_string()),
         session_id: None,
         thread_id: None,
@@ -283,15 +296,18 @@ pub fn spawn_conflict_watch(
     data_dir: PathBuf,
     host_mode: HostModeHandle,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+    mut stop_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(BOARD_CHECK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
         let mut last: Option<(BoardCards, Instant)> = None;
-        loop {
+        while !*shutdown_rx.borrow() && !*stop_rx.borrow() {
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = shutdown_rx.wait_for(|stop| *stop) => break,
+                _ = stop_rx.wait_for(|stop| *stop) => break,
             }
             if host_mode.current_mode() != HostMode::Normal {
                 continue;
@@ -317,7 +333,7 @@ pub fn spawn_conflict_watch(
                 last = Some((cards, Instant::now()));
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -326,6 +342,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::routes_wave0::HostRuntimeState;
 
     const SHARED: &str = "src/shared.rs";
 
@@ -346,6 +363,7 @@ mod tests {
 
     struct Fixture {
         base: PathBuf,
+        provider: String,
         runs: Vec<(String, String)>,
     }
 
@@ -359,12 +377,10 @@ mod tests {
         fn new(runs: &[&str]) -> Self {
             let base =
                 std::env::temp_dir().join(format!("af-conflict-inbox-{}", uuid::Uuid::new_v4()));
-            let fx = Self {
+            let mut fx = Self {
                 base,
-                runs: runs
-                    .iter()
-                    .map(|run| ((*run).to_string(), "WORKING".to_string()))
-                    .collect(),
+                provider: "never-seen-cli".to_string(),
+                runs: Vec::new(),
             };
             let repo = fx.repo();
             fs::create_dir_all(repo.join("src")).expect("mkdir repo");
@@ -376,20 +392,27 @@ mod tests {
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-q", "-m", "init"]);
             for run in runs {
-                let path = fx.worktree(run);
-                git(
-                    &repo,
-                    &[
-                        "worktree",
-                        "add",
-                        "-q",
-                        "-b",
-                        run,
-                        &path.display().to_string(),
-                    ],
-                );
+                fx.start_run(run);
             }
             fx
+        }
+
+        fn start_run(&mut self, run: &str) {
+            let path = self.worktree(run).display().to_string();
+            git(
+                &self.repo(),
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    run,
+                    "--no-track",
+                    &path,
+                    "main",
+                ],
+            );
+            self.runs.push((run.to_string(), "WORKING".to_string()));
         }
 
         fn repo(&self) -> PathBuf {
@@ -415,6 +438,10 @@ mod tests {
         }
 
         fn board(&self) -> BoardCards {
+            self.board_with(&[])
+        }
+
+        fn board_with(&self, other_projects: &[Value]) -> BoardCards {
             let runs: Vec<Value> = self
                 .runs
                 .iter()
@@ -424,7 +451,7 @@ mod tests {
                         "origin": format!("card:{run}"),
                         "desired": "live",
                         "card_state": state,
-                        "provider": "never-seen-cli",
+                        "provider": self.provider,
                         "worktree": self.worktree(run).display().to_string(),
                     })
                 })
@@ -437,7 +464,7 @@ mod tests {
                         "key": format!("card:{run}"),
                         "origin": format!("card:{run}"),
                         "title": run,
-                        "provider": "never-seen-cli",
+                        "provider": self.provider,
                         "host": "host-1",
                         "request_id": format!("req-{run}"),
                         "run": run,
@@ -445,28 +472,14 @@ mod tests {
                     })
                 })
                 .collect();
+            let mut projects = vec![project_json("proj-c", &self.repo(), &runs, &cards)];
+            projects.extend_from_slice(other_projects);
             let snapshot = json!({
                 "schema": "af-board/1",
                 "state_root": "/tmp/state",
                 "global": { "hold": null, "roles": [] },
                 "self": { "version": "2.0.0-alpha.2" },
-                "projects": [{
-                    "id": "proj-c",
-                    "path": self.repo().display().to_string(),
-                    "kit": { "version": "2.0.0-alpha.2" },
-                    "board": {
-                        "schema": "af-board/1",
-                        "runs": runs,
-                        "requests": [],
-                        "cards": cards,
-                        "prs": [],
-                        "roles": [],
-                        "scope": null,
-                        "control": { "hold": null },
-                        "project": { "id": "proj-c" },
-                        "capacity": { "max_live_runs": 4, "counted": 1 }
-                    }
-                }]
+                "projects": projects,
             });
             let data_dir = self.base.join("data");
             fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -478,6 +491,26 @@ mod tests {
             );
             cards_to_compare(&read_board(&data_dir).expect("board"))
         }
+    }
+
+    fn project_json(id: &str, path: &Path, runs: &[Value], cards: &[Value]) -> Value {
+        json!({
+            "id": id,
+            "path": path.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": runs,
+                "requests": [],
+                "cards": cards,
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": id },
+                "capacity": { "max_live_runs": 4, "counted": 1 }
+            }
+        })
     }
 
     fn ids(inbox: &ConflictInbox) -> Vec<String> {
@@ -518,7 +551,9 @@ mod tests {
                 "overlappingPaths": [SHARED],
             } }))
         );
-        assert!(first[0].body.as_deref().is_some_and(|b| b.contains(SHARED)));
+        let body = first[0].body.as_deref().expect("body");
+        assert!(body.contains("겹친 작업: card:run-b."), "{body}");
+        assert!(body.contains(&format!("겹친 파일: {SHARED}.")), "{body}");
 
         inbox.refresh(&fx.board());
         assert!(!changes.has_changed().expect("sender alive"));
@@ -551,6 +586,61 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_run_of_another_project_with_the_same_id_does_not_hide_a_conflict() {
+        let fx = Fixture::new(&["run-a", "run-b"]);
+        fx.edit("run-a", SHARED);
+        fx.edit("run-b", SHARED);
+        let finished = json!({
+            "run": "run-a",
+            "origin": "card:old",
+            "desired": "live",
+            "card_state": "MERGED",
+            "worktree": fx.base.join("elsewhere").display().to_string(),
+        });
+        let other = project_json("proj-other", &fx.base, &[finished], &[]);
+        let inbox = ConflictInbox::new(watch::channel(0).0);
+        inbox.refresh(&fx.board_with(&[other]));
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+    }
+
+    #[test]
+    fn every_registered_provider_and_an_unknown_one_get_the_same_items() {
+        let mut fx = Fixture::new(&["run-a", "run-b"]);
+        fx.edit("run-a", SHARED);
+        fx.edit("run-b", SHARED);
+        for provider in af_desk_db::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .chain(&["never-seen-cli"])
+        {
+            fx.provider = (*provider).to_string();
+            let inbox = ConflictInbox::new(watch::channel(0).0);
+            inbox.refresh(&fx.board());
+            assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")], "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_supervisor_ends_the_watch() {
+        let dir = std::env::temp_dir().join(format!("af-conflict-stop-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let watch_task = spawn_conflict_watch(
+            Arc::new(ConflictInbox::new(watch::channel(0).0)),
+            dir.clone(),
+            HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            shutdown_rx,
+            stop_rx,
+        );
+        stop_tx.send(true).expect("send stop");
+        tokio::time::timeout(Duration::from_secs(5), watch_task)
+            .await
+            .expect("watch ends after the stop signal")
+            .expect("watch task");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn a_failed_measurement_keeps_the_item_and_a_removed_worktree_clears_it() {
         let fx = Fixture::new(&["run-a", "run-b"]);
         fx.edit("run-a", SHARED);
@@ -569,10 +659,68 @@ mod tests {
     }
 
     #[test]
-    fn harness_folders_do_not_count_as_the_same_file() {
+    fn a_project_folder_on_an_older_branch_does_not_make_a_conflict() {
+        let mut fx = Fixture::new(&[]);
+        let repo = fx.repo();
+        git(&repo, &["branch", "old-feature"]);
+        fs::write(repo.join(SHARED), "pub fn moved_on() {}\n").expect("advance main");
+        git(&repo, &["commit", "-q", "-am", "main moves on"]);
+        git(&repo, &["checkout", "-q", "old-feature"]);
+        fx.start_run("run-a");
+        fx.start_run("run-b");
+        let inbox = ConflictInbox::new(watch::channel(0).0);
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), Vec::<String>::new());
+
+        fx.edit("run-a", SHARED);
+        fx.edit("run-b", SHARED);
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), vec![id("run-a"), id("run-b")]);
+    }
+
+    #[test]
+    fn changes_merged_from_the_remote_default_branch_do_not_make_a_conflict() {
         let fx = Fixture::new(&["run-a", "run-b"]);
-        fx.edit("run-a", ".claude/settings.json");
-        fx.edit("run-b", ".claude/settings.json");
+        let repo = fx.repo();
+        let remote = fx.base.join("remote");
+        let remote_path = remote.display().to_string();
+        git(&repo, &["clone", "-q", ".", &remote_path]);
+        git(&remote, &["config", "user.name", "Test"]);
+        git(&remote, &["config", "user.email", "test@example.com"]);
+        fs::write(remote.join("src/other.rs"), "pub fn newer() {}\n").expect("advance remote");
+        git(&remote, &["commit", "-q", "-am", "remote moves on"]);
+        git(&repo, &["remote", "add", "origin", &remote_path]);
+        git(&repo, &["fetch", "-q", "origin"]);
+        git(&repo, &["remote", "set-head", "origin", "main"]);
+        for run in ["run-a", "run-b"] {
+            fx.edit(run, &format!("src/{run}.rs"));
+            git(&fx.worktree(run), &["add", "."]);
+            git(&fx.worktree(run), &["commit", "-q", "-m", run]);
+            git(
+                &fx.worktree(run),
+                &["merge", "-q", "--no-edit", "origin/main"],
+            );
+        }
+        let inbox = ConflictInbox::new(watch::channel(0).0);
+        inbox.refresh(&fx.board());
+        assert_eq!(ids(&inbox), Vec::<String>::new());
+
+        fx.edit("run-a", SHARED);
+        fx.edit("run-b", SHARED);
+        inbox.refresh(&fx.board());
+        let items = inbox.items();
+        assert_eq!(items.len(), 2);
+        let resolution = items[0].resolution.as_ref().expect("resolution");
+        assert_eq!(resolution["af"]["overlappingPaths"], json!([SHARED]));
+    }
+
+    #[test]
+    fn harness_folders_and_system_files_do_not_count_as_the_same_file() {
+        let fx = Fixture::new(&["run-a", "run-b"]);
+        for run in ["run-a", "run-b"] {
+            fx.edit(run, ".claude/settings.json");
+            fx.edit(run, "src/.DS_Store");
+        }
         let inbox = ConflictInbox::new(watch::channel(0).0);
         inbox.refresh(&fx.board());
         assert_eq!(ids(&inbox), Vec::<String>::new());

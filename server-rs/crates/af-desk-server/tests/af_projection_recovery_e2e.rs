@@ -1725,14 +1725,7 @@ async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_a
     let board_file = root.join("board.json");
     fs::write(
         &board_file,
-        conflict_board(
-            &state_root,
-            &repo,
-            &[
-                ("run-a", &worktrees[0], "WORKING"),
-                ("run-b", &worktrees[1], "WORKING"),
-            ],
-        ),
+        conflict_board(&state_root, &repo, &[("run-a", &worktrees[0], "WORKING")]),
     )
     .expect("write board");
     install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
@@ -1758,6 +1751,18 @@ async fn two_runs_changing_one_file_reach_the_inbox_with_class_b_off_and_leave_a
 
     let id_a = "af:proj-conflict:card:run-a:conflict";
     let id_b = "af:proj-conflict:card:run-b:conflict";
+    fs::write(
+        &board_file,
+        conflict_board(
+            &state_root,
+            &repo,
+            &[
+                ("run-a", &worktrees[0], "WORKING"),
+                ("run-b", &worktrees[1], "WORKING"),
+            ],
+        ),
+    )
+    .expect("write board with two runs");
     let frame = inbox_frame(&mut ws, |ids| ids.contains(&id_a) && ids.contains(&id_b)).await;
     assert!(frame["afInboxVersion"]["revision"].is_u64(), "{frame}");
 

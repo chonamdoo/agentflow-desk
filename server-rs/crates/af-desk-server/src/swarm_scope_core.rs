@@ -1139,6 +1139,70 @@ pub fn resolve_fork_point_with_timeout(
     Ok(oid)
 }
 
+fn optional_git_lines(
+    worktree: &Path,
+    subcommand: &'static str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    match run_sterile_git_with_timeout(worktree, subcommand, args, timeout) {
+        Ok(stdout) => Ok(String::from_utf8_lossy(&stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect()),
+        Err(ScopeGitError::CommandFailed { .. }) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn resolve_run_fork_points_with_timeout(
+    worktree: &Path,
+    project_head: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, ScopeGitError> {
+    let created_at = optional_git_lines(
+        worktree,
+        "reflog",
+        &["show", "--format=%H", "HEAD"],
+        timeout,
+    )?
+    .pop();
+    let remote_default = optional_git_lines(
+        worktree,
+        "rev-parse",
+        &["--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"],
+        timeout,
+    )?
+    .pop();
+    let mut forks = BTreeSet::new();
+    for reference in [created_at, Some(project_head.to_string()), remote_default]
+        .into_iter()
+        .flatten()
+    {
+        let oid = validate_base_oid(&reference)?;
+        forks.extend(optional_git_lines(
+            worktree,
+            "merge-base",
+            &["HEAD", oid],
+            timeout,
+        )?);
+    }
+    if forks.is_empty() {
+        return resolve_fork_point_with_timeout(worktree, project_head, timeout)
+            .map(|fork| vec![fork]);
+    }
+    let mut args = vec!["--independent"];
+    args.extend(forks.iter().map(String::as_str));
+    let stdout = run_sterile_git_with_timeout(worktree, "merge-base", &args, timeout)?;
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
 fn path_matches_frozen_runtime(path: &str, frozen_raw: &str) -> bool {
     match normalize_scope_pattern(frozen_raw) {
         Ok(norm_frozen) => glob_matches_with_case(&norm_frozen, path, true),

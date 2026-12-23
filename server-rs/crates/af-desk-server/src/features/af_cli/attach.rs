@@ -236,6 +236,7 @@ struct AttachInner {
     pending_wake_cwd: Option<PathBuf>,
     pending_wake_host_id: Option<String>,
     loop_handle: Option<JoinHandle<()>>,
+    conflict_watch_handle: Option<JoinHandle<()>>,
 }
 
 struct StderrTailBuffer {
@@ -1254,11 +1255,12 @@ impl AfAttachSupervisor {
     }
 
     pub fn spawn_loop(self: &Arc<Self>) {
-        spawn_conflict_watch(
+        let conflict_watch = spawn_conflict_watch(
             Arc::clone(&self.conflicts),
             self.home_dir.clone(),
             self.host_mode.clone(),
             self.shutdown_rx.clone(),
+            self.local_stop_tx.subscribe(),
         );
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
@@ -1294,6 +1296,7 @@ impl AfAttachSupervisor {
         });
         if let Ok(mut guard) = self.inner.lock() {
             guard.loop_handle = Some(handle);
+            guard.conflict_watch_handle = Some(conflict_watch);
         }
     }
 
@@ -1965,12 +1968,12 @@ impl AfAttachSupervisor {
             watchers.push(entry.watcher);
         }
 
-        let loop_handle = self
+        let (loop_handle, conflict_watch_handle) = self
             .inner
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.loop_handle.take());
-        if let Some(handle) = loop_handle {
+            .map(|mut guard| (guard.loop_handle.take(), guard.conflict_watch_handle.take()))
+            .unwrap_or_default();
+        for handle in [loop_handle, conflict_watch_handle].into_iter().flatten() {
             let _ = tokio::time::timeout_at(deadline, handle).await;
         }
 

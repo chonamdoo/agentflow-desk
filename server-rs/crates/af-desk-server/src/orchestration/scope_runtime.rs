@@ -7,7 +7,7 @@ use std::time::Duration;
 use af_desk_db::{DbError, DeskDb, PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde::Serialize;
 
-use crate::features::af_cli::attach_plan::{BoardSnapshot, parse_all_board_snapshot};
+use crate::features::af_cli::attach_plan::{BoardProject, BoardSnapshot, parse_all_board_snapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch1::run_db;
 use crate::swarm_scope_core::{
@@ -16,10 +16,12 @@ use crate::swarm_scope_core::{
     detect_worktree_dirty_paths_with_timeout, evaluate_runtime_overlaps, find_protected_root_hit,
     list_tracked_files_at_oid_with_timeout, normalize_scope_pattern, plan_slices_scope_check,
     resolve_fork_point_with_timeout, resolve_frozen_paths_for_tree, resolve_head_oid_with_timeout,
+    resolve_run_fork_points_with_timeout,
 };
 
 const AF_BOARD_TIMEOUT: Duration = Duration::from_secs(20);
 const WHOLE_TREE_LEASE: &str = "**";
+const OS_METADATA_FILES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
 /// Future returned by `RunWorktreeResolver::run_worktrees`.
 pub type RunWorktreeFuture<'a> =
@@ -201,24 +203,30 @@ pub fn live_dirty_leases(dirty_by_run: &BTreeMap<String, Vec<String>>) -> Vec<Ac
 }
 
 pub fn released_runs_from_board(board: &BoardSnapshot) -> BTreeSet<String> {
+    board
+        .projects
+        .iter()
+        .flat_map(released_runs_in_project)
+        .collect()
+}
+
+pub fn released_runs_in_project(project: &BoardProject) -> BTreeSet<String> {
     let mut released = BTreeSet::new();
-    for project in &board.projects {
-        for run in &project.runs {
-            if run.releases_lease() {
-                released.insert(run.run.clone());
-            }
+    for run in &project.runs {
+        if run.releases_lease() {
+            released.insert(run.run.clone());
         }
-        for card in &project.cards {
-            if (card.card_state.eq_ignore_ascii_case("cancelled")
-                || card.card_state.eq_ignore_ascii_case("canceled")
-                || card.card_state.eq_ignore_ascii_case("aborted")
-                || card.card_state.eq_ignore_ascii_case("failed")
-                || card.card_state.eq_ignore_ascii_case("error")
-                || card.card_state.eq_ignore_ascii_case("merged"))
-                && let Some(run_id) = card.run.as_deref()
-            {
-                released.insert(run_id.to_string());
-            }
+    }
+    for card in &project.cards {
+        if (card.card_state.eq_ignore_ascii_case("cancelled")
+            || card.card_state.eq_ignore_ascii_case("canceled")
+            || card.card_state.eq_ignore_ascii_case("aborted")
+            || card.card_state.eq_ignore_ascii_case("failed")
+            || card.card_state.eq_ignore_ascii_case("error")
+            || card.card_state.eq_ignore_ascii_case("merged"))
+            && let Some(run_id) = card.run.as_deref()
+        {
+            released.insert(run_id.to_string());
         }
     }
     released
@@ -269,6 +277,32 @@ fn scan_worktree_dirty(worktree: &Path, project_head: &str) -> Result<Vec<String
     Ok(dirty.without_harness_runtime_paths().all_paths)
 }
 
+fn is_os_metadata_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    OS_METADATA_FILES.contains(&name)
+}
+
+fn scan_run_changes(worktree: &Path, project_head: &str) -> Result<BTreeSet<String>, String> {
+    let forks =
+        resolve_run_fork_points_with_timeout(worktree, project_head, DEFAULT_STERILE_GIT_TIMEOUT)
+            .map_err(|err| err.to_string())?;
+    let mut changed: Option<BTreeSet<String>> = None;
+    for fork in &forks {
+        let paths: BTreeSet<String> =
+            detect_worktree_dirty_paths_with_timeout(worktree, fork, DEFAULT_STERILE_GIT_TIMEOUT)
+                .map_err(|err| err.to_string())?
+                .without_harness_runtime_paths()
+                .all_paths
+                .into_iter()
+                .collect();
+        changed = Some(match changed {
+            Some(seen) => seen.intersection(&paths).cloned().collect(),
+            None => paths,
+        });
+    }
+    changed.ok_or_else(|| "fork_point_unavailable".to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunPathConflicts {
     pub conflicts: Vec<RuntimeConflict>,
@@ -289,14 +323,16 @@ pub fn measure_run_path_conflicts(
     let mut runs = Vec::with_capacity(worktrees.len());
     let mut unmeasured = BTreeSet::new();
     for (run_id, worktree) in worktrees.iter().filter(|(_, path)| path.is_dir()) {
-        match scan_worktree_dirty(worktree, &project_head) {
+        match scan_run_changes(worktree, &project_head) {
             Ok(paths) => runs.push(ActiveRunScopeSnapshot {
                 run_id: run_id.clone(),
                 slice_id: None,
                 declared_owned_paths: None,
                 dirty_paths: paths
                     .into_iter()
-                    .filter(|path| find_protected_root_hit(path).is_none())
+                    .filter(|path| {
+                        find_protected_root_hit(path).is_none() && !is_os_metadata_file(path)
+                    })
                     .collect(),
             }),
             Err(_) => {
