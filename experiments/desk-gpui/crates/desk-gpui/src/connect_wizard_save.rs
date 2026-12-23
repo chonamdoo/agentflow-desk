@@ -97,6 +97,10 @@ mod tests {
         let mut state = typed(ExternalConnectorKind::Slack);
         state.pending_oauth_state = Some("state-1".to_owned());
         assert!(state.submit().is_some());
+        assert_eq!(
+            inputs(&state),
+            ["bot-value", "app-value", "signing-value", "code-value"]
+        );
         state.saved();
         assert_eq!(inputs(&state), ["", "", "", ""]);
         assert_eq!(state.pending_oauth_state, None);
