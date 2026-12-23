@@ -177,6 +177,63 @@ describe("a work item as the server sends it", () => {
     });
   });
 
+  it("tells work that is running from work that waits", async () => {
+    const read = async (run: string | null) => {
+      const data = { ...sent.item.data, run };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(Response.json({ ...sent, item: { ...sent.item, data } })),
+      );
+      return (await api.item("p1", "item-1")).item.runId;
+    };
+    expect(await read("run-1")).toBe("run-1");
+    expect(await read(null)).toBeNull();
+  });
+
+  it("keeps everything of an item saved whole by an earlier server", async () => {
+    const at = "2026-11-14T08:00:00.000Z";
+    const whole = {
+      id: "item-1",
+      projectId: "p1",
+      workKey: "issue:170",
+      title: "Add CSV export",
+      summary: "Export the tasks",
+      source: "issue",
+      area: null,
+      acceptanceCriteria: ["Downloads a CSV"],
+      score: null,
+      stage: "merged",
+      issue: null,
+      pr: { number: 7, url: "https://github.com/acme/app/pull/7", state: "merged" },
+      builderSessionId: "s-1",
+      builderProvider: "claude",
+      reviewerSessionId: null,
+      reviewerProvider: null,
+      reviewerNote: null,
+      review: null,
+      checks: [{ name: "ci", state: "pass", detail: null, at }],
+      attempts: 2,
+      reason: null,
+      note: null,
+      mergeSha: "abc",
+      revertOf: null,
+      triageRequestedAt: null,
+      createdAt: at,
+      updatedAt: at,
+      mergedAt: at,
+      finishedAt: at,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ id: "item-1", projectId: "p1", stage: "merged", item: whole }),
+        ),
+    );
+    await expect(api.item("p1", "item-1")).resolves.toMatchObject({ item: whole });
+  });
+
   it("rejects an answer without an item", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ok: true })));
     await expect(api.item("p1", "item-1")).rejects.toThrow();
