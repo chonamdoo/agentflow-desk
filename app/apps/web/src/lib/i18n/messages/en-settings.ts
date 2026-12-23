@@ -13,6 +13,40 @@ export const enSettings = {
   "settings.desc.general": "Theme, language, and conversation behavior",
   "settings.desc.providers": "Default models, connected accounts, and CLI updates",
   "settings.desc.autonomy": "Execution permissions, approvals, and project boundaries",
+  "settings.cap.title": "What agents can do alone",
+  "settings.cap.desc":
+    "Sessions, automations and bots cannot go above this limit. A change applies from the next answer.",
+  "settings.cap.coding":
+    "This limit does not apply to coding tasks yet. They follow the project's permissions.",
+  "settings.cap.project":
+    "The limit is {level}. Sessions stay within it. Coding tasks do not yet: they follow this project's permissions.",
+  "settings.cap.lowerOnly":
+    "You can still pick a higher level. It is lowered to this limit when it runs.",
+  "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
+  "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
+  "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
+  "settings.cap.defaultTitle": "Default permissions for new sessions",
+  "settings.cap.defaultDesc":
+    "New sessions start with this. You can change it per project, session and automation.",
+  "settings.cap.recommended": "recommended",
+  "settings.risky.label": "Risky actions",
+  "settings.risky.help":
+    "Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto.",
+  "settings.risky.value": "Always ask",
+  "settings.cap.openTitle": "Open sessions",
+  "settings.cap.differs": "Open sessions that differ from the limit: {count}",
+  "settings.cap.namesMore": "{names} and {count} more",
+  "settings.cap.above":
+    "Saved above the limit: {count}. They stay within the limit now and return to their saved level if you raise it.",
+  "settings.cap.changeAll": "Change all",
+  "settings.cap.cancel": "Cancel",
+  "settings.cap.confirm": "All {count} will change to {level}",
+  "settings.cap.confirmRaises": "Permissions go up for {count} of them.",
+  "settings.cap.confirmChange": "Change all {count}",
+  "settings.cap.changed": "Changed to {level}: {count}",
+  "settings.cap.changedAnswering": "Still answering: {count}. They change from the next answer.",
+  "settings.cap.nextAnswer": "Applies from the next answer.",
+  "settings.cap.failed": "Could not change: {count}",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",
   "settings.desc.voice": "Voice input, dictation language, and local transcription",

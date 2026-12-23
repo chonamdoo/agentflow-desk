@@ -225,6 +225,8 @@ const SettingsObject = z.object({
   autonomy: z
     .object({
       default: AutonomyLevel.default("supervised"),
+      ownerCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
+      unattendedCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
     })
     .prefault({}),
   providers: z
