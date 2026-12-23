@@ -917,15 +917,19 @@ pub fn render_work_header(
             "PM 대화로 돌아가기".to_string()
         };
         buttons = buttons.child(
-            render_secondary_button("work-back-to-pm", label, palette)
-                .on_click(move |_, window, cx| on_back(window, cx)),
+            div().id("work-back-to-pm").flex_shrink_0().child(
+                render_secondary_button("work-back-to-pm-action", label, palette)
+                    .on_click(move |_, window, cx| on_back(window, cx)),
+            ),
         );
     }
     if task.can_resume && !busy {
         has_buttons = true;
         buttons = buttons.child(
-            render_primary_button("work-resume", "이어서 하기", palette, true)
-                .on_click(move |_, window, cx| (actions.on_resume)(window, cx)),
+            div().id("work-resume").flex_shrink_0().child(
+                render_primary_button("work-resume-action", "이어서 하기", palette, true)
+                    .on_click(move |_, window, cx| (actions.on_resume)(window, cx)),
+            ),
         );
     }
     div()

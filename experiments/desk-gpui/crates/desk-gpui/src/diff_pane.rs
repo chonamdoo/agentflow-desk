@@ -2728,9 +2728,12 @@ impl DiffPane {
         }
         let tabs = tabs.into_iter().map(|(tab, id, label)| {
             let selected = self.active_tab == tab;
-            div()
-                .id(id)
-                .flex_1()
+            let base = if tab == InspectorTab::Work {
+                div().id("inspector-tab-work")
+            } else {
+                div().id(id)
+            };
+            base.flex_1()
                 .min_w_0()
                 .h(px(space::legacy::PX22))
                 .px(px(space::S1U))
