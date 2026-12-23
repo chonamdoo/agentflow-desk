@@ -488,7 +488,7 @@ export const enSettings = {
   "settings.images.sizePortrait": "Portrait",
   "settings.images.quality": "Quality",
   "settings.images.qualityHelp":
-    "Higher quality can cost more. An engine that has no quality choice uses its own default.",
+    "Raising the quality can cost more. An engine that has no quality choice uses its own default.",
   "settings.images.qualityAuto": "Auto",
   "settings.images.qualityLow": "Low",
   "settings.images.qualityMedium": "Medium",

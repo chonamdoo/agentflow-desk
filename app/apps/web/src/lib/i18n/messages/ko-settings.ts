@@ -479,7 +479,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.images.sizePortrait": "세로형",
   "settings.images.quality": "품질",
   "settings.images.qualityHelp":
-    "높을수록 요금이 더 나올 수 있어요. 품질을 고를 수 없는 엔진은 자기 기본 품질로 만들어요.",
+    "품질을 올리면 요금이 더 들 수 있어요. 품질을 고를 수 없는 엔진은 자기 기본 품질로 만들어요.",
   "settings.images.qualityAuto": "자동",
   "settings.images.qualityLow": "낮음",
   "settings.images.qualityMedium": "중간",

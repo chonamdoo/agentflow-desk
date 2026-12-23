@@ -47,7 +47,14 @@ describe("server data backups", () => {
     const api = setup();
     fireEvent.click(await restoreButton());
     const dialog = screen.getByRole("alertdialog");
-    expect(within(dialog).getByText("All routines are paused.")).toBeTruthy();
+    for (const effect of [
+      "Everything saved after this backup is lost, for all bots, conversations, and sessions.",
+      "All routines are paused.",
+      "Approvals still waiting are canceled.",
+      "If the emergency stop is on, now or in the backup, it stays on.",
+    ]) {
+      expect(within(dialog).getByText(effect)).toBeTruthy();
+    }
     expect(api.checkRestore).not.toHaveBeenCalled();
     expect(screen.queryByTestId("backup-restore-command")).toBeNull();
 

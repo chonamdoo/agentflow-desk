@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ImageSettings } from "@/components/settings/sections-images";
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const engine = (id: string, label: string) => ({
@@ -69,6 +70,16 @@ describe("image generation settings", () => {
     await screen.findByText("Unseen Engine");
     await waitFor(() => expect(pressedQuality()).toEqual(["Low"]));
     expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("warns next to the quality choice that raising it can cost more", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    try {
+      setup();
+      expect(await screen.findByText(/^품질을 올리면 요금이 더 들 수 있어요\./)).toBeTruthy();
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+    }
   });
 
   it.each([
