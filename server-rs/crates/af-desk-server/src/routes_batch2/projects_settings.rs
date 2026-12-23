@@ -597,6 +597,7 @@ pub async fn handle(
         let lsp_patch = body.get("lsp").cloned();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
+        let saves_usage = body.get("usage").is_some();
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
             let aliases = write_scope.aliases_in(db)?;
@@ -640,6 +641,9 @@ pub async fn handle(
                         &scope,
                         &mut settings,
                     );
+                }
+                if saves_usage {
+                    crate::budget_alerts::check(ctx.db).await;
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
