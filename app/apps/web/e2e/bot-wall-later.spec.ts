@@ -3,7 +3,9 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("Later leaves a paused bot run waiting and Stop ends it", async ({ page }) => {
+test("Later leaves a paused bot run waiting, Stop cancels it and Finish completes it", async ({
+  page,
+}) => {
   const server = await startE2eServer();
   const withDb = <T>(use: (db: DatabaseSync) => T): T => {
     const db = new DatabaseSync(join(server.home, "agentflow.db"));
@@ -14,11 +16,11 @@ test("Later leaves a paused bot run waiting and Stop ends it", async ({ page }) 
       db.close();
     }
   };
-  const runState = () =>
+  const runState = (runId = "run-wall") =>
     withDb(
       (db) =>
         (
-          db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-wall'").get() as {
+          db.prepare("SELECT state FROM bot_runs WHERE run_id = ?").get(runId) as {
             state: string;
           }
         ).state,
@@ -32,13 +34,15 @@ test("Later leaves a paused bot run waiting and Stop ends it", async ({ page }) 
     });
     expect(created.ok(), await created.text()).toBe(true);
     const { bot } = (await created.json()) as { bot: { botId: string } };
-    withDb((db) =>
-      db
-        .prepare(
-          "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) VALUES ('run-wall', ?, 'custom', 'chain-wall', 'owner', 0, 2, 1, 'WAITING_HUMAN_WALL', 1000, ?, ?)",
-        )
-        .run(bot.botId, Date.now(), Date.now()),
-    );
+    const pauseRun = (runId: string) =>
+      withDb((db) =>
+        db
+          .prepare(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) VALUES (?, ?, 'custom', 'chain-wall', 'owner', 0, 2, 1, 'WAITING_HUMAN_WALL', 1000, ?, ?)",
+          )
+          .run(runId, bot.botId, Date.now(), Date.now()),
+      );
+    pauseRun("run-wall");
 
     const sent: string[] = [];
     page.on("request", (request) => {
@@ -71,8 +75,14 @@ test("Later leaves a paused bot run waiting and Stop ends it", async ({ page }) 
     sent.length = 0;
     await page.getByTestId("bot-browser-wall-abort-btn").click();
     await expect(page.getByTestId("bot-browser-wall-card")).toHaveCount(0);
-    await expect.poll(runState).toBe("CANCELLED");
+    await expect.poll(() => runState()).toBe("CANCELLED");
     expect(sent.map((body) => JSON.parse(body))).toEqual([{ action: "abort", runId: "run-wall" }]);
+
+    pauseRun("run-finish");
+    await openBot();
+    await page.getByTestId("bot-browser-wall-finish-btn").click();
+    await expect(page.getByTestId("bot-browser-wall-card")).toHaveCount(0);
+    await expect.poll(() => runState("run-finish")).toBe("DONE");
   } finally {
     await server.stop();
   }

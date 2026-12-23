@@ -4149,8 +4149,8 @@ export function BotWorkspace({
               onRejectStep={(approval) => handleBrowserApprovalAction(approval, "deny")}
               onLaterStep={(approval) => handleBrowserApprovalAction(approval, "later")}
               wallError={wallErrorByBotId[activeBot.botId] ?? null}
-              onStopWall={(runId) => {
-                void handleResolveBrowserWall(activeBot.botId, "abort", runId);
+              onResolveWall={(action, runId) => {
+                void handleResolveBrowserWall(activeBot.botId, action, runId);
               }}
             />
 

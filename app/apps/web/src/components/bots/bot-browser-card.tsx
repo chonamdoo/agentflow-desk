@@ -58,7 +58,7 @@ export interface BotBrowserCardProps {
   readonly onRejectStep?: (approval: BotBrowserPendingApproval) => void;
   readonly onLaterStep?: (approval: BotBrowserPendingApproval) => void;
   readonly wallError?: string | null;
-  readonly onStopWall?: (runId: string | null) => void;
+  readonly onResolveWall?: (action: "finish" | "abort", runId: string | null) => void;
 }
 
 const MAX_BROWSER_STEPS = 12;
@@ -238,7 +238,7 @@ export function BotBrowserCard({
   onRejectStep,
   onLaterStep,
   wallError = null,
-  onStopWall,
+  onResolveWall,
 }: BotBrowserCardProps) {
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
@@ -264,7 +264,7 @@ export function BotBrowserCard({
       thumbnailSrc={wallArtifactId ? buildBotBrowserScreenshotUrl(botId, wallArtifactId) : null}
       busy={busy}
       error={wallError}
-      onStop={onStopWall}
+      onResolve={onResolveWall}
     />
   );
 

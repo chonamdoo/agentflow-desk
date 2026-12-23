@@ -1,6 +1,6 @@
 import type { BotBrowserWallEvent, BotBrowserWallKind } from "@codeden/contracts";
 import { useState } from "react";
-import { AF_BTN_SECONDARY, ToneBadge } from "./bot-design-tokens";
+import { AF_BTN_ACTION, AF_BTN_SECONDARY, ToneBadge } from "./bot-design-tokens";
 
 const WALL_TEXT: Record<BotBrowserWallKind, { need: string; after: string; other: string }> = {
   captcha: { need: "보안 확인이", after: "보안 확인을 마친", other: "보안 확인이" },
@@ -15,7 +15,7 @@ export interface BotBrowserWallCardProps {
   readonly thumbnailSrc: string | null;
   readonly busy: boolean;
   readonly error: string | null;
-  readonly onStop?: (runId: string | null) => void;
+  readonly onResolve?: (action: "finish" | "abort", runId: string | null) => void;
 }
 
 export function BotBrowserWallCard({
@@ -24,7 +24,7 @@ export function BotBrowserWallCard({
   thumbnailSrc,
   busy,
   error,
-  onStop,
+  onResolve,
 }: BotBrowserWallCardProps) {
   const [laterWall, setLaterWall] = useState<string | null>(null);
   const runId = wall?.runId ?? waitingRunId;
@@ -73,7 +73,10 @@ export function BotBrowserWallCard({
       <p className="mt-2 text-xs font-semibold break-keep">{text.need} 필요해서 멈췄어요</p>
       <p className="mt-1 text-2xs leading-relaxed break-keep text-muted-foreground">
         봇은 비밀번호를 입력하거나 보안 확인을 건너뛰지 않아요. {text.after} 뒤 이 일을 이어서 하는
-        기능은 없어요. 그만두고 {text.other} 필요 없는 방법으로 다시 시켜 주세요.
+        기능은 없어요. {text.other} 필요 없는 방법으로 다시 시켜 주세요.
+      </p>
+      <p className="mt-1 text-2xs leading-relaxed break-keep text-muted-foreground">
+        작업 끝내기는 끝낸 일로, 그만두기는 취소한 일로 남겨요.
       </p>
 
       {wall ? (
@@ -103,16 +106,25 @@ export function BotBrowserWallCard({
           data-testid="bot-browser-wall-error"
           className="mt-2.5 break-keep text-destructive"
         >
-          그만두지 못했어요. 봇은 아직 기다리고 있어요. {error}
+          처리하지 못했어요. 봇은 아직 기다리고 있어요. {error}
         </p>
       ) : null}
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button
           type="button"
+          data-testid="bot-browser-wall-finish-btn"
+          disabled={busy}
+          onClick={() => onResolve?.("finish", runId)}
+          className={AF_BTN_ACTION}
+        >
+          작업 끝내기
+        </button>
+        <button
+          type="button"
           data-testid="bot-browser-wall-abort-btn"
           disabled={busy}
-          onClick={() => onStop?.(runId)}
+          onClick={() => onResolve?.("abort", runId)}
           className={AF_BTN_SECONDARY}
         >
           그만두기
