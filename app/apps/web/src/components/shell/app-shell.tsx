@@ -38,6 +38,7 @@ import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { useShellChromeMode } from "./shell-routes";
@@ -244,7 +245,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
                 {shellChrome.isPhone ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     <MobileNavButton />
-                    <span className="truncate font-semibold">{pmProject.name}</span>
+                    <ProjectTitleMenu project={pmProject} />
                   </div>
                 ) : (
                   <AmbientTopBar key="shell-top-bar" />
