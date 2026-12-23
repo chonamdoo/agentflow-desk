@@ -149,6 +149,18 @@ export const enSettings = {
   "settings.compaction.idleMin": "Conversations to compact",
   "settings.compaction.idleMinHelp": "Conversations less full than this stay as they are.",
   "settings.compaction.idleMinInput": "Minimum usage of conversations to compact (40–90%)",
+  "settings.skills.title": "Skills",
+  "settings.skills.desc": "Choose what is added to a chat by itself. Applies from the next answer.",
+  "settings.skills.autoLoad": "Add matching skills automatically",
+  "settings.skills.autoLoadHelp":
+    "Picks skills that fit your request. When off, only skills you call yourself are used.",
+  "settings.skills.pinnedNote": "Skills pinned to a bot are used regardless of this setting.",
+  "settings.workflow.minApprovals": "Required approvals",
+  "settings.workflow.minApprovalsCount": "{count} reviewers",
+  "settings.workflow.minApprovalsHelp":
+    "This many different reviewers must approve before moving on. A project set to a single reviewer needs one.",
+  "settings.workflow.minApprovalsMany":
+    "You need reviewers from {count} different providers. Several models from one provider count as one. With fewer, the review step stops.",
   "settings.general.backgroundTitle": "Background work",
   "settings.general.automations": "Automations",
   "settings.general.automationsHelp":
