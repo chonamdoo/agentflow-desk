@@ -268,6 +268,7 @@ export const enPages = {
   "inbox.group.triage": "Triage decisions",
   "inbox.group.automation_result": "Automation results",
   "inbox.group.message": "Messages",
+  "inbox.group.other": "Other notices",
   "channels.title": "Channels",
   "channels.meta": "{connected}/4 connected · {paired} paired · {tickets} pending tickets",
   "channels.refresh": "Refresh",
@@ -558,6 +559,9 @@ export const enPages = {
   "af.attach.stalled": "The connection stopped after turns without progress",
   "af.attach.turns": "turns: {count}",
   "af.attach.other": "Couldn't connect",
+  "agents.mcp.savedOnly":
+    "External MCP servers saved here are for reference. AgentFlow doesn't connect them to chats or bots automatically. Servers installed from the Marketplace are managed separately.",
+  "agents.mcp.empty": "Servers you add show up here.",
   "agents.mcp.subtab.marketplace": "Marketplace",
   "agents.mcp.subtab.manual": "Installed & Manual",
   "agents.tab.hooks": "Hooks",
