@@ -43,6 +43,7 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UpdatesRepository
 import java.io.IOException
 import javax.inject.Inject
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.collections.immutable.toImmutableList
@@ -386,6 +387,8 @@ class UpdatesRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : UpdatesRepository {
 
+    private val lastProviders = ConcurrentHashMap<String, ProviderDirectory>()
+
     override suspend fun loadOverview(refresh: Boolean): Result<HostUpdatesOverview> = executeGuarded { host ->
         val scope = host.scope
         val updatesRefreshParam = if (refresh && !UpdateAccessPolicy.isReadOnlyScope(scope)) 1 else null
@@ -394,7 +397,7 @@ class UpdatesRepositoryImpl @Inject constructor(
         var appSelfUpdateCap = CapabilityDecision()
         var providersCliUpdateCap = CapabilityDecision()
         var capabilitiesError: String? = null
-        var providers = ProviderDirectory()
+        var providers = lastProviders[host.id] ?: ProviderDirectory()
         var hostMode: String? = null
         var estopActive: Boolean? = null
         var snapshotSucceeded = false
@@ -406,7 +409,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             val body = snapRes.body()
             if (snapRes.isSuccessful && body != null) {
                 snapshotSucceeded = true
-                providers = mapProviderDirectory(body.providers)
+                providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
                 hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
                 appSelfUpdateCap = UpdatesMapper.parseCapability(
                     body.capabilities,
