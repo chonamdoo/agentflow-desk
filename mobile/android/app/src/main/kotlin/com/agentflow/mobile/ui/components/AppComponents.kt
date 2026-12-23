@@ -102,6 +102,7 @@ fun ChatScreenList(
     spacing: Dp = AgentFlowSpacing.s3u,
     bottomPadding: Dp = AgentFlowSpacing.s6u,
     scrollToLatestSignal: Int = 0,
+    focus: ChatFocus? = null,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -143,6 +144,7 @@ fun ChatScreenList(
             }
         }
     }
+    ChatFocusEffect(conversationKey, focus, state, follow)
     val jumpSize = AgentFlowSpacing.s8u
     val jumpBottomInset = AgentFlowSpacing.s3u
     val jumpArea = AgentFlowSpacing.s1u + jumpSize + jumpBottomInset

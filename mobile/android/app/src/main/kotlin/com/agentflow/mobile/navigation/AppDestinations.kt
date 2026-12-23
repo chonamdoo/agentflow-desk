@@ -77,6 +77,7 @@ sealed interface AppDestination : NavKey {
     data class ProjectSession(
         val sessionId: String,
         val projectName: String = "",
+        val focusItemId: String? = null,
     ) : AppDestination
 
     @Immutable
