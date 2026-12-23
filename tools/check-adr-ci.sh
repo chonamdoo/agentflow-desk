@@ -711,7 +711,7 @@ check_stage10_dev_python_files() {
     fi
   done <<< "$tracked_py_files"
   for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
-    if [ ! -f "$REPO_ROOT/$py_file" ]; then
+    if ! grep -Fxq -- "$py_file" <<< "$tracked_py_files" || [ ! -f "$REPO_ROOT/$py_file" ]; then
       missing_py_files="${missing_py_files}${py_file}"$'\n'
     fi
   done
@@ -721,7 +721,7 @@ check_stage10_dev_python_files() {
     exit 1
   fi
   if [ -n "$missing_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files):" >&2
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files, untracked or absent):" >&2
     printf '%s' "$missing_py_files" >&2
     exit 1
   fi
