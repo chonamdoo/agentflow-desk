@@ -11,7 +11,7 @@ import {
   StatusGlyph,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
-import { answerBlockMessage, resolveRoutingErrorKey } from "./bot-routing-errors";
+import { answerBlockMessage, bindingFailure, type LocalizedMessage } from "./bot-routing-errors";
 
 type Translate = (key: MessageKey, params?: MessageParams) => string;
 
@@ -203,7 +203,7 @@ export function useBindingAnswer({
   const { t } = useI18n();
   const [working, setWorking] = useState(false);
   const [pending, setPending] = useState<PendingAnswer | null>(null);
-  const [error, setError] = useState<MessageKey | null>(null);
+  const [error, setError] = useState<LocalizedMessage | null>(null);
   const [attachedId, setAttachedId] = useState<string | null>(null);
 
   const run = async (task: () => Promise<void>) => {
@@ -213,9 +213,9 @@ export function useBindingAnswer({
     try {
       await task();
     } catch (err) {
-      const failure = resolveRoutingErrorKey(err, "bots.answer.attachFailed");
+      const failure = bindingFailure(err, "bots.answer.attachFailed");
       setError(failure);
-      if (failure === "bots.routing.err.changedElsewhere") onChanged?.();
+      if (failure.key === "bots.routing.err.changedElsewhere") onChanged?.();
     } finally {
       setWorking(false);
     }
@@ -283,7 +283,7 @@ export function useBindingAnswer({
       data-testid="binding-answer-error"
       className="break-words text-[length:var(--t-2xs)] text-destructive"
     >
-      {t(error)}
+      {t(error.key, error.params)}
     </p>
   ) : attachedId ? (
     <p

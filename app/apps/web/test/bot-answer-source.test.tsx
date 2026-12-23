@@ -261,6 +261,29 @@ describe("answering with a binding", () => {
     },
   );
 
+  it.each([
+    ["ko", "서버가 이 바인딩을 받지 않았습니다. 처음 보는 까닭입니다."],
+    ["en", "The server refused this binding. 처음 보는 까닭입니다."],
+  ] as const)(
+    "shows the server's own words for a refusal it does not know (%s)",
+    async (language, text) => {
+      const client = createMockClient();
+      const refusal = new ApiRequestError(409, "seen_first_today", "처음 보는 까닭입니다.");
+      vi.spyOn(client, "previewBotBinding").mockRejectedValue(refusal);
+      vi.spyOn(client, "previewProviderBinding").mockRejectedValue(refusal);
+      const save = vi.spyOn(client, "upsertProviderBinding");
+      const { panel } = await openPanel(client);
+      act(() => useLocaleStore.getState().setLanguage(language));
+      fireEvent.click(within(panel).getByTestId("binding-answer-btn"));
+      expect((await within(panel).findByTestId("binding-answer-error")).textContent).toBe(text);
+
+      fireEvent.click(within(panel).getByText("default-claude"));
+      fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+      expect((await within(panel).findByTestId("binding-form-error")).textContent).toBe(text);
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
+
   it("reloads the bot when it was changed somewhere else first", async () => {
     const client = createMockClient();
     vi.spyOn(client, "previewBotBinding").mockRejectedValue(

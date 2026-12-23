@@ -40,7 +40,11 @@ import {
   ROUTE_ROLE_PRESETS,
   type RouteRolePreset,
 } from "./bot-routing-copy";
-import { type LocalizedMessage, resolveRoutingErrorKey } from "./bot-routing-errors";
+import {
+  bindingFailure,
+  type LocalizedMessage,
+  resolveRoutingErrorKey,
+} from "./bot-routing-errors";
 
 const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
   "claude-code",
@@ -491,7 +495,7 @@ export function BotRoutingPanel({
         return;
       }
     } catch (err) {
-      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
+      setBindingError(bindingFailure(err, "bots.routing.err.saveBindingFailed"));
       return;
     } finally {
       setBindingBusy(false);
@@ -522,7 +526,7 @@ export function BotRoutingPanel({
         onAnswerChanged?.();
       }
     } catch (err) {
-      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
+      setBindingError(bindingFailure(err, "bots.routing.err.saveBindingFailed"));
     } finally {
       setBindingBusy(false);
     }

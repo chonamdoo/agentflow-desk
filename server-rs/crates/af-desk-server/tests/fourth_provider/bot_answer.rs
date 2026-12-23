@@ -212,6 +212,71 @@ async fn every_registered_provider_is_shown_as_the_one_that_answers_through_its_
 }
 
 #[tokio::test]
+async fn a_provider_seen_for_the_first_time_answers_through_a_binding_without_an_account() {
+    let install = Install::existing_before_the_provider_was_registered(
+        SupportedProvider::Synthetic,
+        "no-account",
+    );
+    let srv = install.boot().await;
+    let port = srv.port();
+    allow_both_models(port).await;
+    create_bot(port, json!({"writeMode": "workspace_write"})).await;
+
+    let mut generation = 1;
+    for (provider, model) in [WITH_LOGIN, LOCAL] {
+        for auth_mode in ["none", "host_cli_login"] {
+            let binding_id = format!("{}-{auth_mode}", binding_id(provider));
+            expect(
+                port,
+                StatusCode::OK,
+                Method::PUT,
+                &format!("/api/bots/provider-bindings/{binding_id}"),
+                json!({"harness": harness(provider), "model": model, "authMode": auth_mode}),
+            )
+            .await;
+            let switch = json!({
+                "bindingId": binding_id,
+                "expectedBindingGeneration": generation,
+            });
+            let told = expect(
+                port,
+                StatusCode::OK,
+                Method::POST,
+                &format!("{BOT}/binding/preview"),
+                switch.clone(),
+            )
+            .await;
+            for change in told["answerChanges"].as_array().expect("changes") {
+                assert_eq!(change["blocked"], Value::Null, "{binding_id}: {told}");
+            }
+            expect(
+                port,
+                StatusCode::OK,
+                Method::PUT,
+                &format!("{BOT}/binding"),
+                switch,
+            )
+            .await;
+            generation += 1;
+            assert_eq!(
+                stored_bot(port).await["answeredBy"],
+                json!({
+                    "source": "binding",
+                    "provider": provider.id(),
+                    "providerLabel": provider.descriptor().display_name,
+                    "model": model,
+                    "accountId": null,
+                }),
+                "{binding_id}"
+            );
+        }
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
 async fn a_preview_names_the_change_and_the_reason_a_bot_could_not_answer_without_saving() {
     let install =
         Install::existing_before_the_provider_was_registered(SupportedProvider::Synthetic, "tell");

@@ -910,6 +910,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.answer.confirmAnyway": "그래도 바꾸기",
   "bots.answer.attached": "이제 {bindingId} 바인딩을 씁니다.",
   "bots.answer.attachFailed": "이 봇의 바인딩을 바꾸지 못했습니다.",
+  "bots.answer.refused": "서버가 이 바인딩을 받지 않았습니다. {message}",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",
   "bots.routing.loadError": "라우팅 설정을 불러오지 못했습니다",

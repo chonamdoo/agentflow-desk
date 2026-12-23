@@ -199,6 +199,79 @@ fn every_registered_provider_answers_through_its_binding() {
 }
 
 #[test]
+fn a_binding_without_an_account_is_not_refused_when_it_holds_no_key() {
+    for provider in ProviderId::ALL {
+        let registration = provider.registration();
+        for auth_mode in ["none", "host_cli_login"] {
+            let db = open_db();
+            db.upsert_provider_binding(
+                "bind-no-account",
+                &json!({
+                    "harness": registration.bot_binding_harness,
+                    "model": "m1",
+                    "authMode": auth_mode,
+                }),
+            )
+            .expect("save binding");
+            create_bot(&db, "b-new", json!({"bindingId": "bind-no-account"}))
+                .expect("a missing account alone refuses nothing");
+            assert_eq!(
+                answer(&db, "b-new"),
+                from_binding(registration.id, Some("m1"), None),
+                "{} {auth_mode}",
+                registration.id
+            );
+        }
+    }
+}
+
+#[test]
+fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
+    let db = open_db();
+    db.create_provider_account(&json!({
+        "id": "acc-codex",
+        "providerKind": "codex",
+        "label": "acc-codex",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:acc-codex"
+    }))
+    .expect("create account");
+    for (binding_id, harness, account_id, code) in [
+        ("no-chat-and-only-a-key", "grok", None, BINDING_HAS_NO_CHAT),
+        (
+            "no-chat-and-other-owner",
+            "grok",
+            Some("acc-codex"),
+            BINDING_HAS_NO_CHAT,
+        ),
+        (
+            "other-owner-and-a-key",
+            "claude-code",
+            Some("acc-codex"),
+            BINDING_ACCOUNT_MISMATCH,
+        ),
+        ("only-a-key", "claude-code", None, BINDING_KEY_NEEDS_ACCOUNT),
+    ] {
+        db.upsert_provider_binding(
+            binding_id,
+            &json!({
+                "harness": harness,
+                "model": "m1",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:acc-codex",
+                "accountId": account_id,
+            }),
+        )
+        .expect("a binding that no bot uses for answers is still saved");
+        let message = refusal(
+            code,
+            create_bot(&db, "b-new", json!({"bindingId": binding_id})),
+        );
+        assert!(message.contains(binding_id), "{message}");
+    }
+}
+
+#[test]
 fn a_binding_without_a_registered_provider_is_refused_where_it_would_answer() {
     for (harness, _, _) in UNREGISTERED {
         let db = open_db();

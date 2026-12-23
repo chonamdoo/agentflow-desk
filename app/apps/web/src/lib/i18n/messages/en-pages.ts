@@ -919,6 +919,7 @@ export const enPages = {
   "bots.answer.confirmAnyway": "Change anyway",
   "bots.answer.attached": "This bot now uses binding {bindingId}.",
   "bots.answer.attachFailed": "Could not change this bot's binding.",
+  "bots.answer.refused": "The server refused this binding. {message}",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",
   "bots.routing.loadError": "Could not load routing configuration",

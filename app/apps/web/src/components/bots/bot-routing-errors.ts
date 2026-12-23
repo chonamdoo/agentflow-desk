@@ -74,6 +74,15 @@ export function resolveRoutingErrorKey(err: unknown, fallbackKey: MessageKey): M
   return fallbackKey;
 }
 
+export function bindingFailure(err: unknown, fallbackKey: MessageKey): LocalizedMessage {
+  const key = resolveRoutingErrorKey(err, fallbackKey);
+  if (key !== fallbackKey || !(err instanceof ApiRequestError) || err.status !== 409) {
+    return { key };
+  }
+  const message = err.message.trim();
+  return message ? { key: "bots.answer.refused", params: { message } } : { key };
+}
+
 export function answerBlockMessage(code: string): LocalizedMessage {
   const key = ANSWER_BLOCKS[code];
   return key ? { key } : { key: "bots.answer.blocked.other", params: { code } };
