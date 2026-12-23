@@ -1,7 +1,12 @@
 import { z } from "zod";
 import { ApiRequestError, serverOrigin } from "@/lib/api";
 import { MESSAGES, type MessageKey } from "@/lib/i18n";
-import { describeErrorCode, describeRequestError, type Translate } from "@/lib/request-error";
+import {
+  describeErrorCode,
+  describeRequestError,
+  deviceRefusal,
+  type Translate,
+} from "@/lib/request-error";
 
 export type HealthWindowDays = 7 | 14 | 30 | 90;
 export const DEFAULT_HEALTH_WINDOW_DAYS: HealthWindowDays = 7;
@@ -292,7 +297,7 @@ export function translateStudioErrorMessage(
 
 export function describeStudioError(error: unknown, t: Translate): string {
   return error instanceof ApiRequestError && error.status !== 0
-    ? translateStudioErrorMessage(error.code, error.status, t)
+    ? (deviceRefusal(error) ?? translateStudioErrorMessage(error.code, error.status, t))
     : describeRequestError(error, t);
 }
 
@@ -310,8 +315,9 @@ async function requestStudio<T>(path: string, schema: z.ZodType<T>, body?: objec
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const envelope = ApiErrorEnvelopeSchema.safeParse(raw);
-    const code = (envelope.success ? envelope.data.error?.code : undefined) ?? "http_error";
-    throw new ApiRequestError(res.status, code, code);
+    const refused = envelope.success ? envelope.data.error : undefined;
+    const code = refused?.code ?? "http_error";
+    throw new ApiRequestError(res.status, code, refused?.message ?? code, { response: res });
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {

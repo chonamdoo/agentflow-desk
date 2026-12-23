@@ -17,7 +17,7 @@ import { Chip } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { describeRequestError } from "@/lib/request-error";
+import { describeRequestError, deviceRefusal } from "@/lib/request-error";
 import { SettingsSection } from "./settings-ui";
 
 const backupsKey = ["bots", "backups"] as const;
@@ -147,7 +147,7 @@ export function BotBackupsSettings() {
           <p className="text-xs break-words text-failed">
             {describeRequestError(failure, t, ERRORS)}
           </p>
-          {backups.isError && (
+          {backups.isError && !deviceRefusal(backups.error) && (
             <Button
               type="button"
               size="sm"

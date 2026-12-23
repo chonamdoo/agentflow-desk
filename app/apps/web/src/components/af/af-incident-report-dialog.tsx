@@ -115,9 +115,7 @@ export function AfIncidentReportDialog({
           </div>
           {report.error && (
             <p role="alert" className="text-xs break-words text-failed">
-              {describeRequestError(report.error, t, {
-                readonly_forbidden: "incidents.report.readonly",
-              })}
+              {describeRequestError(report.error, t)}
             </p>
           )}
           <DialogFooter>

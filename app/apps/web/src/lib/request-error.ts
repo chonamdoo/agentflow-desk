@@ -1,13 +1,18 @@
 import { ApiRequestError } from "@/lib/api";
 import type { MessageKey, MessageParams } from "@/lib/i18n";
+import { explainDeviceRefusal } from "@/lib/view-only";
 
 export type Translate = (key: MessageKey, params?: MessageParams) => string;
 export type ErrorMessages = Readonly<Partial<Record<string, MessageKey>>>;
 
 const COMMON: ErrorMessages = {
   owner_required: "request.ownerOnly",
-  readonly_forbidden: "request.viewOnly",
 };
+
+export function deviceRefusal(error: unknown): string | null {
+  if (!(error instanceof ApiRequestError) || !error.response) return null;
+  return explainDeviceRefusal(error.response, error.code, error.message);
+}
 
 export function describeErrorCode(
   code: string | undefined,
@@ -25,5 +30,6 @@ export function describeRequestError(
   messages: ErrorMessages = {},
 ): string {
   if (!(error instanceof ApiRequestError)) return t("request.failed");
-  return error.status === 0 ? t("request.offline") : describeErrorCode(error.code, t, messages);
+  if (error.status === 0) return t("request.offline");
+  return deviceRefusal(error) ?? describeErrorCode(error.code, t, messages);
 }

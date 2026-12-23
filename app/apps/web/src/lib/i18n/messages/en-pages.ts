@@ -662,7 +662,6 @@ export const enPages = {
   "incidents.report.owner.both": "Both",
   "incidents.report.sensitive": "Sensitive",
   "incidents.report.sensitiveHelp": "Goes to the private list, which can't be published.",
-  "incidents.report.readonly": "This device can only view incidents, so the draft was not saved.",
   "incidents.report.cancel": "Cancel",
   "incidents.report.saving": "Saving…",
   "incidents.report.submit": "Save draft",

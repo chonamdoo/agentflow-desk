@@ -8,6 +8,7 @@ import type {
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { IncidentsPage } from "@/routes/incidents";
@@ -1015,20 +1016,33 @@ describe("new incident draft", () => {
     },
   );
 
-  it("says a view-only device cannot save", async () => {
+  it("says in plain words that this device cannot save", async () => {
+    const response = new Response(
+      JSON.stringify({
+        error: {
+          code: "forbidden",
+          message: "This endpoint is not permitted for this mobile session.",
+        },
+      }),
+      { status: 403 },
+    );
+    Object.defineProperty(response, "url", {
+      value: "http://127.0.0.1:1/api/af/incidents/report",
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
     const client = createMockClient();
     Object.assign(client.incidents, {
       getOverview: vi.fn(async () => makeOverview()),
-      report: vi.fn(async () => {
-        throw new ApiRequestError(403, "readonly_forbidden", "raw");
-      }),
+      report: createHttpClient("http://127.0.0.1:1").incidents.report,
     });
     renderWithClient(<IncidentsPage />, client);
     fireEvent.click(await screen.findByRole("button", { name: "New draft" }));
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "a" } });
     fireEvent.change(screen.getByLabelText("What happened"), { target: { value: "b" } });
     fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("only view");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("연결된 기기에서는 할 수 없는 작업입니다.");
     expect(client.incidents.getOverview).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
   });
 });

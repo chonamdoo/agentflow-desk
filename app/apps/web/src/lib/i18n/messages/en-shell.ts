@@ -191,7 +191,6 @@ export const enShell = {
   "request.retry": "Try again",
   "request.failed": "The request didn't go through. Try again.",
   "request.ownerOnly": "Only the owner can do this. Use the owner's desktop session.",
-  "request.viewOnly": "This device can only view. Use a device that can make changes.",
   "ambient.gradeTitle": "Containment grade for active scopes",
   "ambient.quotaUsedTitle": "Showing used quota — click to switch to remaining %",
   "ambient.quotaRemainingTitle": "Showing remaining quota — click to switch to used %",

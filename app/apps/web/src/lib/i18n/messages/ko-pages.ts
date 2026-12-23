@@ -652,7 +652,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "incidents.report.owner.both": "둘 다",
   "incidents.report.sensitive": "민감한 내용",
   "incidents.report.sensitiveHelp": "비공개 목록에 들어가고, 외부로 발행할 수 없어요.",
-  "incidents.report.readonly": "이 기기는 보기만 할 수 있어서 초안을 저장하지 않았어요.",
   "incidents.report.cancel": "취소",
   "incidents.report.saving": "저장 중…",
   "incidents.report.submit": "초안 저장",

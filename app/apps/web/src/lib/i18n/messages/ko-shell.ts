@@ -195,7 +195,6 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "request.retry": "다시 시도",
   "request.failed": "요청을 처리하지 못했어요. 다시 시도하세요.",
   "request.ownerOnly": "소유자만 할 수 있어요. 소유자의 데스크톱에서 하세요.",
-  "request.viewOnly": "이 기기는 보기만 할 수 있어요. 변경할 수 있는 기기에서 하세요.",
   "ambient.gradeTitle": "활성 범위의 격리 등급",
   "ambient.quotaUsedTitle": "사용량 표시 중 — 클릭하여 잔여 비율(%)로 전환",
   "ambient.quotaRemainingTitle": "잔여량 표시 중 — 클릭하여 사용 비율(%)로 전환",
