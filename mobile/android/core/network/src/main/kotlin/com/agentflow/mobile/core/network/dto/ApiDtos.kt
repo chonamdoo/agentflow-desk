@@ -348,6 +348,7 @@ data class SessionThreadDto(
 data class SessionTurnDto(
     val id: String = "",
     val status: String = "",
+    val kind: String? = null,
 )
 
 @Serializable
@@ -1031,7 +1032,11 @@ data class UsageTotalsDto(
 )
 
 @Serializable
-data class SessionUsageDto(val sessionId: String, val contextUsage: SessionContextDto? = null)
+data class SessionUsageDto(
+    val sessionId: String,
+    val contextUsage: SessionContextDto? = null,
+    val completionChecks: JsonElement? = null,
+)
 
 @Serializable
 data class ComposerSlashCommandDto(

@@ -85,6 +85,7 @@ import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import com.agentflow.mobile.viewmodel.canBeQuoted
 import com.agentflow.mobile.viewmodel.canReturnToDraft
+import kotlinx.collections.immutable.persistentListOf
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -165,6 +166,7 @@ internal fun ProjectSessionScreen(
     keepsReturnButton: Boolean = MobileScope.isMobileOwner(scope),
     usageLimit: UsageLimitUi? = null,
     workTasks: WorkTasksUi? = null,
+    showsCompletionChecks: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val askAside = sideChat?.takeIf {
@@ -172,6 +174,17 @@ internal fun ProjectSessionScreen(
     }?.entry
     val tokens = AgentFlowTokens.colors
     val session = state.session
+    val completionChecks = completionChecksWithUsage(
+        state.sessionId,
+        if (showsCompletionChecks) state.completionChecks else persistentListOf(),
+    )
+    val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
+        sessionTranscriptRows(
+            state.messages,
+            completionChecks,
+            if (showsCompletionChecks) state.automaticReturns else emptyList(),
+        )
+    }
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -285,7 +298,7 @@ internal fun ProjectSessionScreen(
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
-            focus = searchHitFocus(state, focusItemId.takeIf { sessionSynced }, state.isSending || isTurnActive),
+            focus = searchHitFocus(state, focusItemId.takeIf { sessionSynced }, state.isSending || isTurnActive, transcript),
         ) {
             if (workTasks != null && assignedTask != null) {
                 item(key = "assigned-work-task") {
@@ -410,7 +423,9 @@ internal fun ProjectSessionScreen(
                 }
             }
             val lastSentId = state.messages.lastSent?.messageId
-            items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+            items(transcript.size, key = { transcript[it].key }) { row ->
+                CompletionCheckTranscriptRow(transcript[row])
+                val index = transcript[row].messageIndex ?: return@items
                 if (state.messages[index].messageId == state.resumesAtMessageId) {
                     SearchWindowLine("중간 대화는 생략했어요")
                 }

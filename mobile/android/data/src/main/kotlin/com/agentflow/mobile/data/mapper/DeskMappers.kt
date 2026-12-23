@@ -1109,9 +1109,20 @@ object DeskMappers {
         val seenIds = mutableSetOf<String>()
         val queuedTurnIds = dto.turns.filter { it.status.trim().equals("queued", ignoreCase = true) }.mapTo(mutableSetOf()) { it.id }
         val waiting = if (session.isActiveTurn) MessageDelivery.QUEUED else MessageDelivery.HELD
-        val messages = SessionWorkMapper.weave(sortedItems) { item -> mapSessionItem(item, waiting.takeIf { item.turnId in queuedTurnIds }) }
+        val messageIdsByIndex = mutableMapOf<Int, String>()
+        val automaticTurnIds = CompletionCheckMapper.automaticTurnIds(sortedItems, dto.turns)
+        val wovenIds = mutableSetOf<String>()
+        val messages = SessionWorkMapper.weave(sortedItems) { index, item ->
+            if (CompletionCheckMapper.isAutomaticMessage(item, automaticTurnIds)) return@weave null
+            val queued = item.turnId in queuedTurnIds
+            mapSessionItem(item, waiting.takeIf { queued })?.let { mapped ->
+                val named = if (seenIds.add(mapped.messageId)) mapped else mapped.copy(messageId = "${mapped.messageId}#$index")
+                if (!queued) messageIdsByIndex[index] = named.messageId
+                named
+            }
+        }
             .mapIndexed { index, mapped ->
-                if (seenIds.add(mapped.messageId)) mapped else mapped.copy(messageId = "${mapped.messageId}#$index")
+                if (wovenIds.add(mapped.messageId)) mapped else mapped.copy(messageId = "${mapped.messageId}#$index")
             }
             .sortedBy { it.delivery == waiting }
             .toImmutableList()
@@ -1152,6 +1163,8 @@ object DeskMappers {
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
+            automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
         )
     }
 

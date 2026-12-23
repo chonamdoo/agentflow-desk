@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.ThinkMapper
@@ -231,6 +232,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                         .mapTo(mutableSetOf()) { it.id.trim().lowercase() },
                     workTasksAvailable = workTasksAvailable,
                     toolApprovalWaits = readToolApprovalWaits(),
+                    completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
                 ),
             )
         } catch (ce: CancellationException) {

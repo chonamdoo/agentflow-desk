@@ -568,6 +568,7 @@ data class DeskSnapshot(
     val providersWithoutReadOnly: Set<String> = emptySet(),
     val workTasksAvailable: Boolean = false,
     val toolApprovalWaits: List<ToolApprovalWait> = emptyList(),
+    val completionChecksAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -1088,6 +1089,8 @@ data class ProjectSessionDetail(
     val reportedTodo: ReportedTodoList? = null,
     val resumesAtMessageId: String? = null,
     val hasEarlierTurns: Boolean = false,
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
 )
 
 @Immutable

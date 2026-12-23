@@ -170,7 +170,9 @@ object DeskRealtimeEventParser {
                 val itemObj = payload["item"] as? JsonObject
                 val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
                 val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
-                if (itemObj == null || sessionId.isEmpty() || kind != "subagent") {
+                if (itemObj != null && sessionId.isNotEmpty() && kind == "completion_check") {
+                    DeskRealtimeEvent.SessionUpdated(sessionId = sessionId, status = null, timestampEpochMs = timestampMs)
+                } else if (itemObj == null || sessionId.isEmpty() || kind != "subagent") {
                     null
                 } else {
                     val parentThreadId = payload.optionalString("threadId").orEmpty()
@@ -219,7 +221,7 @@ object DeskRealtimeEventParser {
                             timestampEpochMs = timestampMs,
                         )
                     }
-                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "completion_check")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(
