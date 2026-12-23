@@ -26,8 +26,8 @@ import { ScorecardCard } from "./scorecard-card";
 import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
 import { SpotChecksCard } from "./spot-checks-card";
 import { SPEND_UNVERIFIED, StartThrottleNotice } from "./start-throttle-notice";
-import { WorkerRefusalNotice } from "./worker-refusal-notice";
 import { WipChip } from "./wip-chip";
+import { WorkerRefusalNotice } from "./worker-refusal-notice";
 
 function Meter(props: {
   label: string;

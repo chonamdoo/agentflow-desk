@@ -6,7 +6,7 @@ import {
   type Project,
 } from "@codeden/contracts";
 import { screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { FactoryNotConnectedError, httpFactoryApi } from "@/lib/api/factory-api";
@@ -14,6 +14,7 @@ import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { projects } from "@/lib/api/mock/fixtures/world";
 import { FactoryViewPage } from "@/routes/factory-view";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 vi.mock("@/components/factory-view/floor/floor-scene", () => ({
@@ -101,6 +102,10 @@ function factoryMessage(id: string): InboxItem {
 }
 
 describe("factory workerRefusal (CONTRACTS §7.7)", () => {
+  beforeEach(() => {
+    useLocaleStore.getState().setLanguage("en");
+  });
+
   it("reads the refusal of a provider and a code it has never seen", async () => {
     expect((await statusOf(serverState(unseen))).workerRefusal).toEqual(unseen);
     expect((await statusOf(serverState(null))).workerRefusal).toBeNull();
@@ -113,7 +118,11 @@ describe("factory workerRefusal (CONTRACTS §7.7)", () => {
     });
   });
 
-  it("shows the server's reason and the way to the setting in the panel", async () => {
+  it.each([
+    ["ko", "새 작업을 시작하지 않아요", "프로젝트 설정 열기"],
+    ["en", "New work isn't starting", "Open project settings"],
+  ] as const)("shows the reason and the way to the setting in %s", async (lang, title, link) => {
+    useLocaleStore.getState().setLanguage(lang);
     const client = createMockClient();
     const status = vi.spyOn(client.factory, "status");
     status.mockResolvedValue(
@@ -121,8 +130,9 @@ describe("factory workerRefusal (CONTRACTS §7.7)", () => {
     );
     renderWithClient(<FactoryPanel project={storefront} />, client, { withRouter: true });
     const notice = await screen.findByTestId("factory-worker-refusal");
-    expect(notice.textContent).toContain("새 작업을 시작하지 않아요");
+    expect(notice.textContent).toContain(title);
     expect(notice.textContent).toContain(unseen.message);
+    expect(notice.querySelector("a")?.textContent).toBe(link);
     expect(notice.querySelector("a")?.getAttribute("href")).toContain(
       `/projects/${storefront.id}?tab=settings`,
     );

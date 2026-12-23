@@ -1,8 +1,7 @@
 import type { FactoryWorkerRefusal } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle } from "lucide-react";
-
-const WORKER_REFUSAL_TITLE = "새 작업을 시작하지 않아요";
+import { useI18n } from "@/lib/i18n";
 
 export function WorkerRefusalNotice({
   refusal,
@@ -13,6 +12,7 @@ export function WorkerRefusalNotice({
   projectId: string;
   testId: string;
 }) {
+  const { t } = useI18n();
   return (
     <div
       role="status"
@@ -22,7 +22,7 @@ export function WorkerRefusalNotice({
     >
       <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--needs)]" />
       <div className="min-w-0 flex-1 space-y-0.5">
-        <p className="font-medium text-[var(--fg)]">{WORKER_REFUSAL_TITLE}</p>
+        <p className="font-medium text-[var(--fg)]">{t("factory.workerRefusal.title")}</p>
         <p className="break-words">{refusal.message}</p>
         <Link
           to="/projects/$projectId"
@@ -30,7 +30,7 @@ export function WorkerRefusalNotice({
           search={{ tab: "settings" }}
           className="inline-block text-[var(--fg)] underline underline-offset-2"
         >
-          프로젝트 설정 열기
+          {t("factory.workerRefusal.openSettings")}
         </Link>
       </div>
     </div>
