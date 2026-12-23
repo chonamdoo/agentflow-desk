@@ -6,6 +6,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::outbound_send_outcomes::{
+    FailedOutboundSend, OutboundSendDelivery, OutboundSendKey,
+};
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     ClaimOutboundSendInput, ConnectorRuntimePatch, ConnectorRuntimeRecord,
@@ -24,10 +27,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use url::Url;
 
+use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
-use crate::routes_batch3::{Batch3Context, Batch3State};
+use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
+use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outbound_delivery};
 use crate::routes_wave0::json_response_opts;
+use crate::send_execute;
 use crate::vault::{
     PersistenceMode, ServerVault, VaultWarning, Zeroizing, scrub_child_command_env,
 };
@@ -94,11 +100,11 @@ pub(crate) struct ConnectorHttpFailure {
     pub(crate) message: String,
 }
 
-struct HttpRequestSpec {
-    method: &'static str,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Option<String>,
+pub(super) struct HttpRequestSpec {
+    pub(super) method: &'static str,
+    pub(super) url: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Option<String>,
 }
 
 pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
@@ -881,21 +887,6 @@ fn extract_probe_account_label(kind: &str, body: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn provider_probe_ok(kind: &str, status: u16, body: &Value) -> Result<(), String> {
-    if !(200..300).contains(&status) {
-        return Err(format!("Upstream returned HTTP {status}"));
-    }
-    if matches!(kind, "slack" | "telegram") && body.get("ok") == Some(&Value::Bool(false)) {
-        let reason = body
-            .get("error")
-            .or_else(|| body.get("description"))
-            .and_then(Value::as_str)
-            .unwrap_or("upstream_rejected");
-        return Err(format!("{kind} API rejected credentials: {reason}"));
-    }
-    Ok(())
-}
-
 fn build_probe_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -1188,7 +1179,7 @@ pub async fn handle_connector_test(
     {
         Ok(resp) => {
             let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-            match provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
+            match messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets) {
                 Ok(()) => {
                     let acct =
                         extract_probe_account_label(&rec.kind, &parsed_body).or(existing_account);
@@ -1211,8 +1202,8 @@ pub async fn handle_connector_test(
                         ctx.skip_csp,
                     )
                 }
-                Err(raw_err) => {
-                    let redacted = af_redact::redact_sensitive_text(&raw_err);
+                Err(rejection) => {
+                    let redacted = af_redact::redact_sensitive_text(&rejection.message);
                     let cid_err = rec.id.clone();
                     let patch = ConnectorRuntimePatch {
                         state: Some("error".to_string()),
@@ -2259,8 +2250,10 @@ pub async fn handle_connector_sync(
         }
     };
     let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    if let Err(err_msg) = provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
-        let redacted = af_redact::redact_sensitive_text(&err_msg);
+    if let Err(rejection) =
+        messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets)
+    {
+        let redacted = af_redact::redact_sensitive_text(&rejection.message);
         let cid_err = rec.id.clone();
         let patch = ConnectorRuntimePatch {
             state: Some("error".to_string()),
@@ -2656,8 +2649,24 @@ fn build_outbound_send_spec(
         ),
         "threads" => (
             format!("{base}/v1.0/me/threads"),
-            json_bearer("accessToken", "Threads")?,
-            json!({ "media_type": "TEXT", "text": preview.body_preview }).to_string(),
+            vec![
+                (
+                    "Authorization".to_string(),
+                    format!(
+                        "Bearer {}",
+                        secret_str(secrets, "accessToken")
+                            .ok_or_else(|| "Missing Threads accessToken in vault".to_string())?
+                    ),
+                ),
+                (
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ),
+            ],
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("media_type", "TEXT")
+                .append_pair("text", &preview.body_preview)
+                .finish(),
         ),
         "linkedin" => {
             let payload = json!({
@@ -2803,6 +2812,16 @@ pub async fn handle_connector_send_execute(
     let exec_lock = ctx.state.card_commit_lock("outbound_send", &approval_id);
     let _exec_guard = exec_lock.lock().await;
 
+    let send_key = OutboundSendKey {
+        approval_id: approval_id.clone(),
+        connector_id: connector_id.to_string(),
+        bot_id: bot_id.clone(),
+        run_id: run_id.clone(),
+    };
+    if let Some(resp) = send_execute::already_closed_response(ctx, send_key).await {
+        return resp;
+    }
+
     let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
         Ok(Some(r)) => r,
@@ -2847,9 +2866,14 @@ pub async fn handle_connector_send_execute(
         run_id,
         policy_epoch,
         estop_epoch: None,
+        request_again: body.get("requestAgainOnFailure") == Some(&Value::Bool(true)),
     };
     let host_mode = || ctx.host_state.current_mode();
-    match deliver_outbound_send(ctx.db, ctx, &host_mode, &rec, &preview, claim).await {
+    let delivered = deliver_outbound_send(ctx.db, ctx, &host_mode, &rec, &preview, claim).await;
+    if !matches!(&delivered, Err(failure) if failure.delivery.is_none()) {
+        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    }
+    match delivered {
         Ok(sent) => json_response_opts(
             StatusCode::OK,
             &json!({
@@ -2864,9 +2888,18 @@ pub async fn handle_connector_send_execute(
             ctx.csp_host,
             ctx.skip_csp,
         ),
-        Err(failure) => match failure.cause {
-            OutboundFailureCause::Db(err) => db_error_response(err, &b1),
-            OutboundFailureCause::Http(fail) => ctx.err(fail.status, fail.code, &fail.message),
+        Err(failure) => match (failure.cause, failure.delivery) {
+            (OutboundFailureCause::Db(err), _) => db_error_response(err, &b1),
+            (OutboundFailureCause::Http(fail), None) => {
+                ctx.err(fail.status, fail.code, &fail.message)
+            }
+            (OutboundFailureCause::Http(fail), Some(delivery)) => send_execute::failure_response(
+                ctx,
+                fail.status,
+                fail.code,
+                &fail.message,
+                &delivery,
+            ),
         },
     }
 }
@@ -2877,9 +2910,10 @@ struct OutboundClaim {
     run_id: String,
     policy_epoch: i64,
     estop_epoch: Option<i64>,
+    request_again: bool,
 }
 
-struct OutboundDelivery {
+struct OutboundReceipt {
     effect_id: String,
     delivered_at: String,
     external_message_id: Option<String>,
@@ -2901,6 +2935,7 @@ enum OutboundFailureCause {
 struct OutboundFailure {
     outcome: OutboundOutcome,
     cause: OutboundFailureCause,
+    delivery: Option<OutboundSendDelivery>,
 }
 
 impl OutboundFailure {
@@ -2912,6 +2947,7 @@ impl OutboundFailure {
                 code,
                 message: message.into(),
             }),
+            delivery: None,
         }
     }
 
@@ -2919,6 +2955,14 @@ impl OutboundFailure {
         Self {
             outcome,
             cause: OutboundFailureCause::Db(err),
+            delivery: None,
+        }
+    }
+
+    fn recorded(self, delivery: OutboundSendDelivery) -> Self {
+        Self {
+            delivery: Some(delivery),
+            ..self
         }
     }
 
@@ -2936,19 +2980,7 @@ impl OutboundFailure {
     }
 }
 
-const EGRESS_NOT_STARTED: [&str; 5] = [
-    "invalid_header_value",
-    "ssrf_blocked",
-    "egress_check_failed",
-    "invalid_url",
-    "upstream_resolve_failed",
-];
-
-fn refused_by_provider(status: u16) -> bool {
-    status < 500 && status != 408
-}
-
-async fn connector_gate_block(
+pub(super) async fn connector_gate_block(
     db: &Arc<DeskDb>,
     host_mode: &(dyn Fn() -> crate::config::HostMode + Sync),
 ) -> Result<Option<(&'static str, &'static str)>, DbError> {
@@ -2964,18 +2996,6 @@ async fn connector_gate_block(
     )))
 }
 
-async fn void_outbound_send(db: &Arc<DeskDb>, approval_id: &str, connector_id: &str, reason: &str) {
-    let (approval_id, connector_id, reason) = (
-        approval_id.to_string(),
-        connector_id.to_string(),
-        reason.to_string(),
-    );
-    let _ = run_db(db, move |db| {
-        db.void_failed_outbound_send(&approval_id, &connector_id, &reason)
-    })
-    .await;
-}
-
 async fn deliver_outbound_send(
     db: &Arc<DeskDb>,
     egress: &impl ConnectorEgress,
@@ -2983,7 +3003,7 @@ async fn deliver_outbound_send(
     rec: &ConnectorRuntimeRecord,
     preview: &OutboundSendPreviewData,
     claim: OutboundClaim,
-) -> Result<OutboundDelivery, OutboundFailure> {
+) -> Result<OutboundReceipt, OutboundFailure> {
     let vault = resolve_vault(egress);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
         return Err(OutboundFailure::not_sent(
@@ -3014,62 +3034,56 @@ async fn deliver_outbound_send(
     let payload_sha256 = run_db(db, move |db| db.claim_outbound_send_approval(&claim_input))
         .await
         .map_err(|err| OutboundFailure::db(OutboundOutcome::NotSent, err))?;
+    let failed = |reason_code: &str, reason: &str, nothing_was_sent: bool| FailedOutboundSend {
+        approval_id: approval_id.clone(),
+        connector_id: rec.id.clone(),
+        reason_code: reason_code.to_string(),
+        reason: reason.to_string(),
+        nothing_was_sent,
+        request_again: claim.request_again && reason_code != GATE_CLOSED,
+    };
 
     match connector_gate_block(db, host_mode).await {
         Ok(None) => {}
-        blocked => {
-            void_outbound_send(db, &approval_id, &rec.id, "gate_closed_before_dispatch").await;
-            return Err(match blocked {
-                Err(err) => OutboundFailure::db(OutboundOutcome::NotSent, err),
-                Ok(gate) => {
-                    let (code, message) = gate.unwrap_or(("host_boot_hold", "Host is on hold"));
-                    OutboundFailure::not_sent(StatusCode::CONFLICT, code, message)
-                }
-            });
+        Ok(Some((code, message))) => {
+            let delivery =
+                send_execute::record_failure(db, failed(GATE_CLOSED, message, true)).await;
+            return Err(
+                OutboundFailure::not_sent(StatusCode::CONFLICT, code, message).recorded(delivery),
+            );
+        }
+        Err(err) => {
+            let delivery =
+                send_execute::record_failure(db, failed(GATE_CLOSED, GATE_CLOSED, true)).await;
+            return Err(OutboundFailure::db(OutboundOutcome::NotSent, err).recorded(delivery));
         }
     }
 
-    let resp = match safe_connector_http_request(
-        spec.method,
-        &spec.url,
-        &spec.headers,
-        spec.body.as_deref(),
-        egress,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(fail) => {
-            let message = af_redact::redact_sensitive_text(&fail.message);
-            void_outbound_send(db, &approval_id, &rec.id, &message).await;
-            let outcome = if EGRESS_NOT_STARTED.contains(&fail.code) {
-                OutboundOutcome::NotSent
-            } else {
-                OutboundOutcome::Uncertain
-            };
+    let answer = outbound_delivery::deliver(rec, &spec, &secrets, egress, db, host_mode).await;
+    let parsed_body = match answer {
+        Ok(answer) => answer,
+        Err(failure) => {
+            let message = af_redact::redact_sensitive_text(&failure.message);
+            let delivery = send_execute::record_failure(
+                db,
+                failed(&failure.reason_code, &message, failure.nothing_was_sent),
+            )
+            .await;
             return Err(OutboundFailure {
-                outcome,
-                cause: OutboundFailureCause::Http(ConnectorHttpFailure { message, ..fail }),
+                outcome: if failure.nothing_was_sent {
+                    OutboundOutcome::NotSent
+                } else {
+                    OutboundOutcome::Uncertain
+                },
+                cause: OutboundFailureCause::Http(ConnectorHttpFailure {
+                    status: failure.status,
+                    code: failure.code,
+                    message,
+                }),
+                delivery: Some(delivery),
             });
         }
     };
-    let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    if let Err(message) = provider_probe_ok(&rec.kind, resp.status, &parsed_body) {
-        let message = af_redact::redact_sensitive_text(&message);
-        void_outbound_send(db, &approval_id, &rec.id, &message).await;
-        return Err(OutboundFailure {
-            outcome: if refused_by_provider(resp.status) {
-                OutboundOutcome::NotSent
-            } else {
-                OutboundOutcome::Uncertain
-            },
-            cause: OutboundFailureCause::Http(ConnectorHttpFailure {
-                status: StatusCode::BAD_GATEWAY,
-                code: "delivery_failed",
-                message,
-            }),
-        });
-    }
 
     let delivered_at = millis_to_iso_utc(now_millis());
     let marks = (
@@ -3083,7 +3097,7 @@ async fn deliver_outbound_send(
     })
     .await
     .map_err(|err| OutboundFailure::db(OutboundOutcome::Sent, err))?;
-    Ok(OutboundDelivery {
+    Ok(OutboundReceipt {
         effect_id,
         delivered_at,
         external_message_id: extract_external_message_id(&parsed_body),
@@ -3115,7 +3129,7 @@ async fn try_work_message(
     state: &Arc<Batch3State>,
     data_dir: &Path,
     request: &WorkRequest,
-) -> Result<OutboundDelivery, OutboundFailure> {
+) -> Result<OutboundReceipt, OutboundFailure> {
     let content = &request.content;
     let Some(approved_epoch) = request.approved_epoch else {
         return Err(OutboundFailure::not_sent(
@@ -3203,6 +3217,7 @@ async fn try_work_message(
                     run_id,
                     policy_epoch: approval.policy_epoch,
                     estop_epoch: Some(approved_epoch),
+                    request_again: false,
                 },
             )
             .await
