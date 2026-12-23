@@ -4258,10 +4258,13 @@ impl BotsPane {
         result: Result<BotChatSettings, String>,
         cx: &mut Context<Self>,
     ) {
-        self.updating_execution_modes.remove(bot_id);
+        let mode_saved = self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
         match result {
             Ok(update) => {
+                if mode_saved {
+                    self.bot_deep_drill_overrides.remove(bot_id);
+                }
                 let (timestamp, settings) = self
                     .settings_by_bot
                     .entry(bot_id.to_string())
@@ -6790,6 +6793,12 @@ impl BotsPane {
         self.stored_card_scope_ready() && self.can_read_checklist()
     }
 
+    pub(crate) fn reload_selected_checklists(&mut self) {
+        if let Some(bot_id) = self.selection.selected_bot_id_owned() {
+            self.load_result_checklists(&bot_id, false);
+        }
+    }
+
     fn load_result_checklists(&mut self, bot_id: &str, only_missing: bool) {
         if !self.can_read_checklist() {
             return;
@@ -6963,7 +6972,7 @@ impl BotsPane {
         }
     }
 
-    fn bot_deep_drill_enabled(&self, bot: &BotListItemView) -> bool {
+    pub(crate) fn bot_deep_drill_enabled(&self, bot: &BotListItemView) -> bool {
         self.bot_deep_drill_overrides
             .get(&bot.bot_id)
             .copied()

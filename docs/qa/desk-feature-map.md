@@ -121,7 +121,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| GPUI | `gpui-id:project-pm-start-fresh-btn`, `gpui-id:delete-confirm-submit`, `gpui-id:delete-confirm-cancel` | 프로젝트 채팅 탭에서 PM 대화 선택 | 확인 창에서 `보관하고 새로 시작`을 누르면 이전 대화가 보관되고 새 PM 대화가 열린다. 실행 중이거나 답을 기다리는 질문·승인이 있으면 확인 창 대신 이유가 보이고 요청이 가지 않는다. 보관된 PM 대화를 열면 이 단추가 없다. |
+| GPUI | `gpui-id:project-pm-start-fresh-btn`, `gpui-id:delete-confirm-submit`, `gpui-id:delete-confirm-cancel` | 프로젝트 채팅 탭에서 PM 대화 선택 | 확인 창에서 `보관하고 새로 시작`을 누르면 이전 대화가 보관되고 새 PM 대화가 열린다. 실행 중이거나 답을 기다리는 질문·승인이 있으면 확인 창 대신 이유가 보이고 요청이 가지 않는다. 보관된 PM 대화를 열면 이 단추가 없다. 확인 창이 떠 있는 동안 다른 곳에서 PM 대화가 보관되면 창이 닫힌다. 사이드바 휴지통은 전처럼 PM 대화를 보관만 한다. |
 
 ---
 

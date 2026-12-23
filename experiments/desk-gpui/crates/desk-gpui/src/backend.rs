@@ -14237,6 +14237,36 @@ mod tests {
     };
 
     #[test]
+    fn followups_do_not_depend_on_the_provider() {
+        let snapshot = |provider: &str, items: serde_json::Value| -> SessionSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "seq": 1,
+                "session": { "id": "s", "provider": provider, "status": "idle" },
+                "threads": [{ "id": "root", "sessionId": "s" }],
+                "turns": [{
+                    "id": "t", "sessionId": "s", "threadId": "root", "status": "completed",
+                    "startedAt": "2026-01-01T00:00:00Z"
+                }],
+                "items": items
+            }))
+            .expect("snapshot")
+        };
+        let suggested = serde_json::json!([{
+            "id": "f", "sessionId": "s", "threadId": "root", "turnId": "t", "position": 1,
+            "item": {
+                "id": "f", "kind": "followups", "status": "completed",
+                "suggestions": [{ "prompt": "시험을 더 써 줘" }]
+            }
+        }]);
+        for provider in ["claude", "codex", "agy", "provider-not-known-yet", ""] {
+            let shown = latest_followups(&snapshot(provider, suggested.clone()));
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].prompt, "시험을 더 써 줘");
+            assert!(latest_followups(&snapshot(provider, serde_json::json!([]))).is_empty());
+        }
+    }
+
+    #[test]
     fn quota_replies_from_the_previous_connection_are_ignored() {
         for message in [
             BackendMsg::StatusBarSessionUsageLoaded {

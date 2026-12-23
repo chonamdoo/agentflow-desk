@@ -354,12 +354,15 @@ mod tests {
 
     #[test]
     fn a_provider_seen_for_the_first_time_is_read_the_same_way() {
-        let known = snapshot("completed");
-        let mut unseen = snapshot("completed");
-        unseen.session.provider = "provider-not-known-yet".into();
-        assert_eq!(last_completed_root_turn(&unseen), Some("new"));
-        assert!(finished_turn(&unseen).is_some());
-        assert_eq!(finished_turn(&unseen), finished_turn(&known));
+        for provider in ["claude", "codex", "agy", "provider-not-known-yet"] {
+            let mut snap = snapshot("completed");
+            snap.session.provider = provider.into();
+            let turn = finished_turn(&snap).expect("turn");
+            assert_eq!(
+                (turn.turn_id.as_str(), turn.text.as_str()),
+                ("new", "새 답")
+            );
+        }
     }
 
     #[test]

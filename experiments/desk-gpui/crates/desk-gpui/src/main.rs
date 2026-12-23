@@ -1703,21 +1703,34 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
     }
 }
 
+fn has_live_task(projects: &[ProjectOverview], session_id: &str) -> bool {
+    projects
+        .iter()
+        .flat_map(|project| &project.tasks)
+        .any(|task| task.session_id.as_deref() == Some(session_id))
+}
+
 fn prune_pending_delete_confirm(
     pending: &mut Option<PendingDeleteConfirm>,
     projects: &[ProjectOverview],
 ) -> bool {
     let keep = match pending.as_ref() {
         None => return false,
+        Some(PendingDeleteConfirm::Project { project_id, .. }) => {
+            projects.iter().any(|p| p.id == *project_id)
+        }
         Some(
-            PendingDeleteConfirm::Project { project_id, .. }
-            | PendingDeleteConfirm::FreshPm { project_id, .. },
-        ) => projects.iter().any(|p| p.id == *project_id),
-        Some(PendingDeleteConfirm::Task {
-            project_id,
-            session_id,
-            ..
-        }) => projects.iter().any(|p| {
+            PendingDeleteConfirm::Task {
+                project_id,
+                session_id,
+                ..
+            }
+            | PendingDeleteConfirm::FreshPm {
+                project_id,
+                session_id,
+                ..
+            },
+        ) => projects.iter().any(|p| {
             p.id == *project_id
                 && p.tasks
                     .iter()
@@ -6215,30 +6228,17 @@ impl DeskApp {
         else {
             return;
         };
-        let task_title = first_task.title.clone();
-        if self.is_pm_session(session_id) {
-            self.open_pm_fresh_confirm(project_id, session_id, task_title, cx);
-            return;
-        }
         self.pending_delete_confirm = Some(PendingDeleteConfirm::Task {
             project_id: project_id.to_string(),
             session_id: session_id.to_string(),
-            task_title,
+            task_title: first_task.title.clone(),
         });
         self.pending_delete_confirm_focus = true;
         cx.notify();
     }
 
-    fn is_pm_session(&self, session_id: &str) -> bool {
-        self.sessions_meta
-            .get(session_id)
-            .is_some_and(|meta| meta.role == "pm")
-    }
-
     fn is_archived_session(&self, session_id: &str, cx: &App) -> bool {
-        self.sessions_meta
-            .get(session_id)
-            .is_some_and(|meta| meta.status.eq_ignore_ascii_case("archived"))
+        !has_live_task(&self.projects, session_id)
             || (self.active_session_id.as_deref() == Some(session_id)
                 && self.thread_pane.read(cx).is_session_archived())
     }
@@ -17678,8 +17678,10 @@ impl DeskApp {
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.center_mode = CenterMode::Bots;
         self.sync_sidebar_selection(cx);
-        self.bots_pane
-            .update(cx, |pane, cx| pane.focus_composer(window, cx));
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.focus_composer(window, cx);
+            pane.reload_selected_checklists();
+        });
         self.hydration.bots_dirty = false;
         self.backend.refresh_bots();
         self.ensure_connections_hydrated(false);
@@ -17727,11 +17729,12 @@ impl DeskApp {
         let settings = &self.settings_pane.read(cx).settings;
         let language = settings.voice.dictation.language.clone();
         let followups = settings.followups.clone();
-        if !settings.notifications.toasts {
-            self.attention.hide_toasts();
-        }
+        let toasts_on = settings.notifications.toasts;
         if !settings.voice.read_aloud.enabled && self.read_aloud.stop() {
             self.cues.stop_speaking();
+        }
+        if !toasts_on && self.attention.hide_toasts() {
+            cx.notify();
         }
         self.thread_pane.update(cx, |pane, cx| {
             pane.dictation_language = language;
@@ -27427,6 +27430,48 @@ mod tests {
             session_id: "sess-gone".into(),
             task_title: "사라진 대화".into(),
         });
+        assert!(prune_pending_delete_confirm(&mut pending, &projects));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn a_pm_archived_elsewhere_closes_its_fresh_start_confirm() {
+        let task = |session: &str| ProjectTaskItem {
+            id: session.into(),
+            session_id: Some(session.into()),
+            project_id: "proj-a".into(),
+            project_name: "Alpha".into(),
+            title: "PM 대화".into(),
+            origin: "앱 대화".into(),
+            status_key: "idle".into(),
+            is_card_state: false,
+            branch_or_worktree: None,
+            af_run: None,
+            af_request_id: None,
+        };
+        let mut projects = vec![ProjectOverview {
+            id: "proj-a".into(),
+            name: "Alpha".into(),
+            branch: None,
+            is_af_managed: false,
+            held: false,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            primary_session_id: Some("pm-1".into()),
+            tasks: vec![task("pm-1")],
+        }];
+        let mut pending = Some(PendingDeleteConfirm::FreshPm {
+            project_id: "proj-a".into(),
+            session_id: "pm-1".into(),
+            task_title: "PM 대화".into(),
+        });
+        assert!(has_live_task(&projects, "pm-1"));
+        assert!(!prune_pending_delete_confirm(&mut pending, &projects));
+        assert!(pending.is_some());
+
+        projects[0].tasks = vec![task("pm-2")];
+        assert!(!has_live_task(&projects, "pm-1"));
         assert!(prune_pending_delete_confirm(&mut pending, &projects));
         assert_eq!(pending, None);
     }

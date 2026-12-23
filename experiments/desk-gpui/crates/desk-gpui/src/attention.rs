@@ -272,8 +272,10 @@ impl Attention {
         Some(self.toasts.remove(index))
     }
 
-    pub(crate) fn hide_toasts(&mut self) {
+    pub(crate) fn hide_toasts(&mut self) -> bool {
+        let shown = !self.toasts.is_empty();
         self.toasts.clear();
+        shown
     }
 
     pub(crate) fn reset(&mut self) {

@@ -107,7 +107,7 @@ pub struct MaterialCheck {
 pub struct MaterialLinks {
     linked: HashMap<ScopedDraftOwnerKey, ProjectMaterialItemView>,
     sent: HashMap<ScopedDraftOwnerKey, ProjectMaterialItemView>,
-    pending: Option<(ScopedDraftOwnerKey, u64)>,
+    pending: HashMap<ScopedDraftOwnerKey, u64>,
     errors: HashMap<ScopedDraftOwnerKey, String>,
     serial: u64,
 }
@@ -119,12 +119,12 @@ impl MaterialLinks {
         project_id: String,
         material_id: String,
     ) -> Option<MaterialCheck> {
-        if self.pending.is_some() {
+        if self.pending.contains_key(&owner) {
             return None;
         }
         self.serial += 1;
         self.errors.remove(&owner);
-        self.pending = Some((owner, self.serial));
+        self.pending.insert(owner, self.serial);
         Some(MaterialCheck {
             project_id,
             material_id,
@@ -137,10 +137,11 @@ impl MaterialLinks {
         serial: u64,
         result: Result<ProjectMaterialItemView, String>,
     ) -> Option<ScopedDraftOwnerKey> {
-        if self.pending.as_ref().map(|(_, id)| *id) != Some(serial) {
-            return None;
-        }
-        let (owner, _) = self.pending.take()?;
+        let owner = self
+            .pending
+            .iter()
+            .find_map(|(owner, id)| (*id == serial).then(|| owner.clone()))?;
+        self.pending.remove(&owner);
         match result {
             Ok(item) => {
                 self.linked.insert(owner.clone(), item);
@@ -154,16 +155,14 @@ impl MaterialLinks {
     }
 
     pub fn release(&mut self) {
-        self.pending = None;
+        self.pending.clear();
     }
 
     pub fn remove(&mut self, owner: &ScopedDraftOwnerKey) {
         self.linked.remove(owner);
         self.sent.remove(owner);
         self.errors.remove(owner);
-        if self.pending.as_ref().is_some_and(|(key, _)| key == owner) {
-            self.pending = None;
-        }
+        self.pending.remove(owner);
     }
 
     pub fn take_for_send(
@@ -208,7 +207,7 @@ impl MaterialLinks {
     }
 
     pub fn is_checking(&self, owner: &ScopedDraftOwnerKey) -> bool {
-        self.pending.as_ref().is_some_and(|(key, _)| key == owner)
+        self.pending.contains_key(owner)
     }
 }
 
@@ -315,6 +314,28 @@ mod tests {
         );
         assert_eq!(links.error(&owner("bot-1")), Some("거절"));
         assert!(links.linked(&owner("bot-1")).is_none());
+    }
+
+    #[test]
+    fn two_bots_check_their_materials_at_the_same_time() {
+        let mut links = MaterialLinks::default();
+        let check = |links: &mut MaterialLinks, bot: &str| {
+            links.begin_check(owner(bot), "proj-1".into(), "mat-1".into())
+        };
+        let first = check(&mut links, "bot-1").expect("first bot");
+        let second = check(&mut links, "bot-2").expect("second bot");
+        assert_eq!(
+            links.settle_check(second.serial, Ok(sample_material("b"))),
+            Some(owner("bot-2"))
+        );
+        assert!(links.is_checking(&owner("bot-1")));
+        assert_eq!(
+            links.settle_check(first.serial, Ok(sample_material("a"))),
+            Some(owner("bot-1"))
+        );
+        let sha = |bot: &str| links.linked(&owner(bot)).map(|item| item.sha256.clone());
+        assert_eq!(sha("bot-1").as_deref(), Some("a"));
+        assert_eq!(sha("bot-2").as_deref(), Some("b"));
     }
 
     #[test]

@@ -476,7 +476,27 @@ async fn result_checklist(
     screen.click_at(cx, toggle_position(probe).ok_or("no toggle")?)?;
     screen.requested(cx, &save, 1).await?;
     expect(server.checked(bot)?, || "the toggle was not stored".into())?;
-    screen.capture(cx, "2-result-checklist")
+    screen.capture(cx, "2-result-checklist")?;
+    screen.press(cx, "cmd-3")?;
+    screen
+        .wait(cx, "home opened", |cx| {
+            screen.app(cx, |app, _| app.center_mode == CenterMode::Home)
+        })
+        .await?;
+    server.call(
+        "PATCH",
+        &format!("/api/bots/{bot}/result-checklists/{CHECKLIST}/items/lint"),
+        Some(json!({ "checked": false })),
+    )?;
+    screen.press(cx, "cmd-6")?;
+    screen
+        .wait(cx, "a change made elsewhere is read on return", |cx| {
+            screen.app(cx, |app, cx| {
+                app.center_mode == CenterMode::Bots
+                    && app.bots_pane.read(cx).saved_check(bot, CHECKLIST, "lint") == Some(false)
+            })
+        })
+        .await
 }
 
 async fn execution_mode(
@@ -514,6 +534,19 @@ async fn execution_mode(
     expect(stored()? != "rewrite_and_execute", || {
         "an offline click changed the execution mode".into()
     })?;
+    screen
+        .win
+        .app
+        .update(cx, |app, cx| {
+            app.bots_pane.update(cx, |pane, cx| {
+                let found = pane.bots().iter().find(|b| b.bot_id == bot).cloned();
+                if let Some(found) = found {
+                    pane.toggle_bot_deep_drill(&found, cx);
+                    pane.toggle_bot_deep_drill(&found, cx);
+                }
+            })
+        })
+        .map_err(text)?;
     screen.click(cx, button).await?;
     let mut last = String::new();
     screen
@@ -532,6 +565,16 @@ async fn execution_mode(
                 app.bots_pane.read(cx).bots().iter().any(|b| {
                     b.bot_id == bot && b.execution_mode.as_deref() == Some("rewrite_and_execute")
                 })
+            })
+        })
+        .await?;
+    screen
+        .wait(cx, "the saved mode decides the next send", |cx| {
+            screen.app(cx, |app, cx| {
+                let pane = app.bots_pane.read(cx);
+                pane.bots()
+                    .iter()
+                    .any(|b| b.bot_id == bot && pane.bot_deep_drill_enabled(b))
             })
         })
         .await
