@@ -3130,7 +3130,7 @@ impl AgentConfigPane {
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
-                                    .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다."),
+                                    .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다. 고치거나 지우면 그 줄의 '출처' 프로바이더만 바뀌어요."),
                             ),
                     )
                     .child(
