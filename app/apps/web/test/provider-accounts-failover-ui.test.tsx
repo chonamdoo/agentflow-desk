@@ -92,6 +92,7 @@ vi.mock("@/lib/voice/read-aloud", () => ({ startReadAloud: () => () => {} }));
 vi.mock("@/components/shell/use-attention", () => ({ useAttention: () => {} }));
 
 afterEach(() => {
+  vi.useRealTimers();
   mocks.liveListeners.clear();
   mocks.navigate.mockReset();
   vi.restoreAllMocks();
@@ -712,6 +713,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
 
   it("displays paired limiting remaining percent, reset time, and measured time without client recalculation or legacy reset pairing", async () => {
     const nowMs = Date.parse("2026-12-22T10:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"], now: nowMs });
     const pairedAccount = makeAccount("cx-paired", "codex", 1, {
       alias: "계정 A",
       worstRemainingPercent: 10,
