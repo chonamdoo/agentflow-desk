@@ -9,6 +9,7 @@ import com.agentflow.mobile.domain.repository.PullChecks
 import com.agentflow.mobile.domain.repository.PullFile
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionPull
+import com.agentflow.mobile.domain.repository.SubfolderCommitException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -76,11 +77,15 @@ class GitWorkRepositoryTest {
     fun writesCarryExactlyWhatTheScreenChose() = runBlocking {
         answer("""{"ok":true,"sha":"3f2a91c00","commitSha":"3f2a91c00","message":"m"}""")
         assertEquals("3f2a91c00", git.commit(host, "s", "m", listOf("한글 이름.txt")).getOrThrow())
-        assertSent("/api/sessions/s/git/commit", """{"message":"m","paths":["한글 이름.txt"],"stageAll":false}""")
+        assertSent("/api/sessions/s/git/commit", """{"message":"m","paths":[".git","한글 이름.txt"],"stageAll":false}""")
 
         answer("""{"ok":true,"sha":"b"}""")
-        git.commit(host, "s", "m", null).getOrThrow()
-        assertSent("/api/sessions/s/git/commit", """{"message":"m"}""")
+        git.commit(host, "s", "m", emptyList()).getOrThrow()
+        assertSent("/api/sessions/s/git/commit", """{"message":"m","stageAll":false}""")
+
+        answer("""{"ok":true,"projectId":"p","syncedPrs":1,"prs":[],"issues":[]}""")
+        git.sync(host, "p").getOrThrow()
+        assertSent("/api/projects/p/github/sync", "{}")
 
         answer("""{"ok":true,"remote":"origin","branch":"feat/apply"}""")
         assertEquals(GitPushed("origin", "feat/apply"), git.push(host, "s", "feat/apply", "feat/apply").getOrThrow())
@@ -112,6 +117,12 @@ class GitWorkRepositoryTest {
         assertEquals(SessionPull(null, "gh를 찾을 수 없습니다"), git.pull(host, "s").getOrThrow())
         answer("""{"connection":{"connected":true,"message":"ok"},"pr":null}""")
         assertEquals(SessionPull(null, null), git.pull(host, "s").getOrThrow())
+        answer("""{"connection":{"connected":false,"message":"gh 로그인이 필요해요"},"pr":{"id":"p:1","number":1}}""")
+        answer("""{"id":"p:1","number":1,"state":"open","headSha":"abc123","mergeable":"mergeable"}""")
+        assertEquals("gh 로그인이 필요해요", git.pull(host, "s").getOrThrow().mergeBlock())
+        answer("""{"connection":{"connected":true},"pr":{"id":"p:1","number":1}}""")
+        answer("""{"id":"p:1","number":1,"state":"open","headSha":null}""")
+        assertEquals("PR의 마지막 커밋을 확인하지 못해 병합할 수 없어요.", git.pull(host, "s").getOrThrow().mergeBlock())
         answer("""{"connection":{"connected":true},"pr":{"id":"p:1","number":1}}""")
         answer("""{"id":"p:1","number":1,"state":"someday","mergeable":"later","headSha":null}""")
         val pull = requireNotNull(git.pull(host, "s").getOrThrow().pull)
@@ -127,9 +138,9 @@ class GitWorkRepositoryTest {
             git.push(host, "s", "feat", "feat").exceptionOrNull()?.message,
         )
         refuse(409, "a_new_refusal", "brand new reason")
-        assertTrue(git.commit(host, "s", "m", null).exceptionOrNull()?.message.orEmpty().endsWith("\nbrand new reason"))
+        assertTrue(git.commit(host, "s", "m", emptyList()).exceptionOrNull()?.message.orEmpty().endsWith("\nbrand new reason"))
         answer("<html>bad gateway</html>", 502)
-        assertEquals("요청을 처리하지 못했어요 (HTTP 502).", git.commit(host, "s", "m", null).exceptionOrNull()?.message)
+        assertEquals("요청을 처리하지 못했어요 (HTTP 502).", git.commit(host, "s", "m", emptyList()).exceptionOrNull()?.message)
     }
 
     @Test
@@ -138,6 +149,9 @@ class GitWorkRepositoryTest {
         refuse(401, "gh_unauthenticated", "gh auth login required")
         val failure = git.merge(host, pull).exceptionOrNull()
         assertEquals("컴퓨터의 GitHub 로그인이 풀렸어요. 컴퓨터에서 다시 로그인해 주세요.\ngh auth login required", failure?.message)
+        assertFalse(expiry.isExpired(host))
+        refuse(401, "gh_unauthenticated", "gh auth login required")
+        assertEquals(failure?.message, git.sync(host, "p").exceptionOrNull()?.message)
         assertFalse(expiry.isExpired(host))
         assertFalse(requireNotNull(registry.snapshot()).isRevoked)
 
@@ -153,7 +167,8 @@ class GitWorkRepositoryTest {
         hosts.activeProfile.value = host
         openPull()
         val sent = server.requestCount
-        assertNotNull(git.commit(host, "s", "m", null).exceptionOrNull())
+        assertNotNull(git.commit(host, "s", "m", emptyList()).exceptionOrNull())
+        assertNotNull(git.sync(host, "p").exceptionOrNull())
         assertNotNull(git.push(host, "s", "feat", "feat").exceptionOrNull())
         assertNotNull(git.merge(host, pull).exceptionOrNull())
         assertEquals(sent, server.requestCount)
@@ -162,17 +177,22 @@ class GitWorkRepositoryTest {
     @Test
     fun aPhonePairedAgainNeverUsesTheOldConnection() = runBlocking {
         hosts.activeProfile.value = host.copy(pairedAtEpochMs = 20L)
-        assertNotNull(git.commit(requireNotNull(hosts.activeProfile.value), "s", "m", null).exceptionOrNull())
+        assertNotNull(git.commit(requireNotNull(hosts.activeProfile.value), "s", "m", emptyList()).exceptionOrNull())
         assertNotNull(git.pull(requireNotNull(hosts.activeProfile.value), "s").exceptionOrNull())
         assertEquals(0, server.requestCount)
     }
 
     @Test
-    fun aPartialCommitGitCannotFindSaysToChooseEveryFile() = runBlocking {
-        refuse(409, "git_commit_failed", "fatal: pathspec 'packages/sub/a.kt' did not match any files")
-        val message = git.commit(host, "s", "m", listOf("packages/sub/a.kt")).exceptionOrNull()?.message.orEmpty()
-        assertTrue(message.contains("파일을 모두 골라야 커밋할 수 있어요."))
-        assertTrue(message.contains("did not match any files"))
+    fun aSubfolderIsToldApartFromAFileThatVanished() = runBlocking {
+        refuse(409, "git_commit_failed", "fatal: pathspec '.git' did not match any files")
+        assertTrue(git.commit(host, "s", "m", listOf("a.kt")).exceptionOrNull() is SubfolderCommitException)
+        refuse(409, "git_commit_failed", "fatal: pathspec 'a.kt' did not match any files")
+        val vanished = git.commit(host, "s", "m", listOf("a.kt")).exceptionOrNull()
+        assertFalse(vanished is SubfolderCommitException)
+        assertEquals(
+            "고른 파일을 찾지 못했어요. 새로 고친 목록을 보고 다시 골라 주세요.\nfatal: pathspec 'a.kt' did not match any files",
+            vanished?.message,
+        )
     }
 
     @Test

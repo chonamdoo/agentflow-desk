@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -27,10 +28,12 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.GitWorkRepository
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.repository.GitWork
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.SessionRecords
 import com.agentflow.mobile.viewmodel.GitWorkViewModel
+import com.agentflow.mobile.viewmodel.SessionGitWork
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.nio.file.Files
@@ -219,7 +222,6 @@ class GitWorkServerTest {
 
         val created = call("POST", "/api/projects", """{"name":"desk","path":"${work.absolutePath}"}""")
         projectId = (created["project"]?.jsonObject ?: created).text("id")
-        call("POST", "/api/projects/$projectId/github/sync", "{}")
         sessionId = call(
             "POST",
             "/api/sessions",
@@ -275,6 +277,13 @@ class GitWorkServerTest {
             }
         }
 
+        awaitText("연결된 PR이 없어요")
+        compose.waitUntil(30_000) {
+            compose.waitForIdle()
+            compose.onAllNodes(hasText("새로 고침") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("새로 고침").performScrollTo().performClick()
+        awaitText("PR #7 · $BRANCH → main")
         awaitText("커밋할 파일 2/2")
         press("git-file-later.txt")
         compose.onNodeWithTag("git-message").performScrollTo().performTextInput("메모 한 줄 추가")
@@ -300,14 +309,18 @@ class GitWorkServerTest {
         compose.onNodeWithTag("git-merge").assertIsNotEnabled()
     }
 
+    private fun SessionGitWork.settled(done: () -> Boolean) = compose.waitUntil(30_000) {
+        compose.waitForIdle()
+        state.value.running == null && state.value.loading.isEmpty() && done()
+    }
+
     @Test
-    fun aSessionInASubfolderCommitsEverythingAndSaysWhyAPartialChoiceFailed() {
+    fun aSessionInASubfolderNeverCommitsTheFileWithTheSameName() {
         val folder = File(work, "packages/sub").apply { mkdirs() }
-        File(folder, "a.txt").writeText("하나\n")
-        git("add", ".")
+        File(folder, "notes.txt").writeText("하위\n")
+        git("add", "packages")
         git("commit", "-m", "sub")
-        File(folder, "a.txt").appendText("둘\n")
-        File(folder, "b.txt").writeText("새 파일\n")
+        File(folder, "notes.txt").appendText("다른 파일\n")
         val created = call("POST", "/api/projects", """{"name":"sub","path":"${folder.absolutePath}"}""")
         val project = (created["project"]?.jsonObject ?: created).text("id")
         val session = call(
@@ -317,36 +330,61 @@ class GitWorkServerTest {
         ).text("sessionId")
         val phone = Phone(MobileScope.MOBILE_STANDARD)
         val opened = GitWorkViewModel(phone.workspace, phone.git).of(phone.host, project, session)
-        fun settled(done: () -> Boolean) = compose.waitUntil(30_000) {
-            compose.waitForIdle()
-            opened.state.value.running == null && opened.state.value.loading.isEmpty() && done()
-        }
         opened.open()
-        settled { opened.state.value.changes.size == 2 }
+        opened.settled { opened.state.value.changes.size == 3 }
         val before = git("rev-parse", "HEAD")
 
-        opened.write("하위 폴더")
-        opened.toggle(opened.state.value.changes.single { it.path.endsWith("b.txt") })
+        opened.state.value.changes.filter { it.path != "notes.txt" }.forEach(opened::toggle)
+        assertEquals(listOf("notes.txt"), opened.state.value.pathsToAdd)
+        opened.write("맨 위 파일")
         opened.commit()
-        settled { opened.state.value.outcome?.succeeded == false }
-        assertTrue(requireNotNull(opened.state.value.outcome).detail.contains("파일을 모두 골라야 커밋할 수 있어요."))
+        opened.settled { opened.state.value.outcome?.succeeded == false }
+        assertTrue(requireNotNull(opened.state.value.outcome).detail.contains("하위 폴더에서 시작한 대화"))
         assertEquals(before, git("rev-parse", "HEAD"))
+        assertEquals("", git("diff", "--cached", "--name-only"))
+        assertTrue(!opened.state.value.canCommit)
 
-        opened.toggle(opened.state.value.changes.single { it.path.endsWith("b.txt") })
+        git("add", "notes.txt")
+        opened.refresh(syncPulls = false)
+        opened.settled { opened.state.value.canCommit }
         opened.commit()
-        settled { opened.state.value.outcome?.succeeded == true }
-        assertEquals("하위 폴더", git("log", "-1", "--format=%s"))
-        assertEquals("packages/sub/a.txt\npackages/sub/b.txt", git("show", "--name-only", "--format=", "HEAD"))
-        assertEquals("", git("status", "--porcelain"))
+        opened.settled { opened.state.value.outcome?.succeeded == true }
+        assertEquals("notes.txt", git("show", "--name-only", "--format=", "HEAD"))
+        assertEquals("packages/sub/notes.txt", git("diff", "--name-only"))
+    }
+
+    @Test
+    fun filesTheScreenNeverShowedStayOutOfTheCommit() {
+        git("add", "notes.txt")
+        File(work, "notes.txt").appendText("셋\n")
+        val phone = Phone(MobileScope.MOBILE_STANDARD)
+        val lateFile = object : GitWork by phone.git {
+            override suspend fun commit(host: HostProfile, session: String, message: String, paths: List<String>): Result<String> {
+                File(work, "surprise.txt").writeText("화면에 없던 파일\n")
+                return phone.git.commit(host, session, message, paths)
+            }
+        }
+        val opened = GitWorkViewModel(phone.workspace, lateFile).of(phone.host, projectId, sessionId)
+        opened.open()
+        opened.settled { opened.state.value.included.size == 2 }
+        opened.write("본 파일만")
+        opened.commit()
+        opened.settled { opened.state.value.outcome?.succeeded == true }
+        assertEquals("later.txt\nnotes.txt", git("show", "--name-only", "--format=", "HEAD"))
+        assertEquals("하나\n둘", git("show", "HEAD:notes.txt"))
+        assertEquals("notes.txt", git("diff", "--name-only"))
+        assertEquals("surprise.txt", git("ls-files", "--others", "--exclude-standard"))
     }
 
     @Test
     fun theServerRefusesAReadOnlyPhoneThatStillShowsButtons() {
         val phone = Phone(MobileScope.MOBILE_READONLY, shown = MobileScope.MOBILE_STANDARD)
         val before = git("rev-parse", "HEAD")
+        call("POST", "/api/projects/$projectId/github/sync", "{}")
         runBlocking {
+            assertTrue(phone.git.sync(phone.host, projectId).isFailure)
             val pull = requireNotNull(phone.git.pull(phone.host, sessionId).getOrThrow().pull)
-            assertTrue(phone.git.commit(phone.host, sessionId, "거절", null).isFailure)
+            assertTrue(phone.git.commit(phone.host, sessionId, "거절", listOf("notes.txt")).isFailure)
             assertTrue(phone.git.push(phone.host, sessionId, BRANCH, "main").isFailure)
             assertTrue(phone.git.merge(phone.host, pull).isFailure)
         }
