@@ -285,6 +285,47 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
 }
 
 #[test]
+fn unarchive_keeps_updated_at_so_the_newer_role_session_stays_active() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(5));
+    let ensure = |force_new: bool| {
+        db.ensure_role_session(
+            "pm",
+            Some("proj-unarchive"),
+            force_new,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("ensure pm session")
+        .0
+    };
+    let old = ensure(false);
+    tick();
+    let (archived, _) = db
+        .set_session_archived(&old.id, true)
+        .expect("archive session");
+    assert!(archived.updated_at > old.updated_at);
+    tick();
+    let new = ensure(true);
+    assert_ne!(new.id, old.id);
+    tick();
+
+    let (unarchived, _) = db
+        .set_session_archived(&old.id, false)
+        .expect("unarchive session");
+    assert_eq!(unarchived.status, "idle");
+    assert_eq!(unarchived.archived_at, None);
+    assert_eq!(unarchived.updated_at, archived.updated_at);
+    assert_eq!(
+        db.active_role_session_id("pm", Some("proj-unarchive"))
+            .expect("active pm session"),
+        Some(new.id.clone())
+    );
+    let (_, pms) = db.role_session_refs().expect("role session refs");
+    assert_eq!(pms.get("proj-unarchive"), Some(&new.id));
+}
+
+#[test]
 fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 

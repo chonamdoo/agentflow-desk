@@ -51,7 +51,7 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
       <div className="mt-0.5 text-fg3">
         {PHASE_LABEL[scout.phase]}
         {active && ` · ${scout.findings} found · ${scout.filed} filed`}
-        {!active && scout.nextRoundAt && ` · next ${until(scout.nextRoundAt)}`}
+        {!active && scout.nextRoundAt && ` · next ${until(scout.nextRoundAt, "en")}`}
       </div>
       {scout.lenses.length > 0 && (
         <ul className="mt-1.5 flex flex-wrap gap-1" aria-label="Area reviewers">
