@@ -8,6 +8,8 @@ const DAY_LETTERS: [(char, u32); 7] = [
     ('일', 7),
 ];
 
+const LIST_MARKS: [&str; 8] = ["·", "ㆍ", "•", "/", "&", "+", "및", "그리고"];
+
 const ENGLISH_DAYS: [(&str, &str, u32); 7] = [
     ("sunday", "sun", 0),
     ("monday", "mon", 1),
@@ -60,6 +62,7 @@ pub(crate) enum Repeat {
     Weekly(Vec<u32>),
     Monthly(Vec<u32>),
     Yearly { month: u32, day: u32 },
+    Interval { days: Option<Vec<u32>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,7 @@ pub(crate) enum Unreadable {
     ExcludedDay,
     CountPerPeriod,
     YearlyDate,
+    Interval,
 }
 
 impl Unreadable {
@@ -95,6 +99,9 @@ impl Unreadable {
                 "몇 번만 적으면 언제 할지 알 수 없어요. 요일이나 날짜를 적어 주세요. 예: 월수금 9시"
             }
             Self::YearlyDate => "매년 반복은 달력에 있는 몇 월 며칠인지 적어 주세요.",
+            Self::Interval => {
+                "이 간격은 아직 읽지 못해요. 30분마다, 2시간마다, 매시간처럼 적어 주세요."
+            }
         }
     }
 }
@@ -143,13 +150,22 @@ struct Blocker {
     qualifier: bool,
 }
 
+struct DayItem {
+    days: Vec<u32>,
+    full: bool,
+    separated: bool,
+    particle: bool,
+    ordered: bool,
+    joined: bool,
+}
+
 struct Sentence {
     words: Vec<String>,
 }
 
 impl Sentence {
     fn read(text: &str) -> Self {
-        let lower = text.to_ascii_lowercase();
+        let lower = text.to_ascii_lowercase().replace(['(', ')'], " ");
         let mut words: Vec<String> = Vec::new();
         let mut listing = false;
         for token in lower.split_whitespace() {
@@ -204,7 +220,21 @@ impl Sentence {
 
     fn only_time_between(&self, from: usize, to: usize) -> bool {
         (from..to).all(|index| {
-            self.is_time(index) || matches!(self.word(index), "at" | "and" | "과" | "랑" | "반")
+            let word = self.word(index);
+            self.is_time(index)
+                || LIST_MARKS.contains(&word)
+                || matches!(word, "at" | "and" | "과" | "랑" | "하고" | "반")
+        })
+    }
+
+    fn numbered_time_before(&self, to: usize) -> bool {
+        (0..to).any(|index| leading_number(self.word(index)).is_some() && self.is_time(index))
+    }
+
+    fn bounded_clock(&self) -> bool {
+        (0..self.words.len()).any(|index| {
+            let word = self.word(index);
+            (word.ends_with("부터") || word.ends_with("까지")) && self.is_time(index)
         })
     }
 
@@ -307,7 +337,7 @@ fn counted(word: &str) -> Option<(u32, &str)> {
 
 fn date_edge(rest: &str) -> Option<Edge> {
     match rest {
-        "" | "은" | "도" | "날" => Some(Edge::Plain),
+        "" | "은" | "도" | "날" | "과" | "와" | "랑" | "하고" => Some(Edge::Plain),
         "에" | "에는" | "엔" | "날에" | "에만" => Some(Edge::At),
         "부터" => Some(Edge::From),
         "까지" => Some(Edge::Until),
@@ -355,7 +385,15 @@ fn dates(sentence: &Sentence) -> Vec<DateMention> {
     let mut index = 0;
     while index < sentence.words.len() {
         match date_at(sentence, index) {
-            Some(mention) => {
+            Some(mut mention) => {
+                if mention.edge != Edge::Content
+                    && let Some(edge) = weekday_after_date(sentence, mention.end)
+                {
+                    mention.end += 1;
+                    if edge != Edge::Plain {
+                        mention.edge = edge;
+                    }
+                }
                 index = mention.end;
                 out.push(mention);
             }
@@ -363,6 +401,20 @@ fn dates(sentence: &Sentence) -> Vec<DateMention> {
         }
     }
     out
+}
+
+fn weekday_after_date(sentence: &Sentence, index: usize) -> Option<Edge> {
+    let word = sentence.word(index);
+    if let Some((_, rest)) = full_day(word) {
+        return date_edge(rest);
+    }
+    let mut letters = word.chars();
+    let letter = letters.next()?;
+    if !DAY_LETTERS.iter().any(|(day, _)| *day == letter) {
+        return None;
+    }
+    let ends = index + 1 == sentence.words.len() || sentence.time_follows(index + 1);
+    date_edge(letters.as_str()).filter(|_| ends)
 }
 
 fn date_at(sentence: &Sentence, start: usize) -> Option<DateMention> {
@@ -552,31 +604,105 @@ fn is_when(sentence: &Sentence, date: &DateMention) -> bool {
     }
 }
 
-fn compact_days(word: &str) -> Option<(Vec<u32>, bool)> {
-    let (body, particle) = ["마다", "에는", "에"]
+fn stripped<'a>(word: &'a str, endings: &[&str]) -> (&'a str, bool) {
+    endings
         .iter()
-        .find_map(|p| word.strip_suffix(p).map(|body| (body, true)))
-        .unwrap_or((word, false));
-    let mut days = Vec::new();
-    let mut separated = false;
-    let mut previous = 0;
-    for letter in body.chars() {
-        if matches!(letter, ',' | '/' | '·') {
-            separated = true;
-            continue;
-        }
-        let number = DAY_LETTERS
-            .iter()
-            .find(|(day, _)| *day == letter)
-            .map(|(_, number)| *number)?;
-        if number <= previous {
+        .find_map(|ending| word.strip_suffix(ending).map(|body| (body, true)))
+        .unwrap_or((word, false))
+}
+
+fn day_item(word: &str) -> Option<DayItem> {
+    const MARKS: [char; 4] = [',', '/', '·', 'ㆍ'];
+    let (body, joined) = stripped(word, &["이랑", "랑", "하고", "과", "와"]);
+    let (body, particle) = stripped(body, &["마다", "에는", "에", "엔"]);
+    let body = ["날", "은", "도", "만"]
+        .iter()
+        .find_map(|ending| {
+            body.strip_suffix(ending)
+                .filter(|rest| rest.ends_with("요일"))
+        })
+        .unwrap_or(body);
+    let mut item = DayItem {
+        days: Vec::new(),
+        full: false,
+        separated: body.contains(MARKS),
+        particle,
+        ordered: true,
+        joined,
+    };
+    for segment in body.split(MARKS).filter(|segment| !segment.is_empty()) {
+        let named = segment.strip_suffix("요일");
+        item.full |= named.is_some();
+        let letters = named.unwrap_or(segment);
+        if letters.is_empty() {
             return None;
         }
-        previous = number;
-        days.push(number % 7);
+        let mut previous = 0;
+        for letter in letters.chars() {
+            let number = DAY_LETTERS
+                .iter()
+                .find(|(day, _)| *day == letter)
+                .map(|(_, number)| *number)?;
+            item.ordered &= number > previous;
+            previous = number;
+            item.days.push(number % 7);
+        }
     }
-    let marked = particle || separated;
-    (!days.is_empty()).then_some((days, marked))
+    (!item.days.is_empty()).then_some(item)
+}
+
+fn listed_days(sentence: &Sentence, start: usize, chained: bool) -> Option<Marker> {
+    let word = sentence.word(start);
+    let first = day_item(word)?;
+    let before = sentence.before(start);
+    let led = before == "매주" || chained;
+    let mut days = first.days.clone();
+    let mut full = first.full;
+    let mut separated = first.separated;
+    let mut last_full = first.full;
+    let mut last_joined = first.joined;
+    let mut last_count = first.days.len();
+    let mut every = word.ends_with("마다");
+    let mut items = 1;
+    let mut end = start + 1;
+    loop {
+        let mut at = end;
+        while LIST_MARKS.contains(&sentence.word(at)) {
+            at += 1;
+        }
+        let Some(next) = day_item(sentence.word(at)) else {
+            break;
+        };
+        let tied = at > end || last_joined;
+        let loose = !tied && !next.full && (last_full || last_count > 1 || next.days.len() > 1);
+        if loose || next.days.len() > 1 && !next.ordered && !next.separated {
+            break;
+        }
+        days.extend_from_slice(&next.days);
+        full |= next.full;
+        separated |= next.separated || at > end;
+        every |= sentence.word(at).ends_with("마다");
+        last_full = next.full;
+        last_joined = next.joined;
+        last_count = next.days.len();
+        items += 1;
+        end = at + 1;
+    }
+    let marked = first.separated || first.particle;
+    let listed = match (items, first.full, days.len()) {
+        (1, true, _) => true,
+        (1, false, 1) => before == "매주" || chained && is_day_letter(before),
+        (1, false, 2) => marked || led || first.ordered && sentence.time_follows(end),
+        (1, false, _) => marked || led || first.ordered,
+        _ => full || separated || every || led || days.len() >= 3 || sentence.time_follows(end),
+    };
+    let lone_name = items == 1 && first.full && days.len() == 1;
+    listed.then(|| Marker {
+        start,
+        end,
+        kind: Kind::Days(days),
+        strong: !lone_name || every || led || sentence.time_follows(end),
+    })
 }
 
 fn day_range(from: u32, to: u32) -> Vec<u32> {
@@ -641,6 +767,12 @@ fn day_marker(sentence: &Sentence, start: usize, chained: bool) -> Option<Marker
     if let Some((days, end)) = range_at(sentence, start) {
         return Some(marker(end, days, true));
     }
+    if let Some(found) = listed_days(sentence, start, chained) {
+        return Some(found);
+    }
+    if day_item(word).is_some() {
+        return None;
+    }
     let named: Vec<u32> = DAY_LETTERS
         .iter()
         .filter(|(letter, _)| word.contains(&format!("{letter}요일")))
@@ -649,9 +781,24 @@ fn day_marker(sentence: &Sentence, start: usize, chained: bool) -> Option<Marker
     if !named.is_empty() {
         return Some(marker(start + 1, named, word.contains("마다")));
     }
+    let parts: Vec<&str> = word.split([',', '/', '&', '+']).collect();
+    if parts.len() > 1
+        && let Some(days) = parts
+            .iter()
+            .map(|part| english_day(part))
+            .collect::<Option<Vec<u32>>>()
+    {
+        return Some(marker(start + 1, days, true));
+    }
+    let after = if matches!(sentence.word(start + 1), "and" | "&" | "+") {
+        start + 2
+    } else {
+        start + 1
+    };
+    let followed = english_day(sentence.word(after)).is_some();
     for (full, short, number) in ENGLISH_DAYS {
         let plural = word == format!("{full}s") || word == format!("{full}s'");
-        let short_form = word == short && led;
+        let short_form = word == short && (led || followed);
         if (word.starts_with(full) && !word.ends_with("'s")) || short_form {
             return Some(marker(start + 1, vec![number], plural));
         }
@@ -663,13 +810,7 @@ fn day_marker(sentence: &Sentence, start: usize, chained: bool) -> Option<Marker
     if word == "weekends" || (word == "weekend" && matches!(before, "every" | "each" | "the")) {
         return Some(marker(start + 1, vec![0, 6], true));
     }
-    let (days, marked) = compact_days(word)?;
-    let listed = match days.len() {
-        1 => before == "매주" || chained && is_day_letter(before),
-        2 => marked || led || sentence.time_follows(start + 1),
-        _ => true,
-    };
-    listed.then(|| marker(start + 1, days, true))
+    None
 }
 
 fn markers(sentence: &Sentence, dates: &[DateMention]) -> Vec<Marker> {
@@ -708,6 +849,17 @@ fn markers(sentence: &Sentence, dates: &[DateMention]) -> Vec<Marker> {
             None => index += 1,
         }
     }
+    for index in (1..out.len()).rev() {
+        let (head, tail) = out.split_at_mut(index);
+        if let (Some(earlier), Some(later)) = (head.last_mut(), tail.first())
+            && later.strong
+            && matches!(earlier.kind, Kind::Days(_))
+            && matches!(later.kind, Kind::Days(_))
+            && sentence.only_time_between(earlier.end, later.start)
+        {
+            earlier.strong = true;
+        }
+    }
     out
 }
 
@@ -726,14 +878,21 @@ fn cycle_marker(sentence: &Sentence, start: usize) -> Option<Marker> {
             strong,
         })
     };
-    if interval_word(word, next) {
-        return marker(1, Kind::Interval, true);
-    }
     if matches!(
         word,
-        "매일" | "매일매일" | "매일마다" | "날마다" | "하루마다" | "1일마다" | "everyday"
+        "매일"
+            | "매일매일"
+            | "매일마다"
+            | "날마다"
+            | "하루마다"
+            | "1일마다"
+            | "24시간마다"
+            | "everyday"
     ) {
         return marker(1, Kind::Daily, true);
+    }
+    if let Some(len) = interval_length(sentence, start) {
+        return marker(len, Kind::Interval, true);
     }
     if word == "daily" {
         return marker(1, Kind::Daily, sentence.adverb(start));
@@ -809,12 +968,49 @@ fn cycle_marker(sentence: &Sentence, start: usize) -> Option<Marker> {
     None
 }
 
-fn interval_word(word: &str, next: &str) -> bool {
-    let numbered = leading_number(word).is_some_and(|(_, rest)| {
-        matches!(rest, "분마다" | "시간마다")
-            || (matches!(rest, "분" | "시간") && next.starts_with("마다"))
-    });
-    numbered || matches!(word, "매시간" | "매시" | "시간마다" | "매분" | "hourly")
+fn english_time_unit(word: &str) -> bool {
+    matches!(
+        word,
+        "min" | "mins" | "minute" | "minutes" | "hr" | "hrs" | "hour" | "hours"
+    )
+}
+
+fn interval_length(sentence: &Sentence, start: usize) -> Option<usize> {
+    let word = sentence.word(start);
+    let next = sentence.word(start + 1);
+    if matches!(word, "매시간" | "매시" | "시간마다" | "매분" | "hourly") {
+        return Some(1);
+    }
+    if word == "매" && (next.starts_with("시간") || next.starts_with("분마다") || next == "분")
+    {
+        return Some(2);
+    }
+    if matches!(word, "every" | "each") {
+        if english_time_unit(next) {
+            return Some(2);
+        }
+        let counted_unit = english_time_unit(sentence.word(start + 2));
+        return (counted(next).is_some() && counted_unit).then_some(3);
+    }
+    let (_, rest) = counted(word)?;
+    let (unit, used) = if rest.is_empty() {
+        (next, 2)
+    } else {
+        (rest, 1)
+    };
+    let tail = unit
+        .strip_prefix("분")
+        .or_else(|| unit.strip_prefix("시간"))?;
+    let after = sentence.word(start + used);
+    let repeats = tail.starts_with("마다")
+        || matches!(tail, "" | "에")
+            && (after.starts_with("마다")
+                || after.starts_with("간격")
+                || after.starts_with("한번")
+                || after.starts_with("1번")
+                || matches!(after, "한" | "1")
+                    && sentence.word(start + used + 1).starts_with('번'));
+    repeats.then_some(used)
 }
 
 fn blockers(sentence: &Sentence) -> Vec<Blocker> {
@@ -929,7 +1125,10 @@ fn position_blocker(sentence: &Sentence, start: usize) -> Option<Blocker> {
             qualifier,
         })
     };
-    if word.starts_with("말일마다") || word.starts_with("월말마다") {
+    if ["말일마다", "월말마다", "매월말", "매달말"]
+        .iter()
+        .any(|head| word.starts_with(head))
+    {
         return blocker(true);
     }
     let month_before = (0..start).any(|index| {
@@ -942,6 +1141,12 @@ fn position_blocker(sentence: &Sentence, start: usize) -> Option<Blocker> {
             || matches!(word, "말" | "말에" | "마지막") && !next.starts_with("주"))
     {
         return blocker(true);
+    }
+    if matches!(word, "말일에" | "말일엔" | "월말에" | "월말엔")
+        || matches!(word, "말일" | "월말")
+            && (sentence.time_follows(start + 1) || !sentence.has_clock())
+    {
+        return blocker(false);
     }
     let ordinal = matches!(
         word,
@@ -1052,6 +1257,14 @@ fn blocks(sentence: &Sentence, blocker: &Blocker, lead: Option<&Marker>) -> bool
     let Some(lead) = lead else {
         return true;
     };
+    if blocker.reason == Unreadable::Period
+        && lead.kind == Kind::Daily
+        && blocker.start >= lead.end
+        && (lead.end..blocker.start).any(|index| sentence.is_time(index))
+        && sentence.word(blocker.start + 1).ends_with('는')
+    {
+        return false;
+    }
     if blocker.qualifier || blocker.start < lead.end {
         return true;
     }
@@ -1064,25 +1277,57 @@ fn blocks(sentence: &Sentence, blocker: &Blocker, lead: Option<&Marker>) -> bool
     }
 }
 
-fn month_days(sentence: &Sentence, lead: &Marker) -> Vec<u32> {
-    let korean = |index: usize| {
-        let word = sentence.word(index);
-        let tail_at = word.find('일')?;
-        let digits_from = word[..tail_at]
-            .rfind(|c: char| !c.is_ascii_digit())
-            .map_or(0, |pos| {
-                pos + word[pos..].chars().next().map_or(1, char::len_utf8)
-            });
-        let day = word[digits_from..tail_at].parse::<u32>().ok()?;
-        (1..=31).contains(&day).then_some(day)
+fn date_numbers(word: &str) -> Vec<u32> {
+    let Some(first) = word.find(|c: char| c.is_ascii_digit()) else {
+        return Vec::new();
+    };
+    let Some(last) = word.rfind('일').filter(|last| *last > first) else {
+        return Vec::new();
+    };
+    let number = |text: &str| {
+        text.trim_end_matches('일')
+            .parse::<u32>()
+            .ok()
+            .filter(|day| (1..=31).contains(day))
     };
     let mut days = Vec::new();
-    if let Some(first) = (lead.start..sentence.words.len()).find(|index| korean(*index).is_some()) {
-        let mut index = first;
-        while let Some(day) = korean(index) {
+    for part in word[first..last].split([',', '/', '·', 'ㆍ']) {
+        match part.split_once(['~', '-']) {
+            Some((from, to)) => match number(from).zip(number(to)) {
+                Some((from, to)) if from <= to => days.extend(from..=to),
+                _ => return Vec::new(),
+            },
+            None => match number(part) {
+                Some(day) => days.push(day),
+                None => return Vec::new(),
+            },
+        }
+    }
+    days
+}
+
+fn month_days(sentence: &Sentence, lead: &Marker) -> Vec<u32> {
+    let mut days = Vec::new();
+    if let Some(first) = (lead.start..sentence.words.len())
+        .find(|index| !date_numbers(sentence.word(*index)).is_empty())
+    {
+        let mut earlier = first;
+        while earlier > lead.end
+            && let Ok(day) = sentence.before(earlier).parse::<u32>()
+            && (1..=31).contains(&day)
+        {
             days.push(day);
+            earlier -= 1;
+        }
+        let mut index = first;
+        loop {
+            let found = date_numbers(sentence.word(index));
+            if found.is_empty() {
+                break;
+            }
+            days.extend(found);
             index += 1;
-            if matches!(sentence.word(index), "and" | "과" | "랑" | "그리고") {
+            if matches!(sentence.word(index), "and" | "과" | "랑" | "그리고" | "및") {
                 index += 1;
             }
         }
@@ -1143,11 +1388,67 @@ fn weekly(days: Vec<u32>) -> Repeat {
     }
 }
 
+fn yearly_date(sentence: &Sentence, dates: &[DateMention]) -> Option<(u32, u32)> {
+    let mut found: Option<((u32, u32), usize)> = None;
+    for date in dates {
+        let Some(month_day) = date.month_day else {
+            continue;
+        };
+        match found {
+            None => found = Some((month_day, date.end)),
+            Some((first, end)) => {
+                if month_day != first && sentence.only_time_between(end, date.start) {
+                    return None;
+                }
+            }
+        }
+    }
+    found.map(|(month_day, _)| month_day)
+}
+
+fn repeat_from(
+    sentence: &Sentence,
+    dates: &[DateMention],
+    markers: &[Marker],
+    at: usize,
+    lead: &Marker,
+) -> Result<Repeat, Unreadable> {
+    let specific = markers.get(at + 1).filter(|next| next.start == lead.end);
+    Ok(match &lead.kind {
+        Kind::Daily | Kind::Interval => match specific.map(|next| &next.kind) {
+            Some(Kind::Weekdays) => Repeat::Weekdays,
+            Some(Kind::Days(_)) => weekly(week_days(sentence, markers, at + 1)),
+            _ => Repeat::Daily,
+        },
+        Kind::Weekdays => Repeat::Weekdays,
+        Kind::Days(_) => weekly(week_days(sentence, markers, at)),
+        Kind::Week => week_after(sentence, markers, at),
+        Kind::Month => Repeat::Monthly(month_days(sentence, lead)),
+        Kind::Year => {
+            let (month, day) = yearly_date(sentence, dates).ok_or(Unreadable::YearlyDate)?;
+            Repeat::Yearly { month, day }
+        }
+    })
+}
+
 pub(crate) fn read_repeat(text: &str) -> Result<Repeat, Unreadable> {
     let sentence = Sentence::read(text);
     let dates = dates(&sentence);
     let markers = markers(&sentence, &dates);
-    let lead_at = markers.iter().position(|marker| marker.strong);
+    if markers.iter().any(|marker| marker.kind == Kind::Interval) && sentence.bounded_clock() {
+        return Err(Unreadable::Bounded);
+    }
+    let interval = markers.iter().find(|marker| {
+        let word = sentence.word(marker.start);
+        let worded = matches!(word, "매시간" | "매시" | "매분" | "hourly")
+            || word == "every" && matches!(sentence.word(marker.start + 1), "hour" | "minute");
+        marker.kind == Kind::Interval && !(worded && sentence.numbered_time_before(marker.start))
+    });
+    let lead_at = markers.iter().position(|marker| {
+        marker.strong
+            && marker.kind != Kind::Interval
+            && interval.is_none_or(|every| marker.start < every.start || marker.start == every.end)
+    });
     let lead = lead_at.and_then(|at| markers.get(at));
     if let Some(blocker) = blockers(&sentence)
         .iter()
@@ -1165,41 +1466,36 @@ pub(crate) fn read_repeat(text: &str) -> Result<Repeat, Unreadable> {
             || sentence.asks(date.end)
             || markers.iter().any(|marker| marker.start == date.end);
         match lead {
-            None => return Err(Unreadable::OneTime),
-            Some(_) if bounds && limits => return Err(Unreadable::Bounded),
-            Some(_) => {}
+            None if interval.is_none() => return Err(Unreadable::OneTime),
+            _ if bounds && limits => return Err(Unreadable::Bounded),
+            None if interval.is_some_and(|every| every.start == date.end) => {
+                return Err(Unreadable::OneTime);
+            }
+            _ => {}
         }
     }
     let single = (0..sentence.words.len()).any(|index| {
         matches!(sentence.word(index), "한번만" | "1회만" | "once")
             || sentence.word(index) == "한" && sentence.word(index + 1).starts_with("번만")
     });
-    if single && lead.is_none() {
+    if single && lead.is_none() && interval.is_none() {
         return Err(Unreadable::OneTime);
     }
-    let Some((at, lead)) = lead_at.zip(lead) else {
-        return Ok(weak_repeat(&sentence, &markers));
+    let repeat = match lead_at.zip(lead) {
+        Some((at, lead)) => repeat_from(&sentence, &dates, &markers, at, lead)?,
+        None if interval.is_some() => Repeat::Daily,
+        None => return Ok(weak_repeat(&sentence, &markers)),
     };
-    let specific = markers.get(at + 1).filter(|next| next.start == lead.end);
-    Ok(match &lead.kind {
-        Kind::Daily => match specific.map(|next| &next.kind) {
-            Some(Kind::Weekdays) => Repeat::Weekdays,
-            Some(Kind::Days(_)) => weekly(week_days(&sentence, &markers, at + 1)),
-            _ => Repeat::Daily,
-        },
-        Kind::Weekdays => Repeat::Weekdays,
-        Kind::Days(_) => weekly(week_days(&sentence, &markers, at)),
-        Kind::Week => week_after(&sentence, &markers, at),
-        Kind::Month => Repeat::Monthly(month_days(&sentence, lead)),
-        Kind::Year => {
-            let (month, day) = dates
-                .iter()
-                .find_map(|date| date.month_day)
-                .ok_or(Unreadable::YearlyDate)?;
-            Repeat::Yearly { month, day }
-        }
-        Kind::Interval => Repeat::Daily,
-    })
+    if interval.is_none() {
+        return Ok(repeat);
+    }
+    let days = match repeat {
+        Repeat::Daily => None,
+        Repeat::Weekdays => Some(vec![1, 2, 3, 4, 5]),
+        Repeat::Weekly(days) => Some(days),
+        _ => return Err(Unreadable::Interval),
+    };
+    Ok(Repeat::Interval { days })
 }
 
 fn week_after(sentence: &Sentence, markers: &[Marker], at: usize) -> Repeat {
@@ -1240,6 +1536,12 @@ pub(crate) fn repeats_before_delay(text: &str) -> bool {
     let sentence = Sentence::read(text);
     let delay = (0..sentence.words.len()).find(|index| {
         let word = sentence.word(*index);
+        if word == "in"
+            && counted(sentence.word(index + 1)).is_some()
+            && english_time_unit(sentence.word(index + 2))
+        {
+            return true;
+        }
         ["분", "시간"].iter().any(|unit| {
             word.find(unit).is_some_and(|pos| {
                 let tail = &word[pos + unit.len()..];
@@ -1260,23 +1562,6 @@ pub(crate) fn repeats_before_delay(text: &str) -> bool {
     })
 }
 
-pub(crate) fn interval_days(text: &str) -> Option<Vec<u32>> {
-    let sentence = Sentence::read(text);
-    let dates = dates(&sentence);
-    let markers = markers(&sentence, &dates);
-    let interval = markers
-        .iter()
-        .position(|marker| marker.kind == Kind::Interval);
-    let limit = interval.unwrap_or(markers.len());
-    let found = markers[..limit].iter().position(|marker| {
-        marker.strong && matches!(marker.kind, Kind::Days(_) | Kind::Weekdays)
-    })?;
-    Some(match markers.get(found).map(|marker| &marker.kind) {
-        Some(Kind::Weekdays) => vec![1, 2, 3, 4, 5],
-        _ => week_days(&sentence, &markers, found),
-    })
-}
-
 pub(crate) fn is_schedule_word(word: &str) -> bool {
     matches!(
         word,
@@ -1289,6 +1574,10 @@ pub(crate) fn is_schedule_word(word: &str) -> bool {
             | "주말에"
             | "매시간"
             | "매시"
-    ) || compact_days(word).is_some_and(|(days, marked)| marked || days.len() >= 3)
-        || leading_number(word).is_some_and(|(_, rest)| rest == "월")
+    ) || day_item(word).is_some_and(|item| {
+        item.separated
+            || item.particle
+            || item.full && item.joined
+            || item.ordered && item.days.len() >= 3
+    }) || leading_number(word).is_some_and(|(_, rest)| rest == "월")
 }
