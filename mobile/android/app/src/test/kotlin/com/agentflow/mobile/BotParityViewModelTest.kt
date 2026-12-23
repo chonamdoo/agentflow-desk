@@ -353,12 +353,18 @@ class BotParityViewModelTest {
     private class DecisionRepo(var stored: List<BotDashboardDecisionItem>) : FakeBotParityRepo() {
         var loadFailure: Throwable? = null
         var writeFailure: Throwable? = null
+        var slowRead: CompletableDeferred<Unit>? = null
         val writes = mutableListOf<List<BotDashboardDecisionDraft>>()
 
         override suspend fun loadDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> {
             loadFailure?.let { return Result.failure(it) }
+            val read = stored
+            slowRead?.let {
+                slowRead = null
+                it.await()
+            }
             return super.loadDashboard(host, botId).map {
-                (it as BotDashboardSnapshot.Active).copy(decisionItems = stored)
+                (it as BotDashboardSnapshot.Active).copy(decisionItems = read)
             }
         }
 
@@ -413,6 +419,67 @@ class BotParityViewModelTest {
         assertTrue(repo.writes.isEmpty())
         assertEquals(listOf("b"), shownDecisions(vm).map { it.itemId })
         assertEquals("그 사이 없어진 항목이에요. 목록을 새로 불러왔어요.", vm.state.value.dashboardError)
+    }
+
+    @Test
+    fun aDecisionAnotherDeviceAlreadyMadeIsNotOverwritten() = runTest {
+        listOf("dismissed", "resolved").forEach { status ->
+            val repo = DecisionRepo(listOf(decision("a")))
+            val vm = BotParityViewModel(repo)
+            vm.bind(hostA, "b1")
+            advanceUntilIdle()
+            repo.stored = listOf(decision("a", status))
+
+            vm.confirmDecision("a")
+            advanceUntilIdle()
+
+            assertTrue(repo.writes.isEmpty())
+            assertEquals(status, shownDecisions(vm).single().status)
+            assertEquals("다른 기기에서 이미 정한 항목이에요. 목록을 새로 불러왔어요.", vm.state.value.dashboardError)
+        }
+    }
+
+    @Test
+    fun anItemWhoseContentChangedIsShownAgainInsteadOfConfirmed() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        repo.stored = listOf(decision("a").copy(title = "환불"))
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+        assertTrue(repo.writes.isEmpty())
+        assertEquals("환불", shownDecisions(vm).single().title)
+        assertEquals("그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요.", vm.state.value.dashboardError)
+
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+        assertEquals("resolved", shownDecisions(vm).single().status)
+    }
+
+    @Test
+    fun aSlowRefreshDoesNotUndoAConfirmationOrHideItsFailure() = runTest {
+        listOf(null, "owner only").forEach { failure ->
+            val repo = DecisionRepo(listOf(decision("a")))
+            val vm = BotParityViewModel(repo)
+            vm.bind(hostA, "b1")
+            advanceUntilIdle()
+            val slow = CompletableDeferred<Unit>()
+            repo.slowRead = slow
+            vm.refreshAll()
+            advanceUntilIdle()
+            repo.writeFailure = failure?.let { ParityFailureException("owner_confirmation_required", it, httpStatus = 403) }
+
+            vm.confirmDecision("a")
+            advanceUntilIdle()
+            slow.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(if (failure == null) "resolved" else "open", shownDecisions(vm).single().status)
+            assertEquals(failure, vm.state.value.dashboardError)
+            assertFalse(vm.state.value.loading)
+        }
     }
 
     @Test
