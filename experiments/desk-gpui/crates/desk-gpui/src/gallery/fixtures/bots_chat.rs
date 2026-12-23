@@ -25,7 +25,6 @@ const SOURCES: &[&str] = &[
     "room_execution_hold.rs",
     "bot_workflows_view.rs",
     "bot_genui_skills_view.rs",
-    "bot_dictation.rs",
     "dictation.rs",
 ];
 const BOT_ID: &str = "bot-demo";
