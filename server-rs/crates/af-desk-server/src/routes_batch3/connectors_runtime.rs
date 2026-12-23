@@ -2086,7 +2086,7 @@ async fn hand_over_telegram_updates(
     rec: &ConnectorRuntimeRecord,
     body: &Value,
     offset: Option<i64>,
-    started_at_ms: Option<i64>,
+    skip_before_ms: Option<i64>,
 ) -> TelegramHandover {
     let mut updates: Vec<(i64, &Value)> = body["result"]
         .as_array()
@@ -2107,7 +2107,7 @@ async fn hand_over_telegram_updates(
     };
     for (update_id, update) in updates {
         let sent_at = update.pointer("/message/date").and_then(Value::as_i64);
-        let is_old = started_at_ms
+        let is_old = skip_before_ms
             .zip(sent_at)
             .is_some_and(|(start, sent)| sent < start / 1_000);
         if is_old {
@@ -2247,64 +2247,26 @@ async fn record_sync_failure(
     record_connector_error(ctx, &rec.id, true, message, "connector.sync_failed").await;
 }
 
-async fn finish_first_receive(
-    ctx: &Batch3Context<'_>,
-    rec: &ConnectorRuntimeRecord,
-    account: Option<&str>,
+fn in_telegram_time(
     at_ms: i64,
-    body: &Value,
-) -> Response<Full<Bytes>> {
-    let latest = body["result"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|update| update["update_id"].as_i64())
-        .max();
-    let mut cursor = json!({
-        "account": account,
-        "lastSyncedAt": millis_to_iso_utc(now_millis()),
-        "lastUpdateAt": now_millis(),
-    });
-    if let Some(latest) = latest {
-        cursor["offset"] = json!(latest + 1);
+    asked_ms: i64,
+    answered_ms: i64,
+    headers: &HashMap<String, String>,
+) -> i64 {
+    let Some(telegram_ms) = headers
+        .get("date")
+        .and_then(|raw| chrono::DateTime::parse_from_rfc2822(raw).ok())
+        .map(|at| at.timestamp_millis())
+    else {
+        return at_ms;
+    };
+    let ahead_at_least = telegram_ms - answered_ms;
+    let ahead_at_most = telegram_ms + 999 - asked_ms;
+    if ahead_at_least <= 0 && ahead_at_most >= 0 {
+        at_ms
+    } else {
+        at_ms + ahead_at_least
     }
-    let connector_id = rec.id.clone();
-    let saved = cursor.clone();
-    let stored = run_db(ctx.db, move |db| {
-        db.finish_telegram_receive_start(&connector_id, at_ms, Some(&saved))?;
-        db.update_connector_runtime(
-            &connector_id,
-            &ConnectorRuntimePatch {
-                state: Some("connected".to_string()),
-                last_error: Some(None),
-                event_kind: Some("connector.synced"),
-                keep_paused: true,
-                ..Default::default()
-            },
-        )
-    })
-    .await;
-    if let Err(err) = stored {
-        return db_error_response(err, &ctx.as_batch1());
-    }
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "fetchedCount": 0,
-            "rejectedCount": 0,
-            "cursor": cursor,
-            "delivery": {
-                "queued": 0,
-                "duplicates": 0,
-                "skipped": 0,
-                "notSaved": null,
-                "waiting": null,
-            },
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
 }
 
 pub async fn handle_connector_sync(
@@ -2507,10 +2469,9 @@ pub(crate) async fn sync_connector(
         );
     }
     let offset = telegram_offset(&rec, account.as_deref());
-    let telegram_query = match (receive_step, offset) {
-        (Some(TelegramReceiveStep::First { .. }), _) => "limit=1&offset=-1".to_string(),
-        (_, Some(offset)) => format!("limit={TELEGRAM_UPDATES_PER_SYNC}&offset={offset}"),
-        (_, None) => format!("limit={TELEGRAM_UPDATES_PER_SYNC}"),
+    let telegram_query = match offset {
+        Some(offset) => format!("limit={TELEGRAM_UPDATES_PER_SYNC}&offset={offset}"),
+        None => format!("limit={TELEGRAM_UPDATES_PER_SYNC}"),
     };
 
     let (url, headers) = match build_sync_spec(&rec, &secrets, &telegram_query) {
@@ -2520,6 +2481,7 @@ pub(crate) async fn sync_connector(
         }
     };
 
+    let asked_ms = now_millis();
     let resp = match safe_connector_http_request("GET", &url, &headers, None, ctx).await {
         Ok(r) => r,
         Err(fail) => {
@@ -2528,6 +2490,7 @@ pub(crate) async fn sync_connector(
             return ctx.err(fail.status, fail.code, &redacted);
         }
     };
+    let answered_ms = now_millis();
     let parsed_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     if let Err(rejection) =
         messenger_rejection::check(&rec.kind, resp.status, &parsed_body, &secrets)
@@ -2536,24 +2499,23 @@ pub(crate) async fn sync_connector(
         record_sync_failure(ctx, &rec, &redacted, automatic).await;
         return ctx.err(StatusCode::BAD_GATEWAY, "sync_failed", &redacted);
     }
-    if let Some(TelegramReceiveStep::First { at_ms }) = receive_step {
-        return finish_first_receive(ctx, &rec, account.as_deref(), at_ms, &parsed_body).await;
-    }
 
     let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
     let mut delivery = None;
     let mut notice = None;
-    let interrupted_at = match receive_step {
-        Some(TelegramReceiveStep::Interrupted { at_ms }) => Some(at_ms),
+    let starting_at = match receive_step {
+        Some(TelegramReceiveStep::Starting { at_ms }) => Some(at_ms),
         _ => None,
     };
     let page_len = parsed_body["result"].as_array().map_or(0, Vec::len);
     let mut start_is_over = false;
     let mut worth_saving = !automatic || rec.state != "connected";
     if rec.kind == "telegram" {
+        let skip_before_ms =
+            starting_at.map(|at_ms| in_telegram_time(at_ms, asked_ms, answered_ms, &resp.headers));
         let handed =
-            hand_over_telegram_updates(ctx, &rec, &parsed_body, offset, interrupted_at).await;
+            hand_over_telegram_updates(ctx, &rec, &parsed_body, offset, skip_before_ms).await;
         start_is_over = handed.saw_new || page_len < TELEGRAM_UPDATES_PER_SYNC;
         let saved_offset = rec.cursor.get("offset").and_then(Value::as_i64);
         worth_saving |= handed.queued > 0 || handed.next_offset != saved_offset;
@@ -2612,14 +2574,17 @@ pub(crate) async fn sync_connector(
         if worth_saving {
             db.update_connector_runtime(&cid_ok, &patch)?;
         }
-        if let Some(at_ms) = interrupted_at.filter(|_| start_is_over) {
-            db.finish_telegram_receive_start(&cid_ok, at_ms, None)?;
+        if let Some(at_ms) = starting_at.filter(|_| start_is_over) {
+            db.finish_telegram_receive_start(&cid_ok, at_ms)?;
         }
         Ok(())
     })
     .await;
     if automatic && let Err(err) = stored {
         return db_error_response(err, &b1);
+    }
+    if starting_at.is_some() && !start_is_over {
+        ctx.state.telegram_receive_notify.notify_one();
     }
 
     let mut synced = json!({

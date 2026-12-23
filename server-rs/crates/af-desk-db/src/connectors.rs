@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::migrate::{DbError, DeskDb};
-use crate::telegram_receive::{AUTO_RECEIVE_KEY, RECEIVE_START_KEY};
+use crate::telegram_receive::{RECEIVE_START_KEY, note_receive_start};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const EXTERNAL_CONNECTOR_KINDS: [&str; 9] = [
@@ -716,9 +716,6 @@ impl DeskDb {
                         }
                     }
                 }
-                if merged_cfg.get(AUTO_RECEIVE_KEY) == Some(&Value::Bool(false)) {
-                    merged_cfg.remove(RECEIVE_START_KEY);
-                }
                 if let Some(acct) = input
                     .get("accountLabel")
                     .and_then(Value::as_str)
@@ -755,6 +752,12 @@ impl DeskDb {
                         merged_cfg.insert(nonsecret_field.to_string(), val.clone());
                     }
                 }
+                let new_token = credential_fingerprint.is_some_and(|fp| {
+                    merged_cfg
+                        .get("credentialFingerprint")
+                        .and_then(Value::as_str)
+                        != Some(fp)
+                });
                 if let Some(fp) = credential_fingerprint {
                     merged_cfg.insert(
                         "credentialFingerprint".to_string(),
@@ -787,6 +790,11 @@ impl DeskDb {
                             "ownerOnlyChat": true,
                         })
                     });
+
+                let turned_on = kind == "telegram"
+                    && transport_mode == "polling"
+                    && existing.as_ref().is_some_and(|e| e.bound_bot_count > 0);
+                note_receive_start(&mut merged_cfg, turned_on, new_token, now);
 
                 let cfg_str = serde_json::to_string(&Value::Object(merged_cfg))?;
                 let allow_str = serde_json::to_string(&final_allowlist)?;

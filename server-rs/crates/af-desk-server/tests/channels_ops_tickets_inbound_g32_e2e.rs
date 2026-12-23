@@ -3,7 +3,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5643,11 +5643,31 @@ type PollHook = Box<dyn Fn() -> StatusCode + Send>;
 
 struct FakeMessenger {
     addr: SocketAddr,
+    clock_ahead_secs: Arc<AtomicI64>,
     on_poll: Arc<Mutex<Option<PollHook>>>,
     updates: Arc<Mutex<Vec<Value>>>,
     offsets: Arc<Mutex<Vec<i64>>>,
     sent: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+fn http_date(clock_ahead_secs: &AtomicI64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(clock_ahead_secs.load(Ordering::Relaxed)))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn telegram_text(update_id: i64, sender: i64, message_id: i64, text: &str, date: i64) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": message_id,
+            "from": { "id": sender, "is_bot": false, "username": format!("user{sender}") },
+            "chat": { "id": sender, "type": "private" },
+            "date": date,
+            "text": text,
+        }
+    })
 }
 
 impl FakeMessenger {
@@ -5660,11 +5680,13 @@ impl FakeMessenger {
         let offsets: Arc<Mutex<Vec<i64>>> = Arc::default();
         let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
         let on_poll: Arc<Mutex<Option<PollHook>>> = Arc::default();
+        let clock_ahead_secs: Arc<AtomicI64> = Arc::default();
         let seen = (
             Arc::clone(&updates),
             Arc::clone(&offsets),
             Arc::clone(&sent),
             Arc::clone(&on_poll),
+            Arc::clone(&clock_ahead_secs),
         );
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -5672,7 +5694,7 @@ impl FakeMessenger {
                 tokio::spawn(async move {
                     let svc =
                         hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let (updates, offsets, sent, on_poll) = seen.clone();
+                            let (updates, offsets, sent, on_poll, clock_ahead_secs) = seen.clone();
                             async move {
                                 let path = req.uri().path().to_string();
                                 let query = req.uri().query().unwrap_or("").to_string();
@@ -5724,6 +5746,7 @@ impl FakeMessenger {
                                     Response::builder()
                                         .status(status)
                                         .header("content-type", "application/json")
+                                        .header("date", http_date(&clock_ahead_secs))
                                         .body(Full::new(Bytes::from(reply.to_string())))
                                         .expect("fake messenger response"),
                                 )
@@ -5737,6 +5760,7 @@ impl FakeMessenger {
         });
         Self {
             addr,
+            clock_ahead_secs,
             on_poll,
             updates,
             offsets,
@@ -5750,16 +5774,8 @@ impl FakeMessenger {
     }
 
     fn push_text_at(&self, update_id: i64, sender: i64, message_id: i64, text: &str, date: i64) {
-        self.updates.lock().expect("updates").push(json!({
-            "update_id": update_id,
-            "message": {
-                "message_id": message_id,
-                "from": { "id": sender, "is_bot": false, "username": format!("user{sender}") },
-                "chat": { "id": sender, "type": "private" },
-                "date": date,
-                "text": text,
-            }
-        }));
+        let update = telegram_text(update_id, sender, message_id, text, date);
+        self.updates.lock().expect("updates").push(update);
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -7023,6 +7039,17 @@ impl ReceiveFixture {
         fx
     }
 
+    fn push_old(&self, update_id: i64) {
+        let date = now_millis() / 1_000 - 60;
+        self.messenger
+            .push_text_at(update_id, CHANNEL_OWNER, update_id, "old", date);
+    }
+
+    async fn stop_receiving(&self) {
+        self.h.server.set_test_telegram_receive_interval(None);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
     fn receive(&self) {
         self.h
             .server
@@ -7093,8 +7120,7 @@ impl ReceiveFixture {
 async fn auto_receive_starts_with_the_first_bound_bot_and_skips_what_was_waiting() {
     let fx = ReceiveFixture::start("rx-first").await;
     for n in 0..45 {
-        fx.messenger
-            .push_text(600 + n, CHANNEL_OWNER, 300 + n, "before the start");
+        fx.push_old(600 + n);
     }
     fx.receive();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -7142,7 +7168,7 @@ async fn auto_receive_starts_with_the_first_bound_bot_and_skips_what_was_waiting
 async fn auto_receive_handles_every_text_that_came_while_the_server_was_off() {
     let fx = ReceiveFixture::start("rx-restart").await;
     bind_channel_bot(fx.h.port(), "bot-channel", true).await;
-    fx.messenger.push_text(700, CHANNEL_OWNER, 400, "old");
+    fx.push_old(700);
     fx.receive();
     fx.wait_offset(701).await;
     fx.messenger.push_text(701, CHANNEL_OWNER, 401, "first");
@@ -7182,7 +7208,7 @@ async fn auto_receive_keeps_both_rules_when_the_first_start_is_interrupted() {
     *fx.messenger.on_poll.lock().expect("hook") = None;
     for n in 0..2 {
         fx.messenger
-            .push_text_at(845 + n, CHANNEL_OWNER, 545 + n, "new", now + 60);
+            .push_text(845 + n, CHANNEL_OWNER, 545 + n, "new");
     }
     fx.receive();
     fx.wait_runs(2).await;
@@ -7212,8 +7238,7 @@ async fn auto_receive_turned_off_asks_nothing_and_skips_what_came_meanwhile() {
     assert_eq!(off["hasCredentials"], true, "{off}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let polls = fx.polls();
-    fx.messenger
-        .push_text(900, CHANNEL_OWNER, 600, "while switched off");
+    fx.push_old(900);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert_eq!(fx.polls(), polls);
 
@@ -7311,13 +7336,12 @@ async fn auto_receive_starts_as_soon_as_a_bot_is_bound_or_the_switch_is_turned_o
     fx.h.server
         .set_test_telegram_receive_interval(Some(a_minute));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    fx.messenger.push_text(300, CHANNEL_OWNER, 200, "old");
+    fx.push_old(300);
     bind_channel_bot(fx.h.port(), "bot-channel", true).await;
     fx.wait_offset(301).await;
 
     fx.switch(false).await;
-    fx.messenger
-        .push_text(301, CHANNEL_OWNER, 201, "while switched off");
+    fx.push_old(301);
     fx.switch(true).await;
     fx.wait_offset(302).await;
     assert!(channel_jobs(&fx.h.db()).is_empty());
@@ -7381,4 +7405,62 @@ async fn auto_receive_shows_why_a_text_is_waiting_until_it_is_taken() {
     fx.wait_runs(1).await;
     assert_eq!(fx.connector().last_error, None);
     fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_runs_what_came_after_turning_on_even_before_the_first_answer() {
+    let fx = ReceiveFixture::start("rx-gap").await;
+    fx.push_old(100);
+    fx.push_old(101);
+    bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+    for n in 102..104 {
+        fx.messenger.push_text(n, CHANNEL_OWNER, n, "after binding");
+    }
+    let updates = Arc::clone(&fx.messenger.updates);
+    let pushed = AtomicBool::new(false);
+    *fx.messenger.on_poll.lock().expect("hook") = Some(Box::new(move || {
+        if !pushed.swap(true, Ordering::Relaxed) {
+            let date = now_millis() / 1_000;
+            let update = telegram_text(104, CHANNEL_OWNER, 104, "during the request", date);
+            updates.lock().expect("updates").push(update);
+        }
+        StatusCode::OK
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    assert_eq!(fx.polls(), 0);
+    fx.receive();
+    fx.wait_runs(3).await;
+    assert_eq!(fx.connector().cursor["offset"], 105);
+
+    fx.stop_receiving().await;
+    fx.switch(false).await;
+    fx.push_old(105);
+    fx.switch(true).await;
+    fx.messenger
+        .push_text(106, CHANNEL_OWNER, 106, "after switching on");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    fx.receive();
+    fx.wait_runs(4).await;
+    assert_eq!(fx.connector().cursor["offset"], 107);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn auto_receive_tells_old_from_new_even_when_the_clocks_differ() {
+    for ahead in [3_600, -3_600] {
+        let fx = ReceiveFixture::start(&format!("rx-clock{ahead}")).await;
+        fx.messenger
+            .clock_ahead_secs
+            .store(ahead, Ordering::Relaxed);
+        let telegram_now = || now_millis() / 1_000 + ahead;
+        fx.messenger
+            .push_text_at(200, CHANNEL_OWNER, 200, "old", telegram_now() - 60);
+        bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+        fx.messenger
+            .push_text_at(201, CHANNEL_OWNER, 201, "new", telegram_now());
+        fx.receive();
+        fx.wait_runs(1).await;
+        assert_eq!(fx.connector().cursor["offset"], 202, "{ahead}");
+        fx.finish().await;
+    }
 }

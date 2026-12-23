@@ -1,6 +1,6 @@
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::connectors::{ConnectorRuntimeRecord, get_connector_on_conn};
 use crate::migrate::{DbError, DeskDb};
@@ -13,15 +13,15 @@ pub(crate) const RECEIVE_START_KEY: &str = "receiveStart";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReceiveStart {
-    account: String,
+    account: Option<String>,
     at_ms: i64,
+    token_at_ms: Option<i64>,
     done: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelegramReceiveStep {
-    First { at_ms: i64 },
-    Interrupted { at_ms: i64 },
+    Starting { at_ms: i64 },
     Running,
 }
 
@@ -35,33 +35,94 @@ impl ConnectorRuntimeRecord {
         })
     }
 
-    pub fn receives_on_its_own(&self) -> bool {
+    fn receive_turned_on(&self) -> bool {
         self.auto_receive() == Some(true)
             && self.transport_mode == "polling"
-            && self.state != "paused"
             && self.bound_bot_count > 0
     }
 
-    fn receive_start(&self) -> Option<ReceiveStart> {
-        serde_json::from_value(self.config_nonsecret.get(RECEIVE_START_KEY)?.clone()).ok()
+    pub fn receives_on_its_own(&self) -> bool {
+        self.receive_turned_on() && self.state != "paused"
     }
 }
 
-fn save_receive_start(
-    tx: &Connection,
-    rec: &ConnectorRuntimeRecord,
-    start: &ReceiveStart,
-) -> Result<(), DbError> {
-    let mut config = rec.config_nonsecret.clone();
-    if !config.is_object() {
-        config = json!({});
+fn read_start(config: &Map<String, Value>) -> Option<ReceiveStart> {
+    serde_json::from_value(config.get(RECEIVE_START_KEY)?.clone()).ok()
+}
+
+fn put_start(config: &mut Map<String, Value>, start: &ReceiveStart) {
+    config.insert(
+        RECEIVE_START_KEY.to_string(),
+        json!({
+            "account": start.account,
+            "atMs": start.at_ms,
+            "tokenAtMs": start.token_at_ms,
+            "done": start.done,
+        }),
+    );
+}
+
+pub(crate) fn note_receive_start(
+    config: &mut Map<String, Value>,
+    turned_on: bool,
+    new_token: bool,
+    now_ms: i64,
+) {
+    if config.get(AUTO_RECEIVE_KEY) == Some(&Value::Bool(false)) {
+        config.remove(RECEIVE_START_KEY);
+        return;
     }
-    config[RECEIVE_START_KEY] = serde_json::to_value(start)?;
+    match read_start(config) {
+        Some(mut start) if new_token => {
+            start.token_at_ms = Some(now_ms);
+            put_start(config, &start);
+        }
+        None if turned_on => put_start(
+            config,
+            &ReceiveStart {
+                account: None,
+                at_ms: now_ms,
+                token_at_ms: None,
+                done: false,
+            },
+        ),
+        _ => {}
+    }
+}
+
+fn save_config(
+    tx: &Connection,
+    connector_id: &str,
+    config: &Map<String, Value>,
+) -> Result<(), DbError> {
     tx.execute(
         "UPDATE external_connectors SET config_json_nonsecret = ?2, updated_at = ?3 WHERE id = ?1",
-        params![rec.id, serde_json::to_string(&config)?, now_millis()],
+        params![connector_id, serde_json::to_string(config)?, now_millis()],
     )?;
     Ok(())
+}
+
+fn config_of(rec: &ConnectorRuntimeRecord) -> Map<String, Value> {
+    rec.config_nonsecret
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn note_bot_bound_on_tx(
+    tx: &Connection,
+    connector_id: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let Some(rec) = get_connector_on_conn(tx, connector_id)? else {
+        return Ok(());
+    };
+    let mut config = config_of(&rec);
+    if !rec.receive_turned_on() || read_start(&config).is_some() {
+        return Ok(());
+    }
+    note_receive_start(&mut config, true, false, now_ms);
+    save_config(tx, connector_id, &config)
 }
 
 impl DeskDb {
@@ -79,20 +140,32 @@ impl DeskDb {
                 if !rec.receives_on_its_own() || is_personal_connector_on_conn(tx, connector_id)? {
                     return Ok(None);
                 }
-                if let Some(start) = rec.receive_start().filter(|start| start.account == account) {
-                    return Ok(Some(if start.done {
-                        TelegramReceiveStep::Running
-                    } else {
-                        TelegramReceiveStep::Interrupted { at_ms: start.at_ms }
-                    }));
-                }
-                let start = ReceiveStart {
-                    account: account.to_string(),
-                    at_ms: now_ms,
-                    done: false,
+                let mut config = config_of(&rec);
+                let at_ms = match read_start(&config) {
+                    Some(start) if start.account.as_deref() == Some(account) => {
+                        return Ok(Some(if start.done {
+                            TelegramReceiveStep::Running
+                        } else {
+                            TelegramReceiveStep::Starting { at_ms: start.at_ms }
+                        }));
+                    }
+                    Some(start) if start.account.is_none() => {
+                        start.at_ms.max(start.token_at_ms.unwrap_or(start.at_ms))
+                    }
+                    Some(start) => start.token_at_ms.unwrap_or(now_ms),
+                    None => now_ms,
                 };
-                save_receive_start(tx, &rec, &start)?;
-                Ok(Some(TelegramReceiveStep::First { at_ms: now_ms }))
+                put_start(
+                    &mut config,
+                    &ReceiveStart {
+                        account: Some(account.to_string()),
+                        at_ms,
+                        token_at_ms: None,
+                        done: false,
+                    },
+                );
+                save_config(tx, connector_id, &config)?;
+                Ok(Some(TelegramReceiveStep::Starting { at_ms }))
             })
         })
     }
@@ -101,28 +174,21 @@ impl DeskDb {
         &self,
         connector_id: &str,
         at_ms: i64,
-        cursor: Option<&Value>,
-    ) -> Result<bool, DbError> {
+    ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let Some(rec) = get_connector_on_conn(tx, connector_id)? else {
-                    return Ok(false);
+                    return Ok(());
                 };
-                let Some(mut start) = rec
-                    .receive_start()
-                    .filter(|start| start.at_ms == at_ms && !start.done)
+                let mut config = config_of(&rec);
+                let Some(mut start) =
+                    read_start(&config).filter(|start| start.at_ms == at_ms && !start.done)
                 else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 start.done = true;
-                save_receive_start(tx, &rec, &start)?;
-                if let Some(cursor) = cursor {
-                    tx.execute(
-                        "UPDATE external_connectors SET cursor_json = ?2 WHERE id = ?1",
-                        params![connector_id, serde_json::to_string(cursor)?],
-                    )?;
-                }
-                Ok(true)
+                put_start(&mut config, &start);
+                save_config(tx, connector_id, &config)
             })
         })
     }
