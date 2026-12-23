@@ -498,18 +498,47 @@ fn real_repo_warn_mode_verifies_ledger_and_hidden_surfaces() {
     );
     let feature_map = fs::read_to_string(root.join("docs/qa/desk-feature-map.md"))
         .expect("read docs/qa/desk-feature-map.md");
-    let listed_hidden_rows = feature_map
-        .lines()
-        .skip_while(|line| !line.starts_with("## 10."))
-        .skip(1)
-        .take_while(|line| !line.starts_with("## "))
-        .filter_map(|line| line.trim().strip_suffix('|')?.rsplit('|').next())
-        .filter(|status| status.trim().starts_with("`hidden`"))
-        .count() as u64;
-    assert!(listed_hidden_rows > 0, "no hidden rows listed in §10");
+    let mut section = "";
+    let mut listed_hidden_rows = Vec::new();
+    for line in feature_map.lines() {
+        if line.starts_with("## ") || line.starts_with("### ") {
+            section = line.split_whitespace().nth(1).unwrap_or("");
+            continue;
+        }
+        if !section.starts_with("10.") {
+            continue;
+        }
+        let Some(row) = line
+            .trim()
+            .strip_prefix('|')
+            .and_then(|rest| rest.strip_suffix('|'))
+        else {
+            continue;
+        };
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        if cells.iter().any(|cell| cell.starts_with("`hidden`")) {
+            let name = cells
+                .get(1)
+                .filter(|cell| cell.starts_with('`'))
+                .unwrap_or(&cells[0]);
+            listed_hidden_rows.push(format!("{section} {name}"));
+        }
+    }
+    listed_hidden_rows.sort();
+    let expected_hidden_rows = [
+        "10.1 `af.parallel_review`",
+        "10.1 `af.unverified_start_models`",
+        "10.2 `af.parallel_review`",
+        "10.2 `af.unverified_start_models`",
+        "10.3 봇별 MCP 연결 토글",
+    ];
+    assert_eq!(
+        listed_hidden_rows, expected_hidden_rows,
+        "§10의 숨김 줄이 달라졌어요. 연결을 끝냈으면 이 목록에서도 빼세요. 새로 숨겼으면 이 목록에 더하세요."
+    );
     assert_eq!(
         parsed["ledger"]["hiddenRowsChecked"].as_u64(),
-        Some(listed_hidden_rows),
+        Some(expected_hidden_rows.len() as u64),
         "every hidden row listed in §10 must be checked: {}",
         parsed["ledger"]
     );

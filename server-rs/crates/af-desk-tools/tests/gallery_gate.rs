@@ -1695,6 +1695,12 @@ fn gallery_gate_tracks_af_policy_dirty_baseline_invalidation_and_bounded_cache_k
         .lines()
         .find_map(|line| line.strip_prefix("CACHE_SCHEMA_SALT=\"")?.strip_suffix('"'))
         .expect("CACHE_SCHEMA_SALT");
+    assert!(
+        cache_salt.strip_prefix("tree-v").is_some_and(|version| {
+            !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        "CACHE_SCHEMA_SALT must look like tree-v<number>: {cache_salt:?}"
+    );
     let cache_prefix = format!("{cache_salt}-");
     assert!(
         cache_files[0].starts_with(&cache_prefix)
