@@ -2171,4 +2171,33 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn a_tool_approval_event_is_told_to_its_conversation() {
+        for event_type in [
+            "session.tool_approval.requested",
+            "session.tool_approval.resolved",
+        ] {
+            let env = RawEventEnvelope {
+                seq: 402,
+                session_id: Some("sess-approval-1".into()),
+                event_type: event_type.into(),
+                payload: serde_json::json!({
+                    "approvalId": "tapp-1",
+                    "sessionId": "sess-approval-1",
+                    "turnId": "turn-1",
+                    "provider": "a-provider-nobody-registered",
+                    "requestId": "req-1",
+                    "toolName": "Bash",
+                    "riskLevel": "high",
+                    "mobileApprovable": false,
+                    "actionHash": "a".repeat(64),
+                    "status": "pending",
+                }),
+                ts: String::new(),
+            };
+            let told = format!("{:?}", classify_realtime_event_notices(&env));
+            assert!(told.contains("sess-approval-1"), "{event_type}: {told}");
+        }
+    }
 }
