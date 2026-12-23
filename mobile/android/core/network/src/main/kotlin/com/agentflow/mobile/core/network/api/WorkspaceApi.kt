@@ -146,6 +146,9 @@ interface WorkspaceApi {
     @GET("/api/usage/settings")
     suspend fun usageSettings(@Tag host: HostBinding): Response<JsonObject>
 
+    @GET("/api/settings")
+    suspend fun settings(@Tag host: HostBinding): Response<JsonObject>
+
     @PATCH("/api/settings")
     suspend fun updateSettings(@Tag host: HostBinding, @Body body: JsonObject): Response<JsonObject>
 

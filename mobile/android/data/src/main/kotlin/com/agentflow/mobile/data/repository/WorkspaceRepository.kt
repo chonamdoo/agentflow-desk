@@ -11,6 +11,8 @@ import com.agentflow.mobile.domain.repository.GitChange
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.domain.repository.AnswerTone
+import com.agentflow.mobile.domain.repository.AnswerTonePreset
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -33,6 +35,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import retrofit2.Response
@@ -46,7 +49,12 @@ class WorkspaceRepository @Inject constructor(
 ) : Workspace {
     private class Rejected(message: String) : Exception(message)
 
-    private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
+    private suspend fun <T> request(
+        host: HostProfile,
+        write: Boolean = false,
+        recheck: String = RECHECK_LIST,
+        call: suspend (HostBinding) -> T,
+    ): Result<T> {
         val endpoint = registry.snapshot()
         if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
             return Result.failure(Rejected("연결을 확인하고 다시 시도하세요."))
@@ -65,19 +73,19 @@ class WorkspaceRepository @Inject constructor(
         } catch (error: Rejected) {
             Result.failure(error)
         } catch (_: SerializationException) {
-            Result.failure(Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요."))
+            Result.failure(Rejected("서버 응답을 확인할 수 없습니다. $recheck"))
         } catch (_: IOException) {
-            Result.failure(Rejected("연결이 끊겼습니다. 다시 시도하기 전에 목록을 새로 고치세요."))
+            Result.failure(Rejected("연결이 끊겼습니다. 다시 시도하기 전에 $recheck"))
         }
     }
 
-    private fun <T> Response<T>.value(): T {
+    private fun <T> Response<T>.value(recheck: String = RECHECK_LIST): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         val refusal = errorBody()?.use { if (code() == 403) runCatching { it.string() }.getOrNull() else null }
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
             403 -> refusal?.let(::parseApiError)?.message ?: "이 기기에는 권한이 없습니다."
-            404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
+            404, 409 -> "항목이 바뀌었습니다. $recheck"
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })
     }
@@ -218,6 +226,27 @@ class WorkspaceRepository @Inject constructor(
         api.archiveSession(binding, session).value().toSessionArchive()
     }
 
+    private suspend fun changedSettings(binding: HostBinding, patch: JsonObject): JsonObject {
+        val response = api.updateSettings(binding, patch)
+        if (response.code() == 403) {
+            response.errorBody()?.close()
+            throw Rejected("이 기기의 권한으로는 바꿀 수 없어요. 승인·검토 권한으로 다시 연결해 주세요.")
+        }
+        response.value(RECHECK_TONE)
+        return api.settings(binding).value(RECHECK_TONE)
+    }
+
+    override suspend fun answerTone(host: HostProfile) =
+        request(host, recheck = RECHECK_TONE) { binding -> answerTone(api.settings(binding).value(RECHECK_TONE)) }
+
+    override suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = request(host, write = true, recheck = RECHECK_TONE) { binding ->
+        val saved = answerTone(changedSettings(binding, answerTonePatch(tone)))
+        if (saved == null || saved.preset != tone.preset || (tone.preset == AnswerTonePreset.CUSTOM && saved.customText != tone.customText)) {
+            throw Rejected("말투가 저장되지 않았어요. 다시 확인해 주세요.")
+        }
+        saved
+    }
+
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {
             is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
@@ -279,6 +308,23 @@ class WorkspaceRepository @Inject constructor(
                 DAILY_ALERT
             }
         }
+    }
+}
+
+private const val RECHECK_LIST = "목록을 새로 고치세요."
+private const val RECHECK_TONE = "말투를 다시 확인해 주세요."
+
+internal fun answerTone(settings: JsonObject): AnswerTone? {
+    val style = settings["responseStyle"] as? JsonObject ?: return null
+    val wire = (style["preset"] as? JsonPrimitive)?.contentOrNull
+    val preset = AnswerTonePreset.entries.firstOrNull { it.wire == wire } ?: return null
+    return AnswerTone(preset, (style["customText"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+}
+
+internal fun answerTonePatch(tone: AnswerTone) = buildJsonObject {
+    putJsonObject("responseStyle") {
+        put("preset", tone.preset.wire)
+        if (tone.preset == AnswerTonePreset.CUSTOM) put("customText", tone.customText)
     }
 }
 

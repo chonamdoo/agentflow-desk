@@ -8,6 +8,20 @@ import com.agentflow.mobile.core.model.RegisteredProject
 
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
 data class TranscriptHit(val sessionId: String, val snippet: String, val itemId: String)
+enum class AnswerTonePreset(val wire: String, val label: String, val detail: String) {
+    DEFAULT("default", "쉬운 설명 · 간결체", "쉬운 말로 짧게 답해요. 기본값이에요."),
+    CONCISE("concise", "실용 · 핵심형", "결론, 근거, 다음 행동만 답해요."),
+    FRIENDLY("friendly", "친근 · 협업형", "부드러운 말투로 맥락과 선택지를 함께 알려 줘요."),
+    CUSTOM("custom", "직접 입력", "내가 적은 말투로 답해요."),
+    NONE("none", "사용 안 함", "말투를 따로 정하지 않아요."),
+}
+
+data class AnswerTone(val preset: AnswerTonePreset, val customText: String) {
+    companion object {
+        const val MAX_CUSTOM_CHARS = 4000
+    }
+}
+
 data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
 
 sealed interface WorkspaceEdit {
@@ -107,6 +121,8 @@ interface Workspace {
     suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
     suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
+    suspend fun answerTone(host: HostProfile): Result<AnswerTone?>
+    suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone): Result<AnswerTone>
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
     suspend fun vision(host: HostProfile, project: String): Result<String>

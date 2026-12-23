@@ -47,7 +47,6 @@ import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -76,7 +75,7 @@ class ChannelPairingsScreenshotTest {
 
     private class StaticWorkspace(
         private val overview: ChannelPairingsOverview,
-    ) : Workspace {
+    ) : TestWorkspace {
         override suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
             Result.success(overview)
 

@@ -83,7 +83,6 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UpdatesRepository
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
@@ -452,7 +451,7 @@ class UpdatesSettingsViewModelAndUiTest {
         composeRule.onNodeWithText(pushOff).assertIsDisplayed()
     }
 
-    private class FakeWorkspace : Workspace {
+    private class FakeWorkspace : TestWorkspace {
         var edits = 0
         var editResult: Result<String> = Result.success("ok")
         var note: suspend (ProjectQuery.Note) -> Result<ProjectRecord> = { Result.success(ProjectRecord.Note("")) }
