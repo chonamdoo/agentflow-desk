@@ -926,6 +926,23 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
+            let host_login_picked = selection
+                .as_ref()
+                .is_some_and(|s| s.account_id.is_none() && !s.preserve_account_if_same_provider);
+            if act != "respond"
+                && !host_login_picked
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+            {
+                return Err(DbError::Conflict {
+                    code: "account_unavailable",
+                    message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
+                });
+            }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
                 Some(&data_dir_for_db),

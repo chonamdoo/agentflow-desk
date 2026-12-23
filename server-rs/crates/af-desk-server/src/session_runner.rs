@@ -3360,6 +3360,47 @@ fn is_default_host_account_alias(req_id: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with("default:")
 }
 
+fn names_host_login(provider: SupportedProvider, id: &str) -> bool {
+    is_default_host_account_alias(id)
+        || provider.descriptor().setup.matches_legacy_account_alias(id)
+}
+
+fn usable_account<'a>(
+    accounts: &'a [Value],
+    provider: SupportedProvider,
+    id: &str,
+) -> Option<&'a Value> {
+    accounts.iter().find(|account| {
+        account["id"].as_str() == Some(id)
+            && account["archivedAt"].is_null()
+            && account_matches_enabled_provider(account, provider.id())
+    })
+}
+
+pub(crate) const CHAT_ACCOUNT_UNAVAILABLE: &str =
+    "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
+
+pub(crate) fn chat_account_is_unavailable(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<bool, DbError> {
+    let Ok(provider) = SupportedProvider::from_id(provider) else {
+        return Ok(false);
+    };
+    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_string()),
+        None => db
+            .session_login_in_use(session_id, provider.id())?
+            .flatten(),
+    };
+    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
+        return Ok(false);
+    };
+    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+}
+
 #[cfg(test)]
 pub(crate) async fn resolve_session_account_isolation(
     db: &Arc<DeskDb>,
@@ -3537,26 +3578,25 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else if subscription_only {
         None
     } else {
-        let first_enabled =
-            select_active_account_for_provider(&accounts, &norm_provider, account_id);
-        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        let host_chosen = account_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| names_host_login(official, id));
+        let first_enabled = (!host_chosen)
+            .then(|| select_active_account_for_provider(&accounts, &norm_provider, account_id))
+            .flatten();
         match login_in_use.filter(|_| !host_chosen) {
             None => first_enabled,
-            Some(login) => login
-                .filter(|id| {
-                    !is_default_host_account_alias(id)
-                        && !desc.setup.matches_legacy_account_alias(id)
-                })
-                .and_then(|used| {
-                    accounts
-                        .iter()
-                        .find(|a| {
-                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
-                                && account_matches_enabled_provider(a, &norm_provider)
-                        })
+            Some(login) => match login.filter(|id| !names_host_login(official, id)) {
+                None => None,
+                Some(used) => Some(
+                    usable_account(&accounts, official, &used)
                         .cloned()
-                        .or(first_enabled)
-                }),
+                        .ok_or_else(|| {
+                            CliTurnError::new("account_unavailable", CHAT_ACCOUNT_UNAVAILABLE)
+                        })?,
+                ),
+            },
         }
     };
     let matched_endpoint = matched
@@ -15749,6 +15789,61 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .await
             .expect("resolve");
             assert_eq!(resolved.as_deref(), expected);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_turn_stops_when_the_used_account_is_gone() {
+        let dir = std::env::temp_dir().join(format!("af-used-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        for id in ["acc-other", "acc-used"] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "agy",
+                "label": id,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            }))
+            .expect("account");
+        }
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-used"))
+            .expect("used login");
+        db.update_provider_account("acc-used", &json!({ "enabled": false }))
+            .expect("disable");
+        for (chosen, expected) in [
+            (None, Err("account_unavailable")),
+            (Some("default:agy"), Ok(None)),
+            (Some("acc-other"), Ok(Some("acc-other"))),
+        ] {
+            let resolved = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await;
+            assert_eq!(
+                resolved
+                    .as_ref()
+                    .map(|(_, _, account, _)| account.as_deref())
+                    .map_err(|error| error.code),
+                expected
+            );
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
