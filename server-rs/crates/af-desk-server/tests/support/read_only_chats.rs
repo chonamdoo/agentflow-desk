@@ -82,6 +82,53 @@ printf '{"type":"result","subtype":"success","result":"permission:%s","session_i
 "#;
 
 impl DerivedHarness {
+    async fn start_with_permission_answers(label: &str) -> (Self, String, String) {
+        let harness = Self::start(label).await;
+        for provider in SupportedProvider::ALL {
+            harness.install_cli_that_answers_with_its_permission(provider);
+        }
+        init_git_repo(&harness.repo_dir);
+        let (status, settings) = harness
+            .call(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        let (status, project) = harness
+            .call(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": label, "path": harness.repo_dir })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let phone = harness.pair_phone().await;
+        (harness, project_id, phone)
+    }
+
+    async fn fork_as(&self, token: &str, source: &str, body: Value) -> (String, String) {
+        let label = format!("{source} {body}");
+        let (status, forked) = self
+            .call_as(
+                token,
+                Method::POST,
+                &format!("/api/sessions/{source}/fork"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{label}: {forked}");
+        let fork = session_id(&forked);
+        let saved = self.saved(&fork).0;
+        assert_eq!(forked["session"]["autonomy"], saved, "{label}");
+        (fork, saved)
+    }
+
     fn install_cli_that_answers_with_its_permission(&self, provider: SupportedProvider) {
         let cli = self.bin_dir.join(provider.descriptor().binary_name);
         fs::write(&cli, CLI_THAT_ANSWERS_WITH_ITS_PERMISSION).expect("write fake cli");
@@ -225,34 +272,13 @@ fn session_id(created: &Value) -> String {
 
 #[tokio::test]
 async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
-    let harness = DerivedHarness::start("read-only-chats").await;
-    for provider in SupportedProvider::ALL {
-        harness.install_cli_that_answers_with_its_permission(provider);
-    }
-    init_git_repo(&harness.repo_dir);
-    let (status, settings) = harness
-        .call(
-            Method::PATCH,
-            "/api/settings",
-            Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{settings}");
-    let (status, project) = harness
-        .call(
-            Method::POST,
-            "/api/projects",
-            Some(json!({ "name": "read-only-chats", "path": harness.repo_dir })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{project}");
-    let project_id = project["project"]["id"].as_str().expect("project id");
-    let phone = harness.pair_phone().await;
+    let (harness, project_id, phone) =
+        DerivedHarness::start_with_permission_answers("read-only-chats").await;
 
     for provider in SupportedProvider::ALL {
         let is_read_only_supported = read_only_supported(Some(&harness.data_dir), provider);
         let provider = provider.id();
-        let source = harness.start_chat(project_id, provider, "auto").await;
+        let source = harness.start_chat(&project_id, provider, "auto").await;
         if !is_read_only_supported {
             for (action, body) in [
                 ("side-chat", json!({ "question": "What is this?" })),
@@ -265,7 +291,7 @@ async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
             continue;
         }
 
-        let normal = harness.start_chat(project_id, provider, "read_only").await;
+        let normal = harness.start_chat(&project_id, provider, "read_only").await;
         let read_only = harness.ask(TEST_TOKEN, &normal).await;
         let mut full = String::new();
         for level in ["auto", "full"] {
@@ -376,6 +402,96 @@ async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
                 full,
                 "{provider}: a chat forked from {action} must follow full"
             );
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
+    let (harness, project_id, phone) =
+        DerivedHarness::start_with_permission_answers("fork-permission").await;
+
+    for provider in SupportedProvider::ALL {
+        let is_read_only_supported = read_only_supported(Some(&harness.data_dir), provider);
+        let provider = provider.id();
+        let mut sources = Vec::new();
+        for level in ["supervised", "auto", "full"] {
+            let chat = harness.start_chat(&project_id, provider, level).await;
+            sources.push((chat, level, false));
+        }
+        if is_read_only_supported {
+            let origin = sources[0].0.clone();
+            let chat = harness.start_chat(&project_id, provider, "read_only").await;
+            sources.push((chat, "read_only", false));
+            for (action, body) in [
+                ("side-chat", json!({ "question": "What is this?" })),
+                ("review", json!({ "provider": provider })),
+            ] {
+                let (status, opened) = harness.open_from(&origin, action, body).await;
+                assert!(status.is_success(), "{provider} {action}: {opened}");
+                let chat = session_id(&opened);
+                harness.last_answer(&chat).await;
+                harness.save_permission(&chat, "full");
+                sources.push((chat, "read_only", true));
+            }
+        }
+
+        for (source, inherited, is_read_only_chat) in &sources {
+            for (person, token) in [("owner", TEST_TOKEN), ("phone", phone.as_str())] {
+                let label = format!("{provider} {inherited} {is_read_only_chat} {person}");
+                let (omitted, saved) = harness.fork_as(token, source, json!({})).await;
+                assert_eq!(&saved, inherited, "{label}");
+                let inherited_answer = harness.ask(token, &omitted).await;
+                for unknown in [json!("not-a-level"), json!(""), json!(null), json!(7)] {
+                    let (fork, saved) = harness
+                        .fork_as(token, source, json!({ "autonomy": unknown }))
+                        .await;
+                    assert_eq!(&saved, inherited, "{label} {unknown}");
+                    assert_eq!(
+                        harness.ask(token, &fork).await,
+                        inherited_answer,
+                        "{label} {unknown}"
+                    );
+                }
+
+                let (auto, saved) = harness
+                    .fork_as(token, source, json!({ "autonomy": "auto" }))
+                    .await;
+                assert_eq!(saved, "auto", "{label}");
+                let auto_answer = harness.ask(token, &auto).await;
+                if *inherited == "read_only" {
+                    assert_eq!(
+                        auto_answer == inherited_answer,
+                        person == "phone",
+                        "{label}: only the owner may fork above a read-only chat"
+                    );
+                }
+                let (alias, saved) = harness
+                    .fork_as(token, source, json!({ "autonomy": "workspace_auto" }))
+                    .await;
+                assert_eq!(saved, "auto", "{label} workspace_auto");
+                assert_eq!(
+                    harness.ask(token, &alias).await,
+                    auto_answer,
+                    "{label} workspace_auto"
+                );
+
+                if *is_read_only_chat {
+                    for unread in ["not-a-level", "", "workspace_auto"] {
+                        let (status, patched) = harness
+                            .patch_chat(token, source, json!({ "autonomy": unread }))
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{label} {unread}: {patched}");
+                        assert_eq!(harness.saved(source).0, "full", "{label} {unread}");
+                    }
+                    assert_eq!(
+                        harness.ask(token, source).await,
+                        inherited_answer,
+                        "{label}: the chat itself stays read-only"
+                    );
+                }
+            }
         }
     }
     harness.shutdown().await;
