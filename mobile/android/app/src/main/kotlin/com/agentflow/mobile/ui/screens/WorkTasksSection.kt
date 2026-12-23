@@ -81,12 +81,9 @@ private fun StatusDot(tone: StatusTone) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, lockedReason: String?, modifier: Modifier = Modifier) {
+    WorkTasksUnavailable(ui, modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u))
     val board = ui.state.board
-    if (board == null) {
-        WorkTasksUnavailable(ui, modifier)
-        return
-    }
-    if (!board.isShown) return
+    if (board == null || !board.isShown) return
     val tokens = AgentFlowTokens.colors
     var open by rememberSaveable(board.sessionId) { mutableStateOf(false) }
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -135,10 +132,10 @@ internal fun WorkTasksStrip(ui: WorkTasksUi, currentSessionId: String, lockedRea
 
 @Composable
 private fun WorkTasksUnavailable(ui: WorkTasksUi, modifier: Modifier) {
-    val error = ui.state.error
+    val error = ui.state.loadError
     if (!ui.state.refused && error == null) return
     Column(
-        modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+        modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         if (ui.state.refused) {
@@ -178,6 +175,7 @@ private fun WorkTaskList(ui: WorkTasksUi, board: WorkTaskBoard, currentSessionId
         }
     }
     Text(board.summary, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+    WorkTasksUnavailable(ui, Modifier)
     ui.state.error?.let { NoticeBox("작업을 확인해 주세요", it, tone = NoticeTone.WARN) }
     if (lockedReason != null && board.tasks.any { it.canResume }) {
         NoticeBox(

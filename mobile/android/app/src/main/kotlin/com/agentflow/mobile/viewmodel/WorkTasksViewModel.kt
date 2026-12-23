@@ -33,6 +33,7 @@ data class WorkTasksUiState(
     val unreadPmAnswers: Int = 0,
     val resumingTaskId: String? = null,
     val error: String? = null,
+    val loadError: String? = null,
     val refused: Boolean = false,
     val detail: WorkTaskDetail? = null,
     val detailError: String? = null,
@@ -106,6 +107,7 @@ class WorkTasksViewModel @Inject constructor(
                         forgetDetails()
                         _state.value = WorkTasksUiState(current.pmSessionId)
                     } else {
+                        _state.update { it.copy(loadError = null) }
                         show(board, notice)
                     }
                 }
@@ -115,8 +117,8 @@ class WorkTasksViewModel @Inject constructor(
                     if (status == 403) {
                         forgetDetails()
                         _state.value = WorkTasksUiState(current.pmSessionId, refused = true)
-                    } else if (status != null || _state.value.board != null) {
-                        _state.update { it.copy(error = error.message) }
+                    } else {
+                        _state.update { it.copy(loadError = error.message) }
                     }
                 }
         }
