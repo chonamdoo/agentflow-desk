@@ -350,6 +350,7 @@ data class StopSubagentResponseDto(
 @Serializable
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
+    @Serializable(with = CreatedSeqSerializer::class)
     val seq: Long = 0L,
 )
 
