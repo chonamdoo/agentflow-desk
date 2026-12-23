@@ -177,7 +177,7 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         }
     }
 
-    func testFocusAndMemberSelectionUseBlueOnlyForActiveState() {
+    func testFocusAndSelectionMarkUseBlueOnlyForActiveState() {
         for palette in [AgentFlowPalette.dark, .light] {
             XCTAssertEqual(palette.fieldBorder(focused: true), palette.ring)
             XCTAssertEqual(palette.fieldBorder(focused: false), palette.line2)
