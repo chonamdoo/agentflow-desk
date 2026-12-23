@@ -15,8 +15,8 @@ import org.junit.Test
 class CompletionCheckMapperTest {
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun row(position: Int, turnId: String, item: String) =
-        """{"sessionId":"s-1","threadId":"th-1","turnId":"$turnId","position":$position,"item":$item,
+    private fun row(position: Int, turnId: String, item: String, sessionId: String = "s-1") =
+        """{"sessionId":"$sessionId","threadId":"th-1","turnId":"$turnId","position":$position,"item":$item,
             "createdAt":"2026-12-22T04:00:0$position.000Z","updatedAt":"2026-12-22T04:00:0$position.000Z"}"""
 
     private fun turn(id: String, kind: String?) =
@@ -33,7 +33,8 @@ class CompletionCheckMapperTest {
         state: String = "retry_running",
         autoTurnIds: String = """["t-2"]""",
         id: String = "cc_1",
-    ) = """{"id":"$id","kind":"completion_check","chainId":"$id","sessionId":"s-1","projectId":"proj-1","originTurnId":"t-1",
+        itemId: String = id,
+    ) = """{"id":"$itemId","kind":"completion_check","chainId":"$id","sessionId":"s-1","projectId":"proj-1","originTurnId":"t-1",
             "state":"$state","status":null,"reason":null,"stoppedBy":null,"stopDetail":null,"returnedCount":1,"maxReturns":3,
             "commandsHash":"aaaa","failures":[{"index":0,"command":"pnpm test","exitCode":1,"timedOut":false,"logTailBytes":8192},
             {"index":1,"command":"sleep 900","exitCode":null,"timedOut":true,"logTailBytes":0}],
@@ -164,6 +165,33 @@ class CompletionCheckMapperTest {
     }
 
     @Test
+    fun theSameChainIdReplacesTheEarlierValueUnderAnotherItemId() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", check("retry_running", itemId = "item-1")),
+                row(2, "t-1", check("reported", itemId = "item-2")),
+            ),
+        )
+        assertEquals(listOf("cc_1"), detail.completionChecks.map { it.id })
+        assertEquals(listOf("reported"), detail.completionChecks.map { it.state })
+    }
+
+    @Test
+    fun anotherConversationsResultNeitherHidesNorNumbersAMessage() {
+        val detail = detail(
+            listOf(
+                row(1, "t-1", userMessage("u-1", "고쳐 줘")),
+                row(2, "t-1", check()),
+                row(3, "t-2", userMessage("u-2", "실패 로그", origin = "completion_check")),
+                row(4, "t-3", userMessage("u-3", "이어서 해 줘")),
+                row(5, "t-9", check(autoTurnIds = """["t-3","t-2"]""", id = "cc_9"), sessionId = "s-9"),
+            ),
+        )
+        assertEquals(listOf("u-1", "u-3"), detail.messages.map { it.messageId })
+        assertEquals(listOf(AutomaticReturn("u-2", 1, "u-1")), detail.automaticReturns)
+    }
+
+    @Test
     fun missingFieldsDoNotBreakTheConversation() {
         val detail = detail(
             listOf(
@@ -173,6 +201,7 @@ class CompletionCheckMapperTest {
         )
         assertEquals(listOf("u-1"), detail.messages.map { it.messageId })
         val check = detail.completionChecks.single()
+        assertEquals("cc_2", check.id)
         assertNull(check.state)
         assertNull(check.returnedCount)
         assertTrue(check.failures.isEmpty())

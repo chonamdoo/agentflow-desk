@@ -152,7 +152,12 @@ class HostFeatureRepositoriesTest {
                 return reason(repo.completionCheckUsage(host, "s-1"))
             }
             assertNull(refused(500, ""))
-            assertEquals("usage ledger is busy", refused(500, """{"error":{"code":"internal","message":"usage ledger is busy"}}"""))
+            assertEquals("처리하지 못했습니다 (internal)", refused(500, """{"error":{"code":"internal","message":"usage ledger is busy"}}"""))
+            assertNull(refused(500, """{"error":{"message":"usage ledger is busy"}}"""))
+            assertEquals(
+                "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+                refused(404, """{"error":{"code":"session_not_found","message":"session s-1 not found"}}"""),
+            )
             assertEquals(
                 "보기만 권한으로 연결된 기기에서는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
                 refused(403, """{"error":{"code":"mobile_scope_denied","message":"scope denied"}}"""),

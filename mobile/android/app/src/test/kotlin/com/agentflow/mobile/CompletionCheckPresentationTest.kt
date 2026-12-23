@@ -194,6 +194,23 @@ class CompletionCheckPresentationTest {
     }
 
     @Test
+    fun aCommandThatFailedStaysMarkedFailedWhenTheCardIsNotRed() {
+        val limited = completionCheckPresentation(
+            CompletionCheck(
+                id = "cc_1",
+                state = "reported",
+                status = "failed",
+                reason = "retry_unavailable",
+                stopDetail = "unattended_write_unavailable",
+                returnedCount = 0,
+                failures = persistentListOf(failure),
+            ),
+        )
+        assertEquals(CompletionCheckTone.NEUTRAL, limited.tone)
+        assertEquals(listOf(CompletionCheckRow("pnpm test", "마지막 결과 · 종료 코드 1", "실패")), limited.failures)
+    }
+
+    @Test
     fun everyReasonAndEveryStopHasItsOwnWords() {
         val reasons = mapOf(
             "interrupted" to "중간에 끊겼어요.",
