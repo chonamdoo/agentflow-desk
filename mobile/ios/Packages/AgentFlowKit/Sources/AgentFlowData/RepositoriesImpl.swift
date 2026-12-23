@@ -1527,12 +1527,20 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
+        try await fetchPendingConfirmations().approvals
+    }
+
+    public func fetchPendingConfirmations() async throws -> PendingConfirmations {
         try await profileStore.executeIsolated { context in
-            try await fetchPendingApprovals(in: context)
+            try await fetchPendingConfirmations(in: context)
         }
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+        try await fetchPendingConfirmations(in: context).approvals
+    }
+
+    func fetchPendingConfirmations(in context: HostRequestContext) async throws -> PendingConfirmations {
         let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
@@ -1561,7 +1569,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         if let inboxItems = openInbox {
             try await profileStore.verifyContextActive(context)
             let approvalInboxItems = inboxItems
-                .filter { $0.kind == "approval" }
+                .filter { $0.kind == "approval" && !WorkTaskRequest.isRequestId($0.id) }
                 .map(DtoMapper.mapInboxApproval)
             results.append(contentsOf: approvalInboxItems)
         }
@@ -1574,7 +1582,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         try Task.checkCancellation()
         try await profileStore.verifyContextActive(context)
-        return results
+        return PendingConfirmations(
+            approvals: results,
+            workRequests: openInbox.map { $0.map(SurfaceMapper.notification).filter(\.isWorkRequest) }
+        )
     }
 
     public func submitApprovalDecision(

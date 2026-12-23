@@ -140,7 +140,7 @@ public struct RootView: View {
 
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
         let project = stores.projects.state.projects.first { $0.id == projectId }
-        let title = project?.sessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
+        let title = project?.openableSessions.first { $0.id == sessionId }?.title ?? "\(projectName) PM"
         if router.selectedTab == .home {
             router.showChat(.session(projectId: projectId, sessionId: sessionId, projectName: projectName, title: title))
         } else {
@@ -156,7 +156,7 @@ public struct RootView: View {
     }
 
     private var currentChat: LastChat? {
-        if let opened = router.openedSession { return opened }
+        if let opened = router.openedSession ?? router.openedWorkTask { return opened }
         switch router.chat {
         case .unopened: return nil
         case .overall: return nil
@@ -310,12 +310,12 @@ public struct RootView: View {
     }
 
     private func cachedSession(_ sessionId: String) -> ProjectSessionSummary? {
-        stores.projects.state.projects.flatMap(\.sessions).first { $0.id == sessionId }
+        stores.projects.state.projects.flatMap(\.openableSessions).first { $0.id == sessionId }
     }
 
     private func sessionView(projectId: String, sessionId: String, projectName: String, title: String) -> ProjectSessionView {
         let connection = stores.connection.state
-        return ProjectSessionView(
+        var view = ProjectSessionView(
             sessionId: sessionId,
             projectName: projectName,
             initialTitle: title,
@@ -333,6 +333,32 @@ public struct RootView: View {
             projectsStore: stores.projects,
             connectionStore: stores.connection,
             recallClient: connection.workspace?.conversationRecallClient()
+        )
+        view.workTasks = workTasks(projectId: projectId, projectName: projectName)
+        return view
+    }
+
+    func workTasks(projectId: String, projectName: String) -> WorkTasksUi? {
+        let connection = stores.connection.state
+        guard stores.projects.state.serverCapabilities.supportsWorkTasks,
+              let profile = connection.activeProfile, let workspace = connection.workspace else { return nil }
+        return WorkTasksUi(
+            model: stores.workTasks,
+            repository: workspace,
+            contextKey: "\(profile.id):\(connection.pairedGeneration)",
+            openTask: { task, sessionId in
+                guard stores.projectSession.state.sessionId != sessionId else { return }
+                router.openWorkTask(
+                    .workTask(projectId: projectId, sessionId: sessionId, projectName: projectName, title: task.title)
+                )
+            },
+            openPm: { pmSessionId in
+                guard stores.projectSession.state.sessionId != pmSessionId else { return }
+                router.returnToPm(.session(
+                    projectId: projectId, sessionId: pmSessionId, projectName: projectName,
+                    title: cachedSession(pmSessionId)?.title ?? "PM 대화"
+                ))
+            }
         )
     }
 
@@ -788,6 +814,12 @@ public struct RootView: View {
         switch card.origin {
         case .approval(let approvalId):
             router.push(.approval(approvalId: approvalId))
+        case .workTask(let projectId, let sessionId):
+            router.push(
+                AppRouter.workTaskRoute(
+                    sessionId: sessionId, projectId: projectId, title: card.title, projects: stores.projects.state.projects
+                )
+            )
         case .afRun:
             router.push(.runEvidence(cardId: card.id))
         }
@@ -825,7 +857,8 @@ public struct RootView: View {
                 ),
                 work: true
             )
-        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
+        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle),
+             .workTask(let projectId, let sessionId, let projectName, let initialTitle):
             let titles = conversationTitles(sessionId, projectName: projectName, fallback: initialTitle)
             sessionView(projectId: projectId, sessionId: sessionId, projectName: projectName, title: initialTitle)
                 .followingMovedSession { movedId in
@@ -838,6 +871,7 @@ public struct RootView: View {
                         )
                     )
                 }
+                .id(sessionId)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
                         ConversationTitle(
@@ -872,7 +906,7 @@ public struct RootView: View {
                 },
                 onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in
                     let project = stores.projects.state.projects.first { $0.id == existingProjectId }
-                    let session = project?.sessions.first { $0.id == sessionId }
+                    let session = project?.openableSessions.first { $0.id == sessionId }
                     router.push(
                         .projectSession(
                             projectId: existingProjectId,

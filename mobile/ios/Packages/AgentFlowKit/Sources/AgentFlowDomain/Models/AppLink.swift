@@ -5,6 +5,7 @@ public struct AppLink: Sendable, Equatable {
         case approval(id: String)
         case bot(id: String)
         case session(id: String, projectName: String)
+        case workTask(projectId: String, sessionId: String)
         case room(id: String)
         case notifications
     }
@@ -75,6 +76,17 @@ public struct AppLink: Sendable, Equatable {
         let id = (userInfo["cardId"] as? String).flatMap(approvalId(fromCardId:))
             ?? (identifier.hasPrefix(localPrefix) ? cleanId(String(identifier.dropFirst(localPrefix.count))) : nil)
         return id.map { AppLink(target: .approval(id: $0)) }
+    }
+
+    public static func workRequestNotification(identifier: String, userInfo: [AnyHashable: Any]) -> AppLink? {
+        guard identifier.hasPrefix(workRequestIdentifier("")), let sessionId = cleanId(userInfo["sessionId"] as? String) else {
+            return nil
+        }
+        return AppLink(target: .workTask(projectId: cleanId(userInfo["projectId"] as? String) ?? "", sessionId: sessionId))
+    }
+
+    public static func workRequestIdentifier(_ requestId: String) -> String {
+        "work-request-\(requestId)"
     }
 
     public static func localApprovalIdentifier(_ approvalId: String) -> String {

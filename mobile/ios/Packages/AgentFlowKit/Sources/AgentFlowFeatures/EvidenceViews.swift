@@ -378,6 +378,9 @@ public struct EvidenceListView: View {
                                         title: "보관 결과",
                                         detail: archiveNotice
                                     )
+                                    Button("보관함 열기") { page = .archive }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                                        .accessibilityIdentifier("archive-notice-open")
                                 }
                                 ForEach(page == .overview ? project.sessions : []) { session in
                                     Button {
@@ -411,7 +414,8 @@ public struct EvidenceListView: View {
                                         SessionActions(
                                             session: session,
                                             connection: connection,
-                                            onArchiveNotice: { archiveNotice = $0 }
+                                            onArchiveNotice: { archiveNotice = $0 },
+                                            readsWorkTasks: projects.state.serverCapabilities.supportsWorkTasks
                                         ) { projects.send(.load) }
                                     }
                                 }

@@ -11,6 +11,7 @@ public enum AppRoute: Hashable, Sendable {
     case runEvidence(cardId: String)
     case projectWork(projectId: String)
     case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
+    case workTask(projectId: String, sessionId: String, projectName: String, title: String)
     case newProjectSession(projectId: String, projectName: String)
     case thinkSession(sessionId: String)
     case botThread(botId: String, botName: String, runId: String?)
@@ -137,6 +138,12 @@ public final class AppRouter {
         return LastChat(projectId: projectId, sessionId: sessionId)
     }
 
+    var openedWorkTask: LastChat? {
+        guard case .workTask(let projectId, let sessionId, _, _) = self[keyPath: selectedPath].last,
+              !projectId.isEmpty else { return nil }
+        return LastChat(projectId: projectId, sessionId: sessionId)
+    }
+
     func showChat(_ next: ChatRoot) {
         chat = next
         homePath = []
@@ -184,7 +191,7 @@ public final class AppRouter {
             switch route {
             case .projectWork(let id), .newProjectSession(let id, _):
                 include = ids.contains(id)
-            case .projectSession(let id, _, _, _):
+            case .projectSession(let id, _, _, _), .workTask(let id, _, _, _):
                 include = id.isEmpty || ids.contains(id)
             case .thinkSession:
                 include = !ids.isEmpty
@@ -214,6 +221,29 @@ public final class AppRouter {
         guard selectedTab == .home, homePath.isEmpty,
               case .session(_, let opened, _, _) = chat, opened == sessionId else { return }
         push(route)
+    }
+
+    func openWorkTask(_ route: AppRoute) {
+        if case .workTask = self[keyPath: selectedPath].last { pop() }
+        push(route)
+    }
+
+    func returnToPm(_ pm: ChatRoot) {
+        guard case .session(let projectId, let pmSessionId, let projectName, let title) = pm else { return }
+        let path = self[keyPath: selectedPath]
+        let opened = path.lastIndex { route in
+            if case .projectSession(_, pmSessionId, _, _) = route { return true }
+            return false
+        }
+        if let opened {
+            self[keyPath: selectedPath] = Array(path[...opened])
+        } else if selectedTab == .home, case .session(_, pmSessionId, _, _) = chat {
+            homePath = []
+        } else {
+            self[keyPath: selectedPath] = path.dropLast() + [
+                .projectSession(projectId: projectId, sessionId: pmSessionId, projectName: projectName, initialTitle: title)
+            ]
+        }
     }
 
     func pop() {
@@ -274,7 +304,7 @@ public final class AppRouter {
     func handleNotificationTap(_ tap: NotificationTap) {
         switch tap {
         case .qa(let payload): handleQaPushPayload(payload)
-        case .approval(let link): receive(link)
+        case .approval(let link), .workRequest(let link): receive(link)
         }
     }
 
@@ -314,6 +344,9 @@ public final class AppRouter {
             open(Self.botRoute(id: id, bots: bots))
         case .session(let id, let projectName):
             open(Self.sessionRoute(id: id, projectName: projectName, projects: projects))
+        case .workTask(let projectId, let sessionId):
+            if case .workTask(_, sessionId, _, _) = self[keyPath: selectedPath].last { return }
+            open(Self.workTaskRoute(sessionId: sessionId, projectId: projectId, title: "나눈 작업", projects: projects))
         case .room(let id):
             open(.roomDetail(roomId: id, roomName: "그룹 대화"))
         case .notifications:
@@ -322,7 +355,9 @@ public final class AppRouter {
     }
 
     func openNotification(_ item: NotificationItem, bots: [BotSummary], projects: [ProjectSummary]) {
-        if item.isApproval {
+        if item.isWorkRequest, let sessionId = item.sessionId {
+            open(Self.workTaskRoute(sessionId: sessionId, projectId: item.projectId ?? "", title: item.title, projects: projects))
+        } else if item.isApproval {
             open(.approval(approvalId: item.id))
         } else if let sessionId = item.sessionId {
             if let bot = bots.first(where: { $0.id == sessionId || $0.activeRunId == sessionId }) {
@@ -341,6 +376,13 @@ public final class AppRouter {
         push(route)
     }
 
+    static func workTaskRoute(sessionId: String, projectId: String, title: String, projects: [ProjectSummary]) -> AppRoute {
+        .workTask(
+            projectId: projectId, sessionId: sessionId,
+            projectName: projects.first { $0.id == projectId }?.name ?? "", title: title
+        )
+    }
+
     private static func botRoute(id: String, bots: [BotSummary]) -> AppRoute {
         let bot = bots.first { $0.id == id }
         return .botThread(botId: id, botName: bot?.displayName ?? "봇 대화", runId: bot?.activeRunId)
@@ -353,9 +395,9 @@ public final class AppRouter {
         title: String = "대화",
         projects: [ProjectSummary]
     ) -> AppRoute {
-        let project = projects.first { project in project.sessions.contains { $0.id == id } }
+        let project = projects.first { project in project.openableSessions.contains { $0.id == id } }
             ?? projects.first { $0.id == projectId }
-        let session = project?.sessions.first { $0.id == id }
+        let session = project?.openableSessions.first { $0.id == id }
         return .projectSession(
             projectId: project?.id ?? "",
             sessionId: id,

@@ -343,6 +343,83 @@ public actor ApprovalAlertService {
     }
 }
 
+public protocol LocalAlertCenter: Sendable {
+    func isAuthorized() async -> Bool
+    func add(identifier: String, body: String, userInfo: [String: String]) async
+    func deliveredIdentifiers() async -> [String]
+    func remove(identifiers: [String]) async
+}
+
+#if canImport(UserNotifications)
+public struct SystemAlertCenter: LocalAlertCenter {
+    public init() {}
+
+    public func isAuthorized() async -> Bool { await NotificationPermission.isAuthorized() }
+
+    public func add(identifier: String, body: String, userInfo: [String: String]) async {
+        let content = UNMutableNotificationContent()
+        content.body = body
+        content.userInfo = userInfo
+        content.sound = .default
+        try? await UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        )
+    }
+
+    public func deliveredIdentifiers() async -> [String] {
+        await UNUserNotificationCenter.current().deliveredNotifications().map(\.request.identifier)
+    }
+
+    public func remove(identifiers: [String]) async {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+}
+#endif
+
+public actor WorkRequestAlertService {
+    private var seen: Set<String>?
+    private let center: any LocalAlertCenter
+    private let suiteName: String?
+
+    public init(center: any LocalAlertCenter, suiteName: String? = nil) {
+        self.center = center
+        self.suiteName = suiteName
+    }
+
+    private var defaults: UserDefaults {
+        suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+    }
+
+    public func observe(
+        _ requests: [NotificationItem], now: Date = Date(), isCurrent: @escaping @Sendable @MainActor () -> Bool = { true }
+    ) async {
+        let open = requests.filter { $0.isWorkRequest && $0.sessionId != nil }
+        let ids = Set(open.map(\.id))
+        let shown = Set(open.map { AppLink.workRequestIdentifier($0.id) })
+        let answered = await center.deliveredIdentifiers().filter {
+            $0.hasPrefix(AppLink.workRequestIdentifier("")) && !shown.contains($0)
+        }
+        guard await isCurrent() else { return }
+        if !answered.isEmpty { await center.remove(identifiers: answered) }
+        let authorized = await center.isAuthorized()
+        guard await isCurrent() else { return }
+        guard let previous = seen else {
+            seen = ids
+            return
+        }
+        guard authorized, !DevicePreferences.quietHours(defaults).contains(now) else { return }
+        seen = previous.union(ids)
+        for request in open where !previous.contains(request.id) {
+            guard await isCurrent() else { return }
+            await center.add(
+                identifier: AppLink.workRequestIdentifier(request.id),
+                body: request.isApproval ? "나눈 작업: 승인 필요" : "나눈 작업: 답변 필요",
+                userInfo: ["sessionId": request.sessionId ?? "", "projectId": request.projectId ?? ""]
+            )
+        }
+    }
+}
+
 #if canImport(UserNotifications)
 public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
     private let onTap: @Sendable (String, [AnyHashable: Any]) -> Void

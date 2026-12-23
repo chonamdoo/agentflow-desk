@@ -151,6 +151,7 @@ public final class AppStores {
     }
     public let projects: ProjectsStore
     public let projectSession: ProjectSessionStore
+    let workTasks = WorkTasksModel()
     public let connection: ConnectionStore
     public let halt: HaltStore
     public let orchestrator: OrchestratorStore
@@ -360,10 +361,14 @@ public final class AppStores {
     }
 
     public convenience init() {
+        #if canImport(UserNotifications)
+        self.init(receivesSystemNotifications: true, alertCenter: SystemAlertCenter())
+        #else
         self.init(receivesSystemNotifications: true)
+        #endif
     }
 
-    init(receivesSystemNotifications: Bool) {
+    init(receivesSystemNotifications: Bool, alertCenter: (any LocalAlertCenter)? = nil) {
         let container = Container.shared
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
@@ -404,6 +409,7 @@ public final class AppStores {
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
+        let workRequestAlerts = alertCenter.map { WorkRequestAlertService(center: $0) }
 
         let loadApprovals = LoadPendingApprovalsUseCase(repository: inboxRepo)
         let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
@@ -449,9 +455,12 @@ public final class AppStores {
                 case .fetchApprovals(let generation):
                     guard access.isCurrent(token) else { return }
                     do {
-                        let items = try await loadApprovals.execute()
+                        let pending = try await loadApprovals.confirmations()
                         guard access.isCurrent(token) else { return }
-                        dispatch(.loaded(items, generation: generation))
+                        dispatch(.loaded(pending.approvals, generation: generation))
+                        if let requests = pending.workRequests {
+                            await workRequestAlerts?.observe(requests, isCurrent: { access.isCurrent(token) })
+                        }
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                     } catch {

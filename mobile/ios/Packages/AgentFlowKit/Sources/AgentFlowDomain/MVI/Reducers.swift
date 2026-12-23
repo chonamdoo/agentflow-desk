@@ -3031,6 +3031,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
     public var userQuestions: [SessionUserQuestion]
+    public var taskQuestion: SessionUserQuestion?
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
     public var isRealtimeConnected: Bool
@@ -3172,6 +3173,10 @@ public struct ProjectSessionState: Sendable, Equatable {
             || (liveProgressLabel?.isEmpty == false)
     }
 
+    public var openQuestions: [SessionUserQuestion] {
+        userQuestions + [taskQuestion].compactMap { $0 }
+    }
+
     public func canStopSubagent(
         _ child: SessionObservedSubagent,
         sessionScope: MobileScope?,
@@ -3261,6 +3266,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     )
     case toggleQuestionOption(requestId: String, questionId: String, optionId: String)
     case updateQuestionText(requestId: String, questionId: String, text: String)
+    case setTaskQuestion(SessionUserQuestion?)
     case answerQuestion(requestId: String)
     case dismissQuestion(requestId: String)
     case questionSettled(sessionId: String, requestId: String)
@@ -3378,6 +3384,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.userQuestions = []
+                next.taskQuestion = nil
                 next.questionDrafts = [:]
                 next.questionPhases = [:]
                 next.isRealtimeConnected = true
@@ -4001,6 +4008,10 @@ public struct ProjectSessionReducer: MviReducer {
         case .toggleQuestionOption, .updateQuestionText, .answerQuestion, .dismissQuestion,
              .questionSettled, .questionFailed:
             return Self.reduceQuestion(intent, in: next)
+
+        case .setTaskQuestion(let question):
+            next.taskQuestion = question
+            return ReduceResult(state: next)
 
         case .realtimeSubagentUpdated(let eventSessionId, let incoming):
             guard !next.sessionId.isEmpty, next.sessionId == eventSessionId else {

@@ -488,9 +488,12 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let afRun: String?
         public let afRunSnake: String?
         public var sessionMode: String? = nil
+        public let parentSessionId: String?
+
+        var isWorkTask: Bool { purpose == "work_task" }
 
         private enum CodingKeys: String, CodingKey {
-            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
+            case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt, parentSessionId
             case sessionMode
             case afRun
             case afRunSnake = "af_run"
@@ -1925,7 +1928,8 @@ extension DtoMapper {
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: dto.archivedAt,
-            createdAt: dto.createdAt?.text
+            createdAt: dto.createdAt?.text,
+            parentSessionId: dto.isWorkTask ? dto.parentSessionId : nil
         )
     }
 
@@ -1965,7 +1969,18 @@ extension DtoMapper {
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
         }
-        let sessionsByProject = Dictionary(grouping: activeSessions) {
+        let activeProjectIds = Set(activeProjects.map(\.id))
+        let pmSessionIds = Set(activeSessions.filter {
+            $0.role == "pm" && activeProjectIds.contains(($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }.map(\.id))
+        let offersTasks = mapPhaseBCapabilities(snapshot.capabilities).supportsWorkTasks
+        func isReachedThroughPm(_ session: SnapshotResponseDTO.SessionDTO) -> Bool {
+            offersTasks && session.isWorkTask && session.parentSessionId.map(pmSessionIds.contains) == true
+        }
+        let sessionsByProject = Dictionary(grouping: activeSessions.filter { !isReachedThroughPm($0) }) {
+            ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let tasksByProject = Dictionary(grouping: activeSessions.filter(isReachedThroughPm)) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return activeProjects.map { project in
@@ -2009,6 +2024,9 @@ extension DtoMapper {
             summary.defaultBranch = project.defaultBranch
             summary.defaultEffort = project.defaultEffort
             summary.autonomy = project.autonomy
+            let tasks = (tasksByProject[project.id] ?? [])
+                .map { mapProjectSession($0, projectName: displayName, afRunCardStates: afRunCardStates) }
+            summary.taskSessions = tasks.isEmpty ? nil : tasks
             if let github = project.github?.objectValue,
                let owner = github["owner"]?.stringValue,
                let repo = github["repo"]?.stringValue {
@@ -2032,7 +2050,8 @@ extension DtoMapper {
             updatedAt: nil,
             createdAt: nil,
             afRun: nil,
-            afRunSnake: nil
+            afRunSnake: nil,
+            parentSessionId: nil
         )
         let session = mapProjectSession(sessionDto)
         let sortedItems = (dto.items ?? [])

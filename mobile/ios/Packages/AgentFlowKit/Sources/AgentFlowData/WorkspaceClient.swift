@@ -18,7 +18,7 @@ package struct WorkspaceClient: Sendable {
     let profiles: RemoteProfileStore
     let host: RemoteHostProfile
 
-    private func execute<T: Sendable>(
+    func execute<T: Sendable>(
         write: Bool = false,
         operation: (HostRequestContext) async throws -> T
     ) async throws -> T {
@@ -26,7 +26,7 @@ package struct WorkspaceClient: Sendable {
         return try await profiles.executeIsolated(context: context, operation: operation)
     }
 
-    private func segment(_ id: String) throws -> String {
+    func segment(_ id: String) throws -> String {
         guard let value = RemoteHostProfile.encodePathSegment(id) else { throw DomainError.invalidInput("대상을 확인하세요.") }
         return value
     }
@@ -71,6 +71,35 @@ package struct WorkspaceClient: Sendable {
                 throw DomainError.invalidInput("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요.")
             }
         }
+    }
+
+    package func archive(_ session: ProjectSessionSummary, stoppingWorkTasks: Bool = false) async throws -> SessionArchiveAttempt {
+        try await execute(write: true) { context in
+            let reply = try await api.postRawAllowingStatuses(
+                baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(session.id))/archive",
+                body: ArchiveRequestDTO(workTasks: stoppingWorkTasks ? "stop" : nil),
+                bearerToken: context.token, acceptedErrorStatuses: [409]
+            )
+            guard reply.statusCode == 409 else {
+                let receipt = try JSONDecoder().decode(ArchiveReceiptDTO.self, from: reply.data)
+                return .archived(try Self.checked(receipt, for: session, archived: true))
+            }
+            let refusal = (try? JSONDecoder().decode(ApiErrorEnvelope.self, from: reply.data))?.error
+            let code = refusal?.code ?? "http_409"
+            if code == "work_tasks_not_stopped", let left = try? JSONDecoder().decode(WorkTasksNotStoppedDTO.self, from: reply.data) {
+                return .notStopped(openCount: left.openCount)
+            }
+            throw DomainError.serverRefused(code: code, message: refusal?.message ?? "Server returned status 409")
+        }
+    }
+
+    private static func checked(
+        _ receipt: ArchiveReceiptDTO, for session: ProjectSessionSummary, archived: Bool
+    ) throws -> SessionArchiveOutcome {
+        let outcome = Wave3ParityMapper.mapArchiveReceipt(receipt)
+        guard outcome.session.id == session.id, outcome.session.projectId == session.projectId,
+              outcome.session.isArchived == archived else { throw mismatch }
+        return outcome
     }
 
     package func setArchived(_ archived: Bool, session: ProjectSessionSummary) async throws {

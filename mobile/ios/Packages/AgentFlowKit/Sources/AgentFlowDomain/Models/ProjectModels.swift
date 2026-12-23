@@ -13,6 +13,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let linkedCardState: CardState?
     public let archivedAt: String?
     public let createdAt: String?
+    public let parentSessionId: String?
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -31,7 +32,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
         archivedAt: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        parentSessionId: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -45,6 +47,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
         self.createdAt = createdAt
+        self.parentSessionId = parentSessionId
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -119,7 +122,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            parentSessionId: parentSessionId
         )
     }
 
@@ -136,7 +140,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            parentSessionId: parentSessionId
         )
     }
 }
@@ -651,6 +656,9 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
     package var autonomy: String?
     package var githubRepository: String?
     package var isGitRepo: Bool?
+    package var taskSessions: [ProjectSessionSummary]?
+
+    package var openableSessions: [ProjectSessionSummary] { sessions + (taskSessions ?? []) }
 
     public init(
         id: String,

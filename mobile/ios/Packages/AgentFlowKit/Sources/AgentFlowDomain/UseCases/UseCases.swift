@@ -8,8 +8,14 @@ public struct LoadPendingApprovalsUseCase: Sendable {
     }
 
     public func execute() async throws -> [ApprovalRequest] {
-        let items = try await repository.fetchPendingApprovals()
-        return ApprovalRequest.sortNarrowFirst(items)
+        try await confirmations().approvals
+    }
+
+    public func confirmations() async throws -> PendingConfirmations {
+        let pending = try await repository.fetchPendingConfirmations()
+        return PendingConfirmations(
+            approvals: ApprovalRequest.sortNarrowFirst(pending.approvals), workRequests: pending.workRequests
+        )
     }
 }
 

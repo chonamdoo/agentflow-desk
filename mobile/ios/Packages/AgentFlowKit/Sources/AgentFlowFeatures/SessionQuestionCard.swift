@@ -8,6 +8,7 @@ public struct SessionQuestionCard: View {
     private let draft: SessionQuestionDraft
     private let phase: SessionQuestionPhase?
     private let blockedReason: String?
+    private let expires: Bool
     private let send: (ProjectSessionIntent) -> Void
 
     public init(
@@ -15,12 +16,14 @@ public struct SessionQuestionCard: View {
         draft: SessionQuestionDraft,
         phase: SessionQuestionPhase?,
         blockedReason: String?,
+        expires: Bool = true,
         send: @escaping (ProjectSessionIntent) -> Void
     ) {
         self.item = item
         self.draft = draft
         self.phase = phase
         self.blockedReason = blockedReason
+        self.expires = expires
         self.send = send
     }
 
@@ -194,7 +197,7 @@ public struct SessionQuestionCard: View {
             }
             if let blockedReason {
                 InlineNotice(title: "지금은 답할 수 없습니다", detail: blockedReason)
-            } else {
+            } else if expires {
                 Text(item.mcpServer.map { "답은 \($0)에 전달됩니다. 답하거나 닫을 때까지 에이전트가 기다립니다." }
                     ?? "답할 때까지 에이전트가 기다립니다. 오래 답하지 않으면 거절로 처리될 수 있습니다.")
                     .font(AgentFlowFont.xxs)

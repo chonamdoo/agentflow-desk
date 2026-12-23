@@ -246,20 +246,21 @@ struct ProjectWorkspace: View {
 enum SessionArchiveOutcomeHandler {
     static func handle(
         _ outcome: SessionArchiveOutcome,
+        tasksNote: String? = nil,
         onNotice: (String) -> Void,
         reload: () -> Void
     ) {
-        if outcome.worktree.status.requiresNotice {
-            let trimmedMessage = outcome.worktree.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let trimmedMessage, !trimmedMessage.isEmpty {
-                onNotice(trimmedMessage)
-            } else if let reason = outcome.worktree.reason, !reason.isEmpty {
-                onNotice("\(outcome.worktree.status.localizedLabelKo) (\(reason))")
-            } else {
-                onNotice(outcome.worktree.status.localizedLabelKo)
-            }
-        }
+        let notices = [tasksNote.map { "대화를 보관했어요. \($0)" }, worktreeNotice(outcome.worktree)].compactMap { $0 }
+        if !notices.isEmpty { onNotice(notices.joined(separator: "\n")) }
         reload()
+    }
+
+    private static func worktreeNotice(_ worktree: SessionWorktreeOutcome) -> String? {
+        guard worktree.status.requiresNotice else { return nil }
+        let trimmedMessage = worktree.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedMessage, !trimmedMessage.isEmpty { return trimmedMessage }
+        if let reason = worktree.reason, !reason.isEmpty { return "\(worktree.status.localizedLabelKo) (\(reason))" }
+        return worktree.status.localizedLabelKo
     }
 }
 
@@ -269,13 +270,16 @@ struct SessionActions: View {
     var onArchiveNotice: ((String) -> Void)? = nil
     var onRestored: ((ProjectSessionSummary) -> Void)? = nil
     var onArchiveStarted: (() -> Void)? = nil
+    var readsWorkTasks = false
     let reload: @MainActor @Sendable () -> Void
-    @State private var action = WorkspaceAction()
+    @State private var archiving = SessionArchiving()
     @State private var title = ""
     @State private var renaming = false
     @State private var confirming = false
     @State private var archiveNotice: String?
     @State private var archivedLocally = false
+
+    private var action: WorkspaceAction { archiving.action }
 
     var body: some View {
         let effectivelyArchived = session.isArchived || archivedLocally
@@ -295,21 +299,27 @@ struct SessionActions: View {
                 Spacer()
                 if action.busy { ProgressView() }
                 if effectivelyArchived && session.isArchived {
-                    Button("보관 해제") { archive(false) }
+                    Button("보관 해제") { restore() }
                         .accessibilityIdentifier("archived-restore-\(session.id)")
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
                         .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
-                            Button("보관", role: .destructive) { archive(true) }
+                            Button("보관", role: .destructive) { archive(nil) }
                             Button("취소", role: .cancel) {}
                         } message: {
-                            Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 보관을 해제해도 작업 폴더는 돌아오지 않습니다.")
+                            Text("하던 답변은 멈추며, 전용 작업 폴더가 삭제될 수 있습니다. 보관을 해제해도 작업 폴더는 돌아오지 않습니다.")
                         }
                 }
             }
             .frame(minHeight: 44)
             .disabled(action.busy)
+            .sheet(item: $archiving.prompt) { prompt in
+                ArchiveTasksSheet(
+                    prompt: prompt, busy: action.busy, failure: action.failure,
+                    choose: archive, close: { archiving.prompt = nil }
+                )
+            }
             if let archiveNotice {
                 InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
             }
@@ -317,28 +327,39 @@ struct SessionActions: View {
         }
     }
 
-    private func archive(_ value: Bool) {
+    private func restore() {
         archiveNotice = nil
         onArchiveStarted?()
         action.runResult(connection, operation: { [session] in
-            try await $0.setArchivedOutcome(value, session: session)
-        }, success: { outcome in
-            if value {
-                archivedLocally = true
-            }
-            SessionArchiveOutcomeHandler.handle(
-                outcome,
-                onNotice: { message in
-                    if let onArchiveNotice {
-                        onArchiveNotice(message)
-                    } else {
-                        archiveNotice = message
-                    }
-                },
-                reload: reload
-            )
-            if !value { onRestored?(session) }
+            try await $0.setArchivedOutcome(false, session: session)
+        }, success: {
+            finish($0, tasksNote: nil)
+            onRestored?(session)
         })
+    }
+
+    private func archive(_ choice: OpenTasksChoice?) {
+        archiveNotice = nil
+        onArchiveStarted?()
+        archiving.archive(session, choice: choice, readsWorkTasks: readsWorkTasks, connection: connection) { outcome, tasksNote in
+            archivedLocally = true
+            finish(outcome, tasksNote: tasksNote)
+        }
+    }
+
+    private func finish(_ outcome: SessionArchiveOutcome, tasksNote: String?) {
+        SessionArchiveOutcomeHandler.handle(
+            outcome,
+            tasksNote: tasksNote,
+            onNotice: { message in
+                if let onArchiveNotice {
+                    onArchiveNotice(message)
+                } else {
+                    archiveNotice = message
+                }
+            },
+            reload: reload
+        )
     }
 }
 

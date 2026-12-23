@@ -115,7 +115,7 @@ struct TranscriptSearch: View {
         let selectedProjectName = projects.first { $0.id == projectId }?.name
         let sessions = ProjectDirectory(projects).activeSessions
         let allSessionsById = Dictionary(
-            projects.flatMap(\.sessions).map { ($0.id, $0) },
+            projects.flatMap(\.openableSessions).map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         let providers = Set(sessions.values.compactMap(\.provider)).sorted()

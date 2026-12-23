@@ -3,9 +3,11 @@ import AgentFlowDomain
 public enum NotificationTap: Sendable, Equatable {
     case qa(QaPushNotificationPayload)
     case approval(AppLink)
+    case workRequest(AppLink)
 
     public static func parse(identifier: String, userInfo: [AnyHashable: Any]) -> NotificationTap? {
         if let payload = QaPushNotificationPayload.parse(userInfo: userInfo) { return .qa(payload) }
+        if let link = AppLink.workRequestNotification(identifier: identifier, userInfo: userInfo) { return .workRequest(link) }
         return AppLink.approvalNotification(identifier: identifier, userInfo: userInfo).map(NotificationTap.approval)
     }
 }
