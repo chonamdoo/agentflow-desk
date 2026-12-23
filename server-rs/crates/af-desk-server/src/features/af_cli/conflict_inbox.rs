@@ -339,7 +339,6 @@ pub fn spawn_conflict_watch(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
 
     use super::*;
     use crate::routes_wave0::HostRuntimeState;
@@ -347,7 +346,7 @@ mod tests {
     const SHARED: &str = "src/shared.rs";
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::git_env::git_std_command()
             .args(args)
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
