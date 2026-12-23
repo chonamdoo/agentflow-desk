@@ -229,7 +229,7 @@ class SessionGitPanelTest {
     }
 
     @Test
-    fun removedStagedFilesAreCommittedWithoutBeingAddedAgainAndACutListSendsAll() {
+    fun choosingEverythingSendsNoPathsSoTheServerTakesAllOfThem() {
         status = Result.success(record(files = listOf(GitChange("D ", "gone.txt"), GitChange(" M", "a.txt"))))
         show()
         work.write("m")
@@ -238,7 +238,30 @@ class SessionGitPanelTest {
         work.refresh()
         work.write("m")
         work.commit()
-        assertEquals(listOf("commit m [a.txt]", "commit m null"), git.sent)
+        assertEquals(listOf("commit m null", "commit m null"), git.sent)
+    }
+
+    @Test
+    fun aPartialChoiceSendsOnlyThosePathsAndNeverAddsARemovedFileAgain() {
+        status = Result.success(record(files = listOf(GitChange("D ", "gone.txt"), GitChange(" M", "a.txt"), GitChange("??", "b.txt"))))
+        show()
+        tag("git-file-b.txt").performClick()
+        work.write("m")
+        work.commit()
+        assertEquals(listOf("commit m [a.txt]"), git.sent)
+    }
+
+    @Test
+    fun choosingEverythingIsNotSentWhenTheFilesChangedAfterTheyWereShown() {
+        show()
+        tag("git-message").performTextInput("m")
+        status = Result.success(record(files = listOf(GitChange("??", "surprise.txt"))))
+        tag("git-commit").performClick()
+        compose.waitForIdle()
+        sees("그사이 바뀐 파일이 달라져 보내지 않았어요.")
+        sees("커밋할 파일 1/1")
+        assertTrue(git.sent.isEmpty())
+        assertEquals("m", work.state.value.message)
     }
 
     @Test

@@ -54,9 +54,13 @@ private val GIT_REASONS = mapOf(
     "gh_unauthenticated" to "컴퓨터의 GitHub 로그인이 풀렸어요. 컴퓨터에서 다시 로그인해 주세요.",
 )
 
+private const val PATHS_NOT_FOUND =
+    "고른 파일을 찾지 못했어요. 저장소의 하위 폴더에서 시작한 대화는 파일을 모두 골라야 커밋할 수 있어요."
+
 internal fun gitRefusal(status: Int, rawBody: String?): String {
     val error = runCatching { gitErrorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody.orEmpty()).error }.getOrNull()
-    val headline = GIT_REASONS[error?.code]
+    val headline = PATHS_NOT_FOUND.takeIf { error?.code == "git_commit_failed" && "did not match any files" in error.message.orEmpty() }
+        ?: GIT_REASONS[error?.code]
         ?: serverErrorMessageKo(error?.code, error?.message)
         ?: "요청을 처리하지 못했어요 (HTTP $status)."
     val cause = error?.message?.trim().orEmpty().take(MAX_CAUSE_LENGTH)

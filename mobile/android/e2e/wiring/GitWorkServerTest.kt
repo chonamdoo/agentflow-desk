@@ -301,6 +301,46 @@ class GitWorkServerTest {
     }
 
     @Test
+    fun aSessionInASubfolderCommitsEverythingAndSaysWhyAPartialChoiceFailed() {
+        val folder = File(work, "packages/sub").apply { mkdirs() }
+        File(folder, "a.txt").writeText("하나\n")
+        git("add", ".")
+        git("commit", "-m", "sub")
+        File(folder, "a.txt").appendText("둘\n")
+        File(folder, "b.txt").writeText("새 파일\n")
+        val created = call("POST", "/api/projects", """{"name":"sub","path":"${folder.absolutePath}"}""")
+        val project = (created["project"]?.jsonObject ?: created).text("id")
+        val session = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","projectId":"$project","cwd":"${folder.absolutePath}","title":"하위"}""",
+        ).text("sessionId")
+        val phone = Phone(MobileScope.MOBILE_STANDARD)
+        val opened = GitWorkViewModel(phone.workspace, phone.git).of(phone.host, project, session)
+        fun settled(done: () -> Boolean) = compose.waitUntil(30_000) {
+            compose.waitForIdle()
+            opened.state.value.running == null && opened.state.value.loading.isEmpty() && done()
+        }
+        opened.open()
+        settled { opened.state.value.changes.size == 2 }
+        val before = git("rev-parse", "HEAD")
+
+        opened.write("하위 폴더")
+        opened.toggle(opened.state.value.changes.single { it.path.endsWith("b.txt") })
+        opened.commit()
+        settled { opened.state.value.outcome?.succeeded == false }
+        assertTrue(requireNotNull(opened.state.value.outcome).detail.contains("파일을 모두 골라야 커밋할 수 있어요."))
+        assertEquals(before, git("rev-parse", "HEAD"))
+
+        opened.toggle(opened.state.value.changes.single { it.path.endsWith("b.txt") })
+        opened.commit()
+        settled { opened.state.value.outcome?.succeeded == true }
+        assertEquals("하위 폴더", git("log", "-1", "--format=%s"))
+        assertEquals("packages/sub/a.txt\npackages/sub/b.txt", git("show", "--name-only", "--format=", "HEAD"))
+        assertEquals("", git("status", "--porcelain"))
+    }
+
+    @Test
     fun theServerRefusesAReadOnlyPhoneThatStillShowsButtons() {
         val phone = Phone(MobileScope.MOBILE_READONLY, shown = MobileScope.MOBILE_STANDARD)
         val before = git("rev-parse", "HEAD")
