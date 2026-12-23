@@ -1718,4 +1718,43 @@ export const enPages = {
   "now.idle.waiting": "Waiting for your answer in the inbox",
   "now.idle.starting": "Starting…",
   "now.idle.running": "Working…",
+  "completionChecks.title": "Commands to check when done",
+  "completionChecks.description":
+    "After each answer, the commands written in the project are run. On failure the bot fixes it up to {max} times.",
+  "completionChecks.loading": "Loading.",
+  "completionChecks.retry": "Load again",
+  "completionChecks.commands": "Commands to run",
+  "completionChecks.commandsNote":
+    "These come from the project's settings file and run on the server computer. Don't approve a command you don't recognize.",
+  "completionChecks.timeoutMinutes": "Time limit {n} min",
+  "completionChecks.timeoutSeconds": "Time limit {n} s",
+  "completionChecks.approve": "Approve these commands and turn on",
+  "completionChecks.approveChanged": "Approve the changed commands",
+  "completionChecks.disable": "Turn off",
+  "completionChecks.duplicateNotice":
+    "If your provider already runs the same check, it may run twice.",
+  "completionChecks.on.title": "Turned on",
+  "completionChecks.on.note": "Approved: {time}. Each fixing answer uses more of your usage.",
+  "completionChecks.on.noteNoTime": "Each fixing answer uses more of your usage.",
+  "completionChecks.badge.on": "On",
+  "completionChecks.badge.confirm": "Needs review",
+  "completionChecks.changed.title": "Stopped because the commands changed",
+  "completionChecks.changed.note": "Review the new commands and approve again to resume checking.",
+  "completionChecks.empty.title": "No check commands",
+  "completionChecks.empty.note": "Add commands to the project's settings file to turn this on.",
+  "completionChecks.invalid.title": "The settings file can't be read",
+  "completionChecks.invalid.note":
+    "Fix the check commands in the project's settings file to turn this on.",
+  "completionChecks.remote.title": "Not available for remote projects yet",
+  "completionChecks.remote.note": "Only projects on the server computer can turn this on.",
+  "completionChecks.unknown.title": "Can't be turned on now",
+  "completionChecks.unknown.note":
+    "The server gave a reason this screen doesn't know yet. Reload the page.",
+  "completionChecks.ownerRequired": "Only the owner can turn this on.",
+  "completionChecks.error.changed":
+    "Not saved because the commands changed. Review them and approve again.",
+  "completionChecks.error.empty": "Not turned on: there are no check commands.",
+  "completionChecks.error.configInvalid": "Not turned on: the settings file is invalid.",
+  "completionChecks.error.projectNotFound": "Project not found.",
+  "completionChecks.error.other": "Couldn't complete that: {message}",
 } as const;

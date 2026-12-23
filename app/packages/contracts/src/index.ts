@@ -23,6 +23,7 @@ export * from "./browser-api";
 export * from "./capabilities";
 export * from "./checks";
 export * from "./common";
+export * from "./completion-checks";
 export * from "./connectors";
 export * from "./content-security";
 export * from "./desktop";

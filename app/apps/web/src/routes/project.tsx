@@ -46,6 +46,7 @@ import {
 } from "@/components/af/af-task-navigation";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
+import { CompletionChecksSection } from "@/components/completion-checks/settings-section";
 import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
 import { OpenFactoryViewButton } from "@/components/factory/factory-actions";
 import { FactoryPanel } from "@/components/factory/factory-panel";
@@ -836,6 +837,7 @@ export function ProjectPage({
               )}
             </div>
             <ProjectSettings project={project} />
+            <CompletionChecksSection key={project.id} projectId={project.id} />
             <ProjectExecution project={project} />
             <section id="automations">
               <div className="mb-2 flex items-center gap-2">

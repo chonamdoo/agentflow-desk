@@ -77,6 +77,7 @@ export interface DraftDefaults {
   agent: DefaultAgent | null;
   /** Settings → Autonomy default. */
   defaultAutonomy: AutonomyLevel;
+  checksOffered?: boolean;
 }
 
 /** The draft's choice with its defaults filled in: what the pickers show and the start sends. */
@@ -92,6 +93,7 @@ export interface ResolvedDraft {
   /** Off at Read-only, where the agent can't fix anything. */
   untilChecksPass: boolean;
   checkRounds: number;
+  sendChecksOff?: boolean;
   workspace: "worktree" | "repo_root";
 }
 
@@ -120,6 +122,8 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
   );
   const fallback = provider?.models.find((m) => m.isDefault) ?? provider?.models[0];
   const autonomy = choice.autonomy ?? project?.autonomy ?? defaults.defaultAutonomy;
+  const untilChecksPass = (choice.untilChecksPass ?? false) && autonomy !== "read_only";
+  const shownOff = defaults.checksOffered === true && !untilChecksPass && autonomy !== "read_only";
   return {
     provider,
     ...(mine && choice.accountId ? { accountId: choice.accountId } : {}),
@@ -129,7 +133,8 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
       : null,
     autonomy,
     planMode: choice.planMode && (provider?.capabilities.planMode ?? false),
-    untilChecksPass: (choice.untilChecksPass ?? false) && autonomy !== "read_only",
+    untilChecksPass,
+    sendChecksOff: choice.untilChecksPass === false || shownOff,
     checkRounds: choice.checkRounds ?? DEFAULT_CHECK_ROUNDS,
     workspace: "repo_root",
   };
@@ -257,6 +262,7 @@ export function buildStartRequest(
     ...(resolved.untilChecksPass
       ? { untilChecksPass: true, checkRounds: resolved.checkRounds }
       : {}),
+    ...(resolved.sendChecksOff ? { untilChecksPass: false } : {}),
     ...(resolved.provider ? { provider: resolved.provider.id } : {}),
     ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
     ...(resolved.model ? { model: resolved.model } : {}),

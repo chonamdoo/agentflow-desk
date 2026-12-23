@@ -75,6 +75,37 @@ describe("keep going until checks pass in the New session draft", () => {
   });
 });
 
+describe("a switch shown as off in the New session draft", () => {
+  const acme: ProviderInfo = { ...provider, id: "acme", displayName: "Acme" };
+  const offered = { ...defaults, providers: [acme], checksOffered: true };
+  const start = (choice: Partial<typeof emptyChoice>, from = offered) =>
+    buildStartRequest(
+      "p1",
+      { text: "Go" },
+      resolveDraftChoice({ ...emptyChoice, ...choice }, from),
+      "",
+    );
+
+  it("says so, so the server does not turn it on by itself", () => {
+    expect(start({})).toMatchObject({ provider: "acme", untilChecksPass: false });
+    expect(start({ untilChecksPass: false })).toMatchObject({ untilChecksPass: false });
+    expect(start({})).not.toHaveProperty("checkRounds");
+  });
+
+  it("keeps an explicit off even when no switch is shown", () => {
+    const none = { ...offered, checksOffered: false };
+    expect(start({ untilChecksPass: false }, none)).toMatchObject({ untilChecksPass: false });
+    expect(start({ untilChecksPass: false, autonomy: "read_only" })).toMatchObject({
+      untilChecksPass: false,
+    });
+  });
+
+  it("sends nothing when the person saw no switch and chose nothing", () => {
+    expect(start({}, { ...offered, checksOffered: false })).not.toHaveProperty("untilChecksPass");
+    expect(start({ autonomy: "read_only" })).not.toHaveProperty("untilChecksPass");
+  });
+});
+
 describe("the check-run card", () => {
   it("shows each check with how it ended, its output on demand and Stop while running", async () => {
     const client = createMockClient();

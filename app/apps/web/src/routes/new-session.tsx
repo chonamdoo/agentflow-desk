@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
+import { useDraftChecks } from "@/components/completion-checks/use-draft-checks";
 import { Composer } from "@/components/composer/composer";
 import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
@@ -26,13 +27,7 @@ import {
   resolveDraftChoice,
 } from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
-import {
-  useEnabledProviders,
-  useProject,
-  useProjectChecks,
-  useSnapshot,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import {
   type RecallSendCheck,
   recallSendBlock,
@@ -78,6 +73,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
   const { setChoice, setMaterialRef, setWorkKey } = useNewSessionStore.getState();
+  const checks = useDraftChecks(projectId);
   const resolved = useMemo(
     () =>
       resolveDraftChoice(draft.choice, {
@@ -85,8 +81,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         project,
         agent,
         defaultAutonomy,
+        checksOffered: checks.length > 0,
       }),
-    [draft.choice, providers, project, agent, defaultAutonomy],
+    [draft.choice, providers, project, agent, defaultAutonomy, checks],
   );
   const policy = useDraftPolicy(
     projectId,
@@ -143,7 +140,6 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       onInvalidated: clearHeadroomSelection,
     },
   );
-  const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
   const mountedRef = useRef(false);
   const activeProjectIdRef = useRef(projectId);
