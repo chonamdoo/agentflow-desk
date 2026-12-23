@@ -19,7 +19,9 @@ use crate::capability::{Capability, FeatureSupport, Reason, unavailable_response
 use crate::factory::af_port::parse_board_snapshot;
 use crate::factory::github_gh::GhCli;
 use crate::factory::loop_task::parse_github_remote_url;
-use crate::factory::ports::{BoardSnapshot, GithubPort, PortError, PrState, RepoRef, RunId};
+use crate::factory::ports::{
+    BoardRunDesired, BoardSnapshot, GithubPort, PortError, PrState, RepoRef, RunId,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::json_error_opts;
@@ -228,17 +230,28 @@ async fn check(
             "af status --board에 이 run의 worktree가 없습니다",
         ));
     };
-    if board.runs.iter().any(|other| {
-        other.run.as_str() != run
-            && folders
-                .get(other.run.as_str())
-                .is_some_and(|path| uses_folder(path, run, &folder))
-    }) {
+    let sharers: Vec<(String, BoardRunDesired)> = board
+        .runs
+        .iter()
+        .filter(|other| {
+            other.run.as_str() != run
+                && folders
+                    .get(other.run.as_str())
+                    .is_some_and(|path| uses_folder(path, run, &folder))
+        })
+        .map(|other| (other.run.as_str().to_string(), other.desired))
+        .collect();
+    if sharers.iter().any(|(_, desired)| !desired.is_live_free()) {
         return Err(conflict(
             "worktree_active_session",
-            "다른 작업도 이 폴더를 써서 워크트리를 지우지 않았습니다.",
+            "끝나지 않았거나 상태를 확인하지 못한 작업이 이 폴더를 써서 워크트리를 지우지 않았습니다.",
         ));
     }
+    let users: BTreeSet<String> = sharers
+        .into_iter()
+        .map(|(other, _)| other)
+        .chain([run.to_string()])
+        .collect();
     let target = run.to_string();
     if run_db(ctx.db, move |db| {
         db.has_open_session_in_run_workspace(&target, &folder)
@@ -251,11 +264,17 @@ async fn check(
             "이 폴더를 쓰는 세션이 있어 지우지 않았습니다. 세션을 보관한 뒤 다시 시도해 주세요.",
         ));
     }
-    match open_pull_request(git_dir, &board, run).await {
+    match blocking_pull_request(git_dir, &board, run, &users).await {
         Ok(None) => Ok(()),
-        Ok(Some(number)) => Err(conflict(
+        Ok(Some(Block::Open(number))) => Err(conflict(
             "pull_request_open",
             format!("열린 PR #{number} 이 있어 워크트리를 지우지 않았습니다."),
+        )),
+        Ok(Some(Block::ClosedUnsaved(number))) => Err(conflict(
+            "workspace_unverified",
+            format!(
+                "병합 없이 닫힌 PR #{number} 의 커밋을 원격 브랜치에서 확인하지 못해 워크트리를 지우지 않았습니다."
+            ),
         )),
         Err(err) => Err(unknown("열린 PR이 있는지", err)),
     }
@@ -303,27 +322,42 @@ fn uses_folder(other: &str, run: &str, folder: &str) -> bool {
         || other.starts_with(resolved(folder))
 }
 
-async fn open_pull_request(
+enum Block {
+    Open(u64),
+    ClosedUnsaved(u64),
+}
+
+async fn blocking_pull_request(
     git_dir: &Path,
     board: &BoardSnapshot,
     run: &str,
-) -> Result<Option<u64>, PortError> {
+    users: &BTreeSet<String>,
+) -> Result<Option<Block>, PortError> {
     let remotes = github_remotes(git_dir)?;
     let gh = GhCli::new();
-    for pr in board.prs.iter().filter(|pr| pr.run.as_str() == run) {
+    for pr in board
+        .prs
+        .iter()
+        .filter(|pr| users.contains(pr.run.as_str()))
+    {
         let repo = pr
             .url
             .rsplit_once("/pull/")
             .and_then(|(repo, _)| parse_github_remote_url(repo))
             .ok_or_else(|| PortError::InvalidInput("PR 주소를 읽지 못했습니다".to_string()))?;
-        if gh.pr_status(&repo, pr.number).await?.state == PrState::Open {
-            return Ok(Some(pr.number));
+        let status = gh.pr_status(&repo, pr.number).await?;
+        match status.state {
+            PrState::Open => return Ok(Some(Block::Open(pr.number))),
+            PrState::Closed if !gh.commit_is_branch_head(&repo, &status.head_sha).await? => {
+                return Ok(Some(Block::ClosedUnsaved(pr.number)));
+            }
+            PrState::Closed | PrState::Merged => {}
         }
     }
     for repo in &remotes {
         for branch in [format!("af/{run}"), format!("int-{run}")] {
             if let Some(number) = gh.open_pr_from_branch(repo, &branch).await? {
-                return Ok(Some(number));
+                return Ok(Some(Block::Open(number)));
             }
         }
     }

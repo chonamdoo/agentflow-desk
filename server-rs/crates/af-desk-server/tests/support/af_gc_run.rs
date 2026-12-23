@@ -62,6 +62,10 @@ echo "$*" >> "$d/gh-calls"
 if [ "$1 $2" = "pr view" ]; then
   exec cat "$d/pr-view"
 fi
+if [ "$1" = api ]; then
+  cat "$d/branch-heads" 2>/dev/null || echo '[]'
+  exit 0
+fi
 [ "$1 $2" = "pr list" ] || exit 1
 head=""
 while [ $# -gt 0 ]; do
@@ -437,7 +441,11 @@ async fn gc_run_keeps_a_folder_that_a_session_or_another_run_uses_under_any_name
 
     let cases = [
         ("a live run in the same folder", "live", &shared),
-        ("a finished run in the same folder", "done", &shared),
+        (
+            "a run in the same folder whose state is not confirmed",
+            "unknown",
+            &shared,
+        ),
         ("a run that reused the default folder", "live", &default),
     ];
     for (case, desired, theirs) in cases {
@@ -451,16 +459,40 @@ async fn gc_run_keeps_a_folder_that_a_session_or_another_run_uses_under_any_name
         rig.refused(case, conflict, "worktree_active_session").await;
     }
 
+    let mut theirs = pull_request(false);
+    theirs[0]["run"] = json!(other);
     rig.board_rows(
         json!([
             run_row(RUN, "done", Some(&shared)),
-            run_row(other, "live", Some(&elsewhere))
+            run_row(other, "done", Some(&shared))
         ]),
-        json!([]),
+        theirs,
     );
-    let (status, body) = rig.remove(RUN).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+    rig.pull_request_state("OPEN");
+    rig.refused(
+        "open PR of a finished run in the same folder",
+        conflict,
+        "pull_request_open",
+    )
+    .await;
+
+    let allowed = [
+        ("a finished run in the same folder", "done", &shared),
+        ("an aborted run in the same folder", "aborted", &shared),
+        ("a live run elsewhere", "live", &elsewhere),
+    ];
+    for (case, desired, theirs) in allowed {
+        rig.board_rows(
+            json!([
+                run_row(RUN, "done", Some(&shared)),
+                run_row(other, desired, Some(theirs))
+            ]),
+            json!([]),
+        );
+        let (status, body) = rig.remove(RUN).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+    assert_eq!(rig.removals(), vec![format!("gc --run {RUN}"); 3]);
 }
 
 #[tokio::test]
@@ -526,8 +558,28 @@ async fn gc_run_asks_github_about_the_recorded_pull_request_of_any_branch() {
     .await;
     rig.pull_request_state("CLOSED");
     let (status, body) = rig.remove(RUN).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_unverified", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("병합 없이 닫힌 PR #9")),
+        "{body}"
+    );
+    assert!(rig.removals().is_empty(), "{:?}", rig.removals());
+    rig.put("branch-heads", r#"[{"name":"kept"}]"#);
+    let (status, body) = rig.remove(RUN).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(rig.removals(), vec![format!("gc --run {RUN}")]);
+    let asked = format!(
+        "api repos/acme/demo/commits/{}/branches-where-head",
+        "1".repeat(40)
+    );
+    assert!(
+        rig.lines("gh-calls").contains(&asked),
+        "{:?}",
+        rig.lines("gh-calls")
+    );
 }
 
 #[tokio::test]
