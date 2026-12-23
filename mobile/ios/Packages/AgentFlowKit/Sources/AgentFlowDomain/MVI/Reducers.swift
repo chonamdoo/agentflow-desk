@@ -3483,14 +3483,14 @@ public struct ProjectSessionReducer: MviReducer {
                 next.awaitingReplyBaselineCount = nil
                 next.awaitingReplyIdlePolls = 0
                 if next.turnStartedAt == nil {
-                    let latestUserDate = detail.messages.last?.role == .user ? detail.messages.last?.createdAt : nil
+                    let latestUserDate = detail.messages.lastSent?.role == .user ? detail.messages.lastSent?.createdAt : nil
                     next.turnStartedAt = latestUserDate ?? Date()
                 }
             } else if next.isAwaitingReply {
                 let baseline = next.awaitingReplyBaselineCount ?? 0
                 let movedPastSend = next.awaitingReplyBaselineMessageId.map { detail.messages.last?.id != $0 } ?? false
                 let hasNewNonUserReply = (detail.messages.count > baseline || movedPastSend)
-                    && (detail.messages.last?.role != .user || detail.messages.last?.isError == true)
+                    && (detail.messages.lastSent?.role != .user || detail.messages.lastSent?.isError == true)
                 let reachedGraceLimit = (next.awaitingReplyIdlePolls + 1) >= ProjectSessionState.maxAwaitingReplyIdlePolls
                 if detail.session.isTerminalStatus || hasNewNonUserReply || reachedGraceLimit {
                     next.isAwaitingReply = false

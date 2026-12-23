@@ -538,6 +538,7 @@ public struct SessionItemDTO: Decodable, Sendable {
 public struct SessionTurnDTO: Decodable, Sendable {
     public let id: String?
     public let kind: String?
+    public let status: String?
 }
 
 public struct SessionDetailResponseDTO: Decodable, Sendable {
@@ -2046,12 +2047,18 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
+        let queuedTurnIds = Set((dto.turns ?? []).filter { $0.status?.lowercased() == "queued" }.compactMap(\.id))
+        let isWaiting = { (entry: SessionItemDTO) in entry.turnId.map(queuedTurnIds.contains) ?? false }
+        let waiting: MessageDelivery = session.isActiveTurn ? .queued : .held
+        let orderedItems = sortedItems.filter { !isWaiting($0) } + sortedItems.filter(isWaiting)
         let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(items: sortedItems, turns: dto.turns ?? [])
         let shownMessage = { (entry: SessionItemDTO) -> ProjectSessionMessage? in
-            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds)
+                ? nil
+                : mapSessionItem(entry, waiting: isWaiting(entry) ? waiting : nil)
         }
-        let messageIds = sortedItems.map { shownMessage($0)?.id }
-        let messages = SessionWorkMapper.weave(sortedItems, message: shownMessage)
+        let messageIds = orderedItems.map { shownMessage($0)?.id }
+        let messages = SessionWorkMapper.weave(orderedItems, message: shownMessage)
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2062,14 +2069,14 @@ extension DtoMapper {
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { shownMessage($0)?.id },
+            userQuestions: mapSessionUserQuestions(orderedItems) { shownMessage($0)?.id },
             completionChecks: CompletionCheckMapper.map(
-                sortedItems,
+                orderedItems,
                 messageIds: messageIds,
                 sessionId: session.id
             ),
             automaticReturns: CompletionCheckMapper.automaticReturns(
-                sortedItems,
+                orderedItems,
                 messageIds: messageIds,
                 automaticTurnIds: automaticTurnIds,
                 sessionId: session.id
@@ -2191,7 +2198,7 @@ extension DtoMapper {
         }
     }
 
-    private static func mapSessionItem(_ entry: SessionItemDTO) -> ProjectSessionMessage? {
+    private static func mapSessionItem(_ entry: SessionItemDTO, waiting: MessageDelivery? = nil) -> ProjectSessionMessage? {
         guard let obj = entry.item?.objectValue else { return nil }
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -2221,7 +2228,8 @@ extension DtoMapper {
                 content: content,
                 rawText: text ?? "",
                 attachments: structuredAttachments,
-                createdAt: createdAt
+                createdAt: createdAt,
+                delivery: obj["status"]?.stringValue == "cancelled" ? .dropped : waiting ?? .sent
             )
         case "assistant_message", "agent_message":
             let text = [

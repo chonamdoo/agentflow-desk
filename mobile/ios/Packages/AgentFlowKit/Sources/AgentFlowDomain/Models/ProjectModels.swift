@@ -217,6 +217,13 @@ public struct SessionMessageAttachment: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum MessageDelivery: String, Codable, Sendable {
+    case sent
+    case queued
+    case held
+    case dropped
+}
+
 public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let turnId: String?
@@ -229,6 +236,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let isError: Bool
     public let genuiBlocksJson: String?
     public var work: [SessionWorkRow] = []
+    public let delivery: MessageDelivery
 
     public init(
         id: String,
@@ -240,7 +248,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         attachments: [SessionMessageAttachment] = [],
         createdAt: Date? = nil,
         isError: Bool = false,
-        genuiBlocksJson: String? = nil
+        genuiBlocksJson: String? = nil,
+        delivery: MessageDelivery = .sent
     ) {
         self.id = id
         self.turnId = turnId
@@ -252,6 +261,33 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.createdAt = createdAt
         self.isError = isError
         self.genuiBlocksJson = genuiBlocksJson
+        self.delivery = delivery
+    }
+
+    public var unsentNotice: String? {
+        switch delivery {
+        case .sent: nil
+        case .queued: "답변이 끝나면 이어서 볼게요"
+        case .held: "아직 보내지 않았어요"
+        case .dropped where !attachments.isEmpty: "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+        case .dropped: "보내지 않은 말이에요."
+        }
+    }
+
+    public var returnableText: String? {
+        delivery == .dropped && !rawText.isEmpty ? rawText : nil
+    }
+
+    public static func returnedDraft(_ draft: String, unsent: String) -> String {
+        let kept = String(draft.reversed().drop(while: \.isWhitespace).reversed())
+        if kept.isEmpty { return unsent }
+        return kept == unsent || kept.hasSuffix("\n" + unsent) ? draft : kept + "\n" + unsent
+    }
+}
+
+extension Array where Element == ProjectSessionMessage {
+    public var lastSent: ProjectSessionMessage? {
+        last { $0.delivery == .sent }
     }
 }
 
