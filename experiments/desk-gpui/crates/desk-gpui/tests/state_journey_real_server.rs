@@ -47,6 +47,8 @@ mod mac_wiring;
 mod moved_chat;
 #[path = "scenarios/read_only_send.rs"]
 pub(crate) mod read_only_send;
+#[path = "scenarios/think_recent.rs"]
+mod think_recent;
 
 const APPROVAL_BOT_ID: &str = "gpui-891-approval-bot";
 
@@ -2787,7 +2789,10 @@ async fn run_all_journeys(
         );
     }
 
-    let live = live_approval::run(cx, &harness).await;
+    let live = match live_approval::run(cx, &harness).await {
+        Ok(()) => think_recent::run(cx, &harness).await,
+        failed => failed,
+    };
     harness.primary_win.shutdown(cx);
     live?;
     real_pending_rooms.assert_unchanged("after full state journey")?;

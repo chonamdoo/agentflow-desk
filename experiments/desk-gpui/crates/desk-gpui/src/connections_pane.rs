@@ -187,6 +187,15 @@ pub fn gate_block_reason(
 impl ConnectionsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
         let ops_view = cx.new(ChannelsOpsView::new);
+        let pane = cx.weak_entity();
+        ops_view.update(cx, |ops, _| {
+            ops.set_find_connectors(Rc::new(move |_, cx| {
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.active_tab = ConnectionsTab::Connectors;
+                    cx.notify();
+                });
+            }));
+        });
         let personal_view = cx.new(PersonalConnectionsView::new);
         Self {
             focus_handle: cx.focus_handle(),
