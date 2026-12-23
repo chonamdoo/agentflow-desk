@@ -259,6 +259,26 @@ extension ChatStartTests {
         XCTAssertEqual(picked(stores), "cx2")
     }
 
+    func testAnUnreadableSeqStillStartsTheChatAndKeepsThePickedAccount() async throws {
+        let session = #""session":{"id":"pm-1","projectId":"a","title":"독서 모임 PM","status":"idle","role":"pm"}"#
+        let cases: [(seq: String, kept: String?)] = [
+            (#","seq":7"#, nil), (#","seq":0"#, "cx2"), ("", "cx2"), (#","seq":null"#, "cx2"),
+            (#","seq":"abc""#, "cx2"), (#","seq":"5""#, "cx2"), (#","seq":1.5"#, "cx2"),
+        ]
+        for item in cases {
+            let (desk, stores, router, screen) = try await openApp(picking)
+            defer { screen.close() }
+            await startNewChat("a", stores, router)
+            await pick("cx2", desk, stores)
+            desk.server.reply(openChat, "{\(session)\(item.seq)}")
+            desk.server.reply(firstMessage, #"{"sessionId":"pm-1","status":"sent"}"#)
+            await pressSend("명단을 정리해 줘", stores, screen)
+            await waitForScreen("시작한 대화 \(item.seq)") { self.root(router) == "pm-1" }
+            XCTAssertEqual(desk.server.requests(firstMessage).count, 1, item.seq)
+            XCTAssertEqual(picked(stores), item.kept, item.seq)
+        }
+    }
+
     func testAMadeChatUsesUpThePickedAccountEvenIfItsFirstMessageFails() async throws {
         let (desk, stores, router, screen) = try await openApp(picking)
         defer { screen.close() }
