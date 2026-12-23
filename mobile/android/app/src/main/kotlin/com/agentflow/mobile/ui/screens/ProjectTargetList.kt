@@ -122,6 +122,9 @@ internal fun SearchInput(
     )
 }
 
+internal const val ALL_PROJECTS_CHAT = "전체 프로젝트"
+internal const val ALL_PROJECTS_CHAT_DETAIL = "총괄에게 요청"
+
 @Composable
 internal fun ProjectTargetList(
     projects: List<RegisteredProject>,
@@ -131,6 +134,8 @@ internal fun ProjectTargetList(
     modifier: Modifier = Modifier,
     title: String = "프로젝트 바꾸기",
     allProjectsLabel: String? = null,
+    allProjectsDetail: String? = null,
+    allSelected: Boolean = selectedId == null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -170,7 +175,7 @@ internal fun ProjectTargetList(
         )
         LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
             if (term.isEmpty() && allProjectsLabel != null) item(key = "all") {
-                TargetRow(allProjectsLabel, null, selectedId == null, Modifier.testTag("project-target-all")) { onSelect(null) }
+                TargetRow(allProjectsLabel, allProjectsDetail, allSelected, Modifier.testTag("project-target-all")) { onSelect(null) }
             }
             items(matches, key = { "project:${it.projectId}" }) { project ->
                 val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
@@ -206,10 +211,19 @@ private fun TargetRow(name: String, detail: String?, selected: Boolean, modifier
 internal fun ProjectSwitchSheet(
     projects: List<RegisteredProject>,
     selectedId: String?,
-    onSelect: (String) -> Unit,
+    onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
+    allSelected: Boolean = selectedId == null,
 ) {
     AgentFlowModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
-        ProjectTargetList(projects, selectedId, { it?.let(onSelect) }, onDismiss)
+        ProjectTargetList(
+            projects = projects,
+            selectedId = selectedId,
+            onSelect = onSelect,
+            onDismiss = onDismiss,
+            allProjectsLabel = ALL_PROJECTS_CHAT,
+            allProjectsDetail = ALL_PROJECTS_CHAT_DETAIL,
+            allSelected = allSelected,
+        )
     }
 }
