@@ -174,8 +174,32 @@ pub struct SandboxHarness {
     pub home_dir: PathBuf,
     pub data_dir: PathBuf,
     pub repo_dir: PathBuf,
+    config: Config,
+    exec_env: TestProviderExecEnv,
     server: Option<RunningServer>,
     _root_guard: TempRootGuard,
+}
+
+async fn launch(config: &Config, exec_env: &TestProviderExecEnv) -> RunningServer {
+    let server = spawn_server_with_isolated_discovery(
+        config.clone(),
+        exec_env.home_dir.clone(),
+        exec_env.bin_dir.clone(),
+        true,
+    )
+    .await
+    .expect("spawn sandbox server");
+    assert!(server.local_addr.ip().is_loopback());
+    server.set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            exec_env.bin_dir.clone(),
+            exec_env.home_dir.clone(),
+            Duration::from_millis(600),
+        )),
+        Some(Duration::from_secs(60)),
+    );
+    server.set_test_provider_exec_env(Some(exec_env.clone()));
+    server
 }
 
 impl SandboxHarness {
@@ -228,7 +252,7 @@ impl SandboxHarness {
             &data_dir,
         );
 
-        let cfg = Config {
+        let config = Config {
             port: 0,
             host: "127.0.0.1".to_string(),
             token: SANDBOX_TOKEN.to_string(),
@@ -246,31 +270,21 @@ impl SandboxHarness {
             host_mode,
             resume_cmd: None,
         };
-        let server =
-            spawn_server_with_isolated_discovery(cfg, home_dir.clone(), bin_dir.clone(), true)
-                .await
-                .expect("spawn sandbox server");
-        assert!(server.local_addr.ip().is_loopback());
-        server.set_test_setup_probe_env(
-            Some(SetupProbeEnv::for_isolated_path(
-                bin_dir.clone(),
-                home_dir.clone(),
-                Duration::from_millis(600),
-            )),
-            Some(Duration::from_secs(60)),
-        );
-        server.set_test_provider_exec_env(Some(TestProviderExecEnv {
+        let exec_env = TestProviderExecEnv {
             bin_dir: bin_dir.clone(),
             home_dir: home_dir.clone(),
             child_env,
             stripped_env_prefixes,
-        }));
+        };
+        let server = launch(&config, &exec_env).await;
         Self {
             root: root.clone(),
             bin_dir,
             home_dir,
             data_dir,
             repo_dir,
+            config,
+            exec_env,
             server: Some(server),
             _root_guard: TempRootGuard(root),
         }
@@ -278,6 +292,13 @@ impl SandboxHarness {
 
     pub fn server(&self) -> &RunningServer {
         self.server.as_ref().expect("sandbox server active")
+    }
+
+    pub async fn restart_after_crash(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort_for_test().await;
+        }
+        self.server = Some(launch(&self.config, &self.exec_env).await);
     }
 
     pub async fn shutdown(mut self) {
