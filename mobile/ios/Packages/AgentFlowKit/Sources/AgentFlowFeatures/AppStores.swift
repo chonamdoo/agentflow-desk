@@ -1121,9 +1121,10 @@ public final class AppStores {
                 requests.directory?.cancel()
                 requests.directory = Task {
                     do {
-                        let loaded = try await projectRepo.fetchProjectsWithCapabilities()
+                        let loaded = try await projectRepo.fetchProjectDirectory()
                         guard !Task.isCancelled, scope.isCurrent else { return }
                         dispatch(.loadedWithCapabilities(loaded.projects, loaded.capabilities))
+                        dispatch(.thinkSessionsLoaded(loaded.thinkSessions))
                     } catch {
                         guard !Task.isCancelled, scope.isCurrent else { return }
                         notifyIfUnauthorized(error)

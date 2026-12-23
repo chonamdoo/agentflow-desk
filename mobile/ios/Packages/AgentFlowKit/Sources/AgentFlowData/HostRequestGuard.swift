@@ -15,7 +15,7 @@ struct HostRequestContext: Sendable, Equatable {
 }
 
 extension RemoteProfileStore {
-    private func resolveToken(for profileId: String) throws -> String? {
+    func resolveToken(for profileId: String) throws -> String? {
         switch bearerTokenResult(for: profileId) {
         case .found(let token):
             return token

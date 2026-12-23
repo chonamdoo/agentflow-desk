@@ -487,9 +487,11 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let afRun: String?
         public let afRunSnake: String?
+        public var sessionMode: String? = nil
 
         private enum CodingKeys: String, CodingKey {
             case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
+            case sessionMode
             case afRun
             case afRunSnake = "af_run"
         }
