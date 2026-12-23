@@ -202,12 +202,82 @@ final class ReadAloudScreenTests: XCTestCase {
         let voice = try makeVoice()
         let opened = try await open(voice, items: before)
         defer { opened.screen.close() }
+        voice.defaults.set(ReadAloudScope.full.rawValue, forKey: ReadAloudScope.key)
         let long = String(repeating: "이어지는 설명이에요. ", count: 100) + "마지막 문장이에요."
         await ask(opened, then: before + [asked(10, "다음 지시"), answered(11, long)], lastId: "a11")
         XCTAssertEqual(voice.driver.spoken, [long])
         XCTAssertTrue(voice.driver.isSpeaking)
         voice.reader.setRecordingActive(true)
         XCTAssertFalse(voice.driver.isSpeaking)
+    }
+
+    private let firstTwo = "첫 문장이에요. 둘째 문장이에요."
+
+    private var longAnswer: String {
+        firstTwo + " " + String(repeating: "이어지는 설명이에요. ", count: 40) + "마지막 문장이에요."
+    }
+
+    private func settings(_ voice: Voice, _ desk: ScreenActionDesk) -> HostedScreen {
+        let connection = ConnectionStore(
+            initialState: ConnectionState(profiles: [desk.profile], activeProfileId: desk.profile.id),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let view = SettingsView(
+            connection: connection,
+            onOpenUsage: {},
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: {},
+            onOpenDesignReference: { _ in },
+            onPair: {}
+        )
+        return HostedScreen(view.defaultAppStorage(voice.defaults), width: 360, height: 4000)
+    }
+
+    func testALongAnswerFromAnUnknownProviderIsReadAsItsFirstTwoSentences() async throws {
+        let voice = try makeVoice()
+        let opened = try await open(voice, items: before)
+        defer { opened.screen.close() }
+        let answer = "<think>몰래 따져 봄. 더 따져 봄.</think>" + longAnswer
+        await ask(opened, then: before + [asked(10, "다음 지시"), answered(11, answer)], lastId: "a11")
+        XCTAssertEqual(voice.driver.spoken, [firstTwo])
+    }
+
+    func testTheScopeRowShowsOnlyWhileReadingIsOn() async throws {
+        let voice = try makeVoice()
+        voice.defaults.set(false, forKey: DevicePreferences.readAloudKey)
+        let desk = try await ScreenActionDesk()
+        let screen = settings(voice, desk)
+        defer { screen.close() }
+        await draw(screen)
+        XCTAssertNil(screen.element("read-aloud-scope-summary"))
+        XCTAssertNil(screen.element("read-aloud-scope-full"))
+        XCTAssertTrue(screen.press("read-aloud-toggle"))
+        await draw(screen)
+        XCTAssertTrue(DevicePreferences.readAloud(voice.defaults))
+        XCTAssertNotNil(screen.element("read-aloud-scope-summary"))
+        XCTAssertNotNil(screen.element("read-aloud-scope-full"))
+        XCTAssertEqual(ReadAloudScope.saved(in: voice.defaults), .summary)
+    }
+
+    func testAScopeChosenWhileReadingIsKeptAndUsedFromTheNextAnswer() async throws {
+        let voice = try makeVoice()
+        let opened = try await open(voice, items: before)
+        defer { opened.screen.close() }
+        let second = before + [asked(10, "다음 지시"), answered(11, longAnswer)]
+        await ask(opened, then: second, lastId: "a11")
+        XCTAssertEqual(voice.driver.spoken, [firstTwo])
+        let chooser = settings(voice, opened.desk)
+        await draw(chooser)
+        XCTAssertTrue(chooser.press("read-aloud-scope-full"))
+        await draw(chooser)
+        chooser.close()
+        await draw(opened.screen)
+        XCTAssertEqual(ReadAloudScope.saved(in: voice.defaults), .full)
+        XCTAssertTrue(voice.driver.isSpeaking)
+        XCTAssertEqual(voice.driver.spoken, [firstTwo])
+        await ask(opened, then: second + [asked(20, "다음 지시"), answered(21, longAnswer)], lastId: "a21")
+        XCTAssertEqual(voice.driver.spoken, [firstTwo, longAnswer])
     }
 
     func testQuietHoursReadNothing() async throws {
