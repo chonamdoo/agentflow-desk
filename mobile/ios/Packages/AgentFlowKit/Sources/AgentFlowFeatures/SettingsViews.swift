@@ -1324,6 +1324,7 @@ private struct SettingsValueRow: View {
                 Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
             }
+            .padding(.vertical, AgentFlowSpace.u1_5)
             Spacer(minLength: 0)
             if let tone {
                 let tint = palette.color(for: tone)

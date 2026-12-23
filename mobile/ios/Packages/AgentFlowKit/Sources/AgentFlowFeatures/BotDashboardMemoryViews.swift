@@ -1172,6 +1172,7 @@ public struct BotDashboardSectionView: View {
     private let onRefreshCards: (() -> Void)?
     @Bindable private var viewModel: BotDashboardMemoryViewModel
     @State private var isExpanded = true
+    @ScaledMetric(relativeTo: .subheadline) private var titleWidth: CGFloat = 80
     @State private var showingPreviewSheet = false
     @State private var previewGoalDraft = ""
     @State private var previewMilestoneDraft = ""
@@ -1213,46 +1214,60 @@ public struct BotDashboardSectionView: View {
         self.onUnauthorized = onUnauthorized
     }
 
+    private func dashboardToggle(_ dashboard: BotDashboardSnapshot?, palette: AgentFlowPalette) -> some View {
+        Button {
+            isExpanded.toggle()
+        } label: {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("봇 대시보드 · 기억")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(idealWidth: titleWidth, alignment: .leading)
+                if let dashboard {
+                    StatusPill(text: dashboard.state.labelKo, tone: dashboard.state.tone)
+                } else if viewModel.dashboardRevoked {
+                    StatusPill(text: "철회됨", tone: .refusal)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot-dashboard-toggle")
+    }
+
+    private func workspaceButton(_ palette: AgentFlowPalette) -> some View {
+        Button {
+            onOpenWorkspaceTab(.memory, nil)
+        } label: {
+            Text("기억 · 말투 · 문서")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.accent)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot-open-detail-workspace")
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let dashboard = viewModel.dashboard
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Button {
-                    isExpanded.toggle()
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Text("봇 대시보드 · 기억")
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .foregroundStyle(palette.fg)
-                        if let dashboard {
-                            StatusPill(text: dashboard.state.labelKo, tone: dashboard.state.tone)
-                        } else if viewModel.dashboardRevoked {
-                            StatusPill(text: "철회됨", tone: .refusal)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(AgentFlowFont.xxxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    dashboardToggle(dashboard, palette: palette)
+                    workspaceButton(palette)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("bot-dashboard-toggle")
-
-                Button {
-                    onOpenWorkspaceTab(.memory, nil)
-                } label: {
-                    Text("기억 · 말투 · 문서")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.accent)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                VStack(alignment: .leading, spacing: 0) {
+                    dashboardToggle(dashboard, palette: palette)
+                    workspaceButton(palette)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("bot-open-detail-workspace")
             }
 
             if isExpanded {

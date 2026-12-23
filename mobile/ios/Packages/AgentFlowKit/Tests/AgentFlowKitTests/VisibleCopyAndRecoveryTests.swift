@@ -302,6 +302,39 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertTrue(BotLiveRunView.connectionLabel(.failed("The request timed out.")).contains("시간이 초과"))
     }
 
+    func testOwnerOnlyRefusalSaysWhereToDoIt() {
+        let message = UserFacingCopy.refusalMessageKo(
+            code: "owner_approval_required", fallback: "Only an owner session may run this af operation."
+        )
+        assertPlain(message)
+        XCTAssertTrue(message.contains("데스크톱"), message)
+    }
+
+    func testMissingBotIsNotShownAsResting() {
+        XCTAssertNil(BotLiveRunView.headerBadge(for: .idle, isKnownBot: false))
+        XCTAssertEqual(BotLiveRunView.headerBadge(for: .idle, isKnownBot: true), .idle)
+        XCTAssertEqual(BotLiveRunView.headerBadge(for: .working, isKnownBot: false), .working)
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "봇 대화", isKnownBot: false), "봇에게 메시지 입력…")
+        XCTAssertEqual(BotLiveRunView.composerPlaceholder(botName: "주간 보고 봇", isKnownBot: true), "주간 보고 봇에게 메시지 입력…")
+    }
+
+    #if os(macOS)
+    func testDashboardTitleMovesTheShortcutBelowInsteadOfBreakingApart() throws {
+        for (width, stacks) in [(CGFloat(343), false), (190, true)] {
+            let screen = HostedScreen(BotDashboardSectionView(
+                botId: "bot-1", botName: "주간 보고 봇", hostId: "host-a", canMutate: true, mutationDisabledReason: nil,
+                currentDraft: "", viewModel: BotDashboardMemoryViewModel(), client: nil,
+                onApplyDraft: { _ in }, onNavigateEvidence: { _ in }, onOpenWorkspaceTab: { _, _ in }
+            ).frame(width: width))
+            defer { screen.close() }
+            let title = try XCTUnwrap(screen.frame("bot-dashboard-toggle"))
+            let shortcut = try XCTUnwrap(screen.frame("bot-open-detail-workspace"))
+            XCTAssertLessThan(title.height, 60, "\(width)")
+            XCTAssertEqual(abs(title.midY - shortcut.midY) > 20, stacks, "\(width) \(title) \(shortcut)")
+        }
+    }
+    #endif
+
     func testRunStatesAndChannelScopesAreKorean() {
         for state in ["RUNNING", "running", "HALTED_LOOP", "HALTED_BUDGET", "WAITING_APPROVAL", "NEEDS_YOU", "completed", "SOMETHING_NEW"] {
             assertPlain(UserFacingCopy.runStateLabelKo(state))

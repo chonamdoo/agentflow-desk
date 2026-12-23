@@ -220,6 +220,7 @@ public protocol BotRepository: Sendable {
         materialRef: MaterialRef?
     ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
     func commitRoomCard(
         roomId: String,
         cardId: String,
@@ -576,6 +577,13 @@ public extension BotRepository {
 
     func stopRoom(roomId: String) async throws -> RoomSummary {
         throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
+    }
+
+    func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary {
+        if let clean = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            throw DomainError.invalidInput("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
+        }
+        return try await stopRoom(roomId: roomId)
     }
 
     func commitRoomCard(

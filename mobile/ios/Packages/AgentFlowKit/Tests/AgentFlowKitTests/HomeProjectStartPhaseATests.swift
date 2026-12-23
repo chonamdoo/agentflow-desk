@@ -372,15 +372,29 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         var targeted = reducer.reduce(state: OrchestratorState(), intent: .selectProjectTarget(id: "p-alpha", name: "Alpha")).state
         targeted = reducer.reduce(state: targeted, intent: .updateComposer("이슈 확인해 줘")).state
         targeted = reducer.reduce(state: targeted, intent: .updateAttachments([att1])).state
-        let blockedSelected = reducer.reduce(state: targeted, intent: .submitPrompt)
-        XCTAssertTrue(blockedSelected.effects.isEmpty)
-        XCTAssertFalse(blockedSelected.state.isSending)
-        XCTAssertEqual(blockedSelected.state.composerText, "이슈 확인해 줘")
-        XCTAssertEqual(blockedSelected.state.attachments, [att1])
-        XCTAssertEqual(
-            blockedSelected.state.errorMessage,
-            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
-        )
+        let account = NewChatAccount(provider: "codex", accountId: "cx2")
+        targeted = reducer.reduce(state: targeted, intent: .chooseNewChatAccount(account)).state
+        let projectSend = reducer.reduce(state: targeted, intent: .submitPrompt)
+        XCTAssertTrue(projectSend.state.isSending)
+        XCTAssertEqual(projectSend.effects, [
+            .sendHomeProjectRequest(
+                input: HomeProjectRequestInput(
+                    content: "이슈 확인해 줘", targetProjectId: "p-alpha", attachments: [att1], account: account
+                ),
+                rawInput: "이슈 확인해 줘", fallbackTargetName: "Alpha", sendToken: 1
+            )
+        ])
+        let refused = reducer.reduce(state: projectSend.state, intent: .projectRequestFailed(
+            targetLabel: "Alpha", rawInput: "이슈 확인해 줘", content: "이슈 확인해 줘", message: "네트워크 오류", sendToken: 1
+        )).state
+        XCTAssertEqual(refused.composerText, "이슈 확인해 줘")
+        XCTAssertEqual(refused.attachments, [att1])
+        let delivered = reducer.reduce(state: projectSend.state, intent: .projectRequestResolved(
+            .delivered(bindingId: "", homeMessageId: "", projectId: "p-alpha", sessionId: "pm-1"),
+            content: "이슈 확인해 줘", fallbackTargetName: "Alpha", sendToken: 1
+        )).state
+        XCTAssertTrue(delivered.attachments.isEmpty)
+        XCTAssertFalse(delivered.currentDraftSnapshot.hasContent)
 
         var directiveState = reducer.reduce(state: OrchestratorState(), intent: .updateComposer("/pm Alpha 이슈 확인해 줘")).state
         directiveState = reducer.reduce(state: directiveState, intent: .updateAttachments([att1])).state
@@ -391,7 +405,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(blockedDirective.state.attachments, [att1])
         XCTAssertEqual(
             blockedDirective.state.errorMessage,
-            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+            "첨부 파일은 위쪽 제목에서 프로젝트를 고른 뒤 보내 주세요."
         )
 
         XCTAssertTrue(
@@ -401,7 +415,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
                 attachments: []
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             HomeComposerStateHelper.allowsHomeAttachments(
                 selectedProjectId: "p-alpha",
                 composerText: "이슈 확인해 줘",

@@ -156,6 +156,50 @@ final class ChatStartTests: XCTestCase {
         XCTAssertTrue(desk.server.requests(request).first?.body.contains(#""targetProjectId":"a""#) == true)
     }
 
+    func testTheFirstMessageOfANewChatKeepsItsAttachment() async throws {
+        let empty = #"{"projects":[{"id":"a","name":"독서 모임","path":"/a"}],"sessions":[]}"#
+        let (desk, stores, router, screen) = try await openApp(empty)
+        defer { screen.close() }
+        await waitForScreen("새 대화") { router.chat == .newChat && stores.orchestrator.state.selectedProjectId == "a" }
+        desk.server.reply(
+            "POST /api/orchestration/projects/a/pm",
+            #"{"session":{"id":"pm-1","projectId":"a","title":"독서 모임 PM","status":"idle","role":"pm"}}"#
+        )
+        desk.server.reply("POST /api/sessions/pm-1/messages", #"{"sessionId":"pm-1","status":"sent"}"#)
+        stores.orchestrator.send(.updateComposer("명단을 정리해 줘"))
+        stores.orchestrator.send(.updateAttachments([
+            ChatAttachmentDraft(id: "f1", name: "명단.txt", mimeType: "text/plain", dataBase64: "YWJj", sizeBytes: 3)
+        ]))
+        stores.orchestrator.send(.submitPrompt)
+        await waitForScreen("전달된 대화") { root(router) == "pm-1" }
+        XCTAssertEqual(desk.server.requests(request).count, 0)
+        XCTAssertTrue(desk.server.requests("POST /api/sessions/pm-1/messages").first?.body.contains("명단.txt") == true)
+        XCTAssertTrue(stores.orchestrator.state.attachments.isEmpty)
+    }
+
+    func testTheOverallChatStaysOpenWithoutAProject() async throws {
+        let (_, stores, router, screen) = try await openApp(snapshot)
+        defer { screen.close() }
+        await waitForScreen("마지막 대화") { root(router) != nil }
+        router.showChat(.overall)
+        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+        await waitForScreen("전체 대화") {
+            screen.settle()
+            return screen.identifiers().contains("home-composer-field")
+        }
+        XCTAssertEqual(router.chat, .overall)
+        XCTAssertEqual(HomeStartCopy.projectTitle(stores.orchestrator.state), "전체 프로젝트")
+        XCTAssertEqual(HomeStartCopy.subtitle(stores.orchestrator.state), "총괄에게 요청")
+    }
+
+    func testThePickedAccountIsUsedOnlyWhenItFitsTheProject() {
+        let picked: [AccountFailoverProvider: String] = [.codex: "cx2"]
+        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: "codex", selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
+        XCTAssertEqual(NewChatAccount.resolve(defaultProvider: nil, selected: picked), NewChatAccount(provider: "codex", accountId: "cx2"))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: "claude", selected: picked))
+        XCTAssertNil(NewChatAccount.resolve(defaultProvider: nil, selected: [.codex: "cx2", .claude: "cl2"]))
+    }
+
     func testAComputerWithoutProjectsPointsToTheProjectsTab() async throws {
         let (_, stores, router, screen) = try await openApp(#"{"projects":[],"sessions":[]}"#)
         defer { screen.close() }

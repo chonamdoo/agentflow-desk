@@ -1423,6 +1423,11 @@ pub async fn try_handle_batch2(
     if trimmed == "/policy/evaluate" && *method == Method::POST {
         return Some(evaluate_policy(ctx).await);
     }
+    if trimmed.starts_with("/af/")
+        && let Some(refusal) = crate::features::af_cli::access::refuse(method, trimmed, ctx).await
+    {
+        return Some(refusal);
+    }
     if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
         return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
     }

@@ -17,6 +17,8 @@ public struct BriefingView: View {
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
+    private let newChatAccounts: [AccountFailoverProvider: String]
+    private let onTarget: (ProjectSummary?) -> Void
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
     private let onOpenProjects: () -> Void
@@ -68,6 +70,8 @@ public struct BriefingView: View {
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
+        newChatAccounts: [AccountFailoverProvider: String] = [:],
+        onTarget: @escaping (ProjectSummary?) -> Void = { _ in },
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -99,6 +103,8 @@ public struct BriefingView: View {
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
+        self.newChatAccounts = newChatAccounts
+        self.onTarget = onTarget
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -164,7 +170,7 @@ public struct BriefingView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
                 title: isConnected && projects != nil ? HomeStartCopy.projectTitle(state) : "AgentFlow",
-                subtitle: HomeStartCopy.newChat,
+                subtitle: HomeStartCopy.subtitle(state),
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -231,7 +237,8 @@ public struct BriefingView: View {
                                 connection: connection,
                                 selected: state.selectedProjectId,
                                 title: "프로젝트 바꾸기",
-                                allowsAll: false,
+                                allTitle: HomeStartCopy.overallChat,
+                                allDetail: HomeStartCopy.overallChatDetail,
                                 choose: target
                             )
                         }
@@ -263,6 +270,7 @@ public struct BriefingView: View {
                     candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
+                        if $0.destination == .chooseProject { return projects != nil && !state.isSending }
                         if case .fillPrompt = $0.destination { return suggestions }
                         return true
                     } + (isConnected && state.selectedProjectId != nil && !state.isSending
@@ -674,6 +682,7 @@ public struct BriefingView: View {
     private func target(_ project: ProjectSummary?) {
         guard !orchestrator.state.isSending else { return }
         if let project, projects?.state.projects.contains(where: { $0.id == project.id }) != true { return }
+        onTarget(project)
         orchestrator.send(.selectProjectTarget(id: project?.id, name: project?.name))
     }
 
@@ -691,6 +700,12 @@ public struct BriefingView: View {
             return
         }
         composerFocused = false
+        let project = projects?.state.projects.first { $0.id == orchestrator.state.selectedProjectId }
+        orchestrator.send(.chooseNewChatAccount(project.flatMap {
+            $0.visibleManager(fallback: nil) == nil
+                ? NewChatAccount.resolve(defaultProvider: $0.defaultProvider, selected: newChatAccounts)
+                : nil
+        }))
         orchestrator.send(.submitPrompt)
     }
 
@@ -725,6 +740,10 @@ public struct BriefingView: View {
         case .openBots:
             composerFocused = false
             onOpenBots()
+        case .chooseProject:
+            guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
+            composerFocused = false
+            choosingTarget = true
         case .openMaterials:
             guard connection.state.activeProfile != nil, !orchestrator.state.isSending,
                   orchestrator.state.selectedProjectId != nil,

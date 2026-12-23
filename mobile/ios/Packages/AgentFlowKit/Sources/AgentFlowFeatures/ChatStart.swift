@@ -4,6 +4,7 @@ import Foundation
 enum ChatRoot: Equatable {
     case unopened
     case newChat
+    case overall
     case session(projectId: String, sessionId: String, projectName: String, title: String)
 }
 

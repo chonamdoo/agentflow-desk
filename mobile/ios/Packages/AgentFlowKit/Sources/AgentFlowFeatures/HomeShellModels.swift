@@ -125,6 +125,7 @@ public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     public enum Destination: Sendable, Equatable {
         case openMaterials
         case openBots
+        case chooseProject
         case fillPrompt(String)
         case openConfirmations
         case openProjects
@@ -151,11 +152,17 @@ public enum HomeStartCopy {
     public static let loadingTitle = "이전 대화를 불러오고 있어요."
 
     static let newChat = "새 대화"
+    static let overallChat = "전체 프로젝트"
+    static let overallChatDetail = "총괄에게 요청"
+
+    static func subtitle(_ state: OrchestratorState) -> String {
+        state.selectedProjectId == nil && !state.needsTargetReselection ? overallChatDetail : newChat
+    }
 
     static func projectTitle(_ state: OrchestratorState) -> String {
         if state.needsTargetReselection { return "프로젝트 다시 선택" }
         let name = state.selectedProjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let name, !name.isEmpty else { return "프로젝트 선택" }
+        guard let name, !name.isEmpty else { return overallChat }
         return name
     }
 }
@@ -362,7 +369,7 @@ public enum HomeComposerStateHelper {
     ) -> Bool {
         let hasProject = selectedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let hasDirective = !hasProject && parseHomeProjectDirective(composerText) != nil
-        return (!hasProject && !hasDirective) || !attachments.isEmpty
+        return !hasDirective || !attachments.isEmpty
     }
 
     public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {
@@ -388,6 +395,12 @@ public enum HomeComposerStateHelper {
                 title: AppTab.bots.navigationTitle,
                 systemImage: "bubble.left.and.bubble.right",
                 destination: .openBots
+            ),
+            HomeComposerQuickAction(
+                id: "home-tool-choose-project",
+                title: "프로젝트에서 시작",
+                systemImage: "folder",
+                destination: .chooseProject
             ),
             HomeComposerQuickAction(
                 id: "today-summary",
