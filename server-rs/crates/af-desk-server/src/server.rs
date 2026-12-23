@@ -1055,6 +1055,20 @@ impl ServerState {
                     shutdown_tx.subscribe(),
                 );
             }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
                 && let Some(maint_db) = &db
@@ -1603,6 +1617,11 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn notify_workflow_runtime(&self) {
         self.state.batch3_state.workflow_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
