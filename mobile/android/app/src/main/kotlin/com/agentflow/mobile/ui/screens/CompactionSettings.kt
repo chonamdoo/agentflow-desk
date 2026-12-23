@@ -42,6 +42,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.domain.repository.CompactionChange
 import com.agentflow.mobile.domain.repository.CompactionPolicy
 import com.agentflow.mobile.domain.repository.IdleCompaction
@@ -54,8 +55,11 @@ private enum class CompactionEditor { AUTO, IDLE }
 private val AUTO_PRESETS = listOf(40, 50, 75, 85)
 private val IDLE_PRESETS = listOf(40, 50, 75, 90)
 
+private const val READONLY_DEVICE = "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요."
+private const val UNCONFIRMED_CONNECTION = "컴퓨터 연결을 확인한 뒤 바꿀 수 있어요."
+
 @Composable
-internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel, writable: Boolean) {
+internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel, writable: Boolean, reachable: Boolean = true) {
     key(host) {
         var policy by remember { mutableStateOf<CompactionPolicy?>(null) }
         var failure by remember { mutableStateOf<String?>(null) }
@@ -63,7 +67,13 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
         var saving by remember { mutableStateOf(false) }
         var editor by rememberSaveable { mutableStateOf<CompactionEditor?>(null) }
         val scope = rememberCoroutineScope()
-        LaunchedEffect(attempt) {
+        val owner = MobileScope.isMobileOwner(host.scope)
+        val blocked = when {
+            !owner -> READONLY_DEVICE
+            !writable || !reachable -> UNCONFIRMED_CONNECTION
+            else -> null
+        }
+        LaunchedEffect(attempt, reachable) {
             workspace.compaction(host)
                 .onSuccess { policy = it; failure = null }
                 .onFailure { failure = it.message }
@@ -81,9 +91,13 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
             }
             val current = policy
             if (current == null) {
-                if (failure == null) SettingsRow("자동 압축", subtitle = "확인 중")
+                if (failure == null) {
+                    SettingsRow("자동 압축", subtitle = "확인 중")
+                } else if (!reachable) {
+                    SettingsRow("자동 압축")
+                }
             } else {
-                val open = { target: CompactionEditor -> if (writable && !saving) ({ editor = target }) else null }
+                val open = { target: CompactionEditor -> if (blocked == null && !saving) ({ editor = target }) else null }
                 SettingsRow(
                     "자동 압축",
                     Modifier.testTag("compaction-auto"),
@@ -111,7 +125,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                                 },
                                 modifier = Modifier.testTag("compaction-idle-switch")
                                     .semantics { contentDescription = "쉬는 대화 미리 압축" },
-                                enabled = writable && !saving,
+                                enabled = blocked == null && !saving,
                             )
                         },
                     )
@@ -124,7 +138,9 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                         )
                     }
                 }
-                if (!writable) SettingsRow("보기 전용", subtitle = "이 기기는 보기만 할 수 있어요. 바꾸려면 승인·검토 권한으로 다시 연결해 주세요.")
+            }
+            if (current != null || !reachable) {
+                blocked?.let { SettingsRow(if (owner) "연결 확인 필요" else "보기 전용", subtitle = it) }
             }
         }
         val current = policy
@@ -144,6 +160,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                 presets = AUTO_PRESETS,
                 range = CompactionPolicy.PERCENT_RANGE,
                 emptyLabel = "모델에 맡기기",
+                blocked = blocked,
                 close = close,
                 save = { save(CompactionChange.Auto(it)) },
             )
@@ -154,6 +171,7 @@ internal fun CompactionSettings(host: HostProfile, workspace: WorkspaceViewModel
                 presets = IDLE_PRESETS,
                 range = IdleCompaction.PERCENT_RANGE,
                 emptyLabel = null,
+                blocked = blocked,
                 close = close,
                 save = { percent -> save(CompactionChange.IdlePercent(requireNotNull(percent))) },
             )
@@ -171,6 +189,7 @@ private fun PercentSheet(
     presets: List<Int>,
     range: IntRange,
     emptyLabel: String?,
+    blocked: String?,
     close: () -> Unit,
     save: suspend (Int?) -> Result<String>,
 ) {
@@ -198,6 +217,7 @@ private fun PercentSheet(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             SheetHeaderBar(title = title, onClose = dismiss)
+            blocked?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             Text(detail)
             val pick = { value: Int? -> if (busy) null else ({ selected = value; typed = "" }) }
             emptyLabel?.let { label ->
@@ -234,7 +254,7 @@ private fun PercentSheet(
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = valid && !busy,
+                enabled = valid && !busy && blocked == null,
             )
             SecondaryActionButton("취소", close, Modifier.fillMaxWidth(), enabled = !busy)
         }

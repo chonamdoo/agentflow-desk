@@ -5,11 +5,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -77,6 +81,9 @@ class CompactionSettingsTest {
     @Volatile private var compaction = """{"idleCompactEnabled":false,"idleCompactMinUsedPercent":50}"""
     @Volatile private var patchStatus = 200
     @Volatile private var keepsChanges = true
+    @Volatile private var readStatus = 200
+    private var reachable by mutableStateOf(true)
+    private var canWrite by mutableStateOf(true)
 
     @Before
     fun startServer() {
@@ -91,6 +98,8 @@ class CompactionSettingsTest {
                         val change = Json.parseToJsonElement(body).jsonObject.getValue("compaction").jsonObject
                         compaction = JsonObject(Json.parseToJsonElement(compaction).jsonObject + change).toString()
                     }
+                } else if (readStatus != 200) {
+                    return MockResponse().setResponseCode(readStatus).setBody("{}")
                 }
                 return MockResponse().setBody("""{"compaction":$compaction}""")
             }
@@ -118,7 +127,9 @@ class CompactionSettingsTest {
         val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
         val content: @Composable () -> Unit = {
             AgentFlowTheme {
-                Column(Modifier.verticalScroll(rememberScrollState())) { CompactionSettings(host, workspace, writable) }
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    CompactionSettings(host, workspace, writable && canWrite, reachable)
+                }
             }
         }
         if (restoration == null) compose.setContent(content) else restoration.setContent(content)
@@ -250,6 +261,54 @@ class CompactionSettingsTest {
         compose.onNodeWithTag("compaction-auto").assertHasNoClickAction()
         compose.onNodeWithTag("compaction-idle-percent").assertHasNoClickAction()
         assertTrue(patches.isEmpty())
+    }
+
+    @Test
+    fun anUnreachableComputerKeepsTheRowLockedAndSaysItIsTheConnection() {
+        reachable = false
+        readStatus = 500
+        open()
+        awaitText("컴퓨터 연결을 확인한 뒤 바꿀 수 있어요.")
+        awaitText("압축 설정을 확인해 주세요")
+        compose.onNodeWithText("자동 압축").performScrollTo().assertIsDisplayed().assertHasNoClickAction()
+        compose.onNodeWithText("연결 확인 필요").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("보기 전용").assertDoesNotExist()
+
+        readStatus = 200
+        compaction = """{"idleCompactEnabled":true,"idleCompactMinUsedPercent":60}"""
+        compose.runOnIdle {
+            reachable = true
+        }
+        awaitText("60% 이상.")
+        compose.onNodeWithText("연결 확인 필요").assertDoesNotExist()
+        compose.onNodeWithTag("compaction-idle-switch").assertIsEnabled()
+
+        compose.runOnIdle { reachable = false }
+        compose.onNodeWithText("연결 확인 필요").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOn().assertIsNotEnabled()
+        compose.onNodeWithTag("compaction-auto").assertHasNoClickAction()
+        compose.onNodeWithTag("compaction-idle-percent").assertHasNoClickAction()
+        compose.onNodeWithText("보기 전용").assertDoesNotExist()
+        assertTrue(patches.isEmpty())
+    }
+
+    @Test
+    fun aTypedLevelIsHeldWhileTheConnectionIsUnconfirmed() {
+        open()
+        awaitText("모델에 맡겨요.")
+        compose.onNodeWithTag("compaction-auto").performClick()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().performTextInput("63")
+
+        compose.runOnIdle { canWrite = false }
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNodeWithTag("compaction-percent-input").performScrollTo().assertTextContains("63")
+        compose.onNodeWithText("보기 전용").assertDoesNotExist()
+        assertTrue(patches.isEmpty())
+
+        compose.runOnIdle { canWrite = true }
+        compose.onNodeWithText("저장").performClick()
+        awaitText("63%가 차면")
+        assertEquals(listOf("""{"compaction":{"autoCompactThresholdPercent":63}}"""), patches.toList())
     }
 
     @Test
