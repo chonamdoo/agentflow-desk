@@ -1,3 +1,5 @@
+pub(crate) mod incident_action;
+
 use crate::theme::dim;
 use crate::ui_components::{
     render_fill_column, render_mono_caption, render_row_between, render_row_between_tight,
@@ -3223,6 +3225,9 @@ impl FactoryIncidentsPane {
         draft_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -3231,30 +3236,31 @@ impl FactoryIncidentsPane {
             self.record_error("장애 증상이나 재현 방법을 먼저 입력해 주세요.", cx);
             return;
         }
-        let target = self.incident_target.text().trim().to_string();
+        let target = self.incident_target.text().to_string();
+        let selected = draft_id.as_deref().unwrap_or_default();
+        let typed = match incident_action::typed_value(action, &target, selected) {
+            Ok(typed) => typed,
+            Err(reason) => {
+                self.record_error(reason, cx);
+                return;
+            }
+        };
         let mut payload = serde_json::Map::new();
         if let Some(id) = draft_id.filter(|s| !s.is_empty()) {
             payload.insert("id".to_string(), Value::String(id.clone()));
             payload.insert("draftId".to_string(), Value::String(id));
         }
-        if !summary.is_empty() {
+        if !summary.is_empty() && incident_action::sends_summary(action) {
             payload.insert("summary".to_string(), Value::String(summary));
-        }
-        if !target.is_empty() {
-            payload.insert("target".to_string(), Value::String(target));
         }
         if let Some(pid) = self.active_project_id.as_deref() {
             payload.insert("projectId".to_string(), Value::String(pid.to_string()));
         }
-        let body = Value::Object(payload);
         self.busy = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client
-                .post_incident_action(action, &body)
-                .await
-                .map_err(|e| e.to_string());
+            let res = incident_action::send(&client, action, payload, typed).await;
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -3266,12 +3272,14 @@ impl FactoryIncidentsPane {
                             pane.error_message = None;
                             if action == "report" {
                                 set_composer(&mut pane.incident_summary, "");
+                            } else if pane.incident_target.text() == target {
+                                set_composer(&mut pane.incident_target, "");
                             }
                             let store = pane
                                 .incidents_store
                                 .get_or_insert_with(IncidentsStoreResponse::default);
                             store.upsert_record_value(&ack.record);
-                            pane.selected_incident_id = Some(ack.id.clone());
+                            pane.load_incident_draft_detail(ack.id.clone(), cx);
                             pane.status_message = Some(format!(
                                 "{} 처리를 기록했습니다 ({}).",
                                 incident_action_label_ko(action),
@@ -5635,14 +5643,20 @@ impl FactoryIncidentsPane {
                                     .child(
                                         render_mono_caption(palette)
                                             .child(format!("추적: {tracking_state}")),
-                                    ),
+                                    )
+                                    .children(self.shown_saved_values().into_iter().map(|saved| {
+                                        render_mono_caption(palette)
+                                            .max_w_full()
+                                            .truncate()
+                                            .child(saved)
+                                    })),
                             )
                         },
                     )
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
-                        "대상 저장소, 담당자, 연결할 이슈 번호 (선택)",
+                        incident_action::INPUT_HINT,
                         window,
                         palette,
                         cx,

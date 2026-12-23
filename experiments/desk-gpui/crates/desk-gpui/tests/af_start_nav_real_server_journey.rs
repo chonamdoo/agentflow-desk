@@ -920,6 +920,9 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
     );
 }
 
+#[path = "support/incident_values.rs"]
+mod incident_values;
+
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -927,6 +930,7 @@ async fn verify_factory_readouts(
     bounds: Bounds<gpui::Pixels>,
 ) {
     let labels = ui_components::ChildLayoutProbe::default();
+    let connected = client.clone();
     let factory_win = cx
         .open_window(
             WindowOptions {
@@ -943,7 +947,7 @@ async fn verify_factory_readouts(
                         factory_incidents_pane::FactoryIncidentsPane::new(cx, runtime, stop);
                     pane.layout_probe = Some(labels.clone());
                     pane.set_context(
-                        Some(client),
+                        Some(connected),
                         Some("proj-nav-1".into()),
                         None,
                         Some("software_factory"),
@@ -990,6 +994,7 @@ async fn verify_factory_readouts(
             labels.borrow()
         );
     }
+    incident_values::verify(cx, factory_win, &client).await;
 }
 
 pub fn run() {
