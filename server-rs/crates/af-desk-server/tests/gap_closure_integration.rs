@@ -1751,7 +1751,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         assert!(
             raised[0]["body"]
                 .as_str()
-                .is_some_and(|body| body.starts_with("완료 1건 · 거절 0건")),
+                .is_some_and(|body| body.starts_with("완료 1건 · 거절 1건")),
             "{inbox}"
         );
         let (st, again) = http_req(
@@ -1786,10 +1786,41 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::CREATED, "{again}");
     let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
     assert_eq!(st, StatusCode::OK, "{inbox}");
+    let kept = digest_entries(&inbox);
+    assert_eq!(kept.len(), 1, "{inbox}");
+    assert_eq!(kept[0]["status"], "resolved", "{inbox}");
+
+    srv.state()
+        .db
+        .as_ref()
+        .expect("db")
+        .upsert_factory_item(
+            &proj.id,
+            Some("fi-3"),
+            "merged",
+            "issue-12",
+            &json!({ "id": "fi-3", "workKey": "issue-12", "stage": "merged", "attempts": 0 }),
+        )
+        .expect("seed fi-3");
+    let (st, again) = http_req(
+        port,
+        token,
+        Method::POST,
+        &digest_path,
+        Some(json!({ "day": digest_day })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{again}");
+    let (st, inbox) = http_req(port, token, Method::GET, "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let changed = digest_entries(&inbox);
+    assert_eq!(changed.len(), 1, "{inbox}");
+    assert_eq!(changed[0]["id"], digest_item.as_str());
+    assert_eq!(changed[0]["status"], "open", "{inbox}");
     assert!(
-        digest_entries(&inbox)
-            .iter()
-            .all(|item| item["status"] == "resolved"),
+        changed[0]["body"]
+            .as_str()
+            .is_some_and(|body| body.starts_with("완료 2건 · 거절 1건")),
         "{inbox}"
     );
 

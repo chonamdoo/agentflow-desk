@@ -6,7 +6,7 @@ use af_factory_core::{
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -751,11 +751,21 @@ fn raise_factory_digest_notice_on_conn(
     at: &str,
 ) -> Result<(), DbError> {
     let id = format!("inbox:factory-digest:{project_id}:{day}");
-    let inserted = tx.execute(
+    let existed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let changed = tx.execute(
         "INSERT INTO inbox_items ( \
             id, kind, status, priority, notify, title, body, project_id, attempts, created_at, updated_at \
          ) VALUES (?1, 'message', 'open', 'low', 'factory', ?2, ?3, ?4, 1, ?5, ?5) \
-         ON CONFLICT(id) DO NOTHING",
+         ON CONFLICT(id) DO UPDATE SET \
+            status = 'open', body = excluded.body, resolution = NULL, resolved_at = NULL, \
+            attempts = CASE WHEN inbox_items.status = 'open' \
+                THEN inbox_items.attempts ELSE inbox_items.attempts + 1 END, \
+            updated_at = excluded.updated_at \
+         WHERE inbox_items.body IS NOT excluded.body",
         params![
             id,
             format!("공장 하루 요약 ({day})"),
@@ -764,8 +774,18 @@ fn raise_factory_digest_notice_on_conn(
             at
         ],
     )?;
-    if inserted > 0 {
-        let item = get_inbox_item_on_conn(tx, &id)?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let item = get_inbox_item_on_conn(tx, &id)?;
+    if existed {
+        append_event_on_conn(
+            tx,
+            None,
+            "inbox.updated",
+            &json!({ "id": id, "status": "open", "item": item }),
+        )?;
+    } else {
         append_event_on_conn(tx, None, "inbox.created", &json!({ "item": item }))?;
     }
     Ok(())
@@ -2634,7 +2654,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| now.get(..10).unwrap_or(&now).to_string());
+            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
         let body_clone = body.clone();
 
         self.with_conn(|conn| {
