@@ -133,7 +133,7 @@ const BUILT = new Set<FactoryItem["stage"]>(["watching", "merged", "reverted"]);
  */
 function ChangesRequested({ item, spec }: { item: FactoryItem; spec: SpecApproval }) {
   const { t } = useI18n();
-  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}`;
+  const asked = `Changes requested${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}`;
   const inv = item.investigation;
   const notBuilt = inv?.kind === "analysis" && inv.outcome !== "implement";
   const unsent = spec.sentAt === null;
@@ -173,7 +173,7 @@ function SpecOutcome({ item, spec }: { item: FactoryItem; spec: SpecApproval }) 
       <span>
         {spec.by === "auto"
           ? "Approved automatically: spec approval was turned off while it waited."
-          : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt)}` : ""}.`}
+          : `Approved by you${spec.decidedAt ? ` ${ago(spec.decidedAt, "en")}` : ""}.`}
         {spec.rounds > 0 &&
           ` After ${spec.rounds} round${spec.rounds === 1 ? "" : "s"} of changes.`}
       </span>
@@ -226,8 +226,9 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
             <span className="font-medium">The spec waits for you</span>
             <span className="text-muted-foreground">
               {" "}
-              (submitted {ago(spec.requestedAt)}). Read the analysis and the acceptance criteria
-              above. Approve it and the agent builds it; ask for changes and it isn't built yet.
+              (submitted {ago(spec.requestedAt, "en")}). Read the analysis and the acceptance
+              criteria above. Approve it and the agent builds it; ask for changes and it isn't built
+              yet.
             </span>
           </p>
           {spec.feedback && (

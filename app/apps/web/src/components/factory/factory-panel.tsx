@@ -347,7 +347,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           {f.tuning.requireCi ? "required" : "optional"} · {sizeText(f.limits)}
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
-          {f.lastTickAt && ` · last check ${ago(f.lastTickAt)}`}
+          {f.lastTickAt && ` · last check ${ago(f.lastTickAt, "en")}`}
         </p>
       </div>
       <AutonomyDialog project={project} open={limitsOpen} onOpenChange={setLimitsOpen} />
