@@ -546,7 +546,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desktop.nativeBrowserHelp":
     "세션 브라우저를 패널의 네이티브 뷰로 표시합니다(네이티브 스크롤, 텍스트 선택, DevTools). 끄면 스트리밍 뷰를 사용하며 새로 여는 브라우저부터 적용됩니다.",
   "settings.network.title": "네트워크 접근",
-  "settings.network.desc": "휴대폰은 Tailscale로 연결하세요. 비밀번호 접속은 꺼 두었어요.",
+  "settings.network.desc": "휴대폰과 다른 기기에서 AgentFlow를 여는 방법이에요.",
   "settings.network.allow": "네트워크 접근 허용",
   "settings.network.allowOffHelp": "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.password": "비밀번호",

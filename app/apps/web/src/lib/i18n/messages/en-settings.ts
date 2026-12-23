@@ -554,7 +554,7 @@ export const enSettings = {
   "settings.desktop.nativeBrowserHelp":
     "Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on.",
   "settings.network.title": "Network access",
-  "settings.network.desc": "Connect your phone over Tailscale. Password access is turned off.",
+  "settings.network.desc": "How your phone and other devices reach AgentFlow.",
   "settings.network.allow": "Allow network access",
   "settings.network.allowOffHelp":
     "Password access is turned off. Connect your phone over Tailscale.",

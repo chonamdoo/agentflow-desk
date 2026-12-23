@@ -85,7 +85,9 @@ describe("password access turned off", () => {
     const { toggle } = await open({ remote: true, passwordSet: true, enabled: true });
     expect(disabled(toggle)).toBe(true);
     expect(toggle.getAttribute("data-state")).toBe("unchecked");
-    expect(screen.getByText(/Password access is turned off/)).toBeTruthy();
+    expect(
+      screen.getByText("Password access is turned off. Connect your phone over Tailscale."),
+    ).toBeTruthy();
     expect(screen.queryByTestId("network-password-input")).toBeNull();
   });
 

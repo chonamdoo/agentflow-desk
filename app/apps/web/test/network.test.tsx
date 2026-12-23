@@ -60,7 +60,9 @@ describe("Settings › Network access", () => {
       },
     };
     renderWithClient(<NetworkSettings />, remote);
-    expect(await screen.findByText(/Password access is turned off/)).toBeTruthy();
+    expect(
+      await screen.findByText("Password access is turned off. Connect your phone over Tailscale."),
+    ).toBeTruthy();
     expect(screen.getByTestId("tailscale-remote-readonly").textContent).toContain(
       "Manage Tailscale pairing locally",
     );
