@@ -15,6 +15,7 @@ pub mod body_limit;
 pub mod boot_hold;
 pub mod bot_chat_runner;
 pub mod bot_write_scope;
+pub(crate) mod budget_alerts;
 pub mod capability;
 pub mod chat_attachments;
 pub mod comment_policy;
