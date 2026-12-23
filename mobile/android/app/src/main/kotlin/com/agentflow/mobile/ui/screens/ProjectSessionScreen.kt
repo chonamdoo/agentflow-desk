@@ -197,6 +197,7 @@ fun ProjectSessionScreen(
         )
     }
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
+    var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
         mutableIntStateOf(state.starter.cursorToEndRevision)
     }
@@ -359,6 +360,7 @@ fun ProjectSessionScreen(
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
                 )
             }
+            reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             if (state.isSending) {
                 item(key = "uploading-turn-indicator") {
                     var uploadSeconds by remember(state.sessionId, state.sendingAttachmentCount) {
@@ -580,6 +582,17 @@ fun ProjectSessionScreen(
                 authExpired = authExpired,
                 targetProjectId = session?.projectId,
                 actions = recallActions,
+            )
+        }
+        if (todoSheetOpen) {
+            SessionTodoSheet(
+                sessionId = state.sessionId,
+                state = state.workItems,
+                canEdit = canSendRole && session?.isArchived != true,
+                lockReason = lockReason,
+                isArchived = session?.isArchived == true,
+                actions = workItemsActions,
+                onDismiss = { todoSheetOpen = false },
             )
         }
     }
