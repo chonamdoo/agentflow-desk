@@ -45,6 +45,21 @@ pub struct SessionCompactionPolicySummary {
     pub provider_compact_count: u64,
     #[serde(default)]
     pub count_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<SessionIdleCompactionSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionIdleCompactionSummary {
+    pub owner: String,
+    pub source: String,
+    pub min_used_percent: u8,
+    pub min_used_tokens: Option<i64>,
+    pub cache_lifetime_ms: Option<i64>,
+    pub would_trigger: Option<bool>,
+    pub blocked_reason: Option<String>,
+    pub idle_compact_count: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
