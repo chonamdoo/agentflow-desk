@@ -124,7 +124,7 @@ select_tests() {
     -e 's/test\(~([^()]*)\)/index(name,"\1")/g' \
     -e 's/ & / \&\& /g' -e 's/ \| / || /g' -e 's/not \(/!(/g')"
   awk -v packages="$packages" -v targets="$targets" "{ pkg = \$1; kind = \$2; bin = \$3; name = \$4 }
-    { built = targets == \"\" || pkg != \"af-desk-server\" \
+    { built = targets == \"\" \
         || (kind == \"lib\" && index(targets, \" --lib \")) \
         || (kind == \"bin\" && index(targets, \" --bins \")) \
         || (kind == \"test\" && index(targets, \" \" bin \" \")) }
@@ -141,7 +141,8 @@ case "$command" in
     echo "metadata $args" >> "$FAKE_DIR/calls"
     step metadata
     [ -z "${FAKE_FAIL_METADATA:-}" ] || exit 101
-    printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR"
+    printf '{"target_directory":"%s","packages":%s}\n' "$CARGO_TARGET_DIR" \
+      "$(cat "$FAKE_DIR/packages" 2>/dev/null || echo '[]')"
     finished metadata
     ;;
   nextest)
@@ -434,6 +435,47 @@ UNIVERSE
 
 add_ssot_line() {
   printf 'TEST|server-rs/Cargo.toml|%s\n' "$1" >> "$FAKE_DIR/ssot"
+}
+
+db_fixtures() {
+  local crate="$FAKE_REPO/server-rs/crates/af-desk-db" name
+  reset_fixtures
+  mkdir -p "$crate/tests/suite"
+  for name in ledger lonely rooms; do
+    : > "$crate/tests/$name.rs"
+  done
+  printf '#[path = "../%s.rs"]\nmod %s;\n' ledger ledger rooms rooms > "$crate/tests/suite/all.rs"
+  add_ssot_line "af-desk-db|flags:--lib+--test+ledger+--test+lonely+--test+rooms"
+  cat >> "$FAKE_DIR/universe" <<'UNIVERSE'
+af-desk-db lib - db_lib_test
+af-desk-db test all ledger::ledger_test
+af-desk-db test all rooms::rooms_test
+af-desk-db test ledger ledger_test
+af-desk-db test lonely lonely_test
+af-desk-db test rooms rooms_test
+UNIVERSE
+  {
+    artifact lib af_desk_db af_desk_db-30
+    artifact test ledger ledger-31
+    artifact test lonely lonely-32
+    artifact test rooms rooms-33
+    printf '     Running unittests src/lib.rs (t/debug/deps/af_desk_db-30)\ndb_lib_test: test\n'
+    printf '     Running tests/ledger.rs (t/debug/deps/ledger-31)\nledger_test: test\n'
+    printf '     Running tests/lonely.rs (t/debug/deps/lonely-32)\nlonely_test: test\n'
+    printf '     Running tests/rooms.rs (t/debug/deps/rooms-33)\nrooms_test: test\n'
+  } > "$FAKE_DIR/cargo-af-desk-db"
+  packages_from_universe
+  jq -c '. + [{name: "af-elsewhere", targets: [{kind: ["test"], name: "elsewhere"}]}]
+    | map(if .name == "af-skills-sync"
+      then .targets += [{kind: ["test"], name: "needs_extra", "required-features": ["extra"]}]
+      else . end)' "$FAKE_DIR/packages" > "$FAKE_DIR/packages.next"
+  mv "$FAKE_DIR/packages.next" "$FAKE_DIR/packages"
+}
+
+packages_from_universe() {
+  awk '$2 == "test" { print $1, $3 }' "$FAKE_DIR/universe" | LC_ALL=C sort -u | jq -R -s -c '
+    split("\n") | map(select(length > 0) | split(" ")) | group_by(.[0])
+    | map({name: .[0][0], targets: map({kind: ["test"], name: .[1]})})' > "$FAKE_DIR/packages"
 }
 
 feature_fixtures() {
@@ -1367,6 +1409,60 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   run_blocked FAKE_FAIL_LIST=af-protocol "${run[@]}" list
   has "$OUT" "cargo test --list 가 실패했습니다 (af-protocol)"
 
+  CASE="database files in the merged list run once from all, the rest as their own binaries"
+  db_fixtures
+  run_ok "${run[@]}" run
+  db_build="nextest build other list --locked --manifest-path server-rs/Cargo.toml -p af-protocol -p af-review-gate -p af-desk-tools -p af-skills-sync -p af-desk-db --lib --bins"
+  for name in all feature_map_cli list_pages lonely prebuilt_test_binaries release_audit_gate settings_effect_gate sync_identity sync_matrix; do
+    db_build="$db_build --test $name"
+  done
+  called "$db_build --list-type binaries-only --message-format json"
+  has "$CALLS" "(kind(test) & binary(=all) & test(/^(ledger|rooms)::/))"
+  [ "$(grep -E '^(nested|other) af-desk-db' "$RAN" | LC_ALL=C sort)" = 'other af-desk-db db_lib_test
+other af-desk-db::all ledger::ledger_test
+other af-desk-db::all rooms::rooms_test
+other af-desk-db::lonely lonely_test' ] || fail "database tests are lost or run twice"
+  [ "$(wc -l < "$RAN" | tr -d ' ')" = 20 ] || fail "tests of other packages changed"
+
+  CASE="list names merged database tests by their file"
+  db_fixtures
+  run_ok "${run[@]}" list
+  [ "$(grep '^af-desk-db ' "$OUT")" = 'af-desk-db ledger ledger_test
+af-desk-db lib db_lib_test
+af-desk-db lonely lonely_test
+af-desk-db rooms rooms_test' ] || fail "database list differs"
+
+  CASE="verify compares merged database tests with cargo test"
+  db_fixtures
+  run_ok "${run[@]}" verify
+  has "$OUT" "cargo 19건, 추가 1건"
+
+  CASE="a merged database test that is not built is a difference"
+  db_fixtures
+  drop_tests 'ledger::ledger_test'
+  run_blocked "${run[@]}" verify
+  has "$OUT" "af-desk-db ledger ledger_test"
+
+  CASE="the package list cannot be read while listing"
+  db_fixtures
+  run_blocked FAKE_FAIL_METADATA=1 "${run[@]}" list
+  has "$OUT" "cargo nextest list 가 실패했습니다 (other)"
+
+  CASE="the database merged list points to a missing file"
+  db_fixtures
+  rm "$FAKE_REPO/server-rs/crates/af-desk-db/tests/ledger.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "server-rs/crates/af-desk-db/tests/suite/all.rs 가 없는 시험 파일을 가리킵니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="merged database source re-runs itself with --exact"
+  db_fixtures
+  echo 'let args = ["--exact", "name"];' > "$FAKE_REPO/server-rs/crates/af-desk-db/tests/ledger.rs"
+  run_blocked "${run[@]}" run
+  has "$OUT" "af-desk-db/tests/ledger.rs"
+  lacks "$CALLS" "nextest run"
+  rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
+
   CASE="live SSOT and live merged list select every server test once"
   reset_fixtures
   real="$REPO_ROOT/$SERVER_CRATE_REL"
@@ -1390,8 +1486,31 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
     fi
   done
   [ "$total" -gt 0 ] || fail "live SSOT names no server test file"
+  db="$REPO_ROOT/server-rs/crates/af-desk-db"
+  mkdir -p "$FAKE_REPO/server-rs/crates/af-desk-db"
+  cp -R "$db/tests" "$FAKE_REPO/server-rs/crates/af-desk-db/"
+  for file in "$db"/tests/*.rs; do
+    name="${file##*/}"
+    name="${name%.rs}"
+    grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" || grep -qF -- '"--exact"' "$file" \
+      || fail "database test file is not in tests/suite/all.rs: $name"
+  done
+  db_names="$(awk -F '|' '$1 == "TEST" && $3 == "af-desk-db" {
+    count = split($4, flag, "+")
+    for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
+  }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
+  db_total=0
+  for name in $db_names; do
+    db_total=$((db_total + 1))
+    echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
+    ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
+      || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
+  done
+  [ "$db_total" -gt 0 ] || fail "live SSOT names no database test file"
+  packages_from_universe
   run_ok "${run[@]}" run
   [ "$(grep -cE '( |::)live_test$' "$RAN")" = "$total" ] || fail "live server tests lost or run twice"
+  [ "$(grep -cE '( |::)live_db_test$' "$RAN")" = "$db_total" ] || fail "live database tests lost or run twice"
   awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" {
     spec = substr($4, 7)
     count = split(spec, flag, "+")
@@ -1420,6 +1539,7 @@ af-protocol lib one::extra_test [features: extra]' ] || fail "feature tests miss
   done
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
+  rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
 
   echo "ok: $SHELL_BIN"
 done
