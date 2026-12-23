@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.api.OutboundSendApi
 import com.agentflow.mobile.core.network.api.createOutboundSendApi
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -251,6 +252,9 @@ class OutboundSendRepositoryTest {
                 requests++
                 throw SocketTimeoutException("timeout")
             }
+
+            override suspend fun approvals(host: HostBinding): Response<BotApprovalsResponseDto> =
+                error("Unexpected read")
         }
         val result = runBlocking { OutboundSendRepositoryImpl(device.hosts, device.registry, slow).send(device.host, device.item()) }
         assertEquals(OutboundSendResult.Unanswered, result)
