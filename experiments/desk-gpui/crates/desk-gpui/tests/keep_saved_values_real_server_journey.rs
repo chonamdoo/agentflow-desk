@@ -47,6 +47,10 @@ impl Desk {
         }
     }
 
+    fn expect(&mut self, what: &str, holds: bool) {
+        self.judge(what, &json!(true), &json!(holds));
+    }
+
     async fn answer<T>(
         &self,
         cx: &mut AsyncApp,
@@ -460,12 +464,13 @@ async fn saving_usage_settings(cx: &mut AsyncApp, desk: &mut Desk) {
         .expect("save while the settings cannot be read");
         let refused = settle_usage(cx, desk, &pane).await;
         desk.relay.allow_all();
-        assert!(refused, "an unread setting must not be saved");
-        assert_eq!(desk.usage_settings(), before, "nothing was written");
+        desk.expect("the reason for an unread usage setting", refused);
+        let after = desk.usage_settings();
+        desk.judge("usage settings that could not be read", &before, &after);
         let typed_text = pane
             .read_with(cx, |pane, _| pane.rate_warn_input.text().to_string())
             .expect("read the warning percent");
-        assert_eq!(typed_text, "55", "the typed value stays on the screen");
+        desk.expect("the typed usage value on the screen", typed_text == "55");
     }
 }
 
@@ -587,9 +592,14 @@ async fn changing_other_mcp_servers(
         pane.save_mcp_server(cx);
     })
     .expect("add an MCP server");
-    assert_eq!(mcp_error(cx, pane).await, None);
+    let failed = mcp_error(cx, pane).await;
+    desk.judge("adding an MCP server", &json!(null), &json!(failed));
     let added = desk.mcp_entries("proj-other");
-    assert_eq!(mcp_entry(&added, "added")["provider"], "codex");
+    desk.judge(
+        "the chosen provider of an added MCP server",
+        &json!("codex"),
+        &mcp_entry(&added, "added")["provider"],
+    );
     desk.judge(
         "every other MCP server after adding one",
         &before,
@@ -602,7 +612,8 @@ async fn changing_other_mcp_servers(
         pane.save_mcp_server(cx);
     })
     .expect("add a server whose name is taken");
-    assert!(mcp_error(cx, pane).await.is_some());
+    let refused = mcp_error(cx, pane).await.is_some();
+    desk.expect("the reason for a taken MCP name", refused);
     desk.judge(
         "an MCP server with the same name",
         &added,
@@ -624,8 +635,9 @@ async fn changing_other_mcp_servers(
         pane.save_mcp_server(cx);
     })
     .expect("save while the servers cannot be read");
-    assert!(mcp_error(cx, pane).await.is_some());
+    let refused = mcp_error(cx, pane).await.is_some();
     desk.relay.allow_all();
+    desk.expect("the reason for unread MCP servers", refused);
     desk.judge(
         "MCP servers that could not be read",
         &added,
@@ -642,10 +654,11 @@ async fn changing_other_mcp_servers(
     );
     pane.update(cx, |pane, cx| pane.save_mcp_server(cx))
         .expect("save over a change made elsewhere");
-    let clash = mcp_error(cx, pane)
-        .await
-        .expect("the change is shown first");
-    assert!(clash.contains("실행 명령어"), "{clash}");
+    let clash = mcp_error(cx, pane).await.unwrap_or_default();
+    desk.expect(
+        "the name of the MCP value changed elsewhere",
+        clash.contains("실행 명령어"),
+    );
     desk.judge(
         "an MCP command changed elsewhere",
         &theirs,
@@ -653,7 +666,8 @@ async fn changing_other_mcp_servers(
     );
     pane.update(cx, |pane, cx| pane.save_mcp_server(cx))
         .expect("save again");
-    assert_eq!(mcp_error(cx, pane).await, None);
+    let failed = mcp_error(cx, pane).await;
+    desk.judge("saving the MCP server again", &json!(null), &json!(failed));
     theirs["command"] = json!("my-command");
     let last = desk.mcp_entries("proj-other");
     desk.judge(
@@ -667,7 +681,8 @@ async fn changing_other_mcp_servers(
         pane.delete_mcp_server(item, cx);
     })
     .expect("delete one MCP server");
-    assert_eq!(mcp_error(cx, pane).await, None);
+    let failed = mcp_error(cx, pane).await;
+    desk.judge("deleting one MCP server", &json!(null), &json!(failed));
     desk.judge(
         "every other MCP server after deleting one",
         &without(last, "files"),
@@ -717,25 +732,24 @@ async fn leaving_an_unsaved_file(
     pane.update(cx, |pane, _| pane.file_draft = typed(written))
         .expect("write in the shared instructions");
     open_file(cx, pane, &other).await;
-    assert_ne!(draft(cx), written, "each file shows its own text");
+    let own_text = draft(cx) != written;
+    desk.expect("the text of the other settings file", own_text);
     open_file(cx, pane, &shared).await;
     desk.judge(
         "text written in a settings file",
         &json!(written),
         &json!(draft(cx)),
     );
-    assert_eq!(
-        desk.server.ok("GET", shared_url, None),
-        stored,
-        "changing files writes nothing"
-    );
+    let after = desk.server.ok("GET", shared_url, None);
+    desk.judge("a settings file that was only left", &stored, &after);
     pane.update(cx, |pane, cx| pane.save_current_file(cx))
         .expect("save the shared instructions");
     idle_config(cx, pane).await;
-    assert_eq!(
-        desk.server.ok("GET", shared_url, None)["content"],
-        written,
-        "the kept text can be saved"
+    let after = desk.server.ok("GET", shared_url, None);
+    desk.judge(
+        "saving the text written in a settings file",
+        &json!(written),
+        &after["content"],
     );
 
     open_file(cx, pane, &other).await;
@@ -854,19 +868,30 @@ async fn changing_sub_agents(cx: &mut AsyncApp, desk: &mut Desk) {
     };
     elsewhere["maxConcurrency"] = json!(2);
     desk.set_sub_agents(&elsewhere);
-    assert!(
-        change_sub_agents(cx, desk, &pane, 3).await,
-        "the same value changed somewhere else is not overwritten"
+    let refused = change_sub_agents(cx, desk, &pane, 3).await;
+    desk.expect(
+        "the reason for a sub-agent value changed elsewhere",
+        refused,
     );
-    assert_eq!(desk.sub_agents(), elsewhere, "nothing was written");
-    assert_eq!(shown_most(cx), Some(2), "the latest value is shown");
+    let after = desk.sub_agents();
+    desk.judge(
+        "a sub-agent value changed somewhere else",
+        &elsewhere,
+        &after,
+    );
+    let shown = shown_most(cx);
+    desk.expect("the latest sub-agents on the screen", shown == Some(2));
+    desk.set_sub_agents(&elsewhere);
+    show(cx, &elsewhere);
 
     desk.relay.refuse("GET", &format!("/api/bots/{BOT}"));
     let refused = change_sub_agents(cx, desk, &pane, 3).await;
     desk.relay.allow_all();
-    assert!(refused, "unread sub-agents must not be saved");
-    assert_eq!(desk.sub_agents(), elsewhere, "nothing was written");
-    assert_eq!(shown_most(cx), Some(2), "the unsaved value is not shown");
+    desk.expect("the reason for unread sub-agents", refused);
+    let after = desk.sub_agents();
+    desk.judge("sub-agents that could not be read", &elsewhere, &after);
+    let shown = shown_most(cx);
+    desk.expect("the saved sub-agents on the screen", shown == Some(2));
 }
 
 async fn idle_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>) {
@@ -916,21 +941,23 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
     desk.relay.allow_all();
     let after = desk.vision();
     desk.judge("vision text that was never read", &json!(saved), &after);
-    assert!(refused, "the reason is shown");
-    assert!(
-        save_vision(cx, &pane).await,
-        "the first read does not overwrite the saved vision"
-    );
-    assert_eq!(desk.vision(), json!(saved), "nothing was written");
-    assert_eq!(shown(cx), unread, "the typed text stays on the screen");
-    assert!(!save_vision(cx, &pane).await, "saving again writes it");
-    assert_eq!(desk.vision(), json!(unread));
+    desk.expect("the reason for an unread vision", refused);
+    let refused = save_vision(cx, &pane).await;
+    desk.expect("the reason for a vision read late", refused);
+    let after = desk.vision();
+    desk.judge("vision text that was read late", &json!(saved), &after);
+    let typed_text = shown(cx) == unread;
+    desk.expect("the typed vision after a late read", typed_text);
+    let failed = save_vision(cx, &pane).await;
+    let after = desk.vision();
+    desk.expect("saving the vision again", !failed && after == json!(unread));
 
     desk.set_vision(saved);
     pane.update(cx, |pane, cx| pane.refresh(cx))
         .expect("read the vision again");
     idle_vision(cx, &pane).await;
-    assert_eq!(shown(cx), saved, "refreshing shows the saved vision");
+    let refreshed = shown(cx) == saved;
+    desk.expect("the saved vision after a refresh", refreshed);
     desk.set_vision(elsewhere);
     let mine = "# 목표\n이 화면에서 고친 글";
     let refused = write_vision(cx, &pane, mine).await;
@@ -940,13 +967,18 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
         &json!(elsewhere),
         &after,
     );
-    assert!(refused, "the reason is shown");
+    desk.expect("the reason for a vision changed elsewhere", refused);
     pane.update(cx, |pane, cx| pane.reload(cx))
         .expect("another action reads the project again");
     idle_vision(cx, &pane).await;
-    assert_eq!(shown(cx), mine, "the typed text stays on the screen");
-    assert!(!save_vision(cx, &pane).await, "saving again writes it");
-    assert_eq!(desk.vision(), json!(mine));
+    let typed_text = shown(cx) == mine;
+    desk.expect("the typed vision after another action", typed_text);
+    let failed = save_vision(cx, &pane).await;
+    let after = desk.vision();
+    desk.expect(
+        "saving over a changed vision",
+        !failed && after == json!(mine),
+    );
 
     let long = "가".repeat(100 * 1024);
     desk.set_vision(&long);
@@ -960,7 +992,7 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
         &json!(true),
         &json!(same),
     );
-    assert!(refused, "the reason is shown");
+    desk.expect("the reason for a vision that does not fit", refused);
 }
 
 pub fn run() {
