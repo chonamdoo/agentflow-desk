@@ -544,9 +544,22 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{good_opt}");
-    assert_eq!(good_opt["status"], "RUNNING");
-    assert_eq!(good_opt["selectedOption"], "오전 9시");
+    assert_eq!(st, StatusCode::CONFLICT, "{good_opt}");
+    assert_eq!(good_opt["error"]["code"], "action_unavailable");
+
+    let (st, still_waiting) = req_json(p, "GET", "/api/bots/approvals", None).await;
+    assert_eq!(st, StatusCode::OK, "{still_waiting}");
+    assert_eq!(still_waiting["cards"].as_array().unwrap().len(), 2);
+
+    let (st, denied_q1) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals/{ny_aid}/deny"),
+        Some(json!({ "reason": "operator_cancelled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{denied_q1}");
+    assert_eq!(denied_q1["status"], "denied");
 
     let (st, cancel_via_answer_route) = req_json(
         p,

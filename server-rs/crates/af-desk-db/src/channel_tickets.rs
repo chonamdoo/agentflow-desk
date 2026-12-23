@@ -1875,84 +1875,11 @@ impl DeskDb {
                     });
                 }
 
-                let bound_sha = expected_sha.unwrap_or(&row_payload_sha);
-                let bound_epoch = input.policy_epoch.unwrap_or(live_epoch);
-                let consumed = tx.execute(
-                    "UPDATE bot_approvals \
-                     SET status = 'consumed', \
-                         approved_at = COALESCE(approved_at, ?1), \
-                         consumed_at = ?1, \
-                         approved_by = COALESCE(NULLIF(approved_by, ''), ?2) \
-                     WHERE approval_id = ?3 \
-                       AND bot_id = ?4 \
-                       AND run_id = ?5 \
-                       AND action_class = 'resume_run' \
-                       AND payload_sha256 = ?6 \
-                       AND policy_epoch = ?7 \
-                       AND status IN ('pending', 'approved') \
-                       AND consumed_at IS NULL \
-                       AND expires_at > ?1",
-                    params![
-                        now,
-                        actor,
-                        approval_id,
-                        bot_id,
-                        run_id,
-                        bound_sha,
-                        bound_epoch
-                    ],
-                )?;
-                if consumed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "resume_approval_not_usable",
-                        message: "Resume approval CAS consumption failed".to_string(),
-                    });
-                }
-
-                let resumed = tx.execute(
-                    "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?3 \
-                     WHERE run_id = ?1 AND bot_id = ?2 AND state = 'NEEDS_YOU'",
-                    params![run_id, bot_id, now],
-                )?;
-                if resumed != 1 {
-                    return Err(DbError::NotFound {
-                        code: "needs_you_run_not_found",
-                        message: "No matching NEEDS_YOU bot run found".to_string(),
-                    });
-                }
-
-                let _ = tx.execute(
-                    "UPDATE bot_pending_actions \
-                     SET status = 'executed', result_json = ?2, updated_at = ?3 \
-                     WHERE approval_id = ?1 AND status = 'waiting'",
-                    params![
-                        approval_id,
-                        serde_json::to_string(&json!({ "selectedOption": selected }))?,
-                        now,
-                    ],
-                );
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot_run.needs_you.resumed",
-                    &json!({
-                        "botId": bot_id,
-                        "runId": run_id,
-                        "approvalId": approval_id,
-                        "selectedOption": selected,
-                        "payloadSha256": bound_sha,
-                        "policyEpoch": live_epoch,
-                        "actor": actor,
-                    }),
-                )?;
-                Ok(json!({
-                    "ok": true,
-                    "kind": "answer",
-                    "runId": run_id,
-                    "approvalId": approval_id,
-                    "selectedOption": selected,
-                    "status": "RUNNING",
-                }))
+                Err(DbError::Conflict {
+                    code: "action_unavailable",
+                    message: "This run stopped when the host moved and cannot continue. Cancel it and ask the bot again."
+                        .to_string(),
+                })
             })
         })
     }
