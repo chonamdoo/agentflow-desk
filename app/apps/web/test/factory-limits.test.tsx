@@ -128,7 +128,11 @@ describe("factory settings in the autonomy dialog", () => {
     const files = screen.getByLabelText("Most files changed") as HTMLInputElement;
     expect(files.value).toBe("50");
     expect(files.placeholder).toBe("No limit");
-    expect((screen.getByLabelText("PRs open at most") as HTMLInputElement).value).toBe("2");
+    const openPrs = screen.getByLabelText("PRs open at most") as HTMLInputElement;
+    expect(openPrs.value).toBe("2");
+    fireEvent.change(openPrs, { target: { value: "9999999999" } });
+    fireEvent.blur(openPrs);
+    expect(screen.getByText("The most is 4294967295.")).toBeTruthy();
     expect(screen.getByText(/Lockfiles and generated files don't count/)).toBeTruthy();
 
     fireEvent.change(lines, { target: { value: "" } });
@@ -143,7 +147,7 @@ describe("factory settings in the autonomy dialog", () => {
       limits: {
         autoMerge: false,
         trustedAuthors: ["octocat", "my-teammate"],
-        maxOpenPrs: 2,
+        maxOpenPrs: NO_SIZE_LIMIT,
         maxReviewableLines: NO_SIZE_LIMIT,
         maxReviewableFiles: 120,
       },

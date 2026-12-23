@@ -197,6 +197,10 @@ function parseOptionalTimestamp(v: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
+function factoryWip(openPrs: number, { maxOpenPrs }: FactoryLimits) {
+  return { openPrs, limit: Math.max(1, maxOpenPrs), holding: openPrs >= maxOpenPrs };
+}
+
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
   const parsed = FactoryLimits.safeParse(fromServerLimitNames(raw));
   return parsed.success ? parsed.data : FactoryLimits.parse({});
@@ -443,7 +447,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     globalKillSwitch,
     limits,
     tuning,
-    wip: { openPrs, limit: Math.max(1, limits.maxOpenPrs), holding: openPrs >= limits.maxOpenPrs },
+    wip: factoryWip(openPrs, limits),
     spotChecks,
     spendToday,
     startThrottle,
@@ -551,6 +555,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       return FactoryStatus.parse({
         ...parsed,
         limits,
+        wip: factoryWip(parsed.wip.openPrs, limits),
         killSwitch,
         globalKillSwitch,
         loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,

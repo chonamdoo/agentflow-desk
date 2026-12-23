@@ -248,6 +248,7 @@ export function LimitsEditor({
           <NumberField
             id={`${id}-open-prs`}
             min={1}
+            max={NO_SIZE_LIMIT}
             value={limits.maxOpenPrs}
             onChange={(maxOpenPrs) => onChange({ ...limits, maxOpenPrs })}
             className="text-[length:var(--t-ui)]"
@@ -309,6 +310,7 @@ export function LimitsEditor({
               id={`${id}-lines`}
               optional
               min={1}
+              max={NO_SIZE_LIMIT}
               value={sizeLimit(limits.maxReviewableLines)}
               placeholder="No limit"
               onChange={(lines) =>
@@ -326,6 +328,7 @@ export function LimitsEditor({
               id={`${id}-files`}
               optional
               min={1}
+              max={NO_SIZE_LIMIT}
               value={sizeLimit(limits.maxReviewableFiles)}
               placeholder="No limit"
               onChange={(files) =>

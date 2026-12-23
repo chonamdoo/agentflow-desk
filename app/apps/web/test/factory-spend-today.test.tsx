@@ -278,10 +278,11 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
       items: [item("1", "verifying"), item("2", "building"), item("3", "queued")],
       worker: { attached: true, reason: "" },
     };
+    let saved: object = limits;
     const get = async <T,>(path: string, parse?: (v: unknown) => T) => {
       const raw = path.endsWith("/factory")
         ? body
-        : { projects: [{ id: storefront.id, factoryLimits: limits }] };
+        : { projects: [{ id: storefront.id, factoryLimits: saved }] };
       return parse ? parse(raw) : (raw as T);
     };
     const expected = {
@@ -296,6 +297,10 @@ describe("Factory spendToday scalar alignment (G-23)", () => {
     const status = await httpFactoryApi({ get } as unknown as Fetcher).status(storefront.id);
     expect(status.limits).toMatchObject(expected);
     expect(status.wip).toMatchObject({ openPrs: 1, limit: 1, holding: true });
+    saved = { ...limits, maxOpenPrs: 5 };
+    const raised = await httpFactoryApi({ get } as unknown as Fetcher).status(storefront.id);
+    expect(raised.limits.maxOpenPrs).toBe(5);
+    expect(raised.wip).toMatchObject({ openPrs: 1, limit: 5, holding: false });
     expect(Project.parse({ ...storefront, factoryLimits: limits }).factoryLimits).toMatchObject(
       expected,
     );
