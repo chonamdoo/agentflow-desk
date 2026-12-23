@@ -1109,6 +1109,7 @@ object DeskMappers {
             messages = messages,
             subagents = validatedSubagents,
             completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
+            automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
         )
     }
 

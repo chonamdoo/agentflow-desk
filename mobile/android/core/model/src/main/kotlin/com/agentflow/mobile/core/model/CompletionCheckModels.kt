@@ -12,6 +12,13 @@ data class CompletionCheckFailure(
 )
 
 @Immutable
+data class AutomaticReturn(
+    val id: String,
+    val number: Int? = null,
+    val afterMessageId: String? = null,
+)
+
+@Immutable
 data class CompletionCheck(
     val id: String,
     val state: String? = null,

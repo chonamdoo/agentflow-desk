@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -63,6 +64,26 @@ object CompletionCheckMapper {
             )
         }
         return checks.values.toImmutableList()
+    }
+
+    fun automaticReturns(
+        sortedItems: List<SessionItemDto>,
+        messageIdsByIndex: Map<Int, String>,
+        automaticTurnIds: Set<String>,
+        sessionId: String,
+    ): ImmutableList<AutomaticReturn> {
+        val orders = sortedItems.mapNotNull(::checkObject).map(::autoTurnIds)
+        val returns = linkedMapOf<String, AutomaticReturn>()
+        var lastMessageId: String? = null
+        sortedItems.forEachIndexed { index, entry ->
+            lastMessageId = messageIdsByIndex[index] ?: lastMessageId
+            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) return@forEachIndexed
+            if (!isAutomaticMessage(entry, automaticTurnIds)) return@forEachIndexed
+            val id = (entry.item as? JsonObject)?.get("id").text() ?: "${entry.turnId}-${entry.position}"
+            val place = orders.map { it.indexOf(entry.turnId) }.lastOrNull { it >= 0 }
+            if (id !in returns) returns[id] = AutomaticReturn(id, place?.plus(1), lastMessageId)
+        }
+        return returns.values.toImmutableList()
     }
 
     private fun checkObject(entry: SessionItemDto): JsonObject? =
