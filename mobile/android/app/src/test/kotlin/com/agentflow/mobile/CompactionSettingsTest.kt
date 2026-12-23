@@ -176,11 +176,11 @@ class CompactionSettingsTest {
     }
 
     @Test
-    fun aReadonlyDeviceSeesTheValuesAndIsSentToTheMac() {
+    fun aReadonlyDeviceSeesTheValuesAndHowToGetPermission() {
         compaction = """{"idleCompactEnabled":true,"idleCompactMinUsedPercent":60}"""
         open(writable = false)
         awaitText("60% 이상.")
-        compose.onNodeWithText("Mac에서 바꾸기").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("보기 전용").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("compaction-idle-switch").assertIsOn().assertIsNotEnabled()
         compose.onNodeWithTag("compaction-auto").assertHasNoClickAction()
         compose.onNodeWithTag("compaction-idle-percent").assertHasNoClickAction()
@@ -193,7 +193,7 @@ class CompactionSettingsTest {
         open()
         awaitText("모델에 맡겨요.")
         compose.onNodeWithTag("compaction-idle-switch").performScrollTo().performClick()
-        awaitText("Mac에서 바꿔 주세요.")
+        awaitText("승인·검토 권한으로 다시 연결해 주세요.")
         compose.onNodeWithTag("compaction-idle-switch").assertIsOff()
         patchStatus = 200
         keepsChanges = false
