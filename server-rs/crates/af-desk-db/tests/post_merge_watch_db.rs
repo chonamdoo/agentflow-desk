@@ -90,6 +90,7 @@ impl Fixture {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data: StageData::Ready {
                 run: "run-7".to_string(),

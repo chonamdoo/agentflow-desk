@@ -4,6 +4,7 @@ pub mod attach_inbox;
 pub mod attach_plan;
 pub mod cli;
 pub(crate) mod cli_capabilities;
+pub mod coding_worker;
 pub mod completion_receipt;
 pub mod compositions;
 pub mod conflict_inbox;
