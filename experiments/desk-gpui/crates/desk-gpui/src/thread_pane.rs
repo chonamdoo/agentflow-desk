@@ -1655,6 +1655,10 @@ pub(crate) struct InspectWorkflow(pub Option<String>);
 
 impl gpui::EventEmitter<InspectWorkflow> for ThreadPane {}
 
+pub(crate) struct OpenTodoList;
+
+impl gpui::EventEmitter<OpenTodoList> for ThreadPane {}
+
 pub(crate) struct ModelPickerSelectionUpdated;
 
 impl gpui::EventEmitter<ModelPickerSelectionUpdated> for ThreadPane {}
@@ -2046,6 +2050,7 @@ pub struct ThreadPane {
     suppress_empty_placeholder: bool,
     in_work_session: bool,
     split_offered: bool,
+    todo_list_opens: bool,
     pub(crate) send_held_by_modal: bool,
 }
 
@@ -2249,6 +2254,7 @@ impl ThreadPane {
             suppress_empty_placeholder: false,
             in_work_session: false,
             split_offered: false,
+            todo_list_opens: false,
             send_held_by_modal: false,
         }
     }
@@ -2256,6 +2262,13 @@ impl ThreadPane {
     pub fn set_split_offered(&mut self, offered: bool, cx: &mut Context<Self>) {
         if self.split_offered != offered {
             self.split_offered = offered;
+            cx.notify();
+        }
+    }
+
+    pub fn set_todo_list_opens(&mut self, opens: bool, cx: &mut Context<Self>) {
+        if self.todo_list_opens != opens {
+            self.todo_list_opens = opens;
             cx.notify();
         }
     }
@@ -2363,7 +2376,7 @@ impl ThreadPane {
         &self.work_items
     }
 
-    fn insert_unfinished_work_items_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn write_unfinished_work_items(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = build_unfinished_work_items_resume_prompt(self.visible_work_items())
         else {
             return;
@@ -2371,7 +2384,6 @@ impl ThreadPane {
         self.search_focused = false;
         self.composer.clear();
         self.composer.replace_text_in_range(None, &prompt);
-        self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -2514,7 +2526,8 @@ impl ThreadPane {
                     .text_color(resume_fg)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.insert_unfinished_work_items_prompt(window, cx);
+                        this.write_unfinished_work_items(cx);
+                        this.focus_handle.focus(window);
                     }))
                     .child("남은 작업 이어서 하기"),
             );
@@ -7712,6 +7725,7 @@ impl Render for ThreadPane {
                                 mention_candidates,
                                 on_open_image_preview,
                                 on_open_loopback_url,
+                                todo_list_opens,
                                 workspace_root,
                                 streaming_md_cache,
                                 layout_probe,
@@ -7774,6 +7788,7 @@ impl Render for ThreadPane {
                                     pane.mention_candidates.clone(),
                                     pane.on_open_image_preview.clone(),
                                     pane.on_open_loopback_url.clone(),
+                                    pane.todo_list_opens,
                                     pane.workspace_root.clone(),
                                     pane.streaming_md_cache.clone(),
                                     pane.layout_probe.clone(),
@@ -7784,6 +7799,7 @@ impl Render for ThreadPane {
                             };
                             let row_palette = ThemePalette::for_mode(mode);
                             let media_callbacks = ThreadMediaCallbacks {
+                                todo_list_opens,
                                 on_open_image_preview,
                                 on_open_loopback_url,
                                 workspace_root,
@@ -9001,6 +9017,7 @@ impl Render for ThreadPane {
 }
 
 struct ThreadMediaCallbacks {
+    todo_list_opens: bool,
     on_open_image_preview: Option<OpenImagePreviewHandler>,
     on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
     workspace_root: Option<PathBuf>,
@@ -9086,7 +9103,8 @@ fn render_thread_item(
             evidence_row,
         ),
         ThreadRoleKind::TodoList(list) => {
-            render_todo_row(ix, item, list, palette, pane, layout_probe)
+            let opens = media_callbacks.todo_list_opens;
+            render_todo_row(ix, item, list, opens, palette, pane, layout_probe)
         }
         ThreadRoleKind::Other => render_other_row(
             ix,
@@ -9104,15 +9122,22 @@ fn render_todo_row(
     ix: usize,
     item: &ThreadItemView,
     list: &TodoList,
+    opens: bool,
     palette: &'static ThemePalette,
     pane: Entity<ThreadPane>,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
 ) -> AnyElement {
     let message_text = item.body.clone();
     let item_id = item.id.clone();
+    let open_list = opens.then(|| {
+        let pane = pane.clone();
+        todo_list::open_button(ix, palette).on_click(move |_, _, cx| {
+            pane.update(cx, |_, cx| cx.emit(OpenTodoList));
+        })
+    });
     centered_reading_row(
         div().w_full().py(px(space::S1U)).child(
-            todo_list::render_card(list, palette, layout_probe)
+            todo_list::render_card(list, open_list, palette, layout_probe)
                 .id(("thread-todo", ix))
                 .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();

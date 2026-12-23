@@ -406,6 +406,7 @@ impl WorkRequestView {
                     "무엇을 고치면 될지 적어 주세요"
                 }
                 .to_string(),
+                single_line: false,
                 palette,
                 on_change: Arc::new(move |typed, cx| {
                     on_type(&type_id, WorkRequestAction::Type(typed), cx);

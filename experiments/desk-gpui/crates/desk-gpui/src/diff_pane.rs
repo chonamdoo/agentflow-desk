@@ -279,7 +279,7 @@ impl DiffPane {
                 },
             )
         });
-        let work_panel = cx.new(|_| WorkPanel::new());
+        let work_panel = cx.new(WorkPanel::new);
         cx.observe(&workbench_git, |this: &mut Self, _, cx| {
             this.sync_work_prs(cx)
         })

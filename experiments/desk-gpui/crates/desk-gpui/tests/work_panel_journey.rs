@@ -30,6 +30,9 @@ use crate::work_request::{WorkAnswer, WorkRequestBody};
 use crate::work_request_card::WorkRequestAction;
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/work_panel_todos.rs"]
+mod todos;
+
 const WAIT: Duration = Duration::from_secs(20);
 const WINDOW_HEIGHT: f32 = 900.0;
 const MODEL: &str = "claude-sonnet-4-6";
@@ -316,6 +319,7 @@ fn write_rules(provider: &Provider, head: &str) {
         json!([]),
         "확인할 결과가 두 개 있어요.",
     );
+    todos::write_rules(provider);
 }
 
 struct Server<'a> {
@@ -1049,6 +1053,17 @@ async fn a_result_is_chosen(stage: &mut Stage<'_>, world: &World<'_>) -> Result<
         &["session-question-card"],
     )?;
     stage.capture("3-result-in-the-task-conversation")?;
+    stage
+        .until("the steps the task's AI wrote", |app, cx| {
+            let panel = app.diff_pane.read(cx).work_panel.read(cx);
+            let todo = panel.todo.read(cx).view();
+            todo.session == session
+                && todo
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.entries.len() == 2)
+        })
+        .await?;
     let listed = stage.swarm_commands()?;
     check(
         !listed.iter().any(|listed| listed == APP_SWARM),
@@ -1331,6 +1346,8 @@ async fn run_journey(
     the_flag_turns_the_feature_on(stage, world, backend).await?;
     other_conversations_keep_the_provider_command(stage, world).await?;
     println!("work_panel_journey: provider command outside the PM conversation PASSED");
+    todos::todos_live_in_the_panel(stage, world).await?;
+    println!("work_panel_journey: todos in the panel PASSED");
     a_plan_is_asked_and_approved(stage, world).await?;
     println!("work_panel_journey: plan and approve PASSED");
     a_result_is_chosen(stage, world).await?;

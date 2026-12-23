@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
+use desk_protocol::todo_items::{NewTodo, TodoChange};
 use desk_protocol::work_tasks::WorkTaskControl;
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
@@ -42,19 +43,19 @@ use desk_protocol::{
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
     SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    SessionWorkItemsResponse, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -511,6 +512,10 @@ pub enum BackendMsg {
         session_id: String,
         request_seq: u64,
         result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
+    },
+    WorkItemChangesLoaded {
+        request: u64,
+        result: Result<Vec<TodoChange>, String>,
     },
     ChatSendFinished {
         request: u64,
@@ -3164,15 +3169,20 @@ impl BackendController {
         });
     }
 
-    pub fn load_session_work_items(&self, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
+    fn request_work_items<Answer>(
+        &self,
+        session_id: String,
+        ask: impl FnOnce(DeskClient, String) -> Answer,
+    ) -> Option<u64>
+    where
+        Answer: Future<Output = Result<SessionWorkItemsResponse, DeskError>> + Send + 'static,
+    {
+        let client = self.client_slot.lock().expect("client").clone()?;
         let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.ui_tx.clone();
+        let answer = ask(client, session_id.clone());
         self.runtime.spawn(async move {
-            let res = client
-                .get_session_work_items(&session_id)
+            let result = answer
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
                 .map_err(|e| format_work_item_error_ko(&e));
@@ -3180,9 +3190,16 @@ impl BackendController {
                 .send(BackendMsg::WorkItemsUpdated {
                     session_id,
                     request_seq,
-                    result: res,
+                    result,
                 })
                 .await;
+        });
+        Some(request_seq)
+    }
+
+    pub fn load_session_work_items(&self, session_id: String) {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client.get_session_work_items(&session_id).await
         });
     }
 
@@ -3192,14 +3209,9 @@ impl BackendController {
         item_id: String,
         status: String,
         evidence_ref: Option<String>,
-    ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
+    ) -> Option<u64> {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client
                 .transition_session_work_item(
                     &session_id,
                     &item_id,
@@ -3207,14 +3219,27 @@ impl BackendController {
                     evidence_ref.as_deref(),
                 )
                 .await
-                .map(|resp| (resp.work_items, resp.seq))
+        })
+    }
+
+    pub fn add_work_item(&self, session_id: String, todo: NewTodo) -> Option<u64> {
+        self.request_work_items(session_id, |client, session_id| async move {
+            client.add_session_work_item(&session_id, &todo).await
+        })
+    }
+
+    pub fn load_work_item_changes(&self, session_id: String, request: u64) {
+        let Some(client) = self.live_client() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .session_work_item_changes(&session_id)
+                .await
                 .map_err(|e| format_work_item_error_ko(&e));
             let _ = tx
-                .send(BackendMsg::WorkItemsUpdated {
-                    session_id,
-                    request_seq,
-                    result: res,
-                })
+                .send(BackendMsg::WorkItemChangesLoaded { request, result })
                 .await;
         });
     }

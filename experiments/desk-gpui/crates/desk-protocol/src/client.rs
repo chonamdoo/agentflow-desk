@@ -2132,7 +2132,7 @@ fn parse_archived_sessions_page(
     Ok((sessions, cursor))
 }
 
-fn parse_work_items_response(
+pub(crate) fn parse_work_items_response(
     value: serde_json::Value,
 ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
     let items_val = value.get("workItems").ok_or_else(|| {

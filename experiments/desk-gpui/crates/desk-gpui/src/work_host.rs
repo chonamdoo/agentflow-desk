@@ -13,8 +13,8 @@ use crate::diff_pane::InspectorTab;
 use crate::selectable_text::SharedChatTextSelection;
 use crate::swarm_batches::SwarmBatchPresentation;
 use crate::theme::{ThemePalette, radius, space, work_panel_layout};
-use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
-use crate::todo_list::TodoList;
+use crate::todo_host::TodoHost;
+use crate::todo_section::TodoView;
 use crate::work_board::{
     PM_ROLE, WorkBoardRequest, WorkBoardState, board_owner, pm_work_tasks_available,
 };
@@ -36,18 +36,13 @@ pub(crate) struct WorkHost {
     resume_error: Option<(String, String)>,
     narrow: bool,
     folded_list_open: bool,
+    todo_opened_for: Option<String>,
     folded_list_height: f32,
     requests: WorkRequestState,
     requests_height: f32,
     request_focus: HashMap<String, (FocusHandle, FocusHandle)>,
     request_selection: SharedChatTextSelection,
-}
-
-fn latest_todo(items: &[ThreadItemView]) -> Option<Arc<TodoList>> {
-    items.iter().rev().find_map(|item| match &item.role_kind {
-        ThreadRoleKind::TodoList(list) => Some(Arc::clone(list)),
-        _ => None,
-    })
+    pub(crate) todo: TodoHost,
 }
 
 fn epoch_ms_now() -> i64 {
@@ -91,6 +86,7 @@ impl DeskApp {
     }
 
     pub(crate) fn index_work_sessions(&mut self, snapshot: &Snapshot) {
+        self.work.todo.index_sessions(snapshot);
         let sessions = || {
             snapshot
                 .sessions
@@ -396,11 +392,17 @@ impl DeskApp {
     }
 
     pub(crate) fn push_work_view(&mut self, cx: &mut Context<Self>) {
-        let view = self.work_tasks_enabled().then(|| WorkPanelView {
+        let available = self.work_tasks_enabled();
+        let todo = if available {
+            self.todo_view(cx)
+        } else {
+            TodoView::default()
+        };
+        let view = available.then(|| WorkPanelView {
             board: self.work.board.board().cloned(),
             viewing: self.active_session_id.clone().unwrap_or_default(),
             unread: self.work.board.unread(),
-            todo: latest_todo(&self.thread_pane.read(cx).items),
+            todo,
             error: self.work.board.error().map(str::to_string),
             now_ms: epoch_ms_now(),
             registry: Arc::new(self.provider_registry.clone()),
@@ -412,8 +414,10 @@ impl DeskApp {
                 .as_ref()
                 .is_some_and(|board| board.task_for_session(&view.viewing).is_some())
         });
-        self.thread_pane
-            .update(cx, |pane, cx| pane.set_in_work_session(in_work_session, cx));
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_in_work_session(in_work_session, cx);
+            pane.set_todo_list_opens(available, cx);
+        });
         self.sync_split_command(cx);
         self.diff_pane
             .update(cx, |pane, cx| pane.set_work_view(view, cx));
@@ -452,16 +456,22 @@ impl DeskApp {
     }
 
     pub(crate) fn folded_work_list_visible(&self, cx: &App) -> bool {
-        self.work.folded_list_open && self.work_panel_folded(cx) && self.shows_work_cards()
+        self.work_panel_folded(cx)
+            && if self.shows_work_cards() {
+                self.work.folded_list_open
+            } else {
+                self.center_mode == CenterMode::Project
+                    && self.active_session_id.is_some()
+                    && self.work.todo_opened_for == self.active_session_id
+            }
     }
 
     pub(crate) fn toggle_folded_work_list(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.work_panel_folded(cx) {
             return false;
         }
-        if self.shows_work_cards() {
-            self.work.folded_list_open = !self.work.folded_list_open;
-            cx.notify();
+        if self.shows_work_cards() || self.folded_work_list_visible(cx) {
+            self.open_folded_work_list(cx);
             return true;
         }
         self.unfold_to_changes(cx);
@@ -502,8 +512,19 @@ impl DeskApp {
         let close = self.folded_work_list_visible(cx);
         self.diff_pane
             .update(cx, |pane, cx| pane.set_tab(InspectorTab::Work, cx));
-        self.work.folded_list_open = !close;
+        if self.shows_work_cards() {
+            self.work.folded_list_open = !close;
+        } else {
+            self.work.todo_opened_for = self.active_session_id.clone().filter(|_| !close);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn open_todo_list(&mut self, cx: &mut Context<Self>) {
+        let panel = self.diff_pane.read(cx).work_panel.clone();
+        let todo = panel.read(cx).todo.clone();
+        todo.update(cx, |todo, cx| todo.unfold(cx));
+        self.open_work_panel(cx);
     }
 
     pub(crate) fn open_work_panel(&mut self, cx: &mut Context<Self>) {
@@ -533,18 +554,17 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if !self.shows_work_cards() {
+        let list_open = self.folded_work_list_visible(cx);
+        let divided = self.shows_work_cards();
+        if !divided && !list_open {
             return None;
         }
-        let board = self.work.board.board()?;
-        let viewing = self.active_session_id.as_deref()?;
         let app = cx.entity();
         let frame = div()
             .w_full()
             .flex_shrink_0()
             .px(px(space::S4U))
             .pt(px(space::S3U));
-        let list_open = self.folded_work_list_visible(cx);
         let folded_list = list_open.then(|| {
             div()
                 .w_full()
@@ -558,6 +578,11 @@ impl DeskApp {
                 .border_color(rgba(palette.line))
                 .child(self.diff_pane.read(cx).work_panel.clone())
         });
+        if !divided {
+            return Some(frame.children(folded_list));
+        }
+        let board = self.work.board.board()?;
+        let viewing = self.active_session_id.as_deref()?;
         let in_pm_conversation = viewing == board.session_id;
         let requests = (!list_open)
             .then(|| self.render_work_requests(viewing, in_pm_conversation, palette, cx))

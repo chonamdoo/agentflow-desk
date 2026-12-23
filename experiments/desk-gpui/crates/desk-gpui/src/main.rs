@@ -93,7 +93,9 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
+mod todo_host;
 pub(crate) mod todo_list;
+pub(crate) mod todo_section;
 mod ui_components;
 pub(crate) mod work_board;
 mod work_host;
@@ -4063,6 +4065,11 @@ impl DeskApp {
         .detach();
         cx.subscribe(
             &thread_pane,
+            |this, _, _: &thread_pane::OpenTodoList, cx| this.open_todo_list(cx),
+        )
+        .detach();
+        cx.subscribe(
+            &thread_pane,
             |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
                 this.sync_thread_model_picker(cx);
             },
@@ -5775,6 +5782,9 @@ impl DeskApp {
             this.on_work_panel_event(event, cx);
         })
         .detach();
+        let todo = work_panel.read(cx).todo.clone();
+        cx.subscribe(&todo, |this, _, event, cx| this.on_todo_event(event, cx))
+            .detach();
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -11164,6 +11174,7 @@ impl DeskApp {
                 request_seq,
                 result,
             } => {
+                let from_panel = self.finish_todo_request(request_seq, result.as_ref().err(), cx);
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
@@ -11180,7 +11191,9 @@ impl DeskApp {
                                 cx.notify();
                             }
                         });
+                        self.push_work_view(cx);
                     }
+                    Err(_) if from_panel => {}
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
                             if pane.accepts_work_items_error(&session_id, request_seq) {
@@ -11190,6 +11203,9 @@ impl DeskApp {
                         });
                     }
                 }
+            }
+            BackendMsg::WorkItemChangesLoaded { request, result } => {
+                self.finish_todo_changes(request, result, cx);
             }
             BackendMsg::ChatSendFinished { request, result } => {
                 let blocked_by_pre_send = self
