@@ -167,6 +167,11 @@ final class HostedScreen {
         return true
     }
 
+    func labels() -> [String] {
+        settle()
+        return elements().compactMap { ($0 as AnyObject).accessibilityLabel?() }
+    }
+
     func shows(_ text: String) -> Bool {
         elements().contains {
             let element = $0 as AnyObject
@@ -178,7 +183,16 @@ final class HostedScreen {
         elements().compactMap { ($0 as AnyObject).accessibilityIdentifier?() }.filter { !$0.isEmpty }
     }
 
+    func texts() -> [String] {
+        elements().compactMap { $0 as? NSObject }.flatMap { object in
+            ["accessibilityLabel", "accessibilityValue"].compactMap { key in
+                object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) as? String : nil
+            }
+        }
+    }
+
     func close() {
+        window.sheets.forEach { window.endSheet($0) }
         window.close()
         Self.setAccessibilityTree(enabled: false)
     }
@@ -186,6 +200,7 @@ final class HostedScreen {
     private func elements() -> [NSAccessibilityElementProtocol] {
         var found: [NSAccessibilityElementProtocol] = []
         var queue: [Any] = [window]
+        queue += window.sheets as [Any]
         while !queue.isEmpty {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }
