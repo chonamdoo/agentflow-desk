@@ -1,4 +1,4 @@
-import { isSideChatSession, type UiLanguage } from "@codeden/contracts";
+import type { UiLanguage } from "@codeden/contracts";
 import { Link, useParams } from "@tanstack/react-router";
 import {
   ChartPie,
@@ -53,9 +53,7 @@ function RecentSessions({ close }: { close: () => void }) {
   const { data, isError } = useSnapshot();
   const { t } = useI18n();
   const recent = data?.sessions
-    .filter(
-      (session) => session.role === "agent" && !session.archivedAt && !isSideChatSession(session),
-    )
+    .filter((session) => session.role === "agent" && !session.archivedAt)
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     .slice(0, 10);
   return (

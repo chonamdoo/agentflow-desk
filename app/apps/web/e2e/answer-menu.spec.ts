@@ -112,10 +112,22 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
     await page.screenshot({ path: info.outputPath("side-narrow.png"), animations: "disabled" });
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto(`${server.url}/projects/${project.id}`);
-    await expect(page.getByText("남은 자리", { exact: false }).first()).toBeVisible();
-    await expect(page.getByText("마감일이 없으면?")).toHaveCount(0);
-    await expect(page.getByText("Side chat")).toHaveCount(0);
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
+    expect(titles).toHaveLength(2);
+    for (const title of titles) {
+      await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
+    }
+    await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByText(titles[0] as string)
+        .first(),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
+    await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

@@ -115,7 +115,7 @@ describe("answer menu", () => {
     expect(quoteAnswer("가".repeat(5_000), "").length).toBeLessThan(2_010);
   });
 
-  it("asks on the side from that answer and keeps it out of the chat list", async () => {
+  it("asks on the side from that answer and lists it with the other chats", async () => {
     const { client, session } = await setup();
     const start = vi.spyOn(client, "startSideChat");
     renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
@@ -128,9 +128,7 @@ describe("answer menu", () => {
     const opened = useLayoutStore.getState().sideChat?.sessionId as string;
     const listed = (await client.getSnapshot()).sessions;
     expect(listed.some((s) => s.id === opened)).toBe(true);
-    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).not.toContain(
-      opened,
-    );
+    expect(activeSessions(listed, session.projectId as string).map((s) => s.id)).toContain(opened);
   });
 
   it("opens the side chat that has no question yet instead of making another", async () => {
