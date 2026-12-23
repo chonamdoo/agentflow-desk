@@ -30,6 +30,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
+  localTzOffsetMinutes,
   money,
   PROVIDER_NAMES,
   quotaPeriod,
@@ -48,6 +49,7 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { useBotsStatus } from "./bots-status";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
 
@@ -60,8 +62,8 @@ function useDisplayedSocket() {
 
 export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
-  const project = useProject(params.projectId);
   const routeSession = useSession(params.sessionId);
+  const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
@@ -73,6 +75,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
   const [actionsOpen, setActionsOpen] = useState(false);
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
+  const showRouteTitle = !project || Boolean(routeSession);
 
   const botsStatus = useBotsStatus(enableLiveEstopStatus, 15_000);
 
@@ -107,24 +110,19 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
-        <span
-          data-testid="ambient-route-title"
-          className="min-w-0 truncate text-[length:var(--t-title)] font-bold tracking-[-0.02em] text-[var(--fg)]"
-          title={project && !routeSession ? project.name : routeTitle}
-        >
-          {project && !routeSession ? (
-            <Link
-              to="/projects/$projectId"
-              params={{ projectId: project.id }}
-              title={project.name}
-              className="hover:underline"
-            >
-              {project.name}
-            </Link>
-          ) : (
-            routeTitle
-          )}
-        </span>
+        {project ? <ProjectTitleMenu project={project} /> : null}
+        {showRouteTitle ? (
+          <span
+            data-testid="ambient-route-title"
+            className={cn(
+              "min-w-0 truncate text-[length:var(--t-title)] tracking-[-0.02em]",
+              project ? "font-medium text-[var(--fg2)]" : "font-bold text-[var(--fg)]",
+            )}
+            title={routeTitle}
+          >
+            {routeTitle}
+          </span>
+        ) : null}
         {estopActive ? (
           <span
             data-testid="ambient-estop-latched"
@@ -393,12 +391,6 @@ function localIsoDate(now = new Date()): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-}
-
-export function localTzOffsetMinutes(now = new Date()): number {
-  const offset = -now.getTimezoneOffset();
-  if (!Number.isFinite(offset)) return 0;
-  return Math.max(-840, Math.min(840, Math.trunc(offset)));
 }
 
 export function resolveTodayCostStatus(totals: UsageTotals): UsageCostStatus {
@@ -685,7 +677,7 @@ export function AmbientStatusFooter({
                     quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
               const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
               const resetNote = quota.resetsAt
-                ? t("ambient.resets", { time: until(quota.resetsAt) })
+                ? t("ambient.resets", { time: until(quota.resetsAt, lang) })
                 : "";
               const titleText =
                 quota.remainingPercent !== null

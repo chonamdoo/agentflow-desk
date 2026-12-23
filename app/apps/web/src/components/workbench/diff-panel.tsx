@@ -41,6 +41,7 @@ import {
 } from "@/lib/diff-review";
 import { relatedSessions } from "@/lib/fork-origin";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
@@ -97,6 +98,7 @@ function restoreTarget(scope: DiffScope): Omit<RestoreFilesRequest, "paths"> | n
  * sessions (§9, §12.3).
  */
 export function DiffPanel({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const theme = useResolvedTheme();
@@ -255,7 +257,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 onSelect={() => setScope({ kind: "turn", turnId: t.id })}
               >
                 <span className="flex-1">{t.label}</span>
-                <span className="text-2xs text-muted-foreground">{ageShort(t.at)}</span>
+                <span className="text-2xs text-muted-foreground">{ageShort(t.at, lang)}</span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>

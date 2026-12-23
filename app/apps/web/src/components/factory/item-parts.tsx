@@ -145,7 +145,7 @@ export function CheckRow({ check }: { check: MergeCheck }) {
           </p>
         ) : null}
       </div>
-      <span className="shrink-0 font-mono text-3xs text-fg4">{ago(check.at)}</span>
+      <span className="shrink-0 font-mono text-3xs text-fg4">{ago(check.at, "en")}</span>
     </div>
   );
 }
