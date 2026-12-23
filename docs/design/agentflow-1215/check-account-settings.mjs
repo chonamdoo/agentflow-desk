@@ -37,8 +37,8 @@ try {
       await click("close");
       if (mobile) {
         assert.equal(await view.locator('#acProject').count(), 0);
-        await click("add:AGY");
-        assert.match(await dialog.innerText(), /공식 AGY CLI/);
+        await click("add:Antigravity");
+        assert.match(await dialog.innerText(), /공식 Antigravity CLI/);
         await click("close");
         await click("add:Claude");
         assert.match(await dialog.innerText(), /Studio Mac/);

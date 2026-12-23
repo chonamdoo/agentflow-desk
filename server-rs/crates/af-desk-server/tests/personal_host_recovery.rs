@@ -1033,22 +1033,24 @@ async fn start_server_binary(root: &Path, migrations: &Path) -> (Option<i32>, St
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
     }
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
-        .arg(&token_path)
-        .arg("--lock-home")
-        .arg(root.join("lock"))
-        .arg("--data-dir")
-        .arg(root.join("data"))
-        .arg("--migrations-dir")
-        .arg(migrations)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut child = af_desk_server::git_env::command_tokio_without_git_env(env!(
+        "CARGO_BIN_EXE_af-desk-server"
+    ))
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+    .arg(&token_path)
+    .arg("--lock-home")
+    .arg(root.join("lock"))
+    .arg("--data-dir")
+    .arg(root.join("data"))
+    .arg("--migrations-dir")
+    .arg(migrations)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn af-desk-server");
     let mut ready = String::new();
     BufReader::new(child.stdout.take().expect("stdout"))
         .read_line(&mut ready)

@@ -1,4 +1,4 @@
-import { type InboxItem, type InboxItemKind, InboxSettlement } from "@codeden/contracts";
+import { type InboxItem, type InboxItemKind, isKnownInboxItemKind } from "@codeden/contracts";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
@@ -27,6 +27,7 @@ import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reduce
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
+import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function planBefore(transcript: TranscriptState, itemId: string): string | undefined {
@@ -83,11 +84,6 @@ function MirroredRequest({ item }: { item: InboxItem }) {
       {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
     </div>
   );
-}
-
-function settledNote(item: InboxItem): string | null {
-  const parsed = InboxSettlement.safeParse(item.resolution);
-  return parsed.success ? parsed.data.note : null;
 }
 
 export function inboxEntryId(itemId: string): string {
@@ -236,6 +232,12 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
   },
 };
 
+export function inboxKindMeta(kind: InboxItem["kind"]): InboxKindMeta & { known: boolean } {
+  return isKnownInboxItemKind(kind)
+    ? { ...INBOX_KIND_SPEC[kind], known: true }
+    : { ...INBOX_KIND_SPEC.message, known: false };
+}
+
 export function InboxEntry({
   item,
   focused = false,
@@ -252,11 +254,11 @@ export function InboxEntry({
   onOpenDetail?: () => void;
 }) {
   const project = useProject(item.projectId);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
-  const kindMeta = INBOX_KIND_SPEC[item.kind];
+  const kindMeta = inboxKindMeta(item.kind);
 
   const verifiedRows: KeyValueItem[] = [
     ...(item.pr
@@ -313,10 +315,12 @@ export function InboxEntry({
         {project && <ProjectTile project={project} />}
         <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
         <span className="text-muted-foreground/40">·</span>
-        <span className="tabular-nums">{ago(item.createdAt)}</span>
-        <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
-          {kindMeta.label}
-        </Badge>
+        <span className="tabular-nums">{ago(item.createdAt, lang)}</span>
+        {kindMeta.known && (
+          <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
+            {kindMeta.label}
+          </Badge>
+        )}
         <span className="badge plain" style={{ "--tone": "var(--idle)" } as React.CSSProperties}>
           {isAfItem ? t("inbox.badgeAf") : t("inbox.badgeNotice")}
         </span>
@@ -413,12 +417,7 @@ export function InboxEntry({
               <InboxActions item={item} />
             </div>
           )}
-          {resolved && (
-            <p className="text-2xs font-medium text-[var(--done,var(--status-done))]">
-              {t("inbox.resolved", { ago: item.resolvedAt ? ago(item.resolvedAt) : "" }).trim()}
-              {settledNote(item) && ` · ${settledNote(item)}`}
-            </p>
-          )}
+          {resolved && <SettledLine item={item} />}
         </div>
       )}
     </article>
