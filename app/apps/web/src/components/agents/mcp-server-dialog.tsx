@@ -176,7 +176,7 @@ export function McpServerDialog({
                   options={[
                     { value: "claude", label: "Claude Code" },
                     { value: "codex", label: "Codex" },
-                    { value: "agy", label: "AGY" },
+                    { value: "agy", label: "Antigravity" },
                   ]}
                 />
                 <Segmented
