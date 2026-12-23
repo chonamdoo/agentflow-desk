@@ -268,3 +268,168 @@ fn message(db: &DeskDb, seq: i64, notice: Notice) -> PushMessage {
         data: vec![("deliveryId", delivery_id), target],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use af_desk_db::write::new_uuid;
+    use serde_json::json;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    use super::*;
+    use crate::event_hub::sync_db_events_and_notify;
+    use crate::routes_batch2::PairExchangeInput;
+    use crate::routes_batch3::mobile_parity::{
+        ApnsConfig, PushConfig, PushDispatcher, PushHttpClient, PushHttpFuture,
+    };
+
+    struct NeverAnswers(UnboundedSender<Value>);
+
+    impl PushHttpClient for NeverAnswers {
+        fn post<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            body: &'a [u8],
+            _use_http2: bool,
+        ) -> PushHttpFuture<'a> {
+            let _ = self
+                .0
+                .send(serde_json::from_slice(body).unwrap_or_default());
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct Rig {
+        db: Arc<DeskDb>,
+        b2: Arc<Batch2State>,
+        realtime: Arc<Batch4State>,
+        parity: Arc<MobileParityState>,
+        pushes: UnboundedReceiver<Value>,
+        key: PathBuf,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.key);
+        }
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+            let b2 = Batch2State::default();
+            let pair = b2.issue_pair_code(
+                "127.0.0.1".to_string(),
+                "env-push".to_string(),
+                "mobile:standard".to_string(),
+            );
+            let phone = b2
+                .exchange_pair_code(PairExchangeInput {
+                    code: pair.code,
+                    device_name: "phone".to_string(),
+                    platform: Some("ios".to_string()),
+                    requested_scope: None,
+                    env: Some(pair.environment_id),
+                    host: Some(pair.bound_host),
+                    biometric_public_key: None,
+                    node_id: None,
+                    requested_project_ids: None,
+                    requested_platforms: None,
+                })
+                .expect("pair")
+                .session_id;
+            db.upsert_mobile_push_token(&phone, "apns", "phone-token")
+                .expect("push token");
+            let key = std::env::temp_dir().join(format!("af-push-events-{}.pem", new_uuid()));
+            let made = std::process::Command::new("openssl")
+                .args([
+                    "ecparam",
+                    "-name",
+                    "prime256v1",
+                    "-genkey",
+                    "-noout",
+                    "-out",
+                ])
+                .arg(&key)
+                .output()
+                .expect("openssl");
+            assert!(made.status.success());
+            let (sender, pushes) = unbounded_channel();
+            let mut parity = MobileParityState::default();
+            parity.dispatcher = Arc::new(PushDispatcher::new(Arc::new(NeverAnswers(sender))));
+            parity.set_push_config_override(Some(PushConfig {
+                apns: Some(ApnsConfig {
+                    key_path: key.display().to_string(),
+                    key_id: "KEY".to_string(),
+                    team_id: "TEAM".to_string(),
+                    topic: "ai.agentflow.ios".to_string(),
+                    sandbox: false,
+                    base_url_override: None,
+                }),
+                fcm: None,
+            }));
+            Self {
+                db: Arc::new(db),
+                b2: Arc::new(b2),
+                realtime: Arc::default(),
+                parity: Arc::new(parity),
+                pushes,
+                key,
+            }
+        }
+
+        fn start(&self) -> watch::Sender<bool> {
+            let (stop, stopped) = watch::channel(false);
+            spawn(
+                Arc::clone(&self.db),
+                Arc::clone(&self.b2),
+                &self.realtime,
+                Arc::clone(&self.parity),
+                stopped,
+            );
+            stop
+        }
+
+        fn add_inbox_item(&self, id: &str) {
+            let payload = json!({ "item": { "id": id, "kind": "message", "notify": "needs_you" } });
+            self.db
+                .append_event(None, "inbox.created", &payload)
+                .expect("append event");
+        }
+
+        async fn next_push(&mut self) -> String {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+            let push = tokio::time::timeout(Duration::from_secs(30), self.pushes.recv())
+                .await
+                .expect("a push goes out")
+                .expect("push");
+            let delivery = push["deliveryId"].as_str().expect("deliveryId");
+            delivery.split_once(':').expect("seq:id").1.to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn things_from_before_the_start_are_not_sent_again() {
+        let mut rig = Rig::new();
+        for n in 0..MAX_PARALLEL_NOTICES {
+            rig.add_inbox_item(&format!("old-{n}"));
+        }
+        let _running = rig.start();
+        rig.add_inbox_item("new");
+        assert_eq!(rig.next_push().await, "new");
+    }
+
+    #[tokio::test]
+    async fn a_push_that_is_never_answered_does_not_hold_the_next_one() {
+        let mut rig = Rig::new();
+        let _running = rig.start();
+        for id in ["first", "second"] {
+            rig.add_inbox_item(id);
+            assert_eq!(rig.next_push().await, id);
+        }
+    }
+}
