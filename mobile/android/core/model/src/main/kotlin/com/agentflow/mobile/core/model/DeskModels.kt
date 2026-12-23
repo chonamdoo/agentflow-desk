@@ -534,6 +534,8 @@ data class ChatModelOption(
     }
 }
 
+data class ToolApprovalWait(val sessionId: String, val title: String, val createdAtEpochMs: Long)
+
 data class DeskSnapshot(
     val serverVersion: String,
     val generatedAt: String,
@@ -553,6 +555,7 @@ data class DeskSnapshot(
     val projectMaterialsAvailable: Boolean = false,
     val sideChatAvailable: Boolean = false,
     val providersWithoutReadOnly: Set<String> = emptySet(),
+    val toolApprovalWaits: List<ToolApprovalWait> = emptyList(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded

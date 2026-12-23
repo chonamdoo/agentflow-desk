@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.ToolApprovalWait
 import com.agentflow.mobile.ui.screens.ConversationGroup
 import com.agentflow.mobile.ui.screens.ConversationRow
 import com.agentflow.mobile.ui.screens.conversationGroupItems
@@ -81,6 +82,22 @@ class ConversationGroupsTest {
             ids(groups),
         )
         assertEquals(listOf(ConversationGroup.NEEDS_YOU, ConversationGroup.RUNNING), groups.keys.toList())
+    }
+
+    @Test
+    fun aConversationWaitingForAToolApprovalNeedsYouInsteadOfRunning() {
+        val groups = conversationGroups(
+            listOf(project(session("edit", "running", 2), session("both", "running", 1))),
+            listOf(request("both", "어디에 배포할까요?", 5)),
+            approvals = listOf(
+                ToolApprovalWait("edit", "Edit (보통 위험)", 3),
+                ToolApprovalWait("both", "Bash (높은 위험)", 9),
+            ),
+        )
+        assertEquals(
+            mapOf(ConversationGroup.NEEDS_YOU to listOf("edit" to "Edit (보통 위험)", "both" to "Bash (높은 위험)")),
+            ids(groups),
+        )
     }
 
     @Test

@@ -126,6 +126,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
 import retrofit2.Response
 
 /** Every endpoint answers a harmless default or fails loudly; each test overrides only what its path touches. */
@@ -137,6 +138,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
     override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
         Response.success(BotApprovalsResponseDto(approvals = emptyList()))
+    override suspend fun getToolApprovals(status: String): Response<SessionToolApprovalsListDto> =
+        Response.success(SessionToolApprovalsListDto(approvals = emptyList()))
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =

@@ -169,8 +169,12 @@ internal fun WorkspaceScreen(
             ProjectList.PINNED -> matched.filter { (p, sessions) -> p.pinned || sessions.any { it.sessionId in pins } }
         }
     }
-    val groups = remember(snapshot.projects, snapshot.notifications, query, start) {
-        if (start == ProjectStart.LIST) conversationGroups(snapshot.projects, snapshot.notifications, query) else emptyMap()
+    val groups = remember(snapshot.projects, snapshot.notifications, snapshot.toolApprovalWaits, query, start) {
+        if (start == ProjectStart.LIST) {
+            conversationGroups(snapshot.projects, snapshot.notifications, query, snapshot.toolApprovalWaits)
+        } else {
+            emptyMap()
+        }
     }
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
