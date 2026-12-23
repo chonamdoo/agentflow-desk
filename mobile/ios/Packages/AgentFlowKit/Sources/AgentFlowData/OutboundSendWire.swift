@@ -27,14 +27,19 @@ enum OutboundSendWire {
         let error = root?["error"].flatMap(fields)
         let code = text(error, "code")
         if let delivery = root?["delivery"].flatMap(fields) {
-            let message = text(error, "message") ?? text(delivery, "reason")
+            let answeredBefore = code == closedCode
+            let message = answeredBefore ? nil : text(error, "message")
+            let reason = message ?? text(delivery, "reason") ?? text(delivery, "reasonCode") ?? (answeredBefore ? nil : code)
             switch text(delivery, "state") {
             case "sent":
                 return .sent(deliveredAt: text(delivery, "deliveredAt"))
             case "not_sent":
-                return .notSent(reason: message ?? code ?? noReason, retryApprovalId: text(delivery, "retryApprovalId"))
+                return .notSent(
+                    reason: code.flatMap { sendReasons[$0] } ?? reason ?? noReason,
+                    retryApprovalId: text(delivery, "retryApprovalId")
+                )
             default:
-                return .unknown(reason: message ?? code)
+                return .unknown(reason: reason)
             }
         }
         if (200..<300).contains(statusCode) {
@@ -45,9 +50,10 @@ enum OutboundSendWire {
             let reason = message ?? "\(noReason) (HTTP \(statusCode))"
             return statusCode >= 500 ? .unknown(reason: reason) : .refused(reason: reason)
         }
+        if code == closedCode { return .notSent(reason: closedReason) }
         let reason = refusalReason(code: code, message: message)
         if neverLeftCodes.contains(code) || code.hasPrefix("egress_") { return .notSent(reason: reason) }
-        if needsDeliveryStateCodes.contains(code) || statusCode >= 500 { return .unknown(reason: reason) }
+        if statusCode >= 500 { return .unknown(reason: reason) }
         return .refused(reason: reason)
     }
 
@@ -69,7 +75,8 @@ enum OutboundSendWire {
 
     private static let noReason = "서버가 까닭을 알려 주지 않았어요"
     private static let neverLeftCodes: Set<String> = ["upstream_resolve_failed", "ssrf_blocked"]
-    private static let needsDeliveryStateCodes: Set<String> = ["approval_already_consumed", "delivery_failed"]
+    private static let closedCode = "approval_already_consumed"
+    private static let closedReason = "이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."
     private static let sendReasons = [
         "mobile_readonly": "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.",
         "forbidden": "이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.",
@@ -81,6 +88,7 @@ enum OutboundSendWire {
         "binding_not_found": "이 봇이 메신저에 연결되어 있지 않습니다. 컴퓨터에서 연결해 주세요.",
         "binding_send_forbidden": "이 봇은 이 메신저로 보낼 수 없게 되어 있습니다. 컴퓨터에서 권한을 확인해 주세요.",
         "bot_not_active": "봇이 멈춰 있어 보내지 않았습니다.",
+        "estop_active": "전체 봇 멈춤이 켜져 있어 보내지 않았습니다.",
         "connector_not_found": "메신저 연결을 찾을 수 없습니다. 컴퓨터에서 확인해 주세요.",
         "connector_credentials_missing": "메신저 로그인 정보가 없습니다. 컴퓨터에서 다시 연결해 주세요.",
         "personal_action_approval_required": "개인 계정으로 보내는 메시지라 여기서는 보낼 수 없습니다.",

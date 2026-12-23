@@ -140,7 +140,7 @@ final class OutboundSendTests: XCTestCase {
         XCTAssertEqual(result, .unanswered)
         XCTAssertEqual(desk.sendBodies.count, 2)
         let status = try phone.status()
-        XCTAssertEqual(status.notice.title, "보냈는지 확인할 수 없어요")
+        XCTAssertEqual(status.notice.title, "보냈는지 확인하지 못했어요")
         XCTAssertTrue(status.offersCheck)
         XCTAssertFalse(status.offersSend)
 
@@ -158,7 +158,7 @@ final class OutboundSendTests: XCTestCase {
         phone.approve()
         let result = try await phone.settle()
         XCTAssertEqual(result, .unanswered)
-        XCTAssertEqual(try phone.status().notice.title, "보냈는지 확인할 수 없어요")
+        XCTAssertEqual(try phone.status().notice.title, "보냈는지 확인하지 못했어요")
         XCTAssertEqual(desk.sendBodies.count, 1)
     }
 
@@ -190,6 +190,7 @@ final class OutboundSendTests: XCTestCase {
             (502, #"{"error":{"code":"upstream_timeout","message":"timed out"},"delivery":{"state":"unknown","reasonCode":"upstream_timeout"}}"#),
             (502, #"{"error":{"code":"delivery_failed","message":"no post id"},"delivery":{"state":"unknown","retryApprovalId":"send-9"}}"#),
             (409, #"{"error":{"code":"approval_already_consumed","message":"closed"},"delivery":{"state":"unknown","reasonCode":"result_not_recorded"}}"#),
+            (502, #"{"error":{"code":"delivery_failed","message":"no confirmation"},"delivery":{"state":"unknown","reasonCode":"upstream_unconfirmed"}}"#),
             (200, #"{"ok":true,"delivery":{"state":"never_seen_state"}}"#)
         ] {
             desk.reset()
@@ -197,7 +198,7 @@ final class OutboundSendTests: XCTestCase {
             let phone = try await openPhone()
             phone.approve()
             guard case .unknown = try await phone.settle() else { return XCTFail(body) }
-            XCTAssertEqual(try phone.status().notice.title, "보냈는지 확인할 수 없어요")
+            XCTAssertEqual(try phone.status().notice.title, "보냈는지 확인하지 못했어요")
             try assertNoButtons(phone, body)
             phone.approve()
             phone.store.send(.checkSend(approvalId: "send-1"))
@@ -227,8 +228,60 @@ final class OutboundSendTests: XCTestCase {
         XCTAssertEqual(noRetry.notice.detail, "container was not published")
     }
 
+    func testAskingAgainShowsTheFirstResultInsteadOfAClosedApproval() async throws {
+        let closed = #""error":{"code":"approval_already_consumed","message":"Outbound send approval has already been executed or closed"}"#
+        let sent = try await answer(409, #"{\#(closed),"delivery":{"state":"sent","deliveredAt":"2026-12-23T03:40:12.120Z"}}"#)
+        XCTAssertEqual(sent, .sent(deliveredAt: "2026-12-23T03:40:12.120Z"))
+        let failed = try await answer(
+            409,
+            #"{\#(closed),"delivery":{"state":"not_sent","reasonCode":"channel_not_found","reason":"slack API error: channel_not_found","retryApprovalId":"send-2"}}"#
+        )
+        XCTAssertEqual(failed, .notSent(reason: "slack API error: channel_not_found", retryApprovalId: "send-2"))
+        let lost = try await answer(
+            409,
+            #"{\#(closed),"delivery":{"state":"unknown","reasonCode":"result_not_recorded","reason":"Sending started, but its result was never recorded"}}"#
+        )
+        XCTAssertEqual(lost, .unknown(reason: "Sending started, but its result was never recorded"))
+        let codeOnly = try await answer(409, #"{\#(closed),"delivery":{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}}"#)
+        XCTAssertEqual(codeOnly, .notSent(reason: "gate_closed_before_dispatch"))
+
+        desk.reset()
+        desk.answer(send: .json(409, #"{\#(closed)}"#))
+        let phone = try await openPhone()
+        phone.approve()
+        let neverStarted = try await phone.settle()
+        XCTAssertEqual(neverStarted, .notSent(reason: "이미 끝났거나 거절된 요청이라 보내기를 시작하지 않았습니다."))
+        XCTAssertEqual(try phone.status().notice.title, "메시지를 보내지 못했어요")
+        try assertNoButtons(phone)
+    }
+
+    func testAnEmergencyStopRightAfterTheStartIsNotSentAndHasNoButton() async throws {
+        let reason = "전체 봇 멈춤이 켜져 있어 보내지 않았습니다."
+        desk.answer(send: .json(
+            409,
+            #"{"error":{"code":"estop_active","message":"Emergency stop is active"},"delivery":{"state":"not_sent","reasonCode":"gate_closed_before_dispatch"}}"#
+        ))
+        let phone = try await openPhone()
+        phone.approve()
+        let stopped = try await phone.settle()
+        XCTAssertEqual(stopped, .notSent(reason: reason))
+        XCTAssertEqual(try phone.status().notice.detail, reason)
+        try assertNoButtons(phone)
+
+        let neverStarted = try await answer(409, #"{"error":{"code":"estop_active","message":"Emergency stop is active"}}"#)
+        XCTAssertEqual(neverStarted, .refused(reason: reason))
+    }
+
+    func testAMessengerThatDoesNotConfirmIsUnknown() async throws {
+        let result = try await answer(
+            502,
+            #"{"error":{"code":"delivery_failed","message":"telegram did not confirm the message"},"delivery":{"state":"unknown","reasonCode":"upstream_unconfirmed","reason":"telegram did not confirm the message"}}"#
+        )
+        XCTAssertEqual(result, .unknown(reason: "telegram did not confirm the message"))
+    }
+
     func testAnswersWithoutADeliveryAreReadFromTheCode() async throws {
-        for (code, status) in [("approval_already_consumed", 409), ("delivery_failed", 502), ("upstream_timeout", 502), ("internal_error", 500)] {
+        for (code, status) in [("delivery_failed", 502), ("upstream_timeout", 502), ("internal_error", 500)] {
             guard case .unknown = try await answer(status, #"{"error":{"code":"\#(code)","message":"m"}}"#) else { return XCTFail(code) }
         }
         for code in ["upstream_resolve_failed", "ssrf_blocked", "egress_denied"] {
