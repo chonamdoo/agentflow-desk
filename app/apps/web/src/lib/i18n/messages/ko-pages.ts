@@ -676,6 +676,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "answer.menu": "답변 더 보기",
   "answer.continue": "이어서 하기",
   "answer.quote": "이 답변으로 이어 묻기",
+  "answer.quoteEmpty": "인용할 글이 없어요.",
   "answer.quoteNeedsLatest": "최신 대화로 돌아가면 쓸 수 있어요.",
   "answer.copy": "복사하기",
   "answer.copyThis": "이 답변",

@@ -208,6 +208,28 @@ describe("answer menu while things are slow or old", () => {
     expect(useLayoutStore.getState().sideChat).toBeNull();
   });
 
+  it("stays put when an earlier side chat was opened large in the meantime", async () => {
+    const { client, session } = await setup();
+    const { start, answer: arrive } = slowSideChat(client);
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    fireEvent.click(await item("하던 일은 두고 잠깐 물어보기"));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    act(() => {
+      window.history.pushState({}, "", "/sessions/earlier");
+      useLayoutStore.setState({
+        sideChat: { parentSessionId: session.id, sessionId: "earlier" },
+        activeRightSessionId: "earlier",
+      });
+    });
+    await act(async () => {
+      arrive();
+      await start.mock.results[0]?.value;
+    });
+    expect(useLayoutStore.getState().activeRightSessionId).toBe("earlier");
+    window.history.pushState({}, "", "/");
+  });
+
   it("keeps both doors shut until the first request answers", async () => {
     const { client, session } = await setup();
     const { start, answer: arrive } = slowSideChat(client);
@@ -227,6 +249,45 @@ describe("answer menu while things are slow or old", () => {
     const quote = await item(/이 답변으로 이어 묻기/);
     expect(quote.getAttribute("aria-disabled")).toBe("true");
     expect(quote.textContent).toContain("최신 대화로 돌아가면 쓸 수 있어요.");
+  });
+
+  it("has nothing to quote when the answer is only a card", async () => {
+    const { client, session } = await setup();
+    const card = decisionAnswer();
+    const fence = card.text.slice(card.text.indexOf("```a2ui"), card.text.lastIndexOf("```") + 3);
+    renderWithClient(
+      <AssistantMessage
+        item={{ ...card, text: fence }}
+        streaming={false}
+        sessionId={session.id}
+        menuTurnId="turn-1"
+      />,
+      client,
+      { withRouter: true },
+    );
+    await openMenu("답변 더 보기");
+    const quote = await item(/이 답변으로 이어 묻기/);
+    expect(quote.getAttribute("aria-disabled")).toBe("true");
+    expect(quote.textContent).toContain("인용할 글이 없어요.");
+  });
+
+  it.each([
+    ["orchestrator", false],
+    ["pm", false],
+    ["agent", true],
+  ] as const)("puts the side chat in the input tools of a %s chat: %s", async (role, listed) => {
+    const { client, session } = await setup();
+    const { queryClient } = renderWithClient(
+      <SessionComposer session={{ ...session, role }} running={false} />,
+      client,
+      { withRouter: true },
+    );
+    await waitFor(() => {
+      expect(queryClient.getQueryCache().getAll().length).toBeGreaterThan(0);
+      expect(queryClient.isFetching()).toBe(0);
+    });
+    const plus = await screen.findByRole("button", { name: /^(입력 도구|파일 첨부)$/ });
+    expect(plus.getAttribute("aria-label") === "입력 도구").toBe(listed);
   });
 
   it("quotes what is on screen, not the card source", async () => {
