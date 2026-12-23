@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
@@ -47,18 +48,24 @@ async function openHealthStudio(page: Page, server: E2eServer) {
 }
 
 test.describe("HealthStudio real server E2E", () => {
-  let server: E2eServer;
+  let server: ProxiedServer;
+  const pageSenders: ((text: string) => void)[] = [];
   let skillEvalBin: string;
 
   test.beforeAll(async () => {
     skillEvalBin = resolveSkillEvalLoopBin();
-    server = await startE2eServer({
-      useAfStub: true,
-      env: (_base, env) => ({
-        ...env,
-        AF_SKILL_EVAL_LOOP_BIN: skillEvalBin,
-      }),
-    });
+    server = await startProxiedServer(
+      {
+        useAfStub: true,
+        env: (_base, env) => ({
+          ...env,
+          AF_SKILL_EVAL_LOOP_BIN: skillEvalBin,
+        }),
+      },
+      ({ send }) => {
+        pageSenders.push(send);
+      },
+    );
 
     const createBotRes = await fetch(`${server.url}/api/bots`, {
       method: "POST",
@@ -290,23 +297,19 @@ test.describe("HealthStudio real server E2E", () => {
     page,
   }) => {
     await openHealthStudio(page, server);
-    const socket = Promise.withResolvers<WebSocketRoute>();
-    await page.routeWebSocket(/\/ws(\?|$)/, (connection) => {
-      connection.connectToServer();
-      socket.resolve(connection);
-    });
+    pageSenders.length = 0;
 
     const waiting = page.getByTestId("initial-connection");
     const skillInput = page.getByTestId("hill-climb-skill-id-input");
-    const holdRead = async () => {
+    const holdRead = () => {
       const gate = Promise.withResolvers<void>();
       const arrived = Promise.withResolvers<void>();
-      await page.route(
-        "**/api/snapshot*",
-        async (route) => {
+      server.onPageRequest(
+        "/api/snapshot",
+        async () => {
           arrived.resolve();
           await gate.promise;
-          await route.continue();
+          return undefined;
         },
         { times: 1 },
       );
@@ -323,7 +326,7 @@ test.describe("HealthStudio real server E2E", () => {
       expect(reproRes.status()).toBe(200);
       return snapshotRes.json();
     };
-    const initial = await holdRead();
+    const initial = holdRead();
     try {
       await page.goto(new URL("/health-studio?tab=hill-climb", server.launchUrl).href, {
         waitUntil: "domcontentloaded",
@@ -338,10 +341,10 @@ test.describe("HealthStudio real server E2E", () => {
       await expect(reproTab).toHaveText("온콜 자동 재현");
       const inputNode = await skillInput.elementHandle();
       await skillInput.fill("ops-audit");
-      const live = await socket.promise;
-      const refresh = await holdRead();
+      await expect.poll(() => pageSenders.length).toBeGreaterThan(0);
+      const refresh = holdRead();
       try {
-        live.send(JSON.stringify({ type: "resync", reason: "projection_updated", seq }));
+        pageSenders.at(-1)?.(JSON.stringify({ type: "resync", reason: "projection_updated", seq }));
         await refresh.arrived;
         await expect(waiting).toHaveCount(0);
         await expect(skillInput).toHaveValue("ops-audit");

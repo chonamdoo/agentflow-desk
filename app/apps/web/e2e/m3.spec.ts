@@ -217,15 +217,23 @@ fi
       });
       await expect.poll(() => readFileSync(calls, "utf8"), { timeout: 15_000 }).toContain(`EXEC:`);
       await expect.poll(() => readFileSync(calls, "utf8")).toContain(targetModel.id);
-      const afterCalls = await req<{
-        session: { status: string; provider: string; model: string | null };
-        turns: Array<{ status: string; error?: unknown }>;
-        items: Array<{ item: { kind: string; text?: string } }>;
-      }>("GET", `/sessions/${sessionId}`);
-      expect(
-        JSON.stringify(afterCalls.items),
-        `calls=${readFileSync(calls, "utf8")} session=${JSON.stringify(afterCalls.session)} turns=${JSON.stringify(afterCalls.turns)}`,
-      ).toContain(`confirmed-automation-${targetModel.id}`);
+      await expect
+        .poll(
+          async () => {
+            const afterCalls = await req<{
+              session: { status: string; provider: string; model: string | null };
+              turns: Array<{ status: string; error?: unknown }>;
+              items: Array<{ item: { kind: string; text?: string } }>;
+            }>("GET", `/sessions/${sessionId}`);
+            return { ...afterCalls, items: JSON.stringify(afterCalls.items) };
+          },
+          { timeout: 15_000 },
+        )
+        .toEqual(
+          expect.objectContaining({
+            items: expect.stringContaining(`confirmed-automation-${targetModel.id}`),
+          }),
+        );
       await expect(
         page.getByText(`confirmed-automation-${targetModel.id}`, { exact: true }).first(),
       ).toBeVisible({ timeout: 15_000 });
