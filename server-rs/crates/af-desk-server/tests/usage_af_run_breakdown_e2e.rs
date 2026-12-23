@@ -683,6 +683,8 @@ async fn usage_breakdown_isolates_shared_task_and_cross_project_runs_and_reads_s
     let _ = fs::remove_dir_all(&root);
 }
 
+const ALPHA_TOKENS: i64 = 114_000;
+const BRAVO_TOKENS: i64 = 7_000;
 const DAY: &str = "from=2026-12-10&to=2026-12-10";
 const PHONES: [(&str, &str); 2] = [
     ("cds_2651_public", "pub-alpha"),
@@ -782,25 +784,37 @@ impl TwoProjects {
             .as_ref()
             .expect("db")
             .with_conn(|conn| {
-                for (id, name, dir, session, tokens) in [
-                    ("stored-alpha", "Alpha", &alpha_dir, "s-alpha", 110_000),
-                    ("stored-bravo", "Bravo", &bravo_dir, "s-bravo", 7_000),
+                for (id, name, dir) in [
+                    ("stored-alpha", "Alpha", &alpha_dir),
+                    ("stored-bravo", "Bravo", &bravo_dir),
                 ] {
                     conn.execute(
                         "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at)
                          VALUES (?1, 'local', ?2, ?1, ?3, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')",
                         params![id, name, dir.display().to_string()],
                     )?;
-                    insert_session(conn, session, id, "done", None, None);
+                }
+                for (session_id, project_id, provider, model, input_tokens) in [
+                    ("s-alpha", "stored-alpha", "codex", "gpt-5.4", 110_000),
+                    (
+                        "s-alpha-local",
+                        "stored-alpha",
+                        "never-seen-provider",
+                        "local-model",
+                        4_000,
+                    ),
+                    ("s-bravo", "stored-bravo", "codex", "gpt-5.4", BRAVO_TOKENS),
+                ] {
+                    insert_session(conn, session_id, project_id, "done", None, None);
                     insert_usage_turn(
                         conn,
                         &TurnSeed {
-                            session_id: session,
+                            session_id,
                             turn_id: "t-1",
-                            project_id: id,
-                            provider: "codex",
-                            model: "gpt-5.4",
-                            input_tokens: tokens,
+                            project_id,
+                            provider,
+                            model,
+                            input_tokens,
                             output_tokens: 0,
                             ts: "2026-12-10T10:00:00Z",
                         },
@@ -902,7 +916,10 @@ async fn usage_of_one_project_is_the_same_by_its_registered_and_its_stored_id() 
         for project in ["pub-alpha", "stored-alpha"] {
             for (context, status, raw) in fx.reads(token, project).await {
                 assert_eq!(status, StatusCode::OK, "{context}: {raw}");
-                assert_eq!(tokens_in(&raw), 110_000, "{context}: {raw}");
+                assert_eq!(tokens_in(&raw), ALPHA_TOKENS, "{context}: {raw}");
+                if let Ok(answer) = serde_json::from_str::<Value>(&raw) {
+                    assert_eq!(answer["totals"]["unpricedTurns"], 1, "{context}: {raw}");
+                }
                 assert!(!raw.contains("bravo"), "{context}: {raw}");
             }
         }
@@ -916,10 +933,20 @@ async fn a_phone_limited_to_one_project_reads_no_usage_of_another_by_either_id()
     for project in ["pub-bravo", "stored-bravo"] {
         for (context, status, raw) in fx.reads(TEST_TOKEN, project).await {
             assert_eq!(status, StatusCode::OK, "{context}: {raw}");
-            assert_eq!(tokens_in(&raw), 7_000, "{context}: {raw}");
+            assert_eq!(tokens_in(&raw), BRAVO_TOKENS, "{context}: {raw}");
         }
         for (token, _) in PHONES {
-            for (context, _, raw) in fx.reads(token, project).await {
+            let expected_statuses = [
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+            ];
+            let answers = fx.reads(token, project).await;
+            assert_eq!(answers.len(), expected_statuses.len());
+            for ((context, status, raw), expected) in answers.into_iter().zip(expected_statuses) {
+                assert_eq!(status, expected, "{context}: {raw}");
                 assert_eq!(tokens_in(&raw), 0, "{context}: {raw}");
                 assert!(
                     !raw.replace(project, "").to_lowercase().contains("bravo"),
@@ -930,7 +957,7 @@ async fn a_phone_limited_to_one_project_reads_no_usage_of_another_by_either_id()
     }
     for (token, _) in PHONES {
         let report = fx.report(token, "").await;
-        assert_eq!(report["totals"]["totalTokens"], 110_000, "{report}");
+        assert_eq!(report["totals"]["totalTokens"], ALPHA_TOKENS, "{report}");
         assert_eq!(texts(&report["byProject"], "key"), ["pub-alpha"]);
         assert!(!report.to_string().to_lowercase().contains("bravo"));
     }
@@ -945,7 +972,10 @@ async fn a_usage_report_names_each_project_by_its_registered_id() {
     assert_eq!(texts(&report["byProject"], "key"), registered, "{report}");
     assert_eq!(texts(&report["byProject"], "label"), ["Alpha", "Bravo"]);
     assert_eq!(texts(&report["series"]["project"], "key"), registered);
-    assert_eq!(texts(&report["topSessions"], "projectId"), registered);
+    assert_eq!(
+        texts(&report["topSessions"], "projectId"),
+        ["pub-alpha", "pub-alpha", "pub-bravo"]
+    );
     for bucket in report["byProject"].as_array().expect("byProject") {
         let key = bucket["key"].as_str().expect("key");
         let picked = fx.report(TEST_TOKEN, &format!("&projectId={key}")).await;
@@ -968,7 +998,11 @@ async fn a_usage_report_names_each_project_by_its_registered_id() {
 async fn an_ambiguous_registration_keeps_the_whole_report_and_refuses_one_project() {
     let fx = TwoProjects::start("ambiguous", "stored-bravo").await;
     let report = fx.report(TEST_TOKEN, "").await;
-    assert_eq!(report["totals"]["totalTokens"], 117_000, "{report}");
+    assert_eq!(
+        report["totals"]["totalTokens"],
+        ALPHA_TOKENS + BRAVO_TOKENS,
+        "{report}"
+    );
     assert_eq!(
         texts(&report["byProject"], "key"),
         ["stored-alpha", "stored-bravo"],
