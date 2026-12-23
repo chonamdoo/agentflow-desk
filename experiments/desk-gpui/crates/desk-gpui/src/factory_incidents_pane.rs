@@ -1685,15 +1685,15 @@ pub struct FactoryIncidentsPane {
     autonomy_mutation_generation: u64,
     admit_mutation_generation: u64,
     spot_check_generation: u64,
-    loading: bool,
+    pub(crate) loading: bool,
     busy: bool,
-    vision_saving: bool,
+    pub(crate) vision_saving: bool,
     in_flight_vision_saves: HashSet<String>,
     error_message: Option<FactoryBannerError>,
     status_message: Option<String>,
     admit_work_key: ComposerBuffer,
     admit_title: ComposerBuffer,
-    vision_editor: VisionEditorState,
+    pub(crate) vision_editor: VisionEditorState,
     incident_summary: ComposerBuffer,
     incident_target: ComposerBuffer,
     daily_budget_input: ComposerBuffer,
@@ -3143,7 +3143,7 @@ impl FactoryIncidentsPane {
         )
     }
 
-    fn save_vision(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_vision(&mut self, cx: &mut Context<Self>) {
         if !can_start_vision_save(
             self.loading,
             self.busy,

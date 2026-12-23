@@ -6338,7 +6338,7 @@ impl BotsPane {
             .collect()
     }
 
-    fn mutate_bot_subagent_config(
+    pub(crate) fn mutate_bot_subagent_config(
         &mut self,
         bot_id: &str,
         cx: &mut Context<Self>,

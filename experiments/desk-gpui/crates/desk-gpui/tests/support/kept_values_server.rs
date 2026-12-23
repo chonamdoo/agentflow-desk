@@ -77,6 +77,12 @@ impl RealServer {
         server
     }
 
+    pub fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.root.join(name);
+        std::fs::create_dir_all(&folder).expect("make a project folder");
+        folder
+    }
+
     pub fn direct(&self) -> Direct {
         Direct(self.address.clone())
     }

@@ -7,20 +7,25 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
-    HostMode, WorkflowDefinitionRecord,
+    HostMode, ProviderRegistry, WorkflowDefinitionRecord,
 };
 use gpui::{App, AppContext, Application, AsyncApp, Entity};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use self::kept_values_server::{Direct, RealServer, Relay, TOKEN};
+use super::bot_write_scope_real_server_journey::test_callbacks;
 use crate::agent_config_pane::AgentConfigPane;
 use crate::backend::{BackendController, BackendMsg};
+use crate::bots_pane::BotsPane;
 use crate::composer::ComposerBuffer;
+use crate::factory_incidents_pane::FactoryIncidentsPane;
 use crate::features::workflows::workflow_modal::WorkflowModal;
 use crate::reports_pane::{ReportsPane, ReportsPaneCallbacks};
+use crate::ui_components::factory_stop::FactoryStopControl;
 
 const BOT: &str = "bot-keep-values";
+const PROJECT: &str = "proj-keep-values";
 
 struct Desk {
     backend: Arc<BackendController>,
@@ -104,6 +109,32 @@ impl Desk {
 
     fn usage_settings(&self) -> Value {
         self.server.ok("GET", "/api/usage/settings", None)["settings"].clone()
+    }
+
+    fn sub_agents(&self) -> Value {
+        self.server.ok("GET", &format!("/api/bots/{BOT}"), None)["bot"]["subagentConfig"].clone()
+    }
+
+    fn set_sub_agents(&self, config: &Value) {
+        self.server.ok(
+            "PATCH",
+            &format!("/api/bots/{BOT}"),
+            Some(&json!({ "subagentConfig": config })),
+        );
+    }
+
+    fn vision(&self) -> Value {
+        self.server
+            .ok("GET", &format!("/api/projects/{PROJECT}/vision"), None)["vision"]
+            .clone()
+    }
+
+    fn set_vision(&self, text: &str) {
+        self.server.ok(
+            "PUT",
+            &format!("/api/projects/{PROJECT}/vision"),
+            Some(&json!({ "vision": text })),
+        );
     }
 }
 
@@ -732,8 +763,145 @@ async fn leaving_an_unsaved_file(
     );
 }
 
+async fn change_sub_agents(
+    cx: &mut AsyncApp,
+    desk: &Desk,
+    pane: &Entity<BotsPane>,
+    most_at_once: u8,
+) {
+    pane.update(cx, |pane, cx| {
+        pane.mutate_bot_subagent_config(BOT, cx, |config, _| {
+            config.max_concurrency = most_at_once;
+        });
+    })
+    .expect("change the sub-agents");
+    let (result, saved) = desk
+        .answer(cx, "the sub-agents", |message| match message {
+            BackendMsg::BotSettingsPatched {
+                result,
+                subagent_config,
+                ..
+            } => Some((result, subagent_config)),
+            _ => None,
+        })
+        .await;
+    pane.update(cx, |pane, cx| {
+        pane.finish_bot_settings_patch(BOT, result, cx);
+        if saved.is_some() {
+            pane.set_bot_subagent_config(BOT, saved, cx);
+        }
+    })
+    .expect("show the saved sub-agents");
+}
+
+async fn changing_sub_agents(cx: &mut AsyncApp, desk: &mut Desk) {
+    let snapshot = desk
+        .runtime
+        .block_on(desk.client.get_snapshot())
+        .expect("read the providers");
+    let save = Arc::clone(&desk.backend);
+    let pane = cx
+        .new(|cx| {
+            let mut pane = BotsPane::new(cx, test_callbacks());
+            pane.set_registry(ProviderRegistry::from_snapshot(&snapshot), cx);
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
+                save.patch_bot_subagent_config(bot_id, config);
+            }));
+            pane
+        })
+        .expect("open the bot screen");
+    let show = |cx: &mut AsyncApp, config: &Value| {
+        let config = serde_json::from_value(config.clone()).expect("sub-agent config");
+        pane.update(cx, |pane, cx| {
+            pane.set_bot_subagent_config(BOT, Some(config), cx);
+        })
+        .expect("show the sub-agents");
+    };
+
+    desk.set_sub_agents(&json!({
+        "mode": "auto", "maxConcurrency": 2, "failoverOnLimit": true,
+        "subAgents": [
+            {"harness": "agy", "model": "model-kept", "role": "그대로 둘 역할"},
+            {"harness": "codex", "effort": "high"}
+        ]
+    }));
+    let mut before = desk.sub_agents();
+    show(cx, &before);
+    change_sub_agents(cx, desk, &pane, 3).await;
+    let after = desk.sub_agents();
+    assert_eq!(after["maxConcurrency"], 3, "the new value is saved");
+    before["maxConcurrency"] = json!(3);
+    desk.judge("sub-agents hidden in automatic mode", &before, &after);
+
+    let shown = desk.sub_agents();
+    show(cx, &shown);
+    let mut elsewhere = shown;
+    elsewhere["failoverOnLimit"] = json!(false);
+    desk.set_sub_agents(&elsewhere);
+    change_sub_agents(cx, desk, &pane, 1).await;
+    elsewhere["maxConcurrency"] = json!(1);
+    let after = desk.sub_agents();
+    desk.judge("sub-agents changed somewhere else", &elsewhere, &after);
+}
+
+async fn idle_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>) {
+    until(cx, "the vision to settle", |cx| {
+        pane.read_with(cx, |pane, _| !pane.loading && !pane.vision_saving)
+            .expect("read the vision")
+    })
+    .await;
+}
+
+async fn write_vision(cx: &mut AsyncApp, pane: &Entity<FactoryIncidentsPane>, text: &str) {
+    pane.update(cx, |pane, cx| {
+        pane.vision_editor.reset(text);
+        pane.save_vision(cx);
+    })
+    .expect("save the vision");
+    idle_vision(cx, pane).await;
+}
+
+async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
+    let saved = "# 목표\n먼저 적어 둔 글";
+    let elsewhere = "# 목표\n다른 곳에서 고친 글";
+    desk.set_vision(saved);
+    desk.relay
+        .refuse("GET", &format!("/api/projects/{PROJECT}/vision"));
+    let (runtime, client) = (Arc::clone(&desk.runtime), desk.client.clone());
+    let pane = cx
+        .new(|cx| {
+            let stop = cx.new(|_| FactoryStopControl::new(|_| true));
+            let mut pane = FactoryIncidentsPane::new(cx, runtime, stop);
+            pane.set_context(Some(client), Some(PROJECT.to_string()), None, None, cx);
+            pane
+        })
+        .expect("open the vision");
+    idle_vision(cx, &pane).await;
+    write_vision(cx, &pane, "# 목표\n읽지 못한 채 쓴 글").await;
+    desk.relay.allow_all();
+    let after = desk.vision();
+    desk.judge("vision text that was never read", &json!(saved), &after);
+
+    desk.set_vision(saved);
+    pane.update(cx, |pane, cx| {
+        pane.vision_editor.reset("");
+        pane.reload(cx);
+    })
+    .expect("read the vision again");
+    idle_vision(cx, &pane).await;
+    desk.set_vision(elsewhere);
+    write_vision(cx, &pane, "# 목표\n이 화면에서 고친 글").await;
+    let after = desk.vision();
+    desk.judge(
+        "vision text changed somewhere else",
+        &json!(elsewhere),
+        &after,
+    );
+}
+
 pub fn run() {
     let server = RealServer::start();
+    let folder = server.folder("project");
     let direct = server.direct();
     let relay = server.relay();
     let server = Arc::new(Mutex::new(Some(server)));
@@ -753,6 +921,11 @@ pub fn run() {
         Some(&json!({
             "botId": BOT, "slug": BOT, "displayName": BOT, "role": "assistant"
         })),
+    );
+    direct.ok(
+        "POST",
+        "/api/projects",
+        Some(&json!({"id": PROJECT, "name": PROJECT, "path": folder})),
     );
     let runtime = Arc::new(Runtime::new().expect("tokio runtime"));
     let client = DeskClient::new(DeskConfig::new(&relay.url, TOKEN).expect("client config"))
@@ -791,6 +964,8 @@ pub fn run() {
             reordering_workflow_steps(cx, &mut desk, &modal).await;
             switching_the_bot_browser(cx, &mut desk).await;
             saving_usage_settings(cx, &mut desk).await;
+            changing_sub_agents(cx, &mut desk).await;
+            saving_the_vision(cx, &mut desk).await;
             idle_config(cx, &config).await;
             saving_an_mcp_server(cx, &mut desk, &config).await;
             changing_other_mcp_servers(cx, &mut desk, &config).await;
