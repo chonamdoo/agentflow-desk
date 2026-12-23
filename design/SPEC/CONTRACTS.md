@@ -4566,6 +4566,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 작업 폴더는 §49의 안전 검사와 올린 작업 검사를 모두 지날 때만 지운다. 폴더를 남기면 그 대화의 체크포인트도 남기고 까닭을 돌려준다.
 - 프로바이더 CLI가 자기 폴더에 남긴 기록은 지우지 않는다.
 - 서버가 중간에 멈추면 다시 켠 뒤 이어서 지운다. 백업을 되돌릴 때도 지운 목록을 다시 적용한다.
+- `capabilities`의 `sessions.delete`가 꺼지면 이 경로는 `503 capability_unavailable`이다. 이미 접수한 삭제의 배경 정리는 계속한다.
 
 ---
 
