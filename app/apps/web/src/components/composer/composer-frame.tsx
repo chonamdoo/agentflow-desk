@@ -25,7 +25,9 @@ export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) 
 export function ComposerForm({ children, className, ...props }: ComponentProps<"form">) {
   return (
     <form className="message-dock" {...props}>
-      <ComposerFrame className={className}>{children}</ComposerFrame>
+      <ComposerFrame className={className}>
+        <div className="grid min-w-0 grid-cols-1 gap-[var(--s2u)]">{children}</div>
+      </ComposerFrame>
     </form>
   );
 }
@@ -101,6 +103,7 @@ export function ComposerToolsMenu({
   overflow,
   context,
   alwaysMenu = false,
+  items,
   "data-testid": testId,
 }: {
   onAttach: () => void;
@@ -108,6 +111,7 @@ export function ComposerToolsMenu({
   overflow?: ComposerToolsOverflow;
   context?: ComposerToolsContext;
   alwaysMenu?: boolean;
+  items?: ReactNode;
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
@@ -117,8 +121,8 @@ export function ComposerToolsMenu({
   const openingContextRef = useRef(false);
   const restoreFocusOnPopoverCloseRef = useRef(false);
   const hasContext = Boolean(context);
-  const showMenu = Boolean(alwaysMenu || overflow || context);
-  const triggerDisabled = Boolean(disabled && !hasContext && !overflow);
+  const showMenu = Boolean(alwaysMenu || overflow || context || items);
+  const triggerDisabled = Boolean(disabled && !hasContext && !overflow && !items);
 
   if (!hasContext && contextOpen) {
     setContextOpen(false);
@@ -173,6 +177,7 @@ export function ComposerToolsMenu({
         <Paperclip aria-hidden="true" />
         {t("composer.attachAria")}
       </DropdownMenuItem>
+      {items}
       {overflow ? (
         <DropdownMenuCheckboxItem
           checked={overflow.expanded}
@@ -277,7 +282,7 @@ export function ComposerSubmitButton({
       size="icon-sm"
       data-composer-submit=""
       className={cn(
-        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90",
+        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 disabled:bg-[var(--s3)] disabled:text-[var(--fg4)] disabled:opacity-100",
         className,
       )}
       aria-label={label ?? t("role.send")}

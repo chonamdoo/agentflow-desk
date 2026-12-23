@@ -1138,19 +1138,21 @@ fn enforce_project_materials_access(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access this project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access this project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
         if for_send && verified.scope == SCOPE_MOBILE_READONLY {
             return Err(Box::new(json_error_opts(
@@ -1822,12 +1824,10 @@ pub async fn verify_material_ref_for_send(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| aliases.stored_id(allowed) == stored_project_id)
-        {
+        let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+            verified.allowed_project_ids,
+        ));
+        if !scope.allows(Some(&stored_project_id), &aliases) {
             return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "project_forbidden",

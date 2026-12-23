@@ -1,10 +1,10 @@
-import type { InboxItem, InboxItemKind } from "@codeden/contracts";
+import type { InboxItem } from "@codeden/contracts";
 
 /**
  * Inbox kinds that leave an agent blocked until the user acts. Only these chime, keep a sticky
  * toast and badge the favicon; every other kind is informational.
  */
-export const BLOCKING_KINDS: ReadonlySet<InboxItemKind> = new Set(["approval", "question"]);
+export const BLOCKING_KINDS: ReadonlySet<InboxItem["kind"]> = new Set(["approval", "question"]);
 
 /** The item is an approval or a question (whatever its status). */
 export function isBlockingKind(item: Pick<InboxItem, "kind">): boolean {

@@ -215,9 +215,7 @@ describe("SetupChecklist broken installs (§31)", () => {
       fix: { kind: "install", command: "npm install -g @anthropic-ai/claude-code" },
     });
     const client = createMockClient();
-    vi.spyOn(client, "getSetupStatus").mockResolvedValue(
-      parseSetupStatus(status),
-    );
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(parseSetupStatus(status));
 
     renderWithClient(<SetupChecklist />, client);
 
