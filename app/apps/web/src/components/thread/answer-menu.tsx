@@ -126,6 +126,7 @@ function AnswerMenuItems({
           )}
           {delegable && (
             <DropdownMenuItem
+              disabled={pm.pending}
               onSelect={() => pm.tell({ kind: "task", about: session, answer: text })}
             >
               <ListPlus aria-hidden="true" />

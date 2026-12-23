@@ -7,6 +7,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { lastFinishedAnswer } from "@/lib/tell-pm";
 import type { TranscriptState } from "@/lib/transcript/reducer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -123,6 +124,39 @@ describe("handing an answer to the PM", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
     expect(toast.success.mock.calls[0]?.[1].description).toBe("PM이 하던 답변을 마치면 읽어요.");
+  });
+
+  it("asks only once when the menu is opened again before the first request ends", async () => {
+    const { client, session, send } = await setup();
+    const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+    send.mockReturnValue(sent.promise);
+    await showMenu(client, session);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+    const again = await screen.findByRole("menuitem", { name: "새 작업으로 맡기기" });
+    expect(again.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(again);
+    expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }).getAttribute("aria-disabled"),
+      ).toBeNull(),
+    );
+  });
+
+  it("does not offer the PM chat to someone who signed in after the request was made", async () => {
+    const { client, session, send } = await setup();
+    const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+    send.mockReturnValue(sent.promise);
+    await showMenu(client, session);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
+    await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
+    await act(async () => {});
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("sends nothing while disconnected", async () => {
