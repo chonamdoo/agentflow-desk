@@ -44,7 +44,6 @@ import type {
   InboxItem,
   LoginCommandResponse,
   LoginToolId,
-  MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
   PatchBotResultChecklistItemRequest,
@@ -71,6 +70,7 @@ import type {
   ReviewSessionResponse,
   RevokeRecallMemoryResponse,
   RuntimeResponse,
+  SendMessageRequestInit,
   Session,
   SessionDetail,
   SessionFileContent,
@@ -215,6 +215,8 @@ export interface InboxRestoreResult {
   ids: string[];
 }
 
+export type SendMessageOptions = Pick<SendMessageRequestInit, "materialRef" | "modelSelection">;
+
 /**
  * Everything the UI asks of the server. Two implementations: `createHttpClient` (fetch +
  * WebSocket against the real server) and `createMockClient` (rich fixtures, scripted live
@@ -271,7 +273,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: SendMessageOptions,
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;

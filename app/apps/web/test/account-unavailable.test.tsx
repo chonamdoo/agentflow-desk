@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { ApiRequestError } from "@/lib/api/http";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
@@ -109,4 +110,87 @@ it("drops the help once the chat uses another account", async () => {
   await screen.findByRole("alert");
   fireEvent.click(screen.getByRole("button", { name: "swap" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
+const gone = () => new ApiRequestError(409, "account_unavailable", "server words");
+
+it.each(["claude", "acme"])("sends the kept text with the %s default login", async (provider) => {
+  const { client, session } = await chat(provider);
+  const listed = await client.providerAccounts.list();
+  client.providerAccounts.list = vi.fn(async () => ({ ...listed, accounts: [] }));
+  const sendMessage = vi.fn(async () => {});
+  sendMessage.mockRejectedValueOnce(gone());
+  client.sendMessage = sendMessage;
+  act(() => useComposerStore.getState().setText(session.id, "이어서 해 줘"));
+  renderWithClient(<SessionComposer session={session} running={false} />, client, {
+    withRouter: true,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: /^(Send|전송)$/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "기본 로그인으로 보내기" }));
+
+  await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+  expect(sendMessage).toHaveBeenLastCalledWith(
+    session.id,
+    expect.objectContaining({ text: "이어서 해 줘" }),
+    "send",
+    {
+      modelSelection: {
+        provider,
+        accountId: `host:${provider}`,
+        model: session.model ?? "default",
+      },
+    },
+  );
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(getDraft(useComposerStore.getState(), session.id).text).toBe("");
+});
+
+it("offers no default login while two accounts of the provider are on", async () => {
+  const { client, session } = await chat("claude");
+  const listed = await client.providerAccounts.list();
+  const [first] = listed.accounts;
+  if (!first) throw new Error("no mock account");
+  const list = vi.fn(async () => ({
+    ...listed,
+    accounts: ["a", "b"].map((id) => ({
+      ...first,
+      account: {
+        ...first.account,
+        id,
+        providerKind: "claude" as const,
+        enabled: true,
+        archivedAt: null,
+      },
+    })),
+  }));
+  client.providerAccounts.list = list;
+  client.sendMessage = vi.fn(async () => {
+    throw gone();
+  });
+  act(() => useComposerStore.getState().setText(session.id, "이어서 해 줘"));
+  renderWithClient(<SessionComposer session={session} running={false} />, client, {
+    withRouter: true,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: /^(Send|전송)$/ }));
+  await screen.findByRole("alert");
+  await waitFor(() => expect(list).toHaveBeenCalled());
+  expect(screen.queryByRole("button", { name: "기본 로그인으로 보내기" })).toBeNull();
+});
+
+it("puts the chosen login into the request body", async () => {
+  const request = vi.fn(async (_url: string, _init?: RequestInit) =>
+    Response.json({ status: "sent" }),
+  );
+  vi.stubGlobal("fetch", request);
+  try {
+    const modelSelection = { provider: "acme", accountId: "host:acme", model: "default" };
+    await createHttpClient("http://desk").sendMessage("s1", { text: "x" }, "send", {
+      modelSelection,
+    });
+    expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body)).modelSelection).toEqual(
+      modelSelection,
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

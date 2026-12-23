@@ -16,7 +16,9 @@ import {
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
+import type { SendMessageOptions } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -372,6 +374,16 @@ export function SessionComposer({
   const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
   const accountGone =
     blockedAccount !== undefined && blockedAccount === (session.accountId ?? null);
+  const accounts = useProviderAccountsList({ enabled: accountGone });
+  const enabledAccounts = accounts.data?.accounts.filter(
+    ({ account }) =>
+      account.enabled && account.archivedAt === null && account.providerKind === session.provider,
+  );
+  const offerDefaultLogin =
+    (session.role === "agent" || session.role === "worker") &&
+    enabledAccounts !== undefined &&
+    enabledAccounts.length < 2;
+  const hasSendableDraft = useComposerStore((s) => canSendDraft(getDraft(s, session.id)));
   const homeMentions = useComposerStore(
     (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
   );
@@ -427,7 +439,9 @@ export function SessionComposer({
       input,
       targetSession,
       attachedMaterialRef,
+      modelSelection,
     }: {
+      modelSelection?: SendMessageOptions["modelSelection"];
       sendMode: SendMode;
       input: UserInputInit;
       sessionId: string;
@@ -447,7 +461,12 @@ export function SessionComposer({
         targetSession,
         input,
         sendMode,
-        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+        attachedMaterialRef || modelSelection
+          ? {
+              ...(attachedMaterialRef ? { materialRef: attachedMaterialRef } : {}),
+              ...(modelSelection ? { modelSelection } : {}),
+            }
+          : undefined,
       );
     },
     onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
@@ -559,7 +578,11 @@ export function SessionComposer({
     interceptSending ||
     updatingOptions;
 
-  const submitSessionInput = async (input: UserInputInit, sendMode: SendMode) => {
+  const submitSessionInput = async (
+    input: UserInputInit,
+    sendMode: SendMode,
+    modelSelection?: SendMessageOptions["modelSelection"],
+  ) => {
     const targetSession = session;
     const targetSessionId = session.id;
     const targetProjectId = session.projectId;
@@ -671,6 +694,7 @@ export function SessionComposer({
     onMessageSent?.();
     send.mutate({
       sendMode,
+      modelSelection,
       input,
       sessionId: targetSessionId,
       targetProjectId,
@@ -681,6 +705,18 @@ export function SessionComposer({
       attachedMaterialRef: materialRef ?? null,
       deferClear: Boolean(materialRef),
     });
+  };
+
+  const sendWithDefaultLogin = () => {
+    void submitSessionInput(
+      draftInput(getDraft(useComposerStore.getState(), session.id)),
+      running ? "queue" : "send",
+      {
+        provider: session.provider,
+        accountId: `host:${session.provider}`,
+        model: session.model ?? "default",
+      },
+    );
   };
 
   const handleStop = () => {
@@ -774,7 +810,11 @@ export function SessionComposer({
           ) : accountGone ? (
             <>
               {pinnedBanner}
-              <AccountUnavailableNotice sessionId={session.id} />
+              <AccountUnavailableNotice
+                sessionId={session.id}
+                onSendDefault={offerDefaultLogin ? sendWithDefaultLogin : undefined}
+                sendDisabled={!hasSendableDraft || sending || accountLocked || sendLocked}
+              />
             </>
           ) : (
             pinnedBanner

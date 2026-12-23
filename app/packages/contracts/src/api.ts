@@ -597,6 +597,9 @@ export const SendMessageRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   materialRef: MaterialRef.optional(),
+  modelSelection: z
+    .object({ provider: z.string(), accountId: z.string(), model: z.string() })
+    .optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;
