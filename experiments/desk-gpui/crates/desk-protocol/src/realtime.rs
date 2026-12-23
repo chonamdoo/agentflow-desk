@@ -258,6 +258,9 @@ pub enum RealtimeNotice {
         event_type: String,
     },
     SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
+    FactoryChanged {
+        project_id: String,
+    },
     AutomationsUpdated {
         automation_id: Option<String>,
         event_type: String,
@@ -661,6 +664,7 @@ impl RealtimeLoop {
                 let count = events.len();
                 let mut next_last_seq = self.state_tx.borrow().last_seq;
                 let mut changed_sessions = BTreeSet::new();
+                let mut factory_projects = BTreeSet::new();
                 let mut inbox_changed = false;
                 let mut open_inbox_count = 0usize;
                 let mut extra_notices: Vec<RealtimeNotice> = Vec::new();
@@ -669,6 +673,9 @@ impl RealtimeLoop {
                         state.last_seq = state.last_seq.max(raw.seq);
                         if let Some(session_id) = transcript_session_id(raw) {
                             changed_sessions.insert(session_id.to_string());
+                        }
+                        if let Some(project_id) = factory_project_id(raw) {
+                            factory_projects.insert(project_id.to_string());
                         }
                         if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
@@ -706,6 +713,11 @@ impl RealtimeLoop {
                     let _ = self
                         .notice_tx
                         .send(RealtimeNotice::SessionTranscriptChanged { session_id });
+                }
+                for project_id in factory_projects {
+                    let _ = self
+                        .notice_tx
+                        .send(RealtimeNotice::FactoryChanged { project_id });
                 }
                 if inbox_changed {
                     let _ = self.notice_tx.send(RealtimeNotice::InboxUpdated {
@@ -901,6 +913,13 @@ fn is_archived_session_payload(payload: &Value) -> bool {
             .and_then(|s| s.get("archivedAt"))
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn factory_project_id(raw: &RawEventEnvelope) -> Option<&str> {
+    if !raw.event_type.starts_with("factory.") {
+        return None;
+    }
+    raw.payload.get("projectId")?.as_str()
 }
 
 fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
@@ -1598,6 +1617,30 @@ fn initial_jitter_seed(base_url: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_factory_events_with_a_project_name_the_project_to_read_again() {
+        let raw = |event_type: &str, payload: serde_json::Value| RawEventEnvelope {
+            seq: 1,
+            session_id: None,
+            event_type: event_type.into(),
+            payload,
+            ts: String::new(),
+        };
+        for event_type in [
+            "factory.item.updated",
+            "factory.loop.updated",
+            "factory.lesson.updated",
+            "factory.digest.created",
+        ] {
+            let event = raw(event_type, serde_json::json!({"projectId": "p1"}));
+            assert_eq!(factory_project_id(&event), Some("p1"), "{event_type}");
+        }
+        let other = raw("session.updated", serde_json::json!({"projectId": "p1"}));
+        assert_eq!(factory_project_id(&other), None);
+        let nameless = raw("factory.item.updated", serde_json::json!({}));
+        assert_eq!(factory_project_id(&nameless), None);
+    }
 
     #[test]
     fn classifies_private_personal_assist_notices() {

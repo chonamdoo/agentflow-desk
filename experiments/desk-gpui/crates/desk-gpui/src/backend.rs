@@ -869,6 +869,7 @@ pub enum BackendMsg {
         tone_file: Option<BotToneFile>,
     },
     AutomationsChanged,
+    FactoryChanged(String),
     ConnectorsChanged,
     WorkflowChanged {
         bot_id: Option<String>,
@@ -12469,6 +12470,9 @@ pub fn map_realtime_notice_to_backend_msg(
             Some(BackendMsg::BotApprovalsChanged { bot_id })
         }
         RealtimeNotice::AutomationsUpdated { .. } => Some(BackendMsg::AutomationsChanged),
+        RealtimeNotice::FactoryChanged { project_id } => {
+            Some(BackendMsg::FactoryChanged(project_id))
+        }
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })

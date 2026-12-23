@@ -1354,6 +1354,10 @@ pub(crate) fn is_project_vision_save_in_flight(
     vision_saving || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
 }
 
+fn takes_server_vision(from_event: bool, shown: &str, saved: &str, incoming: &str) -> bool {
+    !from_event || (shown == saved && incoming != saved)
+}
+
 pub(crate) fn can_start_vision_save(
     loading: bool,
     busy: bool,
@@ -1686,6 +1690,7 @@ pub struct FactoryIncidentsPane {
     admit_mutation_generation: u64,
     spot_check_generation: u64,
     loading: bool,
+    reload_again: bool,
     busy: bool,
     vision_saving: bool,
     in_flight_vision_saves: HashSet<String>,
@@ -1777,6 +1782,7 @@ impl FactoryIncidentsPane {
             admit_mutation_generation: 0,
             spot_check_generation: 0,
             loading: false,
+            reload_again: false,
             busy: false,
             vision_saving: false,
             in_flight_vision_saves: HashSet::new(),
@@ -2417,7 +2423,35 @@ impl FactoryIncidentsPane {
         section
     }
 
+    pub(crate) fn reload_for_change(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if self.active_project_id.as_deref() != Some(project_id) {
+            return;
+        }
+        if self.loading {
+            self.reload_again = true;
+        } else {
+            self.load(true, cx);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_work_keys(&self) -> Option<Vec<String>> {
+        let state = self.factory_state.as_ref()?;
+        Some(
+            state
+                .items
+                .iter()
+                .chain(&state.held)
+                .map(|row| row.work_key.clone())
+                .collect(),
+        )
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load(false, cx);
+    }
+
+    fn load(&mut self, from_event: bool, cx: &mut Context<Self>) {
         self.read_generation = self.read_generation.wrapping_add(1);
         let generation = self.read_generation;
         let Some(client) = self.client.clone() else {
@@ -2498,9 +2532,19 @@ impl FactoryIncidentsPane {
                             && let Ok(vis) = vision_res
                         {
                             let text = ProjectVisionResponse::vision_text(&vis);
-                            pane.vision_raw = text.clone();
-                            pane.vision_editor.reset(&text);
+                            if takes_server_vision(
+                                from_event,
+                                pane.vision_editor.text(),
+                                &pane.vision_raw,
+                                &text,
+                            ) {
+                                pane.vision_raw = text.clone();
+                                pane.vision_editor.reset(&text);
+                            }
                         }
+                    }
+                    if std::mem::take(&mut pane.reload_again) {
+                        pane.load(true, cx);
                     }
                     cx.notify();
                 });
@@ -6491,6 +6535,15 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_event_reload_keeps_unsaved_vision_text() {
+        use super::takes_server_vision;
+        assert!(takes_server_vision(false, "초안", "저장본", "새 저장본"));
+        assert!(takes_server_vision(true, "저장본", "저장본", "새 저장본"));
+        assert!(!takes_server_vision(true, "초안", "저장본", "새 저장본"));
+        assert!(!takes_server_vision(true, "저장본", "저장본", "저장본"));
+    }
+
     #[test]
     fn spot_check_note_single_line_scroll_keeps_caret_and_last_glyph_visible() {
         use gpui::{Pixels, px};

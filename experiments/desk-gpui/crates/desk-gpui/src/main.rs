@@ -9846,6 +9846,13 @@ impl DeskApp {
                 self.refresh_health_studio_if_open(cx);
                 cx.notify();
             }
+            BackendMsg::FactoryChanged(project_id) => {
+                if self.center_mode == CenterMode::FactoryIncidents {
+                    self.factory_incidents_pane.update(cx, |pane, cx| {
+                        pane.reload_for_change(&project_id, cx);
+                    });
+                }
+            }
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {
                     self.automations_pane.update(cx, |pane, cx| {
