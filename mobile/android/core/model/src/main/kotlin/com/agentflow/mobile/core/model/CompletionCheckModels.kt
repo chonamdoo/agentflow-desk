@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.model
 import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 
 @Immutable
 data class CompletionCheckFailure(
@@ -20,6 +21,8 @@ data class AutomaticReturn(
 
 @Immutable
 data class CompletionCheckUsage(
+    val turns: Int,
+    val unknownTurns: Int = 0,
     val totalTokens: Long? = null,
     val costUsd: Double? = null,
 )
@@ -39,3 +42,9 @@ data class CompletionCheck(
     val afterMessageId: String? = null,
     val usage: CompletionCheckUsage? = null,
 )
+
+fun ImmutableList<CompletionCheck>.withUsage(usage: CompletionCheckUsage?): ImmutableList<CompletionCheck> {
+    val owner = singleOrNull { it.autoTurnIds.isNotEmpty() }
+    if (owner == null || usage == null || usage.turns != owner.autoTurnIds.distinct().size) return this
+    return map { if (it.id == owner.id) it.copy(usage = usage) else it }.toImmutableList()
+}

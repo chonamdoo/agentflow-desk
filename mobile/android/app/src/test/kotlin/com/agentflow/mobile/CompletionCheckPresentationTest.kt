@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.CompletionCheckFailure
 import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.withUsage
 import com.agentflow.mobile.ui.screens.CompletionCheckPresentation
 import com.agentflow.mobile.ui.screens.CompletionCheckRow
 import com.agentflow.mobile.ui.screens.CompletionCheckTone
@@ -13,6 +14,7 @@ import com.agentflow.mobile.ui.screens.automaticReturnText
 import com.agentflow.mobile.ui.screens.completionCheckPresentation
 import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -128,19 +130,37 @@ class CompletionCheckPresentationTest {
     }
 
     @Test
-    fun theAmountIsANumberOnlyWhenTheServerKnowsAllOfIt() {
+    fun theAmountIsANumberOnlyWhenTheServerKnowsIt() {
         fun amount(usage: CompletionCheckUsage?, returned: Int? = 2) = completionCheckPresentation(
             CompletionCheck("cc_1", state = "reported", status = "passed", returnedCount = returned, usage = usage),
         ).cost.last()
         val title = "그동안 쓴 양"
-        assertEquals(CompletionCheckRow(title, null, "토큰 18,400 · 약 $0.31"), amount(CompletionCheckUsage(18_400, 0.3126)))
-        assertEquals(CompletionCheckRow(title, null, "토큰 9,100 · $0.01 미만"), amount(CompletionCheckUsage(9_100, 0.004)))
-        assertEquals(CompletionCheckRow(title, null, "토큰 0 · 약 $0.00"), amount(CompletionCheckUsage(0, 0.0)))
-        assertEquals(CompletionCheckRow(title, null, "토큰 9,100 · 금액 모름"), amount(CompletionCheckUsage(9_100)))
-        assertEquals(CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", "모름"), amount(CompletionCheckUsage()))
+        assertEquals(CompletionCheckRow(title, null, "토큰 18,400 · 약 $0.31"), amount(CompletionCheckUsage(2, 0, 18_400, 0.3126)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 9,100 · $0.01 미만"), amount(CompletionCheckUsage(2, 0, 9_100, 0.004)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 0 · 약 $0.00"), amount(CompletionCheckUsage(2, 0, 0, 0.0)))
+        assertEquals(CompletionCheckRow(title, null, "토큰 9,100"), amount(CompletionCheckUsage(2, 0, 9_100)))
+        assertEquals(CompletionCheckRow(title, "아직 받지 못한 기록이 있어요.", "모름"), amount(CompletionCheckUsage(2)))
+        val partial = CompletionCheckRow(title, "1개 턴은 모름", "토큰 9,100 · 약 $0.15")
+        assertEquals(partial, amount(CompletionCheckUsage(2, 1, 9_100, 0.15)))
         assertEquals(CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", "모름"), amount(null))
         assertEquals(CompletionCheckRow(title, "이 대화의 합계만 알 수 있어요.", "모름"), amount(null, returned = null))
         assertEquals(CompletionCheckRow(title, null, "없음"), amount(null, returned = 0))
+    }
+
+    @Test
+    fun theConversationTotalIsShownOnlyOnTheOneResultItBelongsTo() {
+        fun check(id: String, vararg turns: String) = CompletionCheck(id, autoTurnIds = turns.toList().toImmutableList())
+        fun shown(usage: CompletionCheckUsage?, vararg checks: CompletionCheck) =
+            persistentListOf(*checks).withUsage(usage).map { it.usage }
+        val two = CompletionCheckUsage(2, 0, 18_400)
+        val one = CompletionCheckUsage(1, 0, 9_100)
+        assertEquals(listOf(null, two), shown(two, check("cc_0"), check("cc_1", "t-2", "t-3")))
+        assertEquals(listOf(null), shown(two, check("cc_1", "t-2", "t-2")))
+        assertEquals(listOf(null), shown(one, check("cc_1", "t-2", "t-3")))
+        assertEquals(listOf(null), shown(null, check("cc_1", "t-2")))
+        assertEquals(listOf(null), shown(one, check("cc_1")))
+        assertEquals(listOf(null, null), shown(two, check("cc_1", "t-2"), check("cc_2", "t-3")))
+        assertEquals(listOf(null, null), shown(one, check("cc_1", "t-2"), check("cc_2", "t-queued")))
     }
 
     @Test

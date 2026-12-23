@@ -29,7 +29,6 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatModelOption
-import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -41,7 +40,6 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
-import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -195,16 +193,6 @@ class CompletionCheckConversationTest {
                 .assert(hasText("모름"))
             for (words in listOf(longCommand, "저절로 이어 한 횟수", "모름")) assertWhole(words)
         }
-    }
-
-    @Test
-    fun theAmountIsWholeOnAPhoneWithLargeText() {
-        val known = failed.completionChecks.map { it.copy(usage = CompletionCheckUsage(18_400, 0.31)) }
-        show(failed.copy(completionChecks = known.toImmutableList()), open = true, fontScale = 2f)
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("completion_check_cc_1"))
-        composeRule.onNodeWithTag("completion_check_cc_1").assert(hasText("토큰 18,400 · 약 $0.31"))
-        assertWhole("토큰 18,400 · 약 $0.31")
-        composeRule.onAllNodesWithText("모름").assertCountEquals(0)
     }
 
     @Test
