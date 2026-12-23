@@ -98,7 +98,6 @@ function PreviewRow({
     >
       <input
         type="checkbox"
-        className="mt-1 size-3.5 accent-[var(--primary)]"
         checked={checked}
         disabled={!a}
         onChange={(e) => onCheck(e.target.checked)}
