@@ -6,7 +6,6 @@ use af_redact::{
 use super::known_secrets::hide_ranges;
 
 const JSON_DEPTH_LIMIT: usize = 64;
-const OPENER_STAND_INS: [&str; 2] = ["(", " "];
 const MARKER_OPENING: &str = "[REDACTED sha256:";
 const NAME_BOUNDARIES: &str = "{}[]()<>,;&|?#:=\"'`";
 
@@ -44,12 +43,10 @@ fn lines_with_a_backslash(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn reads_clean_without_openers(text: &str) -> bool {
-    OPENER_STAND_INS.into_iter().all(|stand_in| {
-        let without_openers = text
-            .replace(['{', '['], stand_in)
-            .replace(&format!("{stand_in}REDACTED sha256:"), MARKER_OPENING);
-        RedactedText::redact(&without_openers).as_str() == without_openers
-    })
+    let without_openers = text
+        .replace(['{', '['], "(")
+        .replace("(REDACTED sha256:", MARKER_OPENING);
+    RedactedText::redact(&without_openers).as_str() == without_openers
 }
 
 fn nests_too_deep(text: &str) -> bool {
