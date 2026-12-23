@@ -41,6 +41,7 @@ pub mod host_adopt;
 pub mod host_cli;
 pub mod http1;
 pub(crate) mod incident_store;
+pub(crate) mod limit_resume;
 pub mod lock;
 pub mod lsp_manager;
 pub mod mcp_contract;
