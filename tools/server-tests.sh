@@ -1,0 +1,839 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+MANIFEST="server-rs/Cargo.toml"
+SERVER_PKG="af-desk-server"
+SERVER_FEATURE="test-support"
+SERVER_CRATE="server-rs/crates/$SERVER_PKG"
+MERGED_BIN="all"
+MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
+NAME_PATTERN='^[A-Za-z0-9_:-]+$'
+NESTED_CARGO_PKG="af-desk-tools"
+NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
+FALLBACK_CPUS=4
+COUNT_PATTERN='^[1-9][0-9]*$'
+HASH_PATTERN='^[0-9a-f]{40}$'
+NEXTEST_EXTRA_TESTS=(
+  "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
+)
+TEST_BINS=(
+  "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN"
+  "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN"
+  "af-qa-node qa-node AFDESK_QA_NODE_BIN"
+)
+
+die() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+usage() {
+  echo "Usage: bash tools/server-tests.sh [run|list|verify]"
+}
+
+[ "$#" -le 1 ] || { usage >&2; exit 2; }
+COMMAND="${1:-run}"
+case "$COMMAND" in
+  run | list | verify) ;;
+  -h | --help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+cd "$REPO_ROOT"
+
+cargo nextest --version >/dev/null 2>&1 \
+  || die "cargo nextest 가 없습니다. 설치: cargo install --locked cargo-nextest"
+command -v jq >/dev/null 2>&1 || die "jq 가 없습니다."
+
+TARGET_DIR="${CARGO_TARGET_DIR:-server-rs/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="$REPO_ROOT/$TARGET_DIR" ;;
+esac
+PLAIN_TARGET_DIR="$TARGET_DIR/plain"
+NESTED_TARGET_DIR="$TARGET_DIR/nested"
+JOBS=(prepare plain server_build server_warm other_build other_warm server other nested)
+for job in "${JOBS[@]}"; do
+  printf -v "STATE_$job" '%s' pending
+  printf -v "GROUP_$job" '%s' ""
+done
+
+any_group_alive() {
+  local group
+  for group in "$@"; do
+    ! kill -0 -- "-$group" 2>/dev/null || return 0
+  done
+  return 1
+}
+
+signal_groups() {
+  local signal="$1" group
+  shift
+  for group in "$@"; do
+    kill "-$signal" -- "-$group" 2>/dev/null || true
+  done
+}
+
+cleanup() {
+  local waited=0 limit="${SERVER_TESTS_STOP_SECONDS:-30}" job group
+  local -a groups=()
+  trap '' INT TERM HUP
+  for group in $(jobs -p); do
+    groups+=("$group")
+  done
+  for job in "${JOBS[@]}"; do
+    group="GROUP_$job"
+    [ -z "${!group}" ] || groups+=("${!group}")
+  done
+  signal_groups TERM ${groups[@]+"${groups[@]}"}
+  while any_group_alive ${groups[@]+"${groups[@]}"}; do
+    if [ "$waited" -ge "$((limit * 5))" ]; then
+      signal_groups KILL ${groups[@]+"${groups[@]}"}
+      break
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  rm -rf "$WORK_DIR"
+}
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+LINE_PKGS=()
+LINE_CARGO_FLAGS=()
+LINE_FILTERS=()
+SERVER_PKGS=()
+SERVER_TARGETS=()
+SERVER_EXPR=""
+MERGED_NAMES=" "
+OTHER_PKGS=()
+OTHER_EXPR=""
+NESTED_EXPR=""
+FEATURE_PKGS=()
+FEATURE_FLAGS=()
+FEATURE_FILTERS=()
+FEATURE_NAMES=()
+
+checked_name() {
+  [[ "$1" =~ $NAME_PATTERN ]] || die "SSOT 플래그 값이 잘못됐습니다: '$1'"
+}
+
+join_or() {
+  local joined="" item
+  for item in "$@"; do
+    joined="${joined:+$joined | }$item"
+  done
+  printf '%s' "$joined"
+}
+
+add_server_target() {
+  case " ${SERVER_TARGETS[*]} " in
+    *" --test $1 "*) ;;
+    *) SERVER_TARGETS+=(--test "$1") ;;
+  esac
+}
+
+load_merged() {
+  local names gated guarded name file
+  local -a sources=()
+  [ -f "$MERGED_FILE" ] || die "합친 시험 목록이 없습니다: $MERGED_FILE"
+  names="$(awk '
+    function bad() { print "FAIL: " FILENAME ":" NR ": " $0 > "/dev/stderr"; failed = 1; exit 1 }
+    /^$/ { if (path != "") bad(); next }
+    /^#\[path = "\.\.\/[A-Za-z0-9_\/]+\.rs"\]$/ {
+      if (path != "") bad()
+      path = $0
+      sub(/^#\[path = "\.\.\//, "", path)
+      sub(/\.rs"\]$/, "", path)
+      next
+    }
+    /^mod [A-Za-z0-9_]+;$/ {
+      name = $2
+      sub(/;$/, "", name)
+      if (path == "") bad()
+      if (path !~ /\//) {
+        if (path != name) bad()
+        print name
+      }
+      path = ""
+      next
+    }
+    { bad() }
+    END { if (failed || path != "") exit 1 }
+  ' "$MERGED_FILE")" || die "$MERGED_FILE 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
+
+  for name in $names; do
+    file="$SERVER_CRATE/tests/$name.rs"
+    [ -f "$file" ] || die "$MERGED_FILE 가 없는 시험 파일을 가리킵니다: $file"
+    sources+=("$file")
+    MERGED_NAMES="$MERGED_NAMES$name "
+  done
+
+  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$SERVER_CRATE"/tests/*/*.rs || true)"
+  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $MERGED_FILE 에서 빼세요: $guarded"
+
+  gated=" $(awk '
+    function flush() { if (in_test && gated) print name; name = ""; gated = 0 }
+    /^\[/ { flush(); in_test = ($0 == "[[test]]") }
+    in_test && /^name[ \t]*=/ { split($0, part, "\""); name = part[2] }
+    in_test && /^required-features[ \t]*=/ { gated = 1 }
+    END { flush() }
+  ' "$SERVER_CRATE/Cargo.toml" | tr '\n' ' ')"
+
+  SERVER_TARGETS=(--lib --bins --test "$MERGED_BIN")
+  for file in "$SERVER_CRATE"/tests/*.rs; do
+    [ -f "$file" ] || continue
+    name="${file##*/}"
+    name="${name%.rs}"
+    case "$MERGED_NAMES$gated" in
+      *" $name "*) ;;
+      *) add_server_target "$name" ;;
+    esac
+  done
+}
+
+add_line() {
+  local pkg="$1" spec="$2"
+  local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=() separate=() extra=()
+  local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
+  checked_name "$pkg"
+  case "$spec" in
+    flags:*) spec="${spec#flags:}" ;;
+    *) die "SSOT 줄의 형식을 모릅니다: $pkg $spec" ;;
+  esac
+  [ -z "$spec" ] || IFS='+' read -r -a flags <<< "$spec"
+
+  while [ "$i" -lt "${#flags[@]}" ]; do
+    flag="${flags[$i]}"
+    if [ "$after_dashes" -eq 1 ]; then
+      case "$flag" in -*) die "모르는 플래그: $flag ($pkg)" ;; esac
+      checked_name "$flag"
+      filters+=("$flag")
+      tests+=("test(~$flag)")
+    else
+      case "$flag" in
+        --lib) kinds+=("kind(lib)"); cargo_flags+=("$flag") ;;
+        --bins) kinds+=("kind(bin)"); cargo_flags+=("$flag") ;;
+        --test | --bin)
+          i=$((i + 1))
+          checked_name "${flags[$i]:-}"
+          cargo_flags+=("$flag" "${flags[$i]}")
+          if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
+            case "$MERGED_NAMES" in
+              *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
+              *)
+                separate+=("${flags[$i]}")
+                kinds+=("(kind(test) & binary(=${flags[$i]}))")
+                ;;
+            esac
+          else
+            kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
+          fi
+          ;;
+        --features)
+          i=$((i + 1))
+          checked_name "${flags[$i]:-}"
+          if [ "$pkg" = "$SERVER_PKG" ] && [ "${flags[$i]}" = "$SERVER_FEATURE" ]; then
+            has_feature=1
+          else
+            extra+=("${flags[$i]}")
+          fi
+          cargo_flags+=("$flag" "${flags[$i]}")
+          ;;
+        --) after_dashes=1 ;;
+        *) die "모르는 플래그: $flag ($pkg)" ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+
+  [ "$pkg" != "$SERVER_PKG" ] || [ "$((${#kinds[@]} + ${#merged[@]}))" -gt 0 ] \
+    || die "$SERVER_PKG 줄에 --lib, --bins, --bin, --test 가 없습니다."
+  [ "$pkg" != "$SERVER_PKG" ] || [ "$has_feature" -eq 1 ] \
+    || die "$SERVER_PKG 줄에 --features $SERVER_FEATURE 가 없습니다."
+
+  if [ "${#extra[@]}" -gt 0 ]; then
+    FEATURE_PKGS+=("$pkg")
+    FEATURE_FLAGS+=("${cargo_flags[*]}")
+    FEATURE_FILTERS+=("${filters[*]-}")
+    FEATURE_NAMES+=("$(IFS=,; echo "${extra[*]}")")
+    return 0
+  fi
+  for selected in ${separate[@]+"${separate[@]}"}; do
+    add_server_target "$selected"
+  done
+
+  expr="package(=$pkg)"
+  if [ "${#merged[@]}" -eq 0 ]; then
+    [ "${#kinds[@]}" -eq 0 ] || expr="$expr & ($(join_or "${kinds[@]}"))"
+    [ "${#tests[@]}" -eq 0 ] || expr="$expr & ($(join_or "${tests[@]}"))"
+  else
+    pattern="^($(IFS='|'; echo "${merged[*]}"))::"
+    [ "${#filters[@]}" -eq 0 ] || pattern="$pattern.*($(IFS='|'; echo "${filters[*]}"))"
+    selected=""
+    [ "${#kinds[@]}" -eq 0 ] || selected="$(join_or "${kinds[@]}")"
+    [ -z "$selected" ] || [ "${#tests[@]}" -eq 0 ] || selected="(($selected) & ($(join_or "${tests[@]}")))"
+    selected="${selected:+$selected | }(kind(test) & binary(=$MERGED_BIN) & test(/$pattern/))"
+    expr="$expr & ($selected)"
+  fi
+
+  LINE_PKGS+=("$pkg")
+  LINE_CARGO_FLAGS+=("${cargo_flags[*]-}")
+  LINE_FILTERS+=("${filters[*]-}")
+
+  if [ "$pkg" = "$SERVER_PKG" ]; then
+    SERVER_PKGS=(-p "$pkg")
+    SERVER_EXPR="${SERVER_EXPR:+$SERVER_EXPR | }($expr)"
+  else
+    case " ${OTHER_PKGS[*]-} " in
+      *" $pkg "*) ;;
+      *) OTHER_PKGS+=(-p "$pkg") ;;
+    esac
+    OTHER_EXPR="${OTHER_EXPR:+$OTHER_EXPR | }($expr)"
+  fi
+}
+
+load_ssot() {
+  local ssot kind manifest pkg spec
+  ssot="$(bash tools/check-adr-ci.sh --print-ssot)" || die "--print-ssot 가 실패했습니다."
+  while IFS='|' read -r kind manifest pkg spec; do
+    [ "$kind" = "TEST" ] && [ "$manifest" = "$MANIFEST" ] || continue
+    add_line "$pkg" "$spec"
+  done <<< "$ssot"
+  [ -n "$SERVER_EXPR" ] || die "SSOT에 $SERVER_PKG 시험 줄이 0건입니다."
+  [ -n "$OTHER_EXPR" ] || die "SSOT에 나머지 패키지 시험 줄이 0건입니다."
+}
+
+load_nested() {
+  local binary names=""
+  for binary in "${NESTED_CARGO_BINARIES[@]}"; do
+    [ -f "server-rs/crates/$NESTED_CARGO_PKG/tests/$binary.rs" ] \
+      || die "cargo 를 부르는 시험 파일이 없습니다: $NESTED_CARGO_PKG $binary"
+    names="${names:+$names | }binary(=$binary)"
+  done
+  NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
+}
+
+group_select() {
+  case "$1" in
+    server) SELECT=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}") ;;
+    *) SELECT=("${OTHER_PKGS[@]}") ;;
+  esac
+}
+
+group_expr() {
+  case "$1" in
+    server) printf '%s' "$SERVER_EXPR" ;;
+    other) printf '%s' "($OTHER_EXPR) & not ($NESTED_EXPR)" ;;
+    nested) printf '%s' "($OTHER_EXPR) & ($NESTED_EXPR)" ;;
+  esac
+}
+
+nextest_group() {
+  local group="$1" action="$2"
+  shift 2
+  group_select "$group"
+  cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
+}
+
+nextest_names() {
+  local group="$1" raw="$WORK_DIR/$1.list"
+  nextest_group "$group" list --message-format oneline --color never > "$raw" \
+    || die "cargo nextest list 가 실패했습니다 ($group)."
+  [ -s "$raw" ] || die "nextest 가 고른 시험이 0건입니다 ($group)."
+  awk -v server="$SERVER_PKG" -v suite="$MERGED_BIN" '{
+    id = $1
+    name = substr($0, length(id) + 2)
+    at = index(id, "::")
+    pkg = at ? substr(id, 1, at - 1) : id
+    target = at ? substr(id, at + 2) : "lib"
+    if (pkg == server && target == suite) {
+      at = index(name, "::")
+      if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
+      target = substr(name, 1, at - 1)
+      name = substr(name, at + 2)
+    }
+    print pkg, target, name
+  }' "$raw"
+}
+
+cargo_names() {
+  local pkg="$1" raw="$WORK_DIR/cargo.out" map="$WORK_DIR/cargo.map"
+  local -a flags=() filters=()
+  [ -z "$2" ] || read -r -a flags <<< "$2"
+  [ -z "$3" ] || read -r -a filters <<< "$3"
+
+  if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false cargo test --locked \
+    --manifest-path "$MANIFEST" -p "$pkg" ${flags[@]+"${flags[@]}"} \
+    --message-format=json-render-diagnostics -- --list ${filters[@]+"${filters[@]}"} > "$raw" 2>&1; then
+    grep -v '^{' "$raw" >&2 || true
+    die "cargo test --list 가 실패했습니다 ($pkg)."
+  fi
+
+  { grep '^{' "$raw" || true; } | jq -r '
+    select(.reason == "compiler-artifact" and .executable != null)
+    | .target.kind[0] as $kind
+    | [
+        (.executable | split("/") | last),
+        (if $kind == "test" then .target.name
+         elif $kind == "bin" or $kind == "example" or $kind == "bench" then $kind + "/" + .target.name
+         else "lib" end)
+      ]
+    | @tsv' > "$map" || die "cargo 의 JSON 출력을 읽지 못했습니다 ($pkg)."
+  [ -s "$map" ] || die "cargo 가 만든 시험 실행 파일이 0개입니다 ($pkg)."
+
+  awk -F '\t' -v pkg="$pkg" '
+    NR == FNR { label[$1] = $2; next }
+    /^ +Running .*\)$/ {
+      file = $0
+      sub(/\)$/, "", file)
+      sub(/.*\(/, "", file)
+      sub(/.*\//, "", file)
+      if (!(file in label)) { print "FAIL: 모르는 실행 파일: " file > "/dev/stderr"; exit 1 }
+      current = label[file]
+      next
+    }
+    /^ +Doc-tests / { current = "doctest"; next }
+    /: test$/ {
+      if (current == "") { print "FAIL: 실행 파일을 알 수 없는 시험: " $0 > "/dev/stderr"; exit 1 }
+      sub(/: test$/, "")
+      print pkg, current, $0
+    }
+  ' "$map" "$raw" || die "cargo 시험 목록을 읽지 못했습니다 ($pkg)."
+}
+
+list_feature_line() {
+  local index="$1" raw="$WORK_DIR/feature.list"
+  local -x CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+  cargo_names "${FEATURE_PKGS[$index]}" "${FEATURE_FLAGS[$index]}" "${FEATURE_FILTERS[$index]}" > "$raw"
+  [ -s "$raw" ] \
+    || die "기능 줄이 고른 시험이 0건입니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}"
+  sed "s/\$/ [features: ${FEATURE_NAMES[$index]}]/" "$raw" >> "$WORK_DIR/feature.names"
+}
+
+collect_features() {
+  local index=0
+  : > "$WORK_DIR/feature.names"
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    list_feature_line "$index"
+    index=$((index + 1))
+  done
+}
+
+collect_nextest() {
+  local group
+  : > "$WORK_DIR/nextest.raw"
+  for group in server other nested; do
+    nextest_names "$group" >> "$WORK_DIR/nextest.raw"
+  done
+  LC_ALL=C sort -u "$WORK_DIR/nextest.raw" > "$WORK_DIR/nextest.names"
+}
+
+verify_sets() {
+  local index=0 server_count=0 other_count=0 only_cargo only_nextest stale twice extra_count
+  collect_nextest
+  twice="$(LC_ALL=C sort "$WORK_DIR/nextest.raw" | uniq -d)"
+  if [ -n "$twice" ]; then
+    printf '%s\n' "$twice" >&2
+    die "두 묶음 이상이 고른 시험이 있습니다."
+  fi
+  : > "$WORK_DIR/cargo.raw"
+  while [ "$index" -lt "${#LINE_PKGS[@]}" ]; do
+    cargo_names "${LINE_PKGS[$index]}" "${LINE_CARGO_FLAGS[$index]}" "${LINE_FILTERS[$index]}" \
+      >> "$WORK_DIR/cargo.raw"
+    index=$((index + 1))
+  done
+  LC_ALL=C sort -u "$WORK_DIR/cargo.raw" > "$WORK_DIR/cargo.names"
+  server_count="$(awk -v p="$SERVER_PKG" '$1 == p' "$WORK_DIR/cargo.names" | wc -l | tr -d ' ')"
+  other_count="$(awk -v p="$SERVER_PKG" '$1 != p' "$WORK_DIR/cargo.names" | wc -l | tr -d ' ')"
+  [ "$server_count" -gt 0 ] && [ "$other_count" -gt 0 ] \
+    || die "cargo test 가 고른 시험이 0건인 묶음이 있습니다 (server=$server_count, other=$other_count)."
+
+  only_cargo="$(LC_ALL=C comm -23 "$WORK_DIR/cargo.names" "$WORK_DIR/nextest.names")"
+  printf '%s\n' ${NEXTEST_EXTRA_TESTS[@]+"${NEXTEST_EXTRA_TESTS[@]}"} | sed '/^$/d' | LC_ALL=C sort -u > "$WORK_DIR/extra.names"
+  LC_ALL=C comm -13 "$WORK_DIR/cargo.names" "$WORK_DIR/nextest.names" > "$WORK_DIR/only_nextest.names"
+  only_nextest="$(LC_ALL=C comm -23 "$WORK_DIR/only_nextest.names" "$WORK_DIR/extra.names")"
+  stale="$(LC_ALL=C comm -13 "$WORK_DIR/only_nextest.names" "$WORK_DIR/extra.names")"
+  if [ -n "$only_cargo$only_nextest$stale" ]; then
+    echo "--- cargo test 에만 있음 ---" >&2
+    [ -z "$only_cargo" ] || printf '%s\n' "$only_cargo" >&2
+    echo "--- nextest 에만 있음 ---" >&2
+    [ -z "$only_nextest" ] || printf '%s\n' "$only_nextest" >&2
+    echo "--- NEXTEST_EXTRA_TESTS 에 있지만 nextest 에만 있지 않음 ---" >&2
+    [ -z "$stale" ] || printf '%s\n' "$stale" >&2
+    die "cargo test 와 nextest 가 고른 시험 집합이 다릅니다."
+  fi
+  extra_count="$(wc -l < "$WORK_DIR/extra.names" | tr -d ' ')"
+  collect_features
+  sed 's/^/추가 시험 (nextest 만): /' "$WORK_DIR/extra.names"
+  sed 's/^/기능 시험 (cargo test 로 따로): /' "$WORK_DIR/feature.names"
+  echo "OK: 고른 시험 집합이 같습니다 (cargo $((server_count + other_count))건, 추가 ${extra_count}건)."
+}
+
+build_bin() {
+  local pkg="$1" name="$2" built
+  shift 2
+  built="$(cargo build --locked --manifest-path "$MANIFEST" -p "$pkg" --bin "$name" \
+    --message-format=json-render-diagnostics "$@" \
+    | jq -r --arg name "$name" '
+        select(.reason == "compiler-artifact" and .target.name == $name
+          and .target.kind == ["bin"] and .executable != null)
+        | .executable')" || return 1
+  [ -n "$built" ] || return 1
+  cp "$built" "$WORK_DIR/$name" || return 1
+}
+
+provide_test_bins() {
+  local entry pkg name variable
+  for entry in "${TEST_BINS[@]}"; do
+    read -r pkg name variable <<< "$entry"
+    [ -z "${!variable:-}" ] || continue
+    build_bin "$pkg" "$name" || die "시험이 쓰는 실행 파일을 준비하지 못했습니다: $pkg $name"
+  done
+}
+
+export_test_bins() {
+  local entry pkg name variable
+  for entry in "${TEST_BINS[@]}"; do
+    read -r pkg name variable <<< "$entry"
+    [ -n "${!variable:-}" ] || export "$variable=$WORK_DIR/$name"
+  done
+}
+
+use_plain_server_bin() {
+  local given="${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}"
+  if [ -n "$given" ]; then
+    export AFDESK_SERVER_BIN="${AFDESK_SERVER_BIN:-$given}"
+    export AF_DESK_SERVER_BIN="${AF_DESK_SERVER_BIN:-$given}"
+  elif [ "$STATE_plain" = ok ]; then
+    export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
+    export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
+  else
+    export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+  fi
+}
+
+build_group() {
+  local group="$1" built="$WORK_DIR/$1.binaries.json"
+  group_select "$group"
+  cargo nextest list --locked --manifest-path "$MANIFEST" "${SELECT[@]}" \
+    --list-type binaries-only --message-format json > "$built" || return 1
+  [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
+}
+
+warm_group() {
+  cargo nextest list --cargo-metadata "$WORK_DIR/cargo.json" \
+    --binaries-metadata "$WORK_DIR/$1.binaries.json" -E "$2" \
+    --message-format oneline --color never > /dev/null \
+    || { echo "FAIL: nextest 묶음 $1 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2; return 1; }
+}
+
+run_once() {
+  "$1" --help > /dev/null 2>&1 < /dev/null || true
+}
+
+test_group() {
+  local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
+  cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+    --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
+    --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
+  if [ -f "$report/$group/junit.xml" ]; then
+    mkdir -p "$report/default"
+    cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"
+  fi
+  [ "$rc" -eq 0 ] || echo "FAIL: nextest 묶음 $group 종료값 $rc" >&2
+  return "$rc"
+}
+
+job_prepare() {
+  cargo metadata --format-version 1 --locked --manifest-path "$MANIFEST" > "$WORK_DIR/cargo.json" || return 1
+  provide_test_bins
+}
+
+job_plain() {
+  build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
+    || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+  run_once "$WORK_DIR/$SERVER_PKG"
+}
+
+job_server_build() {
+  build_group server
+}
+
+job_server_warm() {
+  warm_group server "$(group_expr server)"
+}
+
+job_server() {
+  test_group server server "$SERVER_THREADS"
+}
+
+job_other_build() {
+  build_group other
+}
+
+job_other_warm() {
+  local index=0
+  local -a args=()
+  warm_group other "($OTHER_EXPR)"
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    read -r -a args <<< "${FEATURE_FLAGS[$index]}"
+    CARGO_TARGET_DIR="$NESTED_TARGET_DIR" cargo test --locked --manifest-path "$MANIFEST" \
+      -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
+    index=$((index + 1))
+  done
+}
+
+job_other() {
+  use_plain_server_bin
+  test_group other other "$OTHER_THREADS"
+}
+
+run_feature_line() {
+  local index="$1" pkg="${FEATURE_PKGS[$1]}" out="$WORK_DIR/feature.out" rc=0 ran
+  local -a args=() filters=()
+  read -r -a args <<< "${FEATURE_FLAGS[$index]}"
+  if [ -n "${FEATURE_FILTERS[$index]}" ]; then
+    read -r -a filters <<< "${FEATURE_FILTERS[$index]}"
+    args+=(-- "${filters[@]}")
+  fi
+  echo "==> 기능 줄: cargo test -p $pkg ${args[*]}"
+  CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false CARGO_TARGET_DIR="$NESTED_TARGET_DIR" \
+    cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
+    > "$out" 2>&1 || rc=$?
+  cat "$out"
+  ran="$(awk '
+    /^test result: / { for (i = 2; i <= NF; i++) if ($i == "passed;" || $i == "failed;") total += $(i - 1) }
+    END { print total + 0 }
+  ' "$out")" || return 1
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL: 기능 줄 종료값 $rc: -p $pkg ${args[*]}" >&2
+    return 1
+  fi
+  if [ "$ran" -eq 0 ]; then
+    echo "FAIL: 기능 줄이 실행한 시험이 0건입니다: -p $pkg ${args[*]}" >&2
+    return 1
+  fi
+}
+
+job_nested() {
+  local lists="$WORK_DIR/other.binaries.json" rc index=0
+  [ "$STATE_server_build" != ok ] || lists="$WORK_DIR/server.binaries.json:$lists"
+  set +e
+  (
+    set -e
+    export AFDESK_TEST_BINARIES="$lists"
+    export AFDESK_TEST_BINARIES_TREE="$TREE_HASH"
+    use_plain_server_bin
+    export CARGO_TARGET_DIR="$NESTED_TARGET_DIR"
+    test_group nested other "$NESTED_THREADS"
+  )
+  rc=$?
+  set -e
+  while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    run_feature_line "$index" || rc=1
+    index=$((index + 1))
+  done
+  return "$rc"
+}
+
+first_runs_done() {
+  local job state
+  for job in plain server_warm other_warm; do
+    state="STATE_$job"
+    case "${!state}" in pending | running) return 1 ;; esac
+  done
+}
+
+job_gate() {
+  GATE=wait
+  case "$1" in
+    prepare | plain) GATE=start ;;
+    server_build)
+      case "$STATE_prepare" in ok) GATE=start ;; esac
+      ;;
+    server_warm)
+      case "$STATE_server_build" in
+        ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    other_warm)
+      case "$STATE_other_build" in
+        ok) GATE=start ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    server)
+      case "$STATE_server_build" in
+        ok) if first_runs_done; then GATE=start; fi ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+    other_build)
+      case "$STATE_server_build" in ok | fail) GATE=start ;; esac
+      ;;
+    other | nested)
+      case "$STATE_other_build" in
+        ok) if first_runs_done; then GATE=start; fi ;;
+        fail | skipped) GATE=skip ;;
+      esac
+      ;;
+  esac
+}
+
+start_job() {
+  local job="$1"
+  echo "==> [+${SECONDS}s] $job 시작"
+  printf -v "BEGAN_$job" '%s' "$SECONDS"
+  set -m
+  (
+    trap - EXIT INT TERM HUP
+    trap '' TTIN TTOU
+    set +e
+    (
+      set -e
+      "job_$job"
+    )
+    echo "$?" > "$WORK_DIR/$job.rc"
+  ) > "$WORK_DIR/$job.log" 2>&1 < /dev/null &
+  printf -v "GROUP_$job" '%s' "$!"
+  set +m
+  printf -v "STATE_$job" '%s' running
+}
+
+finish_job() {
+  local job="$1" group="GROUP_$1" began="BEGAN_$1" rc state=ok
+  [ -f "$WORK_DIR/$job.rc" ] || ! kill -0 "${!group}" 2>/dev/null || return 0
+  wait "${!group}" 2>/dev/null || true
+  rc="$(cat "$WORK_DIR/$job.rc" 2>/dev/null || echo 1)"
+  [ "$rc" = 0 ] || state=fail
+  printf -v "STATE_$job" '%s' "$state"
+  echo "==> [+${SECONDS}s] $job 끝: 종료값 $rc, $((SECONDS - ${!began}))초"
+  cat "$WORK_DIR/$job.log"
+  echo "<== $job 출력 끝"
+  kill -0 -- "-${!group}" 2>/dev/null || printf -v "$group" '%s' ""
+}
+
+resolve_threads() {
+  local cpus reason="" name variable value
+  cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || reason="getconf _NPROCESSORS_ONLN 이 실패했습니다"
+  if [ -z "$reason" ] && ! [[ "$cpus" =~ $COUNT_PATTERN ]]; then
+    reason="getconf _NPROCESSORS_ONLN 의 값이 1 이상의 정수가 아닙니다: '$cpus'"
+  fi
+  if [ -n "$reason" ]; then
+    cpus="$FALLBACK_CPUS"
+    echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
+  fi
+  SERVER_THREADS=$((cpus * 2 / 3))
+  OTHER_THREADS=$((cpus / 3))
+  NESTED_THREADS=1
+  [ "$SERVER_THREADS" -ge 1 ] || SERVER_THREADS=1
+  [ "$OTHER_THREADS" -ge 1 ] || OTHER_THREADS=1
+  for name in SERVER OTHER NESTED; do
+    variable="SERVER_TEST_THREADS_$name"
+    [ -n "${!variable+x}" ] || continue
+    value="${!variable}"
+    [[ "$value" =~ $COUNT_PATTERN ]] || die "$variable 는 1 이상의 정수여야 합니다: '$value'"
+    printf -v "${name}_THREADS" '%s' "$value"
+  done
+  echo "==> 시험 스레드: server=$SERVER_THREADS other=$OTHER_THREADS nested=$NESTED_THREADS (CPU $cpus)"
+}
+
+work_tree_hash() (
+  trap - EXIT INT TERM HUP
+  local name index objects
+  local -a safe_git=(git -c core.fsmonitor=false -c core.splitIndex=false)
+  for name in "${!GIT_@}"; do
+    unset "$name"
+  done
+  index="$("${safe_git[@]}" rev-parse --git-path index)" || exit 1
+  objects="$("${safe_git[@]}" rev-parse --git-path objects)" || exit 1
+  case "$objects" in
+    /*) ;;
+    *) objects="$REPO_ROOT/$objects" ;;
+  esac
+  mkdir "$WORK_DIR/tree-objects" || exit 1
+  [ ! -f "$index" ] || cp -p "$index" "$WORK_DIR/tree-index" || exit 1
+  export GIT_INDEX_FILE="$WORK_DIR/tree-index"
+  export GIT_OBJECT_DIRECTORY="$WORK_DIR/tree-objects"
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+  "${safe_git[@]}" add -A >&2 || exit 1
+  "${safe_git[@]}" write-tree
+)
+
+run_all() {
+  local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
+  resolve_threads
+  unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
+  TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
+    || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
+  echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
+  for group in server other nested; do
+    rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
+  done
+  mkdir -m 700 "$WORK_DIR/db-template"
+  export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
+  [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
+
+  while :; do
+    busy=0
+    for job in "${JOBS[@]}"; do
+      state="STATE_$job"
+      if [ "${!state}" = pending ]; then
+        job_gate "$job"
+        case "$GATE" in
+          start) start_job "$job" ;;
+          skip)
+            printf -v "$state" '%s' skipped
+            echo "==> [+${SECONDS}s] $job 건너뜀: 앞 단계 실패"
+            ;;
+        esac
+      fi
+      if [ "${!state}" = running ]; then
+        finish_job "$job"
+        if [ "$job" = prepare ] && [ "$STATE_prepare" = ok ]; then
+          export_test_bins
+        fi
+      fi
+      case "${!state}" in pending | running) busy=1 ;; esac
+    done
+    [ "$STATE_prepare" != fail ] || break
+    [ "$busy" -eq 1 ] || break
+    sleep 0.2
+  done
+
+  for job in "${JOBS[@]}"; do
+    state="STATE_$job"
+    case "${!state}" in
+      fail | skipped)
+        echo "FAIL: 단계 $job: ${!state}" >&2
+        status=1
+        ;;
+    esac
+  done
+  while [ "$STATE_nested" = skipped ] && [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
+    echo "FAIL: 기능 줄을 돌리지 못했습니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}" >&2
+    index=$((index + 1))
+  done
+  echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
+  return "$status"
+}
+
+load_merged
+load_ssot
+load_nested
+case "$COMMAND" in
+  run) run_all ;;
+  list)
+    collect_nextest
+    collect_features
+    cat "$WORK_DIR/nextest.names" "$WORK_DIR/feature.names"
+    ;;
+  verify) verify_sets ;;
+esac

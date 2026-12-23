@@ -6,10 +6,12 @@ import { SessionComposer } from "@/components/composer/composer";
 import { Transcript } from "@/components/thread/transcript";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { statusLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { activeTurn } from "@/lib/transcript/reducer";
+import { SideChatTellPm } from "./side-chat-tell-pm";
+
+const UNTITLED = "Side chat";
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useI18n();
@@ -32,13 +34,13 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
             <span className="truncate text-[13px] font-medium">
-              {session?.title ?? t("sideChat.title")}
+              {session?.title && session.title !== UNTITLED ? session.title : t("sideChat.title")}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
             <Lock className="size-2.5" />
             <span>{t("sideChat.readOnly")}</span>
-            {session && <span>· {statusLabel[session.status]}</span>}
+            {session && <span>· {t(`details.status.${session.status}`)}</span>}
           </div>
         </div>
         <Button
@@ -95,6 +97,11 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       {session && (
         <div className="border-t border-border pt-2">
+          {transcript && !running && (
+            <div className="flex justify-end px-3 empty:hidden">
+              <SideChatTellPm key={session.id} session={session} transcript={transcript} />
+            </div>
+          )}
           <SessionComposer session={session} running={running} allowSideChat={false} compact />
         </div>
       )}

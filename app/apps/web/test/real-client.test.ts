@@ -89,7 +89,13 @@ describe("RealtimeSocket", () => {
     const { snapshot, client } = await initial;
     const agent = snapshot.sessions.find((session) => session.role === "agent");
     if (!agent) throw new Error("Missing agent in mock snapshot");
-    const worker = { ...agent, id: "worker-1", role: "worker", status: "running", archivedAt: null };
+    const worker = {
+      ...agent,
+      id: "worker-1",
+      role: "worker",
+      status: "running",
+      archivedAt: null,
+    };
     const socket = new RealtimeSocket("ws://127.0.0.1:1/ws");
     client.subscribe = socket.subscribe.bind(socket);
     client.onConnectionChange = socket.onState.bind(socket);

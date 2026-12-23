@@ -27,7 +27,7 @@ use crate::providers::{
     ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
     ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -40,6 +40,8 @@ use crate::setup_status::{
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
 use crate::turn_files::FileEvidence;
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 pub const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--disable",
@@ -184,13 +186,15 @@ impl CodexPermissionPlan {
 /// Adapter implementation for the `codex` provider CLI.
 pub struct CodexAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
+
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "codex",
-        aliases: &[],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "codex",
-        display_name: "Codex",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Codex",
             subtitle: "OpenAI 구독 CLI",
@@ -211,8 +215,11 @@ impl ProviderAdapter for CodexAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::AutomaticProbe,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".codex",
             file_name: "AGENTS.md",
@@ -220,6 +227,7 @@ impl ProviderAdapter for CodexAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".codex",
+            write_root: ConfigWriteRoot::Codex,
             blocked_files: &["auth.json"],
         }),
         login_store: None,
@@ -242,6 +250,7 @@ impl ProviderAdapter for CodexAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::CodexAppServer,
+            output: TurnOutput::Stream(StreamDialect::CodexJsonl),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -252,12 +261,19 @@ impl ProviderAdapter for CodexAdapter {
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::CumulativeThread,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: false,
+            interactive_question: false,
+            subagent_stop: false,
+            history_hide: true,
+            hooks: false,
+            skill_switches: true,
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],

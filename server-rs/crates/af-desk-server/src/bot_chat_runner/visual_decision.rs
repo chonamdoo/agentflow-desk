@@ -1,5 +1,5 @@
 use super::*;
-use crate::providers::StreamDialect;
+use crate::providers::{StreamDialect, VisualDecisionSupport};
 use crate::visual_choice::parse_choice;
 use std::io::Write;
 
@@ -44,8 +44,24 @@ pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
 
 impl DecisionFormat {
     fn new(provider: &str, dir: &Path) -> Result<Self, CliTurnError> {
-        match SupportedProvider::from_id(provider).map_err(|_| unsupported())? {
-            SupportedProvider::Codex => {
+        let provider = SupportedProvider::from_id(provider).map_err(|_| unsupported())?;
+        Self::for_output(
+            provider.descriptor().models.visual_decision,
+            provider.stream_dialect(),
+            dir,
+        )
+    }
+
+    fn for_output(
+        support: VisualDecisionSupport,
+        dialect: Option<StreamDialect>,
+        dir: &Path,
+    ) -> Result<Self, CliTurnError> {
+        if support == VisualDecisionSupport::Unsupported {
+            return Err(unsupported());
+        }
+        match dialect {
+            Some(StreamDialect::CodexJsonl) => {
                 let path = dir.join(format!("choice-{}.json", uuid::Uuid::new_v4()));
                 let error = |_| {
                     CliTurnError::new("decision_schema_failed", "선택 형식을 준비할 수 없습니다.")
@@ -55,8 +71,8 @@ impl DecisionFormat {
                 file.write_all(SCHEMA.as_bytes()).map_err(error)?;
                 Ok(format)
             }
-            SupportedProvider::Claude => Ok(Self::ValidatedText),
-            SupportedProvider::Agy => Err(unsupported()),
+            Some(StreamDialect::ClaudeStreamJson) => Ok(Self::ValidatedText),
+            None => Err(unsupported()),
         }
     }
 
@@ -255,6 +271,28 @@ mod tests {
                 .configure(&mut transport(StreamDialect::CodexJsonl))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_provider_without_visual_decision_is_refused_for_every_output_format() {
+        let dir = std::env::temp_dir();
+        for dialect in [StreamDialect::CodexJsonl, StreamDialect::ClaudeStreamJson] {
+            for support in [
+                VisualDecisionSupport::EveryModel,
+                VisualDecisionSupport::ListedModels,
+            ] {
+                assert!(DecisionFormat::for_output(support, Some(dialect), &dir).is_ok());
+            }
+            assert!(
+                DecisionFormat::for_output(VisualDecisionSupport::Unsupported, Some(dialect), &dir)
+                    .is_err()
+            );
+        }
+        for provider in SupportedProvider::ALL {
+            if provider.descriptor().models.visual_decision == VisualDecisionSupport::Unsupported {
+                assert!(DecisionFormat::new(provider.id(), &dir).is_err());
+            }
+        }
     }
 
     #[test]

@@ -138,7 +138,7 @@ function PendingRow({ projectId, entry }: { projectId: string; entry: SpotCheckE
         </span>
         <span className="ml-auto shrink-0 text-3xs text-muted-foreground">
           {entry.pr && `#${entry.pr.number} · `}merged{" "}
-          {ago(entry.mergedAt ?? entry.check.sampledAt)}
+          {ago(entry.mergedAt ?? entry.check.sampledAt, "en")}
         </span>
       </div>
       <p className="line-clamp-2 text-3xs text-muted-foreground" title={entry.verdict?.summary}>
@@ -186,7 +186,7 @@ function CheckedRow({ projectId, entry }: { projectId: string; entry: SpotCheckE
           <ItemTitle projectId={projectId} entry={entry} />
           <span className="shrink-0 text-3xs text-muted-foreground">
             {problem ? "found a problem" : "looks good"}
-            {check.checkedAt && ` · ${ago(check.checkedAt)}`}
+            {check.checkedAt && ` · ${ago(check.checkedAt, "en")}`}
           </span>
         </span>
         {check.note && (
