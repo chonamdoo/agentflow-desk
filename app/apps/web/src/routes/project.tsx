@@ -57,6 +57,7 @@ import { ProjectExecution } from "@/components/project/project-execution";
 import { ProjectSettings } from "@/components/project/project-settings";
 import { SelfImprovementSection } from "@/components/project/self-improvement";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
+import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
@@ -74,6 +75,7 @@ import {
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "./page-header";
 import { PmPage } from "./pm";
 
@@ -128,6 +130,7 @@ export function ProjectPage({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { t, lang } = useI18n();
+  const { phone } = useViewport();
   const isKo = lang === "ko";
   const { work } = useProjectStatus(projectId);
   const { disconnected, mutationsLocked } = useHostControlLocks();
@@ -646,9 +649,13 @@ export function ProjectPage({
       <PageHeader
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
         title={
-          <span className="block truncate" title={project.name}>
-            {project.name}
-          </span>
+          phone ? (
+            <ProjectTitleMenu project={project} className="max-w-full" />
+          ) : (
+            <span className="block truncate" title={project.name}>
+              {project.name}
+            </span>
+          )
         }
         badges={
           <>

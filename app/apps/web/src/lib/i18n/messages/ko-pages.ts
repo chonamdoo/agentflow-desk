@@ -925,6 +925,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.notFound": "세션을 찾을 수 없습니다.",
   "thread.lookupFailed": "세션을 불러오지 못했습니다.",
   "thread.searchHint": "보관된 세션도 대화 기록에서 검색할 수 있습니다.",
+  "thread.stop": "답변 멈추기",
   "thread.archivedSuffix": " · 보관됨",
   "thread.base": "기준 브랜치: {branch}",
   "thread.worktreeCleaned":

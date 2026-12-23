@@ -932,6 +932,7 @@ export const enPages = {
   "thread.notFound": "Session not found",
   "thread.lookupFailed": "Could not load this session.",
   "thread.searchHint": "You can search your transcripts, including archived sessions.",
+  "thread.stop": "Stop",
   "thread.archivedSuffix": " · Archived",
   "thread.base": "Base: {branch}",
   "thread.worktreeCleaned":

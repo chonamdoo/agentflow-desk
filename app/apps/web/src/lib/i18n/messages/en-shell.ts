@@ -56,6 +56,8 @@ export const enShell = {
   "hostHold.checkingBody":
     "You can only read for now. On the remote computer, keep the AgentFlow server stopped and run these in its terminal, in order, to finish.",
   "ambient.actions": "Workspace menu",
+  "ambient.projectMenu": "Switch project",
+  "ambient.projectMenuCurrent": "Switch project, now {project}",
   "nav.botsAndRooms": "My bots and groups",
   "nav.pinned": "Pinned",
   "nav.pinnedProjects": "Pinned projects",
