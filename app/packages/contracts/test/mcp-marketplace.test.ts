@@ -235,9 +235,20 @@ const RUST_BUILTIN_CATALOG_PAYLOAD = {
 };
 
 describe("MCP marketplace catalog contract boundaries (#840 / #1292)", () => {
+  it("keeps the readable entries and counts the ones it can't read", () => {
+    const [first, second] = RUST_BUILTIN_CATALOG_PAYLOAD.entries;
+    const parsed = McpMarketplaceCatalogResponse.parse({
+      ...RUST_BUILTIN_CATALOG_PAYLOAD,
+      entries: [first, { ...second, summaryKo: undefined }, null],
+    });
+    expect(parsed.entries.map((entry) => entry.id)).toEqual(["filesystem"]);
+    expect(parsed.hiddenEntries).toBe(2);
+  });
+
   it("parses the full Rust builtin catalog payload without widening bot ActionClassSchema", () => {
     const parsed = McpMarketplaceCatalogResponse.parse(RUST_BUILTIN_CATALOG_PAYLOAD);
     expect(parsed.entries).toHaveLength(6);
+    expect(parsed.hiddenEntries).toBe(0);
     expect(parsed.entries.map((e) => e.id)).toEqual([
       "filesystem",
       "github",

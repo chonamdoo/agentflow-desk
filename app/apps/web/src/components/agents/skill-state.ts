@@ -1,4 +1,4 @@
-import type { AgentConfigScope, AgentSkill } from "@codeden/contracts";
+import type { AgentSkill } from "@codeden/contracts";
 
 /** A short label for a skill that isn't plainly on: "off", or a partial state's native name. */
 export function skillStateLabel(s: Pick<AgentSkill, "enabled" | "visibility">): string | null {
@@ -19,11 +19,3 @@ export function skillStateTitle(s: Pick<AgentSkill, "enabled" | "visibility" | "
         : "On";
   return s.setIn ? `${what}. Set in ${s.setIn}` : what;
 }
-
-/** Who a switch written at this scope applies to. */
-export const SWITCH_SCOPE_NOTE: Record<AgentConfigScope, string> = {
-  user: "Written to your user settings, so it applies in every project.",
-  project:
-    "Written to the project's shared settings, so it applies to everyone using the repository.",
-  local: "Written to your local settings for this project, so it applies only to you, here.",
-};

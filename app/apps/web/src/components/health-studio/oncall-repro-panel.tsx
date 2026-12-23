@@ -25,6 +25,7 @@ import type {
   ReproApprovalStatus,
 } from "./health-studio-api";
 import { OncallReproForm } from "./oncall-repro-form";
+import { OncallReproRun } from "./oncall-repro-run";
 
 const APPROVAL_META: Readonly<
   Record<ReproApprovalStatus, { readonly label: string; readonly tone: DsStatusTone }>
@@ -57,6 +58,7 @@ export interface OncallReproPanelProps {
     decision: "approve" | "reject",
     reason?: string,
   ) => Promise<boolean>;
+  readonly onRunChanged: () => Promise<unknown>;
 }
 
 export function OncallReproPanel({
@@ -69,6 +71,7 @@ export function OncallReproPanel({
   decidingPlanId,
   onCreatePlan,
   onDecidePlan,
+  onRunChanged,
 }: OncallReproPanelProps) {
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [decisionReasons, setDecisionReasons] = useState<Readonly<Record<string, string>>>({});
@@ -120,9 +123,9 @@ export function OncallReproPanel({
       >
         <DsIcon name="shield" size={16} className="mt-0.5 shrink-0 text-[var(--needs)]" />
         <span>
-          온콜 자동 재현은 읽기 전용 재현 계획과 소유자 승인 기록만 관리하며 저장소·원장을 자동으로
-          수정하거나 실행하지 않습니다. 민감 정보는 저장 전에 마스킹되며, 재현 결과는 완료 판정이나
-          PR 머지 승인을 대신하지 않습니다.
+          온콜 자동 재현은 저장소·원장을 수정하지 않습니다. 승인만으로 실행되지 않으며, Android·iOS
+          계획은 승인 뒤 QA 노드를 골라 직접 실행합니다. 민감 정보는 저장 전에 마스킹되며, 재현
+          결과는 완료 판정이나 PR 머지 승인을 대신하지 않습니다.
         </span>
       </Well>
 
@@ -217,8 +220,7 @@ export function OncallReproPanel({
                     data-testid="oncall-repro-approval-box"
                   >
                     <p className="text-xs font-medium text-fg">
-                      이 읽기 전용 재현 계획을 승인 기록으로 남길까요? 승인 후에도 자동 실행되지는
-                      않습니다.
+                      이 읽기 전용 재현 계획을 승인할까요? 승인만으로 실행되지는 않습니다.
                     </p>
                     <Input
                       type="text"
@@ -273,6 +275,12 @@ export function OncallReproPanel({
                       {selectedPlan.decisionReason && <p>{selectedPlan.decisionReason}</p>}
                     </Well>
                   )}
+
+                <OncallReproRun
+                  key={selectedPlan.planId}
+                  plan={selectedPlan}
+                  onChanged={onRunChanged}
+                />
 
                 <div className="space-y-2">
                   <h3 className="text-xs font-semibold text-fg">

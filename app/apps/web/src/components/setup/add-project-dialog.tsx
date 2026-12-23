@@ -17,11 +17,9 @@ import { Input } from "@/components/ui/input";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
-import { NativeFolderField } from "./native-folder-field";
 
 interface ProjectAddRemediation {
   code: string;
@@ -175,22 +173,9 @@ export function ProjectSourcePicker({
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
-    platform.capabilities.folderPicker ? null : false,
-  );
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
   const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
 
-  useEffect(() => {
-    if (!platform.capabilities.folderPicker) return;
-    let active = true;
-    void platform.remoteAttach().then((remote) => {
-      if (active) setIsRemoteAttach(remote);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
   const refreshWaitMs = 5000;
   const [refreshDeadline, setRefreshDeadline] = useState<number | null>(null);
   const refreshPaused = pendingProjectId !== null && refreshDeadline === null;
@@ -277,12 +262,7 @@ export function ProjectSourcePicker({
       <div className="grid grid-cols-2 gap-3.5">
         {(
           [
-            [
-              "folder",
-              FolderOpen,
-              isRemoteAttach ? t("addProject.remoteFolderTitle") : t("addProject.folderTitle"),
-              isRemoteAttach ? t("addProject.remoteFolderDesc") : t("addProject.folderDesc"),
-            ],
+            ["folder", FolderOpen, t("addProject.folderTitle"), t("addProject.folderDesc")],
             ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
           ] as const
         ).map(([id, Icon, title, desc]) => (
@@ -303,41 +283,13 @@ export function ProjectSourcePicker({
         ))}
       </div>
       {source === "folder" ? (
-        isRemoteAttach ? (
-          <div className="space-y-2" data-testid="remote-folder-field">
-            <Input
-              value={folder ?? ""}
-              onChange={(e) => {
-                setFolder(e.target.value.trim() || null);
-                setRemediation(null);
-              }}
-              placeholder={t("addProject.remoteFolderPlaceholder")}
-              aria-label="Remote folder path"
-              data-testid="remote-folder-path-input"
-              className="font-mono text-[13px]"
-              autoFocus
-            />
-            <p className="t-2xs ink3 leading-snug">{t("addProject.remoteFolderHint")}</p>
-          </div>
-        ) : platform.capabilities.folderPicker ? (
-          isRemoteAttach === false ? (
-            <NativeFolderField
-              value={folder}
-              onChange={(next) => {
-                setFolder(next);
-                setRemediation(null);
-              }}
-            />
-          ) : null
-        ) : (
-          <FolderBrowser
-            value={folder}
-            onChange={(next) => {
-              setFolder(next);
-              setRemediation(null);
-            }}
-          />
-        )
+        <FolderBrowser
+          value={folder}
+          onChange={(next) => {
+            setFolder(next);
+            setRemediation(null);
+          }}
+        />
       ) : (
         <Input
           value={url}
