@@ -338,6 +338,7 @@ export const enPages = {
     "Runs while nobody is watching, so it does not ask. It skips anything it would have to ask about.",
   "composer.levelFullUnattended":
     "Runs everything without asking, even while nobody is watching. Use it only for work you trust.",
+  "composer.levelFullImport": "Check the prompt before you switch it on.",
   "composer.noReadOnly": "This provider can't enforce read-only.",
   "composer.plan": "Plan",
   "composer.planMode": "Plan mode",

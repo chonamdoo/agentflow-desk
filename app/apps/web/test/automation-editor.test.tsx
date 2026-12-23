@@ -16,6 +16,7 @@ import { PermissionsField } from "@/components/automations/permissions-field";
 import { RunsTable } from "@/components/automations/runs-table";
 import { TriggerEditor } from "@/components/automations/trigger-editor";
 import { createMockClient } from "@/lib/api/mock";
+import { enPages } from "@/lib/i18n/messages/en-pages";
 import { AutomationsPage } from "@/routes/automations";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -179,7 +180,10 @@ describe("importing automations", () => {
     const row = await within(dialog).findByTestId("import-preview-row");
     expect(row.textContent).toContain("Release notes draft");
     expect(row.textContent).toContain("Every Friday at 16:00");
-    expect(row.textContent).toMatch(/Full permissions/);
+    expect(row.textContent).toContain("Full");
+    expect(row.textContent).toContain(
+      `${enPages["composer.levelFullUnattended"]} Check the prompt before you switch it on.`,
+    );
     expect(within(dialog).getByText(/would act without asking/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: /Import 1 of 1, off/ }));
     await waitFor(() =>

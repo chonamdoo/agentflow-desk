@@ -492,7 +492,7 @@ export function AutonomySettings() {
   return (
     <SettingsSection
       title="Default permissions"
-      description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
+      description={`From ${t("composer.level.read_only")} to ${t("composer.level.full")}, mapped onto each provider's native enforcement. Override per project, per session and per automation.`}
     >
       <div
         className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"

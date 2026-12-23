@@ -41,7 +41,7 @@ import {
 import { toast } from "sonner";
 import { PrBadge } from "@/components/common/bits";
 import { ConflictCard, type ConflictOutcome } from "@/components/project/conflict-card";
-import { AUTONOMY, AUTONOMY_LEVELS, supportsReadOnly } from "@/components/thread/autonomy";
+import { AUTONOMY_LEVELS, supportsReadOnly } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -55,6 +55,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import {
   buildStartRequest,
   emptyChoice,
@@ -474,6 +475,7 @@ function IssueStartDialog({
   issue: GithubIssue;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -695,8 +697,7 @@ function IssueStartDialog({
             >
               {availableLevels.map((lvl) => (
                 <option key={lvl} value={lvl}>
-                  {AUTONOMY[lvl].short}
-                  {AUTONOMY[lvl].label !== AUTONOMY[lvl].short ? ` · ${AUTONOMY[lvl].label}` : ""}
+                  {t(`composer.level.${lvl}`)}
                 </option>
               ))}
             </select>

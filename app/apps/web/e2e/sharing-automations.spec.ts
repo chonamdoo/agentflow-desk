@@ -37,6 +37,18 @@ test.beforeEach(async ({ page }) => {
   await api(page, "POST", "/setup/complete", {});
 });
 
+let language: string | undefined;
+
+test.beforeEach(async ({ page }) => {
+  const settings = await api<{ appearance: { language: string } }>(page, "GET", "/settings");
+  language = settings.appearance.language;
+  await api(page, "PATCH", "/settings", { appearance: { language: "en" } });
+});
+
+test.afterEach(async ({ page }) => {
+  if (language) await api(page, "PATCH", "/settings", { appearance: { language } });
+});
+
 type ThemeMode = "system" | "dark" | "light";
 
 async function setTheme(page: Page, theme: "dark" | "light") {
@@ -76,7 +88,7 @@ test("create an automation in the editor, export it, delete it and import it bac
     await expect(editor.locator(".cm-content")).toContainText("{{project.name}}");
     await editor
       .getByTestId("permissions-field")
-      .getByRole("button", { name: /읽기 전용/ })
+      .getByRole("button", { name: /Read-only/ })
       .click();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/automations\/(?!new)[^/]+$/);
