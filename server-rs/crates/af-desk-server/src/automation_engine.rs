@@ -15,7 +15,7 @@ use af_desk_db::automation_guards_pr_feedback::{
 };
 use af_desk_db::automations_schedule::AutomationScheduleSnapshot;
 use af_desk_db::write::{AutomationRunSpec, now_millis};
-use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
+use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin, new_session_provider_id};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, DbError, DeskDb, read_automations_enabled,
     read_settings_json,
@@ -1570,15 +1570,34 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
-fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
-    jstr(&auto.action, "provider")
+fn resolve_automation_provider(
+    auto: &AutomationRecord,
+    settings: &Value,
+) -> Result<String, DbError> {
+    let requested = jstr(&auto.action, "provider")
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             crate::policy_shadow::resolve_default_provider_for_kind(
                 crate::policy_shadow::DefaultProviderKind::Automation,
                 settings,
             )
-        })
+        });
+    new_session_provider_id(&requested)
+}
+
+fn fail_run_before_start(
+    db: &DeskDb,
+    waiting_run_id: Option<&str>,
+    spec: AutomationRunSpec<'_>,
+    reason: &DbError,
+) -> Result<AutomationRunRecord, DbError> {
+    let status = spec.status;
+    let run_id = match waiting_run_id {
+        Some(id) => id.to_string(),
+        None => db.create_automation_run_with_details(spec)?.id,
+    };
+    let error = json!({ "message": reason.to_string() });
+    bind_admitted_run_session(db, &run_id, None, status, true, Some(&error))
 }
 
 pub async fn execute_manual_automation_run(
@@ -1656,7 +1675,7 @@ pub async fn execute_manual_automation_run(
                     Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
-                let resolved_provider = resolve_automation_provider(&auto, &settings);
+                let resolved_provider = resolve_automation_provider(&auto, &settings)?;
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
                 let (auto_autonomy_input, auto_grant) =
@@ -1998,7 +2017,23 @@ async fn execute_automation_run_inner(
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        let resolved_provider = resolve_automation_provider(&auto, &settings);
+        let resolved_provider = match resolve_automation_provider(&auto, &settings) {
+            Ok(provider) => provider,
+            Err(err) if trig == "manual" && promote_run_id.is_none() => return Err(err.into()),
+            Err(err) => {
+                let spec = run_spec(
+                    &auto.id,
+                    eff_pid.as_deref(),
+                    &trig,
+                    "failed",
+                    None,
+                    None,
+                    wk_clone.as_deref(),
+                );
+                let failed = fail_run_before_start(&db, promote_run_id.as_deref(), spec, &err)?;
+                return Ok(Err(failed));
+            }
+        };
         let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
         let (auto_autonomy_input, auto_grant) =
@@ -3753,6 +3788,66 @@ mod tests {
             data_dir,
         };
         (root, runtime, proj.id)
+    }
+
+    #[tokio::test]
+    async fn an_automation_of_an_unregistered_provider_fails_by_name_without_a_session() {
+        let (root, runtime, pid) = test_db_runtime("unregistered-provider");
+        let settings = json!({ "providers": { "disabled": ["gemini"], "allowlist": [
+                { "provider": "cursor", "model": "default", "account": "default" }
+            ] } });
+        std::fs::write(runtime.data_dir.join("settings.json"), settings.to_string())
+            .expect("write settings");
+
+        for name in ["cursor", "gemini", "never-registered"] {
+            let auto = runtime
+                .db
+                .create_automation(&json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "manual" },
+                    "action": { "type": "start_session", "prompt": "hi", "provider": name },
+                    "target": { "type": "project", "projectId": pid }
+                }))
+                .expect("create automation");
+
+            let by_hand = execute_manual_automation_run(
+                &runtime,
+                &auto.id,
+                Some(&pid),
+                None,
+                false,
+                None,
+                "owner",
+            )
+            .await;
+            assert!(
+                matches!(
+                    by_hand,
+                    Err(AutomationExecuteError::Db(DbError::InvalidInput {
+                        code: "unknown_provider",
+                        ..
+                    }))
+                ),
+                "{name}"
+            );
+
+            let run =
+                execute_automation_run(&runtime, &auto.id, Some(&pid), "event", None, Some(name))
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the refusal must leave a run record"));
+            assert_eq!((run.status.as_str(), run.session_id), ("failed", None));
+            let error = run.error.expect("error").to_string();
+            assert!(error.contains(name), "{error}");
+        }
+        let sessions: i64 = runtime
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+            })
+            .expect("count sessions");
+        assert_eq!(sessions, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

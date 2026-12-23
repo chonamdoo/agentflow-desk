@@ -66,7 +66,7 @@ fn read_settings_default_provider(settings: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
-        .filter(|s| is_registered_provider_id(s))
+        .filter(|s| is_known_provider_id(s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2573,10 +2573,12 @@ pub fn resolve_session_body_from_settings(
     {
         push_unique(role_prov);
     }
-    push_unique(&resolve_default_provider_for_kind(
-        DefaultProviderKind::Session,
-        settings,
-    ));
+    for source in [settings, &Value::Null] {
+        push_unique(&resolve_default_provider_for_kind(
+            DefaultProviderKind::Session,
+            source,
+        ));
+    }
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, disabled, &fallback_refs)?;
 
@@ -3587,6 +3589,10 @@ mod tests {
             assert_eq!(resolved["provider"], "claude", "{retired}");
             let stored = read_settings_json(&dir);
             assert_eq!(stored["providers"]["default"], retired);
+            assert_eq!(
+                resolve_default_provider_for_kind(DefaultProviderKind::Session, &stored),
+                retired
+            );
             assert_eq!(stored["providers"]["roles"]["agent"]["provider"], retired);
         }
 

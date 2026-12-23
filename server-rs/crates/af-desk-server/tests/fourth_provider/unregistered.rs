@@ -131,9 +131,17 @@ async fn stored_sessions_and_settings_of_a_retired_provider_stay_readable_but_st
         assert_eq!(read["session"]["title"], "kept", "{read}");
 
         let before = stored_sessions(&install);
-        for action in ["fork", "side-chat"] {
+        for (action, body) in [
+            ("fork", json!({})),
+            ("side-chat", json!({})),
+            ("side-chat", json!({ "question": "why?" })),
+            (
+                "switch-account",
+                json!({ "accountId": "acc", "model": "default", "startNewSession": true }),
+            ),
+        ] {
             let (status, refused) =
-                call(port, Method::POST, &format!("{path}/{action}"), json!({})).await;
+                call(port, Method::POST, &format!("{path}/{action}"), body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{action}: {refused}");
             assert_eq!(refused["error"]["code"], "unknown_provider", "{refused}");
         }

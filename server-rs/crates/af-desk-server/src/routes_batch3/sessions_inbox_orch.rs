@@ -4215,6 +4215,9 @@ async fn handle_session_switch_account(
             }
         }
 
+        if multi_account_available || start_new_session == Some(true) {
+            new_session_provider_id(&current.provider)?;
+        }
         let effective_switch_model = match model.as_ref() {
             Some(Value::Null) => None,
             Some(Value::String(raw_m)) => Some(raw_m.as_str()),
@@ -4413,6 +4416,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {
