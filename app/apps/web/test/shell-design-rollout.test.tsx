@@ -165,7 +165,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
 
     const budgetAlert: InboxItem = {
       ...msg,
-      id: "budget:b-day:2026-12-23:exceeded",
+      id: "budget:b-day:2026-12-23:exceeded@10",
       title: "12월 23일 예산을 다 썼어요 · 전체 프로젝트 · $30.00 / $10.00",
       body: "예산을 알려 드리기만 해요. 실행은 멈추지 않아요.",
     };

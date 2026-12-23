@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use chrono::{Datelike, NaiveDate};
@@ -11,6 +11,17 @@ use crate::read::get_inbox_item_on_conn;
 use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 
 const ALERT_BODY: &str = "예산을 알려 드리기만 해요. 실행은 멈추지 않아요. 자세한 금액은 사용량 화면의 예산에서 볼 수 있어요.";
+
+fn alert_marks(budget: &Value) -> Option<[String; 2]> {
+    let limit = budget["limitUsd"].as_f64()?;
+    let percent = budget["warnAtPercent"].as_i64().unwrap_or(80);
+    let usd = |amount: f64| (amount * 10_000.0).round() / 10_000.0;
+    let warn_at = limit * percent as f64 / 100.0;
+    Some([
+        format!("warn@{}", usd(warn_at)),
+        format!("exceeded@{}", usd(limit)),
+    ])
+}
 
 struct BudgetAlert {
     id: String,
@@ -32,11 +43,12 @@ impl BudgetAlert {
         } else {
             format!("{}월 {}일", date.month(), date.day())
         };
-        let (level, headline) = match status["state"].as_str()? {
-            "exceeded" => ("exceeded", format!("{period} 예산을 다 썼어요")),
+        let [warn, exceeded] = alert_marks(budget)?;
+        let (mark, headline) = match status["state"].as_str()? {
+            "exceeded" => (&exceeded, format!("{period} 예산을 다 썼어요")),
             "warning" => {
                 let percent = budget["warnAtPercent"].as_i64().unwrap_or(80);
-                ("warn", format!("{period} 예산의 {percent}% 이상을 썼어요"))
+                (&warn, format!("{period} 예산의 {percent}% 이상을 썼어요"))
             }
             _ => return None,
         };
@@ -51,8 +63,8 @@ impl BudgetAlert {
         }
         let key = format!("budget:{budget_id}:{period_start}");
         Some(Self {
-            id: format!("{key}:{level}"),
-            exceeded_id: format!("{key}:exceeded"),
+            id: format!("{key}:{mark}"),
+            exceeded_id: format!("{key}:{exceeded}"),
             budget_id: budget_id.to_string(),
             project_id: budget["projectId"]
                 .as_str()
@@ -153,10 +165,11 @@ impl DeskDb {
         let statuses = self
             .usage_budgets_in(Some(data_dir), periods, storage_ids)?
             .budgets;
-        let active: BTreeSet<&str> = statuses
+        let active: BTreeMap<&str, [String; 2]> = statuses
             .iter()
-            .filter(|status| status["budget"]["enabled"] == json!(true))
-            .filter_map(|status| status["budget"]["id"].as_str())
+            .map(|status| &status["budget"])
+            .filter(|budget| budget["enabled"] == json!(true))
+            .filter_map(|budget| Some((budget["id"].as_str()?, alert_marks(budget)?)))
             .collect();
         let alerts: Vec<BudgetAlert> = statuses
             .iter()
@@ -177,8 +190,14 @@ impl DeskDb {
                 for (id, budget_id) in &open {
                     if renewed.contains(budget_id.as_str()) {
                         settle(tx, id, "새 예산 알림으로 바뀌었어요")?;
-                    } else if !active.contains(budget_id.as_str()) {
-                        settle(tx, id, "예산을 지웠거나 껐어요")?;
+                        continue;
+                    }
+                    match active.get(budget_id.as_str()) {
+                        None => settle(tx, id, "예산을 지웠거나 껐어요")?,
+                        Some(marks) if !marks.iter().any(|mark| id.ends_with(mark)) => {
+                            settle(tx, id, "예산 기준이 바뀌었어요")?;
+                        }
+                        Some(_) => {}
                     }
                 }
                 Ok(renewed.len())
@@ -295,7 +314,7 @@ mod tests {
         assert_eq!(fx.check(10), 1);
         assert_eq!(fx.check(10), 0, "the same level again");
         let warned = &fx.inbox("open")[0];
-        assert_eq!(warned.id, "budget:day:2026-11-10:warn");
+        assert_eq!(warned.id, "budget:day:2026-11-10:warn@8");
         assert_eq!(warned.kind, "message");
         assert_eq!(warned.notify, "needs_you");
         assert_eq!(
@@ -311,7 +330,7 @@ mod tests {
 
         fx.spend("t3", "claude", "p-shop", Some(2.0), "2026-11-10T03:00:00Z");
         assert_eq!(fx.check(10), 1);
-        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@10"]);
         let exceeded = [fx.open_ids().remove(0)];
         fx.db
             .mutate_inbox_items(&exceeded, "resolved", None)
@@ -322,7 +341,34 @@ mod tests {
 
         fx.spend("t5", "claude", "p-shop", Some(11.0), "2026-11-11T01:00:00Z");
         assert_eq!(fx.check(11), 1, "a new day is announced again");
-        assert_eq!(fx.open_ids(), ["budget:day:2026-11-11:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-11:exceeded@10"]);
+    }
+
+    #[test]
+    fn a_changed_limit_is_a_new_level_and_closes_the_notice_of_the_old_one() {
+        let fx = Fixture::new();
+        let with_limit = |limit| fx.budgets(&json!([budget("day", None, "daily", limit)]));
+        with_limit(10.0);
+        fx.spend("t1", "claude", "p-shop", Some(12.0), "2026-11-10T01:00:00Z");
+        assert_eq!(fx.check(10), 1);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@10"]);
+
+        with_limit(50.0);
+        assert_eq!(fx.check(10), 0);
+        assert!(fx.open_ids().is_empty(), "the old limit no longer applies");
+        fx.spend("t2", "claude", "p-shop", Some(33.0), "2026-11-10T02:00:00Z");
+        assert_eq!(fx.check(10), 1);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:warn@40"]);
+        fx.spend("t3", "claude", "p-shop", Some(15.0), "2026-11-10T03:00:00Z");
+        assert_eq!(fx.check(10), 1);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@50"]);
+
+        with_limit(10.0);
+        assert_eq!(fx.check(10), 0, "the first limit was already announced");
+        assert!(fx.open_ids().is_empty());
+        with_limit(0.1);
+        assert_eq!(fx.check(10), 1);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@0.1"]);
     }
 
     #[test]
@@ -339,8 +385,8 @@ mod tests {
         assert_eq!(
             fx.open_ids(),
             [
-                "budget:a:b:2026-11-10:exceeded",
-                "budget:month:2026-11-01:exceeded"
+                "budget:a:b:2026-11-10:exceeded@10",
+                "budget:month:2026-11-01:exceeded@10"
             ]
         );
         assert_eq!(fx.inbox("resolved").len(), 2, "both warnings were replaced");
@@ -351,7 +397,7 @@ mod tests {
         off["enabled"] = json!(false);
         fx.budgets(&json!([budget("a:b", None, "daily", 10.0), off]));
         assert_eq!(fx.check(11), 0);
-        assert_eq!(fx.open_ids(), ["budget:a:b:2026-11-10:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:a:b:2026-11-10:exceeded@10"]);
         fx.budgets(&json!([]));
         assert_eq!(fx.check(11), 0);
         assert!(fx.open_ids().is_empty());
@@ -376,7 +422,7 @@ mod tests {
         fx.spend("t3", "agy", "p-other", Some(60.0), "2026-11-04T01:00:00Z");
         assert_eq!(fx.check(10), 1);
         let all = fx.inbox("open").remove(0);
-        assert_eq!(all.id, "budget:all:2026-11-01:exceeded");
+        assert_eq!(all.id, "budget:all:2026-11-01:exceeded@100");
         assert_eq!(all.project_id, None);
     }
 
@@ -397,8 +443,8 @@ mod tests {
         assert_eq!(
             fx.open_ids(),
             [
-                "budget:registered:2026-11-01:exceeded",
-                "budget:stored:2026-11-01:exceeded"
+                "budget:registered:2026-11-01:exceeded@10",
+                "budget:stored:2026-11-01:exceeded@10"
             ]
         );
     }
@@ -426,12 +472,12 @@ mod tests {
         fx.budgets(&json!([budget("day", None, "daily", 10.0)]));
         fx.spend("t1", "claude", "p-shop", Some(30.0), "2026-11-09T14:59:59Z");
         assert_eq!(fx.check_at("2026-11-09T23:59:59+09:00"), 1);
-        assert_eq!(fx.open_ids(), ["budget:day:2026-11-09:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-09:exceeded@10"]);
         assert_eq!(fx.check_at("2026-11-10T00:00:00+09:00"), 0);
 
         fx.spend("t2", "claude", "p-shop", Some(12.0), "2026-11-09T23:00:00Z");
         assert_eq!(fx.check_at("2026-11-10T08:00:00+09:00"), 1);
-        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@10"]);
         assert_eq!(
             fx.inbox("open")[0].title,
             "11월 10일 예산을 다 썼어요 · 전체 프로젝트 · $12.00 / $10.00"
@@ -442,6 +488,6 @@ mod tests {
             0,
             "still the same Korean day"
         );
-        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded"]);
+        assert_eq!(fx.open_ids(), ["budget:day:2026-11-10:exceeded@10"]);
     }
 }
