@@ -17,7 +17,7 @@ public struct BotBrowserCardView: View {
     private let canResolveWall: Bool
     private let wallRequest: BrowserWallRequest?
     private let loadScreenshot: ((String) async throws -> Data)?
-    private let onResolveWall: ((_ action: String, _ runId: String?) -> Void)?
+    private let onResolveWall: ((_ action: String, _ runId: String?, _ wallAt: String) -> Void)?
 
     @State private var stepsExpanded = false
     @State private var wallPostponed = false
@@ -31,7 +31,7 @@ public struct BotBrowserCardView: View {
         canResolveWall: Bool,
         wallRequest: BrowserWallRequest? = nil,
         loadScreenshot: ((String) async throws -> Data)? = nil,
-        onResolveWall: ((_ action: String, _ runId: String?) -> Void)? = nil
+        onResolveWall: ((_ action: String, _ runId: String?, _ wallAt: String) -> Void)? = nil
     ) {
         self.botId = botId
         self.activity = activity
@@ -272,7 +272,7 @@ public struct BotBrowserCardView: View {
 
     private func wallBanner(_ wall: BotBrowserWallAlert, palette: AgentFlowPalette) -> some View {
         let wallShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        let request = wallRequest?.runId == wall.runId ? wallRequest : nil
+        let request = wallRequest?.answers(runId: wall.runId, wallAt: wall.at) == true ? wallRequest : nil
         let locked = !canResolveWall || onResolveWall == nil || request?.blocksAnswer == true
         return HStack(spacing: 0) {
             Rectangle()
@@ -311,7 +311,7 @@ public struct BotBrowserCardView: View {
                 }
 
                 Button {
-                    onResolveWall?("finish", wall.runId)
+                    onResolveWall?("finish", wall.runId, wall.at)
                 } label: {
                     Text(wallLabel("finish", request, idle: "작업 끝내기", sending: "끝내는 중…", accepted: "작업을 끝냈어요")).frame(maxWidth: .infinity)
                 }
@@ -321,7 +321,7 @@ public struct BotBrowserCardView: View {
 
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
-                        onResolveWall?("abort", wall.runId)
+                        onResolveWall?("abort", wall.runId, wall.at)
                     } label: {
                         Text(wallLabel("abort", request, idle: "그만두기", sending: "그만두는 중…", accepted: "그만뒀어요")).frame(maxWidth: .infinity)
                     }

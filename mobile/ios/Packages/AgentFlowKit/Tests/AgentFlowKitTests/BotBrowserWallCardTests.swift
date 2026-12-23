@@ -8,18 +8,26 @@ import XCTest
 final class BotBrowserWallCardTests: XCTestCase {
     private final class Requests {
         var sent: [[String?]] = []
+        var wallTimes: [String] = []
     }
 
-    private func screen(canResolve: Bool = true, request: BrowserWallRequest? = nil, _ requests: Requests) -> RenderedScreen {
+    private func screen(
+        canResolve: Bool = true, request: BrowserWallRequest? = nil, runId: String? = "run-1", at: String = "",
+        _ requests: Requests
+    ) -> RenderedScreen {
         let wall = BotBrowserWallAlert(
-            botId: "bot-1", runId: "run-1", wallKind: .captcha, url: "https://example.com/login",
-            origin: "https://example.com", siteEtld1: "example.com", signal: "captcha", message: "Mac에서 확인해 주세요."
+            botId: "bot-1", runId: runId, wallKind: .captcha, url: "https://example.com/login",
+            origin: "https://example.com", siteEtld1: "example.com", signal: "captcha", message: "Mac에서 확인해 주세요.",
+            at: at
         )
         return RenderedScreen(
             BotBrowserCardView(
                 botId: "bot-1", activity: BotBrowserActivityState(wallAlert: wall), canResolveWall: canResolve,
                 wallRequest: request,
-                onResolveWall: { requests.sent.append([$0, $1]) }
+                onResolveWall: {
+                    requests.sent.append([$0, $1])
+                    requests.wallTimes.append($2)
+                }
             ),
             width: 320
         )
@@ -67,11 +75,18 @@ final class BotBrowserWallCardTests: XCTestCase {
             XCTAssertNil(waiting.element("bot-browser-wall-failure"))
             waiting.close()
         }
+        let refusal = DomainError.serverRefused(
+            code: "run_state_not_waiting_human_wall",
+            message: "Bot run run-1 is in state CANCELLED, not WAITING_HUMAN_WALL"
+        )
         let failed = screen(
-            request: BrowserWallRequest(action: "abort", runId: "run-1", phase: .failed("이미 끝난 실행이에요.")), requests
+            request: BrowserWallRequest(action: "abort", runId: "run-1", phase: .failed(refusal.userFacingMessageKo)),
+            requests
         )
         defer { failed.close() }
         XCTAssertNotNil(failed.element("bot-browser-wall-failure"))
+        XCTAssertTrue(failed.shows("이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요."))
+        XCTAssertFalse(failed.shows("WAITING_HUMAN_WALL"))
         failed.press("bot-browser-wall-abort")
         XCTAssertEqual(requests.sent, [["abort", "run-1"]])
     }
@@ -84,26 +99,69 @@ final class BotBrowserWallCardTests: XCTestCase {
         XCTAssertEqual(requests.sent, [["finish", "run-1"]])
     }
 
+    func testARefusalForABotWithNothingWaitingIsAlsoInKorean() {
+        let refusal = DomainError.serverRefused(
+            code: "run_state_not_waiting_human_wall", message: "No run is waiting on a human wall for bot bot-1"
+        )
+        XCTAssertEqual(refusal.userFacingMessageKo, "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요.")
+    }
+
+    func testAFinishedWallWithoutARunIdDoesNotLockTheNextOne() {
+        let first = BotsReducer().reduce(
+            state: BotsState(),
+            intent: .resolveBrowserWall(botId: "bot-1", action: "finish", runId: nil, wallAt: "first")
+        )
+        let accepted = BotsReducer().reduce(
+            state: first.state, intent: .browserWallResolved(botId: "bot-1", runId: nil, wallAt: "first")
+        )
+
+        let requests = Requests()
+        let screen = screen(
+            request: accepted.state.browserWallRequestByBotId["bot-1"], runId: nil, at: "second", requests
+        )
+        defer { screen.close() }
+        screen.press("bot-browser-wall-finish")
+        XCTAssertEqual(requests.sent, [["finish", nil]])
+        XCTAssertEqual(requests.wallTimes, ["second"])
+
+        let second = BotsReducer().reduce(
+            state: accepted.state,
+            intent: .resolveBrowserWall(botId: "bot-1", action: "finish", runId: nil, wallAt: "second")
+        )
+        XCTAssertEqual(second.effects.count, 1)
+        let late = BotsReducer().reduce(
+            state: second.state,
+            intent: .browserWallFailed(botId: "bot-1", runId: nil, wallAt: "first", message: "까닭")
+        )
+        XCTAssertEqual(late.state.browserWallRequestByBotId["bot-1"]?.phase, .sending)
+    }
+
     func testTheSecondPressIsDroppedUntilTheFirstOneFails() {
-        let send = BotsIntent.resolveBrowserWall(botId: "bot-1", action: "finish", runId: "run-1")
+        let send = BotsIntent.resolveBrowserWall(botId: "bot-1", action: "finish", runId: "run-1", wallAt: "")
         let first = BotsReducer().reduce(state: BotsState(), intent: send)
         XCTAssertEqual(first.effects.count, 1)
         XCTAssertEqual(first.state.browserWallRequestByBotId["bot-1"]?.phase, .sending)
         XCTAssertTrue(BotsReducer().reduce(state: first.state, intent: send).effects.isEmpty)
 
-        let accepted = BotsReducer().reduce(state: first.state, intent: .browserWallResolved(botId: "bot-1", runId: "run-1"))
+        let accepted = BotsReducer().reduce(state: first.state, intent: .browserWallResolved(botId: "bot-1", runId: "run-1", wallAt: ""))
         XCTAssertEqual(accepted.state.browserWallRequestByBotId["bot-1"]?.phase, .accepted)
         XCTAssertTrue(BotsReducer().reduce(state: accepted.state, intent: send).effects.isEmpty)
 
-        let failed = BotsReducer().reduce(state: first.state, intent: .browserWallFailed(botId: "bot-1", runId: "run-1", message: "까닭"))
+        let failed = BotsReducer().reduce(
+            state: first.state, intent: .browserWallFailed(botId: "bot-1", runId: "run-1", wallAt: "", message: "까닭")
+        )
         XCTAssertEqual(failed.state.browserWallRequestByBotId["bot-1"]?.failureMessage, "까닭")
         XCTAssertNil(failed.state.detailError)
         XCTAssertEqual(BotsReducer().reduce(state: failed.state, intent: send).effects.count, 1)
     }
 
     func testALateAnswerForAnOldRunDoesNotTouchTheNewOne() {
-        let sending = BotsReducer().reduce(state: BotsState(), intent: .resolveBrowserWall(botId: "bot-1", action: "abort", runId: "run-2"))
-        let late = BotsReducer().reduce(state: sending.state, intent: .browserWallFailed(botId: "bot-1", runId: "run-1", message: "까닭"))
+        let sending = BotsReducer().reduce(
+            state: BotsState(), intent: .resolveBrowserWall(botId: "bot-1", action: "abort", runId: "run-2", wallAt: "")
+        )
+        let late = BotsReducer().reduce(
+            state: sending.state, intent: .browserWallFailed(botId: "bot-1", runId: "run-1", wallAt: "", message: "까닭")
+        )
         XCTAssertEqual(late.state.browserWallRequestByBotId["bot-1"]?.phase, .sending)
     }
 }
