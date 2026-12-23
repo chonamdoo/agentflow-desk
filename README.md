@@ -74,7 +74,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 ## 핵심 설계 원칙
 
-- **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 저장소 안에 추적되는 Python 파일은 0건입니다.
+- **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 앱에 들어가거나 제품이 실행 중에 부르는 Python은 없습니다. 개발·시험용 스크립트만 [ADR-0019](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md)의 목록에 있습니다.
 - **실행과 승인의 분리**: 파일 변경, 스펙 확정, 메일·메신저 발송처럼 되돌리기 어려운 작업은 `확인` 화면에 승인 카드로 모입니다. QA 자동 테스트가 통과해도 사용자의 승인 없이는 병합이나 완료 처리로 넘어가지 않습니다.
 - **공통 `딥 드릴` 2단계 실행과 그룹 호출 상한**: 1:1 봇과 그룹 대화 입력창 모두에서 `딥 드릴` 토글을 켜고 끌 수 있습니다. Pass 1(`NoTools`)에서 질문을 정제한 뒤 Pass 2를 실행하며, 그룹 대화는 체인당 2-pass를 최대 1회로 제한해 호출 폭증과 이중 재작성을 막습니다.
 - **데스크톱과 네이티브 모바일 연동**: macOS에서 실행 중인 작업을 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 동반 앱에서 Tailscale HTTPS(`https://*.ts.net`)로 조회하고 승인합니다.
@@ -116,7 +116,7 @@ sh tools/lint-diff.sh --staged
 
 #### 개발 빌드와 선별 시험
 
-로컬 macOS에서 Python 3.9 이상을 사용합니다. 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
+로컬 macOS에서 Python 3.11 이상을 사용합니다(`tools/dev-check.py`가 `tomllib`를 씁니다). 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
 
 저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
 
