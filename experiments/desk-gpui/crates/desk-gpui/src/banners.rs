@@ -1175,7 +1175,7 @@ pub fn disconnect_banner_detail(connection: &ConnectionHealth) -> String {
         .unwrap_or_else(|| "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요.".to_string())
 }
 
-fn truncate_remote_width(raw: &str, max_units: usize) -> String {
+pub(crate) fn truncate_remote_width(raw: &str, max_units: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "미지정".to_string();

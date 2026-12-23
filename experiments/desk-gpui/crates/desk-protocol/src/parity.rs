@@ -483,6 +483,15 @@ pub struct ProjectMaterialItemView {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterialRef {
+    pub id: String,
+    pub project_id: String,
+    pub sha256: String,
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMaterialsListView {
     pub project_id: String,

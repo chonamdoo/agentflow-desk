@@ -1311,6 +1311,7 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
 }
 
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
+const FOLLOWUP_CHIP_UNITS: usize = 36;
 const MAX_THREAD_A2UI_SESSIONS: usize = 64;
 const MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS: usize = 64;
 const MAX_THREAD_SAVED_COMPOSER_ORIGINS: usize = 32;
@@ -1923,6 +1924,9 @@ pub struct ThreadPane {
     pub composer: ComposerBuffer,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
+    pub(crate) dictation_language: Option<String>,
+    pub(crate) followups: Vec<desk_protocol::FollowupSuggestion>,
+    pub(crate) followups_settings: desk_protocol::FollowupsSettings,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
     pub error_message: Option<String>,
@@ -2124,6 +2128,9 @@ impl ThreadPane {
             composer: ComposerBuffer::new(),
             dictation: None,
             dictation_owner: None,
+            dictation_language: None,
+            followups: Vec::new(),
+            followups_settings: Default::default(),
             pending_attachments: Vec::new(),
             loading: false,
             error_message: None,
@@ -3184,6 +3191,7 @@ impl ThreadPane {
         self.outbox.sync_recall(None, false, false);
         self.send_ready = false;
         self.displayed_session_id = None;
+        self.followups.clear();
         self.items.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
@@ -4093,6 +4101,7 @@ impl ThreadPane {
         self.archive_project_id = None;
         self.session_archived = false;
         self.displayed_session_id = None;
+        self.followups.clear();
         self.items.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
@@ -4150,6 +4159,53 @@ impl ThreadPane {
         if merged != self.composer.text() {
             self.write_composer_text(&merged, cx);
         }
+    }
+
+    fn use_followup(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_turn_active() {
+            return;
+        }
+        if !self.followups_settings.send_on_click {
+            self.merge_composer_prefill(prompt, cx);
+            self.focus_composer(window, cx);
+        } else if self.can_send() {
+            self.error_message = None;
+            self.submit_content(prompt.to_string(), Vec::new(), cx);
+        } else {
+            self.error_message = Some(
+                "지금은 보낼 수 없습니다. 서버 연결과 선택한 모델을 확인한 뒤 다시 눌러 주세요."
+                    .into(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn render_followups(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.followups_settings.enabled
+            || self.followups.is_empty()
+            || !self.controls_ready()
+            || self.is_turn_active()
+        {
+            return None;
+        }
+        Some(crate::ui_components::render_wrap_chip_row().children(
+            self.followups.iter().enumerate().map(|(index, item)| {
+                let prompt = item.prompt.clone();
+                crate::ui_components::render_pill_toggle_button(
+                    SharedString::from(format!("thread-followup-{index}")),
+                    crate::banners::truncate_remote_width(item.chip_label(), FOLLOWUP_CHIP_UNITS),
+                    false,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.use_followup(&prompt, window, cx);
+                }))
+            }),
+        ))
     }
 
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
@@ -4541,6 +4597,7 @@ impl ThreadPane {
             self.session_archived = false;
             self.archive_project_id = None;
             self.unread_message_id = None;
+            self.followups.clear();
             self.items.clear();
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
@@ -8423,7 +8480,8 @@ impl Render for ThreadPane {
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div()
                 .w_full()
-                .flex_shrink_0()
+                .flex_shrink()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U));
@@ -8575,7 +8633,9 @@ impl Render for ThreadPane {
                     .block()
                     .w_full()
                     .when(subagent_layout.is_none(), |list| {
-                        list.track_scroll(&self.approvals_scroll_handle)
+                        list.flex_shrink()
+                            .min_h_0()
+                            .track_scroll(&self.approvals_scroll_handle)
                             .max_h(px(dim::legacy::D220))
                             .overflow_y_scroll()
                     })
@@ -8585,10 +8645,32 @@ impl Render for ThreadPane {
             root = root.child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(subagent_layout.is_none(), |el| {
+                        el.flex_shrink().min_h_0().flex().flex_col()
+                    })
+                    .when(subagent_layout.is_some(), |el| el.flex_shrink_0())
                     .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(approvals_col)),
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h_0()
+                            .flex_shrink()
+                            .px(px(space::S6U))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(approvals_col),
+                            ),
+                    ),
             );
         }
 
@@ -8652,6 +8734,9 @@ impl Render for ThreadPane {
                 .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                 .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                 .bg(rgb(palette.bg))
+                .when_some(self.render_followups(palette, cx), |bar, chips| {
+                    bar.child(centered_reading_row(chips.pb(px(space::S2U))))
+                })
                 .child(centered_reading_row(
                     div()
                         .w_full()

@@ -98,7 +98,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -swift-version 5 -O "$ROOT_DIR/scripts/Dictation.swift" -o "$RESOURCES_DIR/bin/af-dictation"
+build_swift_helper() {
+  MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -swift-version 5 -O "$ROOT_DIR/scripts/$1.swift" -o "$2"
+}
+build_swift_helper Dictation "$RESOURCES_DIR/bin/af-dictation"
+build_swift_helper Chime "$RESOURCES_DIR/bin/af-chime"
+build_swift_helper Speak "$RESOURCES_DIR/bin/af-speak"
+build_swift_helper Notify "$MACOS_DIR/af-notify"
 
 DRIZZLE_DIR="$REPO_ROOT/server-rs/crates/af-desk-db/migrations"
 if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations" ]; then

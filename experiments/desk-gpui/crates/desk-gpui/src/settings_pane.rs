@@ -1,3 +1,4 @@
+use crate::mac_helper::NotifyAccess;
 use crate::theme::{component_size, dim};
 use crate::ui_components::{
     render_fill_column_wide, render_fixed_column_md, render_row_between, render_section_stack,
@@ -155,8 +156,21 @@ pub struct SettingsPaneCallbacks {
         Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest, u64) + Send + Sync>,
     pub on_set_code_review_floor:
         Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
+    pub on_request_notify_access: Arc<dyn Fn() + Send + Sync>,
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn notify_access_help(enabled: bool, access: Option<NotifyAccess>) -> Option<&'static str> {
+    match access.filter(|_| enabled) {
+        Some(NotifyAccess::Denied) => Some(
+            "macOS가 알림을 막고 있습니다. 시스템 설정 > 알림에서 이 앱을 허용한 뒤 껐다 켜 주세요.",
+        ),
+        Some(NotifyAccess::Unavailable) => {
+            Some("이 실행 방식에서는 시스템 알림을 보낼 수 없습니다. 설치한 앱으로 실행해 주세요.")
+        }
+        Some(NotifyAccess::Allowed) | None => None,
+    }
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -191,6 +205,7 @@ impl Default for SettingsPaneCallbacks {
             on_load_code_review_status: Arc::new(|_, _, _, _| {}),
             on_save_code_review_policy: Arc::new(|_, _, _| {}),
             on_set_code_review_floor: Arc::new(|_, _, _| {}),
+            on_request_notify_access: Arc::new(|| {}),
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
         }
@@ -765,6 +780,7 @@ pub struct SettingsPane {
     on_request_app_update_check: Option<Arc<dyn Fn(bool, u64) + Send + Sync>>,
     pub image_engines: Option<ImageEnginesResponse>,
     pub image_test_result: Option<ImageTestResponse>,
+    pub(crate) notify_access: Option<NotifyAccess>,
     pub image_test_busy: bool,
     pub local_voice: Option<VoiceInventoryResponse>,
     pub voices: Option<VoiceInventoryResponse>,
@@ -838,6 +854,7 @@ impl SettingsPane {
             on_request_app_update_check: None,
             image_engines: None,
             image_test_result: None,
+            notify_access: None,
             image_test_busy: false,
             local_voice: None,
             voices: None,
@@ -2951,8 +2968,8 @@ impl SettingsPane {
         let lang = self.settings.effective_language().to_string();
         let mut appearance = Self::render_section_card(
             palette,
-            "외관 · 언어",
-            Some("화면 테마와 인터페이스 언어를 설정합니다."),
+            "외관 · 웹 언어",
+            Some("이 앱의 화면 테마와 웹 화면의 언어를 설정합니다."),
         );
         appearance = appearance
             .child(Self::render_setting_row(
@@ -2970,8 +2987,11 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "표시 언어",
-                Some("웹 콘솔 및 서버 기본 언어 설정과 동기화됩니다.".to_string()),
+                "웹 화면 언어",
+                Some(
+                    "브라우저로 여는 웹 화면에만 적용됩니다. Mac 앱은 한국어로 표시됩니다."
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .items_center()
@@ -4448,7 +4468,9 @@ impl SettingsPane {
         let mut notif_card = Self::render_section_card(
             palette,
             "알림 설정",
-            Some("토스트, 시스템 알림, 경고음 및 수신함 알림 카테고리를 제어합니다."),
+            Some(
+                "이 Mac의 앱 알림, 시스템 알림, 알림음을 제어합니다. 승인과 질문은 아래 분류를 꺼도 알립니다.",
+            ),
         );
         notif_card = notif_card
             .child(Self::render_setting_row(
@@ -4475,7 +4497,7 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "시스템 알림 (창 비활성 시)",
-                None,
+                notify_access_help(notif.browser, self.notify_access).map(str::to_string),
                 Self::render_toggle_button(
                     "settings-notif-browser",
                     notif.browser,
@@ -4485,6 +4507,10 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.notifications.browser;
                         this.settings.notifications.browser = next;
+                        this.notify_access = None;
+                        if next {
+                            (this.callbacks.on_request_notify_access)();
+                        }
                         this.dispatch_settings_patch(
                             json!({ "notifications": { "browser": next } }),
                         );
@@ -4496,7 +4522,7 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "알림음",
-                None,
+                Some("새 승인이나 질문이 도착하면 이 Mac에서 소리를 냅니다.".to_string()),
                 Self::render_toggle_button(
                     "settings-notif-sound",
                     notif.sound,
@@ -4883,11 +4909,9 @@ impl SettingsPane {
         let mut voice_card = Self::render_section_card(
             palette,
             "음성 받아쓰기 · 읽어주기",
-            Some(if voice_any_avail {
-                "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다."
-            } else {
-                "서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다."
-            }),
+            Some(
+                "Mac 앱은 macOS 음성 인식과 시스템 목소리를 씁니다. '웹 전용' 항목은 웹 화면에만 적용됩니다.",
+            ),
         );
         let local_models_count = self
             .local_voice
@@ -4898,7 +4922,7 @@ impl SettingsPane {
         voice_card = voice_card
             .child(Self::render_setting_row(
                 palette,
-                "받아쓰기 엔진",
+                "받아쓰기 엔진 (웹 전용)",
                 Some(if voice_any_avail {
                     format!("로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지")
                 } else {
@@ -4955,12 +4979,8 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "받아쓰기 언어 · 로컬 모델",
-                Some(format!(
-                    "언어: {} · 모델: {}",
-                    voice.dictation.language.as_deref().unwrap_or("auto"),
-                    voice.dictation.local.model
-                )),
+                "받아쓰기 언어",
+                Some("다음 받아쓰기부터 적용됩니다. auto는 이 Mac의 언어를 씁니다.".to_string()),
                 div()
                     .flex()
                     .flex_wrap()
@@ -4999,7 +5019,16 @@ impl SettingsPane {
                             cx.notify();
                         },
                         cx,
-                    ))
+                    )),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                "로컬 받아쓰기 모델 (웹 전용)",
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S1_5U))
                     .child(Self::render_action_button(
                         "settings-voice-local-model-cycle",
                         format!("로컬 모델: {}", voice.dictation.local.model),
@@ -5025,7 +5054,10 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "응답 읽어주기 (Read Aloud)",
-                Some("턴 완료 시 요약(TL;DR) 또는 전체 본문을 음성으로 재생합니다.".to_string()),
+                Some(
+                    "작업이 끝나면 답변의 요약이나 전체를 이 Mac의 시스템 목소리로 읽습니다."
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .flex_wrap()

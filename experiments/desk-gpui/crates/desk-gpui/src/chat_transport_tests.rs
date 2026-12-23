@@ -754,6 +754,7 @@ fn home_project_request_and_confirm_reject_stale_generation_and_revoked_session_
 impl Harness {
     fn ticket(&self) -> BotPromptTicket {
         BotPromptTicket {
+            material_ref: None,
             request: 7,
             generation: self.outbox.generation,
             scope: self.outbox.active.as_ref().unwrap().server.clone(),
@@ -799,6 +800,7 @@ fn bot_dispatch_rechecks_scope_even_with_current_generation() {
             assert_ne!(original.scope, current.scope);
             assert!(h.backend.client_for_draft_scope(&current).is_some());
             h.dispatch(BotPromptTicket {
+                material_ref: None,
                 generation: current.generation,
                 ..original.clone()
             });

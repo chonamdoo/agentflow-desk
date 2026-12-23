@@ -58,14 +58,18 @@ Additional flags:
 
 ## Keyboard Shortcuts
 
-- `Cmd+1`: Focus **Tasks** (`af.runs` & `sessions`, `Up`/`Down`/`Enter`, `+ New Session`)
+- `Cmd+1`: Focus **Tasks** (project and session list, `Up`/`Down`/`Enter`)
 - `Cmd+2`: Focus **Thread** (transcript + Korean-IME-safe composer: `Enter` send, `Shift+Enter` newline, `Cmd+V` paste)
-- `Cmd+3`: Focus **Terminal** (multi-tab PTY + Korean IME + `Cmd+V` bracketed paste)
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
-- `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
-- `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, pause/resume & E-STOP)
+- `Cmd+5`: Open **Inbox** (open approvals and notices; `af:` items are read-only)
+- `Cmd+6`: Open **Bots**
+- `Cmd+K`: Open **global search** (`Esc` closes)
+- `Cmd+P`: Pick a project
+- `Cmd+Shift+P`: Pick the message recipient
+- `Cmd+,`: Open **Settings**
+- `Cmd+\`: Show or hide the sidebar
+- `Cmd+Shift+T`: Toggle the dark or light theme
 - `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Desk URL in the default browser)
-- `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
-- `Cmd+Shift+T`: Toggle AgentFlow v2 **Dark / Light** theme across all panes and Terminal ANSI palette
-- `Cmd+N`: Open **New Session** modal (`Enter` start, `Shift+Enter` newline, `Esc` cancel)
+- `Cmd+N`: Start a **new session**
+- `Cmd+Shift+Up` / `Cmd+Shift+Down`: Select the previous or next project
 - `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly and shuts down any GPUI-spawned standalone Desk server without touching external servers)

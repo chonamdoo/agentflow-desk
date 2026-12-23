@@ -310,19 +310,11 @@ impl ThreadPane {
     }
 
     fn start_dictation(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
-        let exe = std::env::current_exe()?;
-        let contents = exe
-            .parent()
-            .filter(|dir| dir.ends_with("Contents/MacOS"))
-            .and_then(|dir| dir.parent())
-            .ok_or_else(|| std::io::Error::other("bundle"))?;
+        let mut helper = crate::mac_helper::dictation(self.dictation_language.as_deref())?;
         let Some(scope) = self.dictation_scope(cx) else {
             return Ok(());
         };
-        let (session, rx) = Session::launch(
-            &mut Command::new(contents.join("Resources/bin/af-dictation")),
-            scope,
-        )?;
+        let (session, rx) = Session::launch(&mut helper, scope)?;
         self.close_model_picker(cx);
         self.close_composer_tools();
         let token = session.token.clone();

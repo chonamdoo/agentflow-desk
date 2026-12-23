@@ -24,17 +24,18 @@ use desk_protocol::{
     CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
     CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
     DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
-    FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
-    HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
-    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
-    McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
-    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
-    MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
-    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
-    ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    FactorySettings, FollowupSuggestion, GenUiBlock, GitHubConnectionResponse, HostMode,
+    HostResumeResponse, HostStatusResponse, ImageEnginesResponse, ImageTestResponse,
+    ImportBotSkillZipRequest, ImportBundleFile, InstallIntentPreview, Item, ItemStatus,
+    KillSwitchResponse, McpCatalogEntry, McpMarketplaceCatalogResponse,
+    McpMarketplaceInstallRequest, McpMarketplaceInstallView, McpMarketplacePreviewRequest,
+    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest,
+    McpPreviewServer, McpServerTestResult, MobilePairResponse, MobileScope, NetworkPutRequest,
+    NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest, OAuthStartRequest,
+    OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
+    ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker, ProjectSettingsPatch,
+    ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest,
+    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
     RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
@@ -136,6 +137,7 @@ pub struct ThreadLoadedPayload {
     pub last_user_prompt: Option<(String, String)>,
     pub subagents: Option<desk_protocol::SubagentParentProjection>,
     pub user_questions: Vec<desk_protocol::UserQuestionItemFields>,
+    pub followups: Vec<FollowupSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +346,11 @@ pub enum BackendMsg {
     },
     BotApprovalsChanged {
         bot_id: Option<String>,
+    },
+    ProjectPmStartedFresh {
+        project_id: String,
+        session_id: String,
+        result: Result<Option<String>, String>,
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
     SlashCommandsLoaded {
@@ -849,6 +856,16 @@ pub enum BackendMsg {
         result: Result<desk_protocol::parity::ProjectMaterialsListView, String>,
         forbidden: bool,
     },
+    BotResultChecklistSettled {
+        bot_id: String,
+        block_id: String,
+        serial: u64,
+        result: crate::result_checklist::ChecklistResult,
+    },
+    MaterialLinkChecked {
+        serial: u64,
+        result: Result<desk_protocol::parity::ProjectMaterialItemView, String>,
+    },
     ProjectMaterialDetailLoaded {
         project_id: String,
         result: Result<desk_protocol::parity::ProjectMaterialDetailView, String>,
@@ -1054,6 +1071,8 @@ pub enum BackendMsg {
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
     DismissFailoverToast,
+    RequestNotifyAccess,
+    FinishedTurnLoaded(crate::read_aloud::SpokenTurn),
     OpenAfWorkflowModal {
         project_id: String,
         select_id: Option<String>,
@@ -1244,6 +1263,7 @@ impl BackendMsg {
             self,
             Self::ThreadLoaded { .. }
                 | Self::HostResumeResult(_)
+                | Self::FinishedTurnLoaded(_)
                 | Self::SubagentStopFailed(_)
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
@@ -1273,6 +1293,9 @@ impl BackendMsg {
                 | Self::BotMemoryLoaded { .. }
                 | Self::BotMemoryMutationFailed { .. }
                 | Self::ProjectMaterialsLoaded { .. }
+                | Self::BotResultChecklistSettled { .. }
+                | Self::MaterialLinkChecked { .. }
+                | Self::ProjectPmStartedFresh { .. }
                 | Self::ProjectMaterialDetailLoaded { .. }
                 | Self::HarnessProgressLoaded { .. }
                 | Self::HarnessProgressDetailLoaded { .. }
@@ -3115,6 +3138,7 @@ impl BackendController {
                         .iter()
                         .filter_map(|rec| rec.item.as_user_question())
                         .collect();
+                    let followups = latest_followups(&snap);
                     let views = build_thread_items(&snap);
                     let subagents = Some(build_subagent_projection(&snap));
                     let work_items = snap.work_items;
@@ -3141,6 +3165,7 @@ impl BackendController {
                         last_user_prompt,
                         subagents,
                         user_questions,
+                        followups,
                     })
                 });
             let _ = tx
@@ -3150,6 +3175,19 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+        });
+    }
+
+    pub(crate) fn load_finished_turn(&self, session_id: String) {
+        let (Some(client), tx) = self.scoped_client() else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            if let Ok(snap) = client.get_session_snapshot(&session_id, Some(3)).await
+                && let Some(turn) = crate::read_aloud::finished_turn(&snap)
+            {
+                let _ = tx.send(BackendMsg::FinishedTurnLoaded(turn)).await;
+            }
         });
     }
 
@@ -3846,6 +3884,33 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::OrchestratorStartedFresh(result)).await;
+        });
+    }
+
+    pub(crate) fn start_fresh_project_pm(&self, project_id: String, session_id: String) {
+        let (client, tx) = self.scoped_client();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => match client
+                    .start_fresh_project_pm(&project_id, &session_id)
+                    .await
+                {
+                    Ok(fresh_id) => {
+                        tx.refresh_snapshot(&client, &rt_slot).await;
+                        Ok(fresh_id)
+                    }
+                    Err(err) => Err(format_start_fresh_pm_error(&err)),
+                },
+                None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::ProjectPmStartedFresh {
+                    project_id,
+                    session_id,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -7114,6 +7179,10 @@ impl BackendController {
         + 'static,
     ) {
         let reply = route.reply();
+        let material_ref = match &route {
+            BotPromptRoute::Ticket { ticket, .. } => ticket.material_ref.clone(),
+            BotPromptRoute::Action | BotPromptRoute::Inline => None,
+        };
         let client = match &route {
             BotPromptRoute::Ticket { ticket, .. } => self
                 .client_for_draft_scope(ticket)
@@ -7171,18 +7240,28 @@ impl BackendController {
                     .unwrap_or(0)
             );
             let result = match client
-                .send_bot_message_with_attachments(
+                .send_bot_message_request(
                     &bot_id,
-                    &prompt,
-                    conv.as_deref(),
-                    Some(&client_msg_id),
-                    deep_drill,
-                    &protocol_attachments,
+                    desk_protocol::BotChatSendRequest {
+                        content: prompt.clone(),
+                        conversation_id: conv.clone(),
+                        client_message_id: Some(client_msg_id),
+                        deep_drill,
+                        attachments: protocol_attachments,
+                        material_ref: material_ref.clone(),
+                        ..Default::default()
+                    },
                 )
                 .await
             {
                 Ok(_) if owned => Ok(()),
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
+                Err(err) if material_ref.is_some() => {
+                    Err(match crate::material_link::refusal_notice(&err) {
+                        Some(notice) if !err.is_read_only_device() => notice.to_string(),
+                        _ => bot_send_failure(&tx, &err).await,
+                    })
+                }
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
                 }) => {
@@ -7636,23 +7715,86 @@ impl BackendController {
         });
     }
 
-    pub(crate) fn load_project_material_detail(
-        &self,
-        project_id: String,
-        material_id: String,
-        for_send: bool,
-    ) {
+    pub(crate) fn load_bot_result_checklist(&self, bot_id: String, block_id: String, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => crate::result_checklist::load_result(
+                    client.get_bot_result_checklist(&bot_id, &block_id).await,
+                ),
+                None => Err(crate::result_checklist::disconnected()),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistSettled {
+                    bot_id,
+                    block_id,
+                    serial,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn save_bot_result_checklist(&self, save: crate::result_checklist::ChecklistSave) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => crate::result_checklist::save_result(
+                    client
+                        .patch_bot_result_checklist_item(
+                            &save.bot_id,
+                            &save.block_id,
+                            &save.item_id,
+                            save.checked,
+                            save.conversation_id.as_deref(),
+                        )
+                        .await,
+                ),
+                None => Err(crate::result_checklist::disconnected()),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistSettled {
+                    bot_id: save.bot_id,
+                    block_id: save.block_id,
+                    serial: save.serial,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_project_material_detail(&self, project_id: String, material_id: String) {
         let (client, tx) = self.scoped_client();
         self.runtime.spawn(async move {
             let result = match client {
                 Some(client) => client
-                    .get_project_material(&project_id, &material_id, for_send)
+                    .get_project_material(&project_id, &material_id, false)
                     .await
                     .map_err(|err| err.to_string()),
                 None => Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             };
             let _ = tx
                 .send(BackendMsg::ProjectMaterialDetailLoaded { project_id, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn check_material_for_send(&self, check: crate::material_link::MaterialCheck) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .get_project_material(&check.project_id, &check.material_id, true)
+                    .await
+                    .map(|detail| detail.item)
+                    .map_err(|err| crate::material_link::check_notice(&err)),
+                None => Err(crate::material_link::disconnected()),
+            };
+            let _ = tx
+                .send(BackendMsg::MaterialLinkChecked {
+                    serial: check.serial,
+                    result,
+                })
                 .await;
         });
     }
@@ -11959,6 +12101,28 @@ fn format_host_resume_error(err: &DeskError) -> String {
     }
 }
 
+fn format_start_fresh_pm_error(err: &DeskError) -> String {
+    match err.api_error_code().as_deref() {
+        Some("turn_running") => {
+            "현재 대화가 진행 중입니다. 완료되거나 중지된 후 다시 시도하세요.".to_string()
+        }
+        Some("request_open") => "대기 중인 질문이나 승인 요청에 먼저 응답하세요.".to_string(),
+        _ => match err {
+            DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+            DeskError::Transport(_) => {
+                "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+            }
+            DeskError::HttpStatus { status: 403, .. } => {
+                "보기만 권한에서는 PM 대화를 새로 시작할 수 없습니다.".to_string()
+            }
+            DeskError::HttpStatus { status, .. } => {
+                format!("PM 대화를 새로 시작하지 못했습니다 (HTTP {status}).")
+            }
+            _ => "PM 대화를 새로 시작하지 못했습니다.".to_string(),
+        },
+    }
+}
+
 fn format_archive_session_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -13239,6 +13403,18 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     out
 }
 
+fn latest_followups(snap: &SessionSnapshot) -> Vec<FollowupSuggestion> {
+    let Some(turn_id) = crate::read_aloud::last_completed_root_turn(snap) else {
+        return Vec::new();
+    };
+    snap.items
+        .iter()
+        .rev()
+        .filter(|record| record.turn_id == turn_id)
+        .find_map(|record| record.item.followups())
+        .unwrap_or_default()
+}
+
 fn collect_item_views(
     records: &[&desk_protocol::ItemRecord],
     turn: Option<&desk_protocol::Turn>,
@@ -14115,6 +14291,36 @@ mod tests {
         AssistantMessageFields, ItemRecord, Session, SessionStatus, ToolKind, ToolOutput,
         TranscriptUserInput, Turn, UserMessageFields,
     };
+
+    #[test]
+    fn followups_do_not_depend_on_the_provider() {
+        let snapshot = |provider: &str, items: serde_json::Value| -> SessionSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "seq": 1,
+                "session": { "id": "s", "provider": provider, "status": "idle" },
+                "threads": [{ "id": "root", "sessionId": "s" }],
+                "turns": [{
+                    "id": "t", "sessionId": "s", "threadId": "root", "status": "completed",
+                    "startedAt": "2026-01-01T00:00:00Z"
+                }],
+                "items": items
+            }))
+            .expect("snapshot")
+        };
+        let suggested = serde_json::json!([{
+            "id": "f", "sessionId": "s", "threadId": "root", "turnId": "t", "position": 1,
+            "item": {
+                "id": "f", "kind": "followups", "status": "completed",
+                "suggestions": [{ "prompt": "시험을 더 써 줘" }]
+            }
+        }]);
+        for provider in ["claude", "codex", "agy", "provider-not-known-yet", ""] {
+            let shown = latest_followups(&snapshot(provider, suggested.clone()));
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].prompt, "시험을 더 써 줘");
+            assert!(latest_followups(&snapshot(provider, serde_json::json!([]))).is_empty());
+        }
+    }
 
     #[test]
     fn quota_replies_from_the_previous_connection_are_ignored() {

@@ -152,6 +152,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked, LongText],
     },
+    AttentionToast => {
+        key: "overlay.attention-toast",
+        entries: fixtures::attention_toast::ENTRIES,
+        frame: Center,
+        required: [Typical, Busy, LongText],
+    },
     BannersShowcase => {
         key: "banners.showcase",
         entries: fixtures::banners_showcase::ENTRIES,

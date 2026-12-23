@@ -411,10 +411,10 @@ pub use tool_search::{
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields,
-    ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
-    SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
-    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
+    AssistantMessageFields, ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus,
+    NoticeItemFields, ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot,
+    SessionWorkItem, SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields,
+    Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
     UserMessageFields, UserQuestionItemFields, WhenBusy,
 };
 pub use transcript_repair::{

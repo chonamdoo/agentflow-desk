@@ -257,6 +257,23 @@ pub struct UserQuestionItemFields {
     pub mcp_server: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FollowupSuggestion {
+    pub prompt: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl FollowupSuggestion {
+    pub fn chip_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.prompt)
+    }
+}
+
 /// Resilient transcript item representation with `Other(Value)` fallback for unknown item kinds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Item {
@@ -326,6 +343,16 @@ impl Item {
                 .cloned()
                 .and_then(|s| serde_json::from_value(s).ok()),
         }
+    }
+
+    pub fn followups(&self) -> Option<Vec<FollowupSuggestion>> {
+        let Item::Other(value) = self else {
+            return None;
+        };
+        if self.kind_name() != "followups" {
+            return None;
+        }
+        serde_json::from_value(value.get("suggestions")?.clone()).ok()
     }
 
     pub fn kind_name(&self) -> &str {

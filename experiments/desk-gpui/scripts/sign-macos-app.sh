@@ -132,6 +132,11 @@ if [ -d "$RESOURCES_DIR/bin" ]; then
   done < "$TMP_LIST"
 fi
 
+if [ -f "$CONTENTS_DIR/MacOS/af-notify" ]; then
+  CODESIGN_REQUIRE_ENTITLEMENTS=0
+  codesign_target "$CONTENTS_DIR/MacOS/af-notify" || exit 1
+fi
+
 if [ -d "$CONTENTS_DIR/Frameworks" ]; then
   find "$CONTENTS_DIR/Frameworks" -type f | sort > "$TMP_LIST"
   while IFS= read -r fw_file; do

@@ -40,6 +40,12 @@ unicode-width = "0.2"
 signal-hook = "0.4"
 
 [[test]]
+name = "mac_wiring_real_server_journey"
+path = "tests/entrypoints/run_mac_wiring_real_server_journey.rs"
+harness = false
+required-features = ["gallery-observe"]
+
+[[test]]
 name = "session_question_answer_real_server_journey"
 path = "tests/entrypoints/run_session_question_answer_real_server_journey.rs"
 harness = false

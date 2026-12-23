@@ -37,6 +37,9 @@ use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 #[path = "scenarios/live_approval.rs"]
 pub(crate) mod live_approval;
+#[cfg(feature = "gallery-observe")]
+#[path = "scenarios/mac_wiring.rs"]
+mod mac_wiring;
 #[path = "scenarios/read_only_send.rs"]
 mod read_only_send;
 
@@ -2788,8 +2791,24 @@ async fn run_all_journeys(
 }
 
 pub fn run() {
-    let root = create_private_temp_dir("af-gpui-891-state-journey")
-        .expect("create private temp journey root");
+    run_isolated("af-gpui-891-state-journey", run_all_journeys);
+}
+
+#[cfg(feature = "gallery-observe")]
+pub fn run_mac_wiring() {
+    run_isolated("af-gpui-2561-mac-wiring", mac_wiring::run);
+}
+
+fn run_isolated(
+    name: &str,
+    journeys: impl AsyncFn(
+        &mut AsyncApp,
+        Arc<Mutex<Option<IsolatedRealServer>>>,
+        Arc<tokio::runtime::Runtime>,
+    ) -> Result<(), String>
+    + 'static,
+) {
+    let root = create_private_temp_dir(name).expect("create private temp journey root");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let server = match IsolatedRealServer::start(root) {
         Ok(srv) => Arc::new(Mutex::new(Some(srv))),
@@ -2823,7 +2842,7 @@ pub fn run() {
         .run(move |cx: &mut App| {
             cx.bind_keys(build_app_keybindings());
             cx.spawn(async move |cx| {
-                let result = run_all_journeys(cx, Arc::clone(&server_exit), runtime).await;
+                let result = journeys(cx, Arc::clone(&server_exit), runtime).await;
                 if let Ok(mut g) = server_exit.lock() {
                     drop(g.take());
                 }

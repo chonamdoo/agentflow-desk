@@ -35,8 +35,20 @@ final class Dictation {
         }
     }
 
+    private func recognizerLocale() -> Locale? {
+        guard CommandLine.arguments.count > 1 else { return .current }
+        let wanted = CommandLine.arguments[1].replacingOccurrences(of: "_", with: "-")
+        let supported = SFSpeechRecognizer.supportedLocales()
+        func tag(_ locale: Locale) -> String {
+            locale.identifier.replacingOccurrences(of: "_", with: "-")
+        }
+        return supported.first { tag($0) == wanted }
+            ?? supported.first { tag($0).hasPrefix("\(wanted)-") }
+    }
+
     private func record() {
-        guard let recognizer = SFSpeechRecognizer(locale: .current),
+        guard let locale = recognizerLocale(),
+              let recognizer = SFSpeechRecognizer(locale: locale),
               recognizer.supportsOnDeviceRecognition, recognizer.isAvailable
         else { fail("unsupported") }
         self.recognizer = recognizer
