@@ -56,6 +56,7 @@ final class SendDesk: @unchecked Sendable {
     func answer(issue reply: Reply) { locked { issue = reply } }
     func answer(dispatch reply: Reply) { locked { dispatch = reply } }
     func answer(send replies: Reply...) { locked { queue += replies } }
+    func forget() { locked { status = "gone" } }
     var calls: [Call] { locked { recorded } }
     var paths: [String] { calls.map(\.path) }
     var sendBodies: [String] { calls.filter { $0.path.hasSuffix("/send-execute") }.map(\.body) }
@@ -98,6 +99,7 @@ final class SendDesk: @unchecked Sendable {
                 guard path.hasSuffix("/send-execute"), !queue.isEmpty else { return .json(500, "{}") }
                 let next = queue.removeFirst()
                 if case .held = next { held = loader }
+                if case .json(let code, let text) = next, code == 200 || text.contains("\"delivery\"") { status = "gone" }
                 return next
             }
         }
@@ -146,6 +148,26 @@ final class SendDeskURLProtocol: URLProtocol, @unchecked Sendable {
             data.append(buffer, count: count)
         }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+final class HeldSendRepository: OutboundSendRepository, @unchecked Sendable {
+    private let lock = NSLock()
+    private var begun = false
+    private var stopped = false
+
+    var isStarted: Bool { lock.withLock { begun } }
+    var isCancelled: Bool { lock.withLock { stopped } }
+
+    func send(_ approval: ApprovalRequest, host: RemoteHostProfile) async throws -> OutboundSendResult {
+        lock.withLock { begun = true }
+        do {
+            try await Task.sleep(for: .seconds(60))
+        } catch {
+            lock.withLock { stopped = true }
+            throw error
+        }
+        return .sent()
     }
 }
 
