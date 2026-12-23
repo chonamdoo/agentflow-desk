@@ -27,6 +27,7 @@ pub enum MemorySourceKind {
     ProjectInstructions,
     ProjectAgentsMd,
     ProjectClaudeMd,
+    ProjectGeminiMd,
     BotInstructions,
     ManagedBlock,
     ImportedRef(String),
@@ -320,6 +321,7 @@ impl StructuredMemoryDeduper {
                     | MemorySourceKind::ProjectInstructions
                     | MemorySourceKind::ProjectAgentsMd
                     | MemorySourceKind::ProjectClaudeMd
+                    | MemorySourceKind::ProjectGeminiMd
                     | MemorySourceKind::BotInstructions
                     | MemorySourceKind::ManagedBlock
             ) && unit.version == version
@@ -448,7 +450,8 @@ impl StructuredMemoryDeduper {
             | MemorySourceKind::ManagedBlock => MemorySubject::Global,
             MemorySourceKind::ProjectInstructions
             | MemorySourceKind::ProjectAgentsMd
-            | MemorySourceKind::ProjectClaudeMd => MemorySubject::Project(
+            | MemorySourceKind::ProjectClaudeMd
+            | MemorySourceKind::ProjectGeminiMd => MemorySubject::Project(
                 normalized_scope
                     .clone()
                     .unwrap_or_else(|| note.bot_id.to_string()),

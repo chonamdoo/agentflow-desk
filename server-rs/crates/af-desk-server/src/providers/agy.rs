@@ -114,6 +114,8 @@ impl ProviderAdapter for AgyAdapter {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
+            bot_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,

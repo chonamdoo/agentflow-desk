@@ -22,6 +22,7 @@ use af_desk_db::SessionRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
@@ -917,6 +918,8 @@ pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
     pub reports_compaction: bool,
+    pub session_self_read_root_files: &'static [&'static str],
+    pub bot_self_read_root_files: &'static [&'static str],
 }
 
 /// What Desk last delivered as the response style for a resumed conversation.
@@ -1775,7 +1778,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             None,
-            outside_checkout,
+            RepoInstructionFiles::outside_checkout(outside_checkout),
             include_response_style,
         )
     }
@@ -1784,14 +1787,14 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         project_id: Option<&str>,
-        outside_checkout: bool,
+        repo_instruction_files: RepoInstructionFiles<'_>,
         include_response_style: bool,
     ) -> Self {
         let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
             data_dir,
             project_dir,
             project_id,
-            outside_checkout,
+            repo_instruction_files,
             include_response_style,
         );
         Self {
@@ -1804,7 +1807,7 @@ impl EffectiveInstructions {
         data_dir: &Path,
         project_dir: Option<&Path>,
         no_comment_policy: bool,
-        outside_checkout: bool,
+        repo_instruction_files: RepoInstructionFiles<'_>,
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
@@ -1812,7 +1815,7 @@ impl EffectiveInstructions {
             data_dir,
             project_dir,
             no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             role,
             project_id,
         );
@@ -2516,6 +2519,8 @@ mod tests {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[],
+            bot_self_read_root_files: &[],
         };
         for (index, (delivered, current_sha256, compacted)) in states.into_iter().enumerate() {
             let got = reporting.response_style_delivery(ResponseStyleTurnInput {

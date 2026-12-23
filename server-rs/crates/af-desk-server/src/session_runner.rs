@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, SkillDeliveryMode,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
     is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
@@ -4903,13 +4903,27 @@ async fn prepare_session_turn_context_with_options(
         .as_deref()
         .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
     let outside_checkout = role_lower == "pm" && running_outside_project;
+    let repo_instruction_files = if outside_checkout {
+        RepoInstructionFiles::OutsideCheckout
+    } else {
+        crate::root_instruction_fallback::for_session(
+            &inst_policy,
+            &crate::root_instruction_fallback::SessionCheckout {
+                worktree_path: session.worktree_path.as_deref(),
+                project_dir: project_dir
+                    .as_deref()
+                    .map(|dir| project_meta.project_path.as_deref().unwrap_or(dir)),
+                cwd,
+            },
+        )
+    };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let shared_instructions = EffectiveInstructions::load_for_session(
             data_dir,
             project_dir.as_deref(),
             inject_no_comment_policy,
-            outside_checkout,
+            repo_instruction_files,
             &role_lower,
             session.project_id.as_deref(),
         );
@@ -4922,7 +4936,7 @@ async fn prepare_session_turn_context_with_options(
         data_dir,
         project_dir.as_deref(),
         inject_no_comment_policy,
-        outside_checkout,
+        repo_instruction_files,
     );
     let core_combined = match (
         role_prompt

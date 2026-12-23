@@ -1572,6 +1572,23 @@ pub fn load_active_token_saver(
     (level, resolve_token_saver_prompt(level))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum RepoInstructionFiles<'a> {
+    Omitted,
+    OutsideCheckout,
+    UnreadByCli(crate::root_instruction_fallback::UnreadRoot<'a>),
+}
+
+impl RepoInstructionFiles<'_> {
+    pub const fn outside_checkout(outside: bool) -> Self {
+        if outside {
+            Self::OutsideCheckout
+        } else {
+            Self::Omitted
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedEffectiveInstructions {
     pub rendered: Option<String>,
@@ -1594,7 +1611,7 @@ pub fn load_effective_instructions_with_options(
         project_dir,
         None,
         no_comment_policy,
-        false,
+        RepoInstructionFiles::Omitted,
         true,
         None,
     )
@@ -1612,7 +1629,7 @@ pub fn load_effective_instructions_outside_checkout(
         project_dir,
         None,
         no_comment_policy,
-        true,
+        RepoInstructionFiles::OutsideCheckout,
         true,
         None,
     )
@@ -1623,7 +1640,7 @@ pub fn load_effective_instructions_structured_for_bot(
     data_dir: &Path,
     project_dir: Option<&Path>,
     project_id: Option<&str>,
-    outside_checkout: bool,
+    repo_instruction_files: RepoInstructionFiles<'_>,
     include_response_style: bool,
 ) -> LoadedEffectiveInstructions {
     load_effective_instructions_structured_inner(
@@ -1631,7 +1648,7 @@ pub fn load_effective_instructions_structured_for_bot(
         project_dir,
         project_id,
         false,
-        outside_checkout,
+        repo_instruction_files,
         include_response_style,
         None,
     )
@@ -1651,7 +1668,7 @@ pub fn load_effective_instructions_for_session(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         Some((role, project_id)),
     )
@@ -1670,7 +1687,7 @@ pub fn load_effective_instructions_structured_with_options(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        RepoInstructionFiles::outside_checkout(outside_checkout),
         true,
         None,
     )
@@ -1680,7 +1697,7 @@ pub fn load_effective_instructions_structured_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    outside_checkout: bool,
+    repo_instruction_files: RepoInstructionFiles<'_>,
     role: &str,
     project_id: Option<&str>,
 ) -> LoadedEffectiveInstructions {
@@ -1689,7 +1706,7 @@ pub fn load_effective_instructions_structured_for_session(
         project_dir,
         project_id,
         no_comment_policy,
-        outside_checkout,
+        repo_instruction_files,
         true,
         Some((role, project_id)),
     )
@@ -1699,14 +1716,14 @@ pub fn load_core_instructions_for_session(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
-    outside_checkout: bool,
+    repo_instruction_files: RepoInstructionFiles<'_>,
 ) -> Option<String> {
     load_effective_instructions_structured_inner(
         data_dir,
         project_dir,
         None,
         no_comment_policy,
-        outside_checkout,
+        repo_instruction_files,
         false,
         None,
     )
@@ -1718,7 +1735,7 @@ fn load_effective_instructions_structured_inner(
     project_dir: Option<&Path>,
     project_scope_id: Option<&str>,
     no_comment_policy: bool,
-    include_repo_instruction_files: bool,
+    repo_instruction_files: RepoInstructionFiles<'_>,
     include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> LoadedEffectiveInstructions {
@@ -1786,7 +1803,10 @@ fn load_effective_instructions_structured_inner(
         {
             sections.push(format!("[Project Instructions]\n{clean}"));
         }
-        if include_repo_instruction_files {
+        if matches!(
+            repo_instruction_files,
+            RepoInstructionFiles::OutsideCheckout
+        ) {
             let agents_text =
                 read_regular_utf8_guarded(&proj_dir.join("AGENTS.md"), Some(proj_dir)).and_then(
                     |raw| {
@@ -1819,6 +1839,18 @@ fn load_effective_instructions_structured_inner(
                     sections.push(format!("[Project CLAUDE.md]\n{clean}"));
                 }
             }
+        } else if let RepoInstructionFiles::UnreadByCli(root) = repo_instruction_files
+            && let Some(file) = root.first_file(MAX_INSTRUCTIONS_BYTES, |path, parent| {
+                read_regular_utf8_guarded(path, Some(parent))
+            })
+            && let Some(clean) = deduper.dedup_instruction_document(
+                &file.text,
+                file.source,
+                MemorySubject::Project(scope_label.clone()),
+                Some(scope_label),
+            )
+        {
+            sections.push(format!("[Project {}]\n{clean}", file.name));
         }
     }
     if no_comment_policy && project_dir.is_some() {
@@ -4194,6 +4226,43 @@ mod tests {
             load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
                 .expect("symlink ignored");
         assert!(!no_sym.contains("SYMLINK_SECRET"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outside_checkout_text_is_unchanged_by_the_root_file_fallback() {
+        let root = temp_dir("outside-golden");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
+        fs::write(data_dir.join("INSTRUCTIONS.md"), "Global rule.\n").unwrap();
+        fs::write(project_instructions_path(&project_dir), "AF rule.\n").unwrap();
+        let load = || {
+            load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
+                .unwrap()
+        };
+        let base = "[Global Instructions]\nGlobal rule.\n\n[Project Instructions]\nAF rule.";
+        fs::write(project_dir.join("GEMINI.md"), "Gemini rule.\n").unwrap();
+        assert_eq!(load(), base);
+        fs::write(project_dir.join("CLAUDE.md"), "Claude rule.\n").unwrap();
+        assert_eq!(
+            load(),
+            format!("{base}\n\n[Project CLAUDE.md]\nClaude rule.")
+        );
+        fs::write(project_dir.join("AGENTS.md"), "Agents rule.\n").unwrap();
+        assert_eq!(
+            load(),
+            format!(
+                "{base}\n\n[Project AGENTS.md]\nAgents rule.\n\n[Project CLAUDE.md]\nClaude rule."
+            )
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
