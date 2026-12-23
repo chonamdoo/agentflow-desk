@@ -31,6 +31,7 @@ const ROLE_NAMES: &[&str] = &[
     "proposer",
     "explorer",
     "researcher",
+    "task",
     "readonly",
     "read-only",
 ];
@@ -126,6 +127,14 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("projects.*.provider", Rule::Known),
     ("projects.*.defaultProvider", Rule::Known),
     ("projects.*.accountId", Rule::Value(account_or_null)),
+    (
+        "projects.*.defaultAccounts.{provider}",
+        Rule::Value(account_or_null),
+    ),
+    (
+        "projects.defaultAccounts.*.{provider}",
+        Rule::Value(account_or_null),
+    ),
     ("projects.*.model", Rule::Known),
     ("projects.*.effort", Rule::Value(effort_or_null)),
     ("providers.default", Rule::Value(provider_choice)),

@@ -2142,8 +2142,8 @@ fn provider_settings(provider: &str) -> Vec<(&'static str, Value)> {
             json!({ "providers": { "default": provider } }),
         ),
         (
-            "providers.pm.provider",
-            json!({ "providers": { "pm": { "provider": provider } } }),
+            "providers.agent.provider",
+            json!({ "providers": { "agent": { "provider": provider } } }),
         ),
         (
             "providers.roles.worker.provider",
@@ -2256,6 +2256,9 @@ fn app_settings() -> Vec<Value> {
             "provider": "codex", "accountId": null, "model": null, "effort": null
         } } }),
         json!({ "providers": { "projects": { "p1": { "pm": { "provider": "auto" } } } } }),
+        json!({ "providers": { "roles": { "task": { "provider": "codex" } } } }),
+        json!({ "projects": { "p1": { "defaultAccounts": { "codex": "acc-1" } } } }),
+        json!({ "projects": { "defaultAccounts": { "p1": { "codex": "acc-1" } } } }),
         json!({ "providers": {
             "disabled": [],
             "autoSwitchOnLimit": false,
