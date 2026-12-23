@@ -167,7 +167,10 @@ function parseTranscriptSnapshot(value: unknown): SessionSnapshot {
     const pending = new Set(wire.turns.filter((t) => t.status === "queued").map((t) => t.id));
     const hidden = new Set<string>();
     for (const { turnId, item } of wire.items) {
-      if (item.kind !== "user_message" || item.input?.origin !== "owner") continue;
+      const origin = item.input?.origin;
+      if (item.kind !== "user_message" || (origin !== "owner" && origin !== "completion_check")) {
+        continue;
+      }
       if (pending.has(turnId) || item.status === "cancelled") hidden.add(turnId);
     }
     if (hidden.size > 0) {

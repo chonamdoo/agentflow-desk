@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ErrorInfo, Id } from "./common";
+import { COMPLETION_CHECK_KIND } from "./completion-checks";
 import { Item, ItemDelta } from "./items";
 import { McpServerState } from "./mcp-status";
 import { ProviderCommand } from "./slash-commands";
@@ -100,9 +101,10 @@ export const WireTurnKind = z.preprocess(
   (value) => {
     if (typeof value !== "string") return value;
     if (WORK_TURN_KIND_ALIASES.has(value)) return "work";
+    if (value === COMPLETION_CHECK_KIND) return value;
     return TurnKind.safeParse(value).success ? value : "unknown";
   },
-  z.enum([...TurnKind.options, "unknown"]),
+  z.enum([...TurnKind.options, COMPLETION_CHECK_KIND, "unknown"]),
 );
 export type WireTurnKind = z.infer<typeof WireTurnKind>;
 

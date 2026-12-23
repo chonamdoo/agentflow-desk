@@ -3,6 +3,35 @@ import { Id } from "./common";
 
 export const COMPLETION_CHECKS_CAPABILITY = "sessions.completion_checks";
 export const COMPLETION_CHECK_MAX_RETURNS = 3;
+export const COMPLETION_CHECK_KIND = "completion_check";
+
+export const CompletionCheckFailure = z.object({
+  index: z.int().nonnegative(),
+  command: z.string(),
+  exitCode: z.int().nullable(),
+  timedOut: z.boolean(),
+  logTailBytes: z.int().nonnegative(),
+});
+export type CompletionCheckFailure = z.infer<typeof CompletionCheckFailure>;
+
+export const CompletionCheckItem = z.object({
+  id: Id,
+  kind: z.literal(COMPLETION_CHECK_KIND),
+  chainId: Id,
+  originTurnId: z.string(),
+  state: z.string(),
+  status: z.string().nullable(),
+  reason: z.string().nullable(),
+  stoppedBy: z.string().nullable(),
+  stopDetail: z.string().nullable(),
+  returnedCount: z.int().nonnegative(),
+  maxReturns: z.int().nonnegative(),
+  commandsHash: z.string(),
+  failures: z.array(CompletionCheckFailure),
+  autoTurnIds: z.array(z.string()),
+  updatedAt: z.string(),
+});
+export type CompletionCheckItem = z.infer<typeof CompletionCheckItem>;
 
 export const CompletionCheckCommand = z.object({
   index: z.int().nonnegative(),

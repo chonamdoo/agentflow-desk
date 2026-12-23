@@ -9,6 +9,7 @@ import type { TimelineRow as Row } from "@/lib/transcript/timeline";
 import { useTurnHeardAt } from "@/lib/turn-progress";
 import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
+import { CheckReturnLine, CompletionCheckCard } from "./cards/completion-check-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
@@ -149,6 +150,8 @@ export function TimelineRowView({
       );
     case "turn-end":
       return <TurnFooter row={row} sessionId={sessionId} />;
+    case "check-return":
+      return <CheckReturnLine attempt={row.attempt} />;
     case "card": {
       const item = row.item;
       switch (item.kind) {
@@ -158,6 +161,14 @@ export function TimelineRowView({
           return <QuestionCard item={item} sessionId={sessionId} />;
         case "subagent":
           return <SubagentCard item={item} sessionId={sessionId} />;
+        case "completion_check":
+          return (
+            <CompletionCheckCard
+              item={item}
+              sessionId={sessionId}
+              latest={row.latestCheck === true}
+            />
+          );
         case "plan":
           return <PlanCard item={item} />;
         case "todo_list":

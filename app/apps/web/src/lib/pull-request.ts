@@ -54,6 +54,7 @@ export function latestUserMessage(
   for (let i = thread.itemIds.length - 1; i >= 0; i--) {
     const entry = transcript.items[thread.itemIds[i] ?? ""];
     if (entry?.item.kind !== "user_message") continue;
+    if (entry.item.input.origin === "completion_check") continue;
     return {
       id: entry.item.id,
       asksForPr: isOpenPrPrompt(entry.item.input.text),

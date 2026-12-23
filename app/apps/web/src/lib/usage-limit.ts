@@ -36,7 +36,10 @@ export function mayCallBot(
   if (!state || !turnId) return false;
   return Object.values(state.items).some(
     ({ item, turnId: owner }) =>
-      owner === turnId && item.kind === "user_message" && item.input.text.includes("@"),
+      owner === turnId &&
+      item.kind === "user_message" &&
+      item.input.origin !== "completion_check" &&
+      item.input.text.includes("@"),
   );
 }
 

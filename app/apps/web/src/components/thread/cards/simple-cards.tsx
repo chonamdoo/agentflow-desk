@@ -257,7 +257,12 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (inputs.length !== 1 || message?.kind !== "user_message")
         throw new Error(t("authRetry.changed"));
       const { text, attachments, from, relayedForUser, checksRound } = message.input;
-      if (splitSender(text, from).from !== "user" || relayedForUser || checksRound !== undefined)
+      if (
+        splitSender(text, from).from !== "user" ||
+        relayedForUser ||
+        checksRound !== undefined ||
+        message.input.origin === "completion_check"
+      )
         throw new Error(t("authRetry.changed"));
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       await client.sendMessage(sessionId, { text, attachments }, "send");

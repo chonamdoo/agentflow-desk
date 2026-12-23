@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ErrorInfo, Id, JsonValue } from "./common";
+import { CompletionCheckItem } from "./completion-checks";
 import { AnswerFormat } from "./form-answers";
 import { UserInput } from "./input";
 
@@ -455,6 +456,7 @@ const KnownItem = z.discriminatedUnion("kind", [
   NoticeItem,
   HookRunItem,
   ErrorItem,
+  CompletionCheckItem,
 ]);
 
 const KNOWN_ITEM_KINDS: ReadonlySet<string> = new Set(

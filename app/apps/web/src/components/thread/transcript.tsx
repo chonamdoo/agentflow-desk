@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCompletionChecksAvailable } from "@/components/completion-checks/api";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
@@ -66,17 +67,19 @@ export function Transcript({
   contentClassName?: string;
 }) {
   const { t } = useI18n();
+  const checksOpen = useCompletionChecksAvailable();
   const rows = useMemo(
     () =>
       buildTimeline(transcript, threadId).filter(
         (row) =>
           row.type !== "hook" &&
+          !(row.type === "card" && row.item.kind === "completion_check" && !checksOpen) &&
           !(
             row.type === "work" &&
             row.entries.every((e) => e.kind === "hook_run" || isInternalOrchestrationTool(e))
           ),
       ),
-    [transcript, threadId],
+    [transcript, threadId, checksOpen],
   );
   const currentAssistantKey = useMemo(() => {
     const last = rows.findLastIndex((row) => row.type === "assistant");

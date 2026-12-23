@@ -247,6 +247,14 @@
 |---|---|---|---|
 | Web | `testid:completion-checks`, `testid:completion-checks-commands`, `testid:completion-checks-approve`, `testid:completion-checks-disable`, `testid:completion-checks-state`, `testid:completion-checks-error`, `testid:checks-menu` | 서버가 `sessions.completion_checks` 표지를 `available`로 알려 줄 때만 보인다. 닫혀 있으면 설정 칸과 스위치가 없고 조회 경로를 부르지 않는다. 켜기와 승인은 소유자만 된다 (`completion-checks/settings-section.tsx`) | 명령과 시간 제한을 보고 승인하면 `PUT /api/projects/:projectId/completion-checks`에 화면에 보인 `approvedHash`를 보낸다. 승인한 뒤 새 대화의 스위치는 켬 3번으로 보이고, 값을 고르지 않으면 `untilChecksPass`와 `checkRounds`를 보내지 않는다. 끄면 `untilChecksPass: false`를 보낸다. 횟수는 1~3번만 고른다. |
 
+### 6.8 완료 검사 결과와 자동으로 돌려준 줄 (#2526)
+
+검사 결과를 대화 기록에서 보는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:completion-check-card`, `testid:check-return-line`, `testid:check-usage` | 결과 카드는 `sessions.completion_checks` 표지가 `available`일 때만 보인다. 서버가 자동으로 보낸 말은 표지와 상관없이 사용자 말풍선으로 그리지 않는다 (`completion-check-card.tsx`) | 상태가 바뀌면 같은 카드가 바뀐다. 모르는 값은 `검사를 실행하지 못했어요`로 보인다. 자동으로 보낸 말은 `검사 결과를 봇에게 저절로 돌려줬어요 · n번째` 줄이다. 자동 턴 사용량은 마지막 카드에만 보이고, 값을 모르면 `모름`이다. |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)

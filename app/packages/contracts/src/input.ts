@@ -99,6 +99,7 @@ export const UserInput = z.object({
    * else's starts it again. Absent on every other message.
    */
   checksRound: z.int().positive().optional(),
+  origin: z.string().optional(),
   user_turn_id: z.string().optional(),
   turn_no: z.int().nonnegative().optional(),
 });

@@ -40,6 +40,7 @@ function parts(item: Item): Array<string | undefined> {
     case "reasoning":
     case "todo_list":
     case "followups":
+    case "completion_check":
       return [];
   }
 }
@@ -76,8 +77,7 @@ function join(values: Array<string | undefined>): string {
 }
 
 /** C0 and C1 control characters and DEL: never part of a search term (a NUL breaks FTS5). */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+const CONTROL_CHARS = /\p{Cc}/gu;
 
 /**
  * A transcript search query as searched: control characters become spaces, the text is in NFC

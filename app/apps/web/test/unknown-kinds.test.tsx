@@ -19,7 +19,7 @@ import { useLocaleStore } from "@/stores/locale";
 
 const unknownItem = {
   id: "cc_1",
-  kind: "completion_check",
+  kind: "acme_review",
   state: "reported",
   status: null,
 };
@@ -32,7 +32,7 @@ function wireSnapshot() {
   return {
     ...snapshot,
     turns: snapshot.turns.map((turn) =>
-      turn.id === last.turnId ? { ...turn, kind: "completion_check" } : turn,
+      turn.id === last.turnId ? { ...turn, kind: "acme_review" } : turn,
     ),
     items: [...snapshot.items, { ...last, position: last.position + 1, item: unknownItem }],
   };
@@ -51,7 +51,7 @@ describe("an item or turn kind this app does not know", () => {
     expect(parsed.items.at(-1)?.item).toMatchObject({
       id: "cc_1",
       kind: "notice",
-      data: { kind: "completion_check" },
+      data: { kind: "acme_review" },
     });
     expect(parsed.turns.some((turn) => turn.kind === "unknown")).toBe(true);
   });
@@ -102,7 +102,7 @@ describe("an item or turn kind this app does not know", () => {
     if (!card) throw new Error("no row for the unknown item");
     render(<TimelineRowView row={card} sessionId="s-checkout" />);
     expect(screen.getByText("This app can't show this item yet")).toBeTruthy();
-    expect(screen.getByText("completion_check")).toBeTruthy();
+    expect(screen.getByText("acme_review")).toBeTruthy();
   });
 
   it.each([
@@ -128,7 +128,7 @@ describe("an item or turn kind this app does not know", () => {
         sessionId: "s",
         threadId: "t",
         turnId: "u",
-        turn: { id: "u", threadId: "t", status: "running", kind: "completion_check" },
+        turn: { id: "u", threadId: "t", status: "running", kind: "acme_review" },
       }),
       live("agent.item.completed", {
         type: "item.completed",
@@ -174,7 +174,7 @@ describe("an item or turn kind this app does not know", () => {
       Item.safeParse({ id: "a", kind: "assistant_message", status: "completed" }).success,
     ).toBe(false);
     expect(Item.safeParse({ id: "a", kind: "tool_call", status: "completed" }).success).toBe(false);
-    expect(Item.safeParse({ kind: "completion_check" }).success).toBe(false);
+    expect(Item.safeParse({ kind: "acme_review" }).success).toBe(false);
     expect(Item.safeParse({ id: "a", status: "completed" }).success).toBe(false);
     expect(
       Turn.safeParse({ id: "u", sessionId: "s", threadId: "t", status: "running", kind: 3 })

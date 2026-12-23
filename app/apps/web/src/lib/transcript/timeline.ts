@@ -1,4 +1,5 @@
 import type { FollowupSuggestion, Item, ItemOf, ToolCallItem, ToolKind } from "@codeden/contracts";
+import { checkReturnOf } from "./checks";
 import type { ItemEntry, TranscriptState, TurnState } from "./reducer";
 import { threadItems } from "./reducer";
 
@@ -14,6 +15,7 @@ export type WorkStep = WorkEntry | HookRun;
 /** A row in the rendered transcript. Pure data so it can be virtualised and tested. */
 export type TimelineRow =
   | { key: string; type: "user"; item: ItemOf<"user_message">; timestamp?: string }
+  | { key: string; type: "check-return"; attempt: number | null }
   | {
       key: string;
       type: "assistant";
@@ -24,7 +26,13 @@ export type TimelineRow =
   | { key: string; type: "work"; turnId: string; entries: WorkStep[]; live: boolean }
   /** A hook run that failed or blocked, on a row of its own so it stands out. */
   | { key: string; type: "hook"; item: HookRun }
-  | { key: string; type: "card"; item: Item; retryTurnId?: string | null }
+  | {
+      key: string;
+      type: "card";
+      item: Item;
+      retryTurnId?: string | null;
+      latestCheck?: boolean;
+    }
   | {
       key: string;
       type: "turn-end";
@@ -45,6 +53,7 @@ const CARD_KINDS = new Set<Item["kind"]>([
   "subagent",
   "notice",
   "error",
+  "completion_check",
 ]);
 
 const OWN_CARD_ERRORS = new Set(["auth_required", "usage_limit_reached"]);
@@ -150,6 +159,11 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
     }
     flush();
     if (item.kind === "user_message") {
+      const returned = checkReturnOf(state, item, turnId);
+      if (returned) {
+        rows.push({ key: item.id, type: "check-return", attempt: returned.attempt });
+        continue;
+      }
       const timestamp = entry.createdAt ?? state.turns[turnId]?.startedAt;
       rows.push({ key: item.id, type: "user", item, ...(timestamp ? { timestamp } : {}) });
     } else if (item.kind === "assistant_message") {
@@ -173,6 +187,10 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
   }
   flush();
   lastTurnRows(currentTurn);
+  const lastCheck = rows.findLast(
+    (row) => row.type === "card" && row.item.kind === "completion_check",
+  );
+  if (lastCheck?.type === "card") lastCheck.latestCheck = true;
   return rows;
 }
 

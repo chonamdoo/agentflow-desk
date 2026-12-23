@@ -42,12 +42,11 @@ out({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
       const snapshot = upstream.json<Wire>();
       const last = snapshot.items.at(-1);
       if (!last) return upstream;
-      for (const turn of snapshot.turns)
-        if (turn.id === last.turnId) turn.kind = "completion_check";
+      for (const turn of snapshot.turns) if (turn.id === last.turnId) turn.kind = "acme_review";
       snapshot.items.push({
         ...last,
         position: last.position + 1,
-        item: { id: "cc_1", kind: "completion_check", state: "reported", status: null },
+        item: { id: "cc_1", kind: "acme_review", state: "reported", status: null },
       });
       added += 1;
       return {
@@ -85,7 +84,7 @@ out({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
     await page.goto(`${proxy.url}/sessions/${sessionId}`);
     await expect(page.getByText(REPLY, { exact: true })).toBeVisible();
     await expect(page.getByText("이 앱이 아직 보여 주지 못하는 항목이에요")).toBeVisible();
-    await expect(page.getByText("completion_check", { exact: true })).toBeVisible();
+    await expect(page.getByText("acme_review", { exact: true })).toBeVisible();
     await expect(page.getByText("이 앱이 모르는 종류의 작업")).toBeVisible();
     expect(added).toBeGreaterThan(0);
     await page.screenshot({ path: testInfo.outputPath("unknown-kinds.png") });
