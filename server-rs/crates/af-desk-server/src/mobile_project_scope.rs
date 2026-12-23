@@ -1065,6 +1065,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy("session.archived", RealtimeEventScopePolicy::SessionBound),
     event_policy("session.created", RealtimeEventScopePolicy::SessionBound),
     event_policy(
+        "session.deleted",
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
+    ),
+    event_policy(
         "session.queue.added",
         RealtimeEventScopePolicy::SessionBound,
     ),

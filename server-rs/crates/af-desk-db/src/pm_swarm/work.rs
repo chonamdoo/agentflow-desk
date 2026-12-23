@@ -424,7 +424,7 @@ fn check_parent_on_conn(
 ) -> Result<(), DbError> {
     let matches: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND project_id = ?2 \
-         AND role = 'pm' AND (?3 OR archived_at IS NULL))",
+         AND role = 'pm' AND deleted_at IS NULL AND (?3 OR archived_at IS NULL))",
         params![parent_session_id, project_id, allow_archived],
         |r| r.get(0),
     )?;
@@ -1103,7 +1103,9 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT parent_session_id FROM pm_swarm_slices \
-                 WHERE parent_session_id IS NOT NULL ORDER BY parent_session_id",
+                 WHERE parent_session_id IS NOT NULL \
+                 AND parent_session_id NOT IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL) \
+                 ORDER BY parent_session_id",
             )?;
             Ok(stmt
                 .query_map([], |r| r.get(0))?

@@ -292,6 +292,43 @@ pub(crate) async fn stop_before_archive(
     .await
 }
 
+pub(crate) async fn refuse_delete_with_open_work(
+    session_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Reply> {
+    let db_reply = |err| Some(db_error_response(err, &ctx.as_batch1()));
+    let id = session_id.to_string();
+    let found = run_db(ctx.db, move |db: &DeskDb| {
+        Ok(match db.pm_work_task_for_session(&id)? {
+            Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
+            None => (id, None),
+        })
+    })
+    .await;
+    let (parent, own_task) = match found {
+        Ok(found) => found,
+        Err(err) => return db_reply(err),
+    };
+    let snapshot = match load_snapshot(ctx, &parent, Duration::ZERO).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) | Err(DbError::NotFound { .. }) => return None,
+        Err(err) => return db_reply(err),
+    };
+    let open = snapshot.tasks.iter().any(|task| {
+        snapshot.is_unfinished(task)
+            && own_task
+                .as_deref()
+                .is_none_or(|own| own == task.slice.slice_id)
+    });
+    open.then(|| {
+        ctx.err(
+            StatusCode::CONFLICT,
+            "session_has_open_work",
+            "Finish or stop the work tasks of this conversation first",
+        )
+    })
+}
+
 pub(crate) async fn stop_before_fresh_start(
     project_id: &str,
     ctx: &Batch3Context<'_>,
