@@ -211,6 +211,8 @@ impl ProviderAdapter for CodexAdapter {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
+            bot_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
