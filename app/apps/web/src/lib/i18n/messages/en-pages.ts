@@ -206,6 +206,12 @@ export const enPages = {
   "inbox.viewChanges": "View changes",
   "inbox.noChanges": "No sessions with changes to inspect",
   "inbox.reportIncident": "Report an incident",
+  "inbox.routine.runNow": "Run now",
+  "inbox.routine.starting": "Starting…",
+  "inbox.routine.openBot": "Open bot",
+  "inbox.routine.started": "Routine started",
+  "inbox.routine.startedHint": "See the result in the bot's run history.",
+  "inbox.routine.failed": "Couldn't start the routine",
   "inbox.caughtUpTitle": "You're all caught up",
   "inbox.caughtUpBody": "Questions, approvals, PRs ready for review and failed runs show up here.",
   "inbox.conflictsSection": "Conflicts · {count}",
@@ -1011,7 +1017,7 @@ export const enPages = {
     "Review a proposed HTTP tool schema and list required input and output fields.",
   "bots.pack.eggbot.title": "Dr. Eggbot (0-LLM Routine Doctor)",
   "bots.pack.eggbot.summary":
-    "Deterministic zero-LLM diagnostic analyzer over usage and trigger metrics proposing precheck, tabular sandbox, and cadence optimizations.",
+    "Deterministic zero-LLM diagnostic analyzer over usage and trigger metrics proposing tabular sandbox and cadence optimizations.",
   "bots.pack.eggbot.starter1":
     "Audit routine tick history with 0 LLM calls and flag noisy polling schedules.",
   "bots.pack.eggbot.starter2":
