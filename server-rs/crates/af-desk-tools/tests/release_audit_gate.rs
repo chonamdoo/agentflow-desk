@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_desk_tools::release_audit_gate::{
-    AuditOptions, check_repo, check_repo_with_options, run_cli,
-};
+use af_desk_tools::release_audit_gate::{check_repo, run_cli};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const RECORD_RUN: &str = r#"std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(concat!(env!("CARGO_MANIFEST_DIR"), "/runs.txt")).expect("open runs"), b"run\n").expect("record run");"#;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -232,14 +232,8 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     assert_eq!(pre.g5_pending_count, 0);
     assert_eq!(pre.total_ungated_non_works, 0);
 
-    let rel = check_repo_with_options(
-        &ws,
-        &AuditOptions {
-            base_ref: Some("HEAD".into()),
-            release_mode: true,
-            vitest_bin: None,
-        },
-    );
+    let rel = pre.release_verdict();
+    assert!(rel.release_mode);
     assert!(
         rel.ok,
         "release mode must pass with 0 pending, got {:?}",
@@ -247,6 +241,30 @@ fn live_workspace_release_audit_passes_pre_and_release_with_zero_pending() {
     );
     assert_eq!(rel.total_ungated_non_works, 0);
     assert!(rel.errors.is_empty(), "errors={:?}", rel.errors);
+}
+
+#[test]
+fn one_behavior_run_yields_the_same_verdicts_as_separate_pre_and_release_runs() {
+    let dir = TempDir::new("g5-one-run");
+    setup_minimal_audit_repo(&dir.path, "", RECORD_RUN, true);
+    write_file(
+        &dir.path,
+        "tools/g1-wiring-pending.txt",
+        "G1-001\tunwired\n",
+    );
+    let runs = dir.path.join("server-rs/crates/af-journey-runner/runs.txt");
+
+    let pre = check_repo(&dir.path, None, false);
+    let release = pre.release_verdict();
+    let recorded = fs::read_to_string(&runs).expect("read runs");
+    assert_eq!(
+        recorded.lines().count(),
+        2,
+        "one G3 run and one journey run"
+    );
+    assert!(pre.ok, "errors={:?}", pre.errors);
+    assert!(!release.ok);
+    assert_eq!(release, check_repo(&dir.path, None, true));
 }
 
 #[test]

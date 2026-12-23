@@ -274,6 +274,58 @@ pub fn default_settings_json() -> &'static str {
     fs::write(root.join(PENDING_PATH), "").expect("write pending");
 }
 
+fn write_batch_fixture(root: &Path, package: &str, test_source: &str, test_ids: &[&str]) {
+    write_cargo_fixture_repo(root);
+    fs::write(
+        root.join("server-rs/crates/sample-crate/Cargo.toml"),
+        format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .expect("write batch Cargo.toml");
+    fs::write(
+        root.join("server-rs/Cargo.lock"),
+        format!("version = 4\n\n[[package]]\nname = \"{package}\"\nversion = \"0.1.0\"\n"),
+    )
+    .expect("write batch Cargo.lock");
+    let keys: String = (0..test_ids.len())
+        .map(|i| format!("\"k{i}\": true,"))
+        .collect();
+    fs::write(
+        root.join(DEFAULT_SETTINGS_SOURCE_PATH),
+        format!("pub fn default_settings_json() {{ json!({{ {keys} }}) }}\n"),
+    )
+    .expect("write batch settings");
+    let entries: Vec<serde_json::Value> = test_ids
+        .iter()
+        .enumerate()
+        .map(|(i, test_id)| {
+            serde_json::json!({
+                "key": format!("k{i}"),
+                "status": "verified",
+                "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
+                "consumerSymbol": "apply_alpha",
+                "behaviorRunner": "cargo",
+                "behaviorPackage": package,
+                "behaviorTargetKind": "test",
+                "behaviorTargetName": "sample_e2e",
+                "behaviorTestPath": "server-rs/crates/sample-crate/tests/sample_e2e.rs",
+                "behaviorTestId": test_id
+            })
+        })
+        .collect();
+    let registry = serde_json::json!({
+        "schemaSource": DEFAULT_SETTINGS_SOURCE_PATH,
+        "schemaFunction": "default_settings_json",
+        "entries": entries
+    });
+    fs::write(root.join(REGISTRY_PATH), registry.to_string()).expect("write batch registry");
+    fs::write(root.join(PENDING_PATH), "").expect("write batch pending");
+    fs::write(
+        root.join("server-rs/crates/sample-crate/tests/sample_e2e.rs"),
+        test_source,
+    )
+    .expect("write batch tests");
+}
+
 fn git_ok(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -414,6 +466,119 @@ fn cargo_runner_proof_rejects_cfg_any_ignored_failing_and_mismatched_id() {
     .expect("write mismatched");
     let mismatch_report = check_repo(&tmp.path, None);
     assert!(!mismatch_report.ok);
+}
+
+const PREFIX_NAMED_TESTS: &str = r#"
+fn record() {
+    use std::io::Write;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/pids.txt");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open pids");
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
+        .expect("record pid");
+}
+
+#[test]
+fn alpha() {
+    record();
+    print!("no trailing newline");
+}
+
+#[test]
+fn alpha_more() {
+    record();
+    println!("test alpha_more ... ok");
+    panic!("alpha_more boom");
+}
+
+#[test]
+fn beta() {
+    record();
+    println!("test beta ... ok");
+    panic!("beta boom");
+}
+
+#[test]
+fn beta_more() {
+    record();
+}
+
+#[test]
+fn alpha_unregistered() {
+    panic!("exact filter must not run this");
+}
+"#;
+
+#[test]
+fn batched_tests_share_one_process_and_report_only_the_failing_prefix_names() {
+    let tmp = TempDir::new("batch-prefix");
+    write_batch_fixture(
+        &tmp.path,
+        "batch-prefix-crate",
+        PREFIX_NAMED_TESTS,
+        &["alpha", "alpha_more", "beta", "beta_more"],
+    );
+
+    let report = check_repo(&tmp.path, None);
+    assert_eq!(report.executed_rust_tests, 4);
+    let [alpha_more, beta] = report.errors.as_slice() else {
+        panic!("expected two failures, got {:?}", report.errors);
+    };
+    assert!(
+        alpha_more.starts_with("key `k1` test `alpha_more` failed: cargo exited"),
+        "{alpha_more}"
+    );
+    assert!(alpha_more.contains("alpha_more boom"), "{alpha_more}");
+    assert!(
+        beta.starts_with("key `k2` test `beta` failed: cargo exited"),
+        "{beta}"
+    );
+    assert!(beta.contains("beta boom"), "{beta}");
+
+    let pids = fs::read_to_string(tmp.path.join("server-rs/crates/sample-crate/pids.txt"))
+        .expect("read pids");
+    assert_eq!(pids.lines().count(), 4);
+    assert!(
+        pids.lines().all(|pid| Some(pid) == pids.lines().next()),
+        "one test process for the whole batch: {pids}"
+    );
+}
+
+#[test]
+fn batch_names_ignored_and_absent_tests_and_fails_every_test_on_compile_error() {
+    let tmp = TempDir::new("batch-ignored");
+    write_batch_fixture(
+        &tmp.path,
+        "batch-ignored-crate",
+        "#[test]\nfn kept() {}\n\n#[test]\n#[ignore]\nfn skipped() {}\n",
+        &["kept", "skipped", "absent"],
+    );
+
+    let report = check_repo(&tmp.path, None);
+    assert_eq!(
+        report.errors,
+        [
+            "key `k1` test `skipped` failed: missing `test skipped ... ok`",
+            "key `k2` test `absent` failed: missing `test absent ... ok`",
+        ]
+    );
+
+    fs::write(
+        tmp.path
+            .join("server-rs/crates/sample-crate/tests/sample_e2e.rs"),
+        "#[test]\nfn kept() { let broken: u8 = \"text\"; }\n",
+    )
+    .expect("write uncompilable tests");
+    let broken = check_repo(&tmp.path, None);
+    assert_eq!(broken.errors.len(), 3, "{:?}", broken.errors);
+    assert!(
+        broken.errors.iter().all(|e| e.contains("cargo exited")),
+        "{:?}",
+        broken.errors
+    );
 }
 
 #[test]
