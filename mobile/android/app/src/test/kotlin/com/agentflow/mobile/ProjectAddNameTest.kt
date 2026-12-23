@@ -26,6 +26,7 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -67,6 +68,7 @@ class ProjectAddNameTest {
     private var projects by mutableStateOf(listOf(RegisteredProject("old", "책방")))
     private var selected by mutableStateOf<String?>(null)
     private var serverProjects: Result<Map<String, String>> = Result.success(mapOf("old" to "책방"))
+    private var addAnswer: CompletableDeferred<Unit>? = null
 
     private fun add(returnedId: String, name: String, restoration: StateRestorationTester? = null) {
         val host = HostProfile(id = "h", displayName = "컴퓨터", baseUrl = "http://127.0.0.1:1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
@@ -90,6 +92,7 @@ class ProjectAddNameTest {
                     onModels = { Result.success(emptyList()) }, onBack = {}, onOpenDrawer = {}, onAllWork = {},
                     onAddProjectAf = { path ->
                         addedPaths += path
+                        addAnswer?.await()
                         Result.success(returnedId)
                     },
                     readProjectNames = { serverProjects },
@@ -135,6 +138,21 @@ class ProjectAddNameTest {
         restoration.emulateSavedInstanceStateRestore()
 
         compose.onNodeWithText("프로젝트는 추가했습니다", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun theNameIsStillSavedWhenTheScreenIsCreatedAgainWhileAdding() {
+        val answer = CompletableDeferred<Unit>()
+        addAnswer = answer
+        val restoration = StateRestorationTester(compose)
+        add("new", "광고 문구", restoration)
+
+        restoration.emulateSavedInstanceStateRestore()
+        compose.runOnIdle { answer.complete(Unit) }
+        compose.waitForIdle()
+
+        assertEquals(1, addedPaths.size)
+        assertEquals(listOf<WorkspaceEdit>(WorkspaceEdit.Name("new", "광고 문구")), edits.saved)
     }
 
     @Test
