@@ -160,6 +160,7 @@ impl LoopState {
         next.consecutive_failures = next.consecutive_failures.saturating_add(1);
         if limits.consecutive_failure_limit > 0
             && next.consecutive_failures >= limits.consecutive_failure_limit
+            && next.paused_reason != Some(PauseReason::Regression)
         {
             next.paused_reason = Some(PauseReason::Failures);
         }
@@ -381,6 +382,12 @@ fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
             };
             Some((InboxKind::Held { reason: *reason }, priority))
         }
+        StageData::Watching { .. } if item.has_failed_after_merge() => Some((
+            InboxKind::LoopPaused {
+                reason: PauseReason::Regression,
+            },
+            InboxPriority::High,
+        )),
         _ => None,
     }
 }
