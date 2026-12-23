@@ -94,6 +94,7 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
+pub(crate) mod todo_list;
 mod ui_components;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
@@ -23660,7 +23661,7 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+fn is_settled_turn_item_role(role_kind: &thread_pane::ThreadRoleKind) -> bool {
     matches!(
         role_kind,
         thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
@@ -23678,11 +23679,11 @@ fn has_new_settled_turn_item(
     }
     let previous_ids: HashSet<&str> = previous_items
         .iter()
-        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .filter(|prev| is_settled_turn_item_role(&prev.role_kind))
         .map(|prev| prev.id.as_str())
         .collect();
     next_items.iter().any(|item| {
-        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
+        is_settled_turn_item_role(&item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 
