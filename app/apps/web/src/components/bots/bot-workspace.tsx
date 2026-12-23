@@ -322,6 +322,7 @@ export interface BotRosterItem {
   role: string;
   originTemplateId?: string | null;
   isPrimary: boolean;
+  roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;

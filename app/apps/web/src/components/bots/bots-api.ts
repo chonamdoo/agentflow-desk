@@ -172,6 +172,7 @@ export type BotWriteMode = "read_only" | "workspace_write";
 export type BotSubagentConfigStatus = "missing" | "valid" | "corrupt";
 
 export interface BotApiSummaryRow {
+  readonly roomEligible?: boolean;
   readonly botId: string;
   readonly slug: string;
   readonly displayName: string;
@@ -514,6 +515,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     role: row.role,
     originTemplateId: row.originTemplateId ?? null,
     isPrimary: row.kind === "primary",
+    ...(row.roomEligible === false ? { roomEligible: false } : {}),
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
     writeMode: normalizeBotWriteMode(row.writeMode),
@@ -2268,6 +2270,7 @@ export async function postStopBotConversation(
 
 export interface BotRoomChange {
   readonly memberBotIds?: readonly string[];
+  readonly coordinatorBotId?: string;
   readonly maxHops?: number;
   readonly turnSeq?: number;
 }

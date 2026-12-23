@@ -39,6 +39,7 @@ interface RoomBot {
   readonly botId: string;
   readonly name: string;
   readonly role?: string | null;
+  readonly roomEligible?: boolean;
 }
 
 function BotRow({ bot, children }: { bot: RoomBot; children?: React.ReactNode }) {
@@ -70,7 +71,12 @@ export function RoomSettings({
   const members = room.members ?? [];
   const lead = room.coordinatorBotId ?? members[0];
   const answering = room.state === "TURN_ACTIVE" ? room.turnOwner : undefined;
-  const addable = bots.filter((bot) => !members.includes(bot.botId));
+  const usable = bots.filter((bot) => bot.roomEligible !== false);
+  const addable = usable.filter((bot) => !members.includes(bot.botId));
+  const isLeft = (botId: string) => bots.length > 0 && !usable.some((bot) => bot.botId === botId);
+  const left = members.filter(isLeft);
+  const kept = members.filter((botId) => !isLeft(botId));
+  const locked = saving || (left.length > 0 && kept.length > 0);
   const hops = room.pipelineMaxHops;
 
   async function save(change: BotRoomChange) {
@@ -81,6 +87,11 @@ export function RoomSettings({
     if (result.ok) return;
     const known = result.code ? REFUSALS[result.code] : undefined;
     setError(known ? t(known) : result.error);
+  }
+
+  function saveMembers(memberBotIds: readonly string[]) {
+    const leadLeft = room.coordinatorBotId !== undefined && isLeft(room.coordinatorBotId);
+    void save({ memberBotIds, ...(leadLeft ? { coordinatorBotId: memberBotIds[0] } : {}) });
   }
 
   function show(next: boolean) {
@@ -106,16 +117,41 @@ export function RoomSettings({
             {error}
           </p>
         )}
+        {left.length > 0 && (
+          <div className="flex flex-col items-start gap-2 text-sm">
+            <p className="text-foreground">
+              {t(kept.length > 0 ? "bots.group.left" : "bots.group.allLeft", {
+                count: left.length,
+              })}
+            </p>
+            {kept.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={saving}
+                onClick={() => saveMembers(kept)}
+              >
+                {t("bots.group.clearLeft")}
+              </Button>
+            )}
+          </div>
+        )}
         <section aria-label={t("bots.group.members", { count: members.length })}>
           <h3 className="font-semibold text-sm">
             {t("bots.group.members", { count: members.length })}
           </h3>
           <ul>
             {members.map((botId) => {
-              const bot = bots.find((item) => item.botId === botId) ?? { botId, name: botId };
+              const bot = bots.find((item) => item.botId === botId) ?? {
+                botId,
+                name: t("bots.group.unknownBot"),
+                role: botId,
+              };
               return (
                 <BotRow key={botId} bot={bot}>
-                  {botId === lead ? (
+                  {isLeft(botId) ? (
+                    <Badge plain>{t("bots.group.unusable")}</Badge>
+                  ) : botId === lead ? (
                     <Badge plain>{t("bots.group.first")}</Badge>
                   ) : botId === answering ? (
                     <Badge plain>{t("bots.group.answeringNow")}</Badge>
@@ -123,11 +159,9 @@ export function RoomSettings({
                     <Button
                       variant="ghost"
                       size="sm"
-                      disabled={saving}
+                      disabled={locked}
                       aria-label={t("bots.group.removeNamed", { name: bot.name })}
-                      onClick={() =>
-                        void save({ memberBotIds: members.filter((id) => id !== botId) })
-                      }
+                      onClick={() => saveMembers(members.filter((id) => id !== botId))}
                     >
                       {t("bots.group.remove")}
                     </Button>
@@ -151,9 +185,9 @@ export function RoomSettings({
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={saving}
+                    disabled={locked}
                     aria-label={t("bots.group.putNamed", { name: bot.name })}
-                    onClick={() => void save({ memberBotIds: [...members, bot.botId] })}
+                    onClick={() => saveMembers([...kept, bot.botId])}
                   >
                     {t("bots.group.put")}
                   </Button>
@@ -166,6 +200,7 @@ export function RoomSettings({
             variant="outline"
             size="sm"
             className="self-start"
+            disabled={locked}
             onClick={() => setAdding(true)}
           >
             <Plus aria-hidden="true" />
@@ -180,7 +215,7 @@ export function RoomSettings({
             </span>
             <Select
               value={String(hops)}
-              disabled={saving}
+              disabled={saving || left.length > 0}
               onValueChange={(next) => void save({ maxHops: Number(next) })}
             >
               <SelectTrigger size="sm" aria-label={t("bots.group.hops")}>

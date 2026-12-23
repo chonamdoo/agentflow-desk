@@ -9,6 +9,7 @@ const bots = [
   { botId: "a", name: "정리 봇", role: "회의 정리" },
   { botId: "b", name: "검토 봇", role: "글 검토" },
   { botId: "c", name: "일정 봇" },
+  { botId: "r", name: "예약 봇", roomEligible: false },
 ];
 
 function room(over: Partial<BotRoomSummary> = {}): BotRoomSummary {
@@ -24,9 +25,13 @@ function room(over: Partial<BotRoomSummary> = {}): BotRoomSummary {
   };
 }
 
-function open(value: BotRoomSummary, result: PostStopBotRoomResult = { ok: true, room: null }) {
+function open(
+  value: BotRoomSummary,
+  result: PostStopBotRoomResult = { ok: true, room: null },
+  list: typeof bots = bots,
+) {
   const onChange = vi.fn(async () => result);
-  render(<RoomSettings room={value} bots={bots} onChange={onChange} />);
+  render(<RoomSettings room={value} bots={list} onChange={onChange} />);
   fireEvent.click(screen.getByRole("button", { name: "그룹 설정" }));
   return onChange;
 }
@@ -62,6 +67,8 @@ it("keeps only the answering bot in while everything else can still change", asy
       turnOwner: "b",
       members: ["a", "b", "d"],
     }),
+    undefined,
+    [...bots, { botId: "d", name: "d" }],
   );
   expect(screen.getByText(/답하고 있는 봇은 내보낼 수 없어요/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "검토 봇 내보내기" })).toBeNull();
@@ -116,6 +123,53 @@ it("ends the group only after the second press and keeps the note open on failur
   fireEvent.click(screen.getByRole("button", { name: "그룹 끝내기" }));
   expect((await screen.findByRole("alert")).textContent).toBe("서버 오류");
   expect(onEnd).toHaveBeenCalledExactlyOnceWith("r1");
+});
+
+it("lets every bot the group can no longer use leave at once, even the first one", async () => {
+  const onChange = open(room({ members: ["gone", "b", "r"], memberCount: 3 }));
+  expect(screen.getByText(/쓸 수 없는 봇이 2개/)).toBeTruthy();
+  expect(screen.getAllByText("쓸 수 없음")).toHaveLength(2);
+  expect(screen.getByText("목록에 없는 봇")).toBeTruthy();
+  const blocked = [
+    screen.getByRole("button", { name: "멤버 추가" }),
+    screen.getByRole("button", { name: "검토 봇 내보내기" }),
+    screen.getByRole("combobox"),
+  ];
+  for (const control of blocked) expect((control as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "쓸 수 없는 봇 내보내기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("r1", { memberBotIds: ["b"], turnSeq: 7 }),
+  );
+});
+
+it("hands the first answer to the next bot when the lead bot can no longer be used", async () => {
+  const onChange = open(room({ members: ["gone", "b"], coordinatorBotId: "gone" }));
+  fireEvent.click(screen.getByRole("button", { name: "쓸 수 없는 봇 내보내기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("r1", {
+      memberBotIds: ["b"],
+      coordinatorBotId: "b",
+      turnSeq: 7,
+    }),
+  );
+});
+
+it("replaces every unusable bot when a new one is added", async () => {
+  const onChange = open(room({ members: ["gone", "r"] }));
+  expect(screen.getByText(/모두 보관했거나/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "쓸 수 없는 봇 내보내기" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "멤버 추가" }));
+  fireEvent.click(screen.getByRole("button", { name: "일정 봇 넣기" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("r1", { memberBotIds: ["c"], turnSeq: 7 }),
+  );
+});
+
+it("offers only bots a group can take", () => {
+  open(room());
+  fireEvent.click(screen.getByRole("button", { name: "멤버 추가" }));
+  expect(screen.getByRole("button", { name: "일정 봇 넣기" })).toBeTruthy();
+  expect(screen.queryByText("예약 봇")).toBeNull();
 });
 
 it("reads who is answering", () => {

@@ -167,3 +167,48 @@ test("only the answering bot stays in while the rest of the group changes, and i
     await server.stop();
   }
 });
+
+test("a group whose first bot was archived works again once that bot leaves", async ({ page }) => {
+  const server = await startE2eServer();
+  const headers = { authorization: `Bearer ${server.token}` };
+  const call = async (method: string, path: string, data: object) => {
+    const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+    expect(res.ok(), `${method} ${path} ${await res.text()}`).toBe(true);
+  };
+  const members = async () => {
+    const res = await page.request.get(`${server.url}/api/bots/rooms/left-group`, { headers });
+    const body = await res.json();
+    return (body.room ?? body).members;
+  };
+  try {
+    await page.goto(server.launchUrl);
+    await call("POST", "/setup/complete", {});
+    await call("PATCH", "/settings", { appearance: { language: "ko" } });
+    for (const [botId, displayName] of [
+      ["bot-a", "정리 봇"],
+      ["bot-b", "검토 봇"],
+      ["bot-c", "일정 봇"],
+    ])
+      await call("POST", "/bots", { botId, slug: botId, displayName, role: "assistant" });
+    await call("POST", "/bots/rooms", {
+      roomId: "left-group",
+      name: "모집 준비",
+      memberBotIds: ["bot-a", "bot-b"],
+      mode: "pipeline",
+      autoRun: false,
+    });
+    await call("DELETE", "/bots/bot-a", {});
+    await page.goto(`${server.url}/bots?room=left-group`);
+    await page.getByRole("button", { name: "그룹 설정" }).click();
+    const sheet = page.getByTestId("room-settings");
+    await expect(sheet.getByText(/쓸 수 없는 봇이 1개/)).toBeVisible();
+    await sheet.getByRole("button", { name: "쓸 수 없는 봇 내보내기" }).click();
+    await expect.poll(members).toEqual(["bot-b"]);
+    await expect(sheet.getByText(/쓸 수 없는 봇이/)).toBeHidden();
+    await sheet.getByRole("button", { name: "멤버 추가" }).click();
+    await sheet.getByRole("button", { name: "일정 봇 넣기" }).click();
+    await expect.poll(members).toEqual(["bot-b", "bot-c"]);
+  } finally {
+    await server.stop();
+  }
+});

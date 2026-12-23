@@ -1426,7 +1426,8 @@ function ScopedBotsPage({
                 ? {
                     ...existing,
                     ...written,
-                    replyProgress: undefined,
+                    replyProgress:
+                      written.state === "TURN_ACTIVE" ? existing.replyProgress : undefined,
                     members: written.members ?? existing.members,
                     messages: written.messages ?? existing.messages,
                     ownerCards: written.ownerCards ?? existing.ownerCards,
