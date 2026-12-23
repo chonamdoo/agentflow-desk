@@ -800,6 +800,37 @@ work_tree_hash() (
   "${safe_git[@]}" write-tree
 )
 
+prune_objects() (
+  trap - EXIT INT TERM HUP
+  target="$1"
+  errors="$2"
+  dir="$target/debug/deps"
+  [ "$target" = "$TARGET_DIR" ] || [ ! -L "$target" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$target/debug" ] && [ ! -L "$dir" ] || return 0
+  rc=0
+  find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete 2> "$errors" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -s "$errors" ]; then
+    echo "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $dir" >&2
+    sed -n '1,3p' "$errors" >&2
+  fi
+)
+
+prune_old_objects() {
+  local target pid index=0 matched failed
+  local -a pids=()
+  for target in "$TARGET_DIR" "$PLAIN_TARGET_DIR" "$NESTED_TARGET_DIR"; do
+    prune_objects "$target" "$WORK_DIR/unpruned.$index" > "$WORK_DIR/pruned.$index" &
+    pids+=("$!")
+    index=$((index + 1))
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+  matched="$(cat "$WORK_DIR"/pruned.* | wc -l)"
+  failed="$(cat /dev/null "$WORK_DIR"/unpruned.* 2>/dev/null | wc -l)" || true
+  echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
+}
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   resolve_threads
@@ -807,6 +838,7 @@ run_all() {
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
   echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
+  prune_old_objects
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done

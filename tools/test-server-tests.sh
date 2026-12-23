@@ -302,6 +302,24 @@ echo "${FAKE_CPUS-18}"
 SH
 chmod +x "$FAKE_BIN/getconf"
 
+cat > "$FAKE_BIN/find" <<'SH'
+#!/usr/bin/env bash
+args=() previous="" aged=0
+for arg in "$@"; do
+  if [ "$arg" = -cmin ]; then
+    args+=(-mmin)
+  else
+    [ "$previous" != -cmin ] || [ "$arg" != +60 ] || aged=1
+    args+=("$arg")
+  fi
+  previous="$arg"
+done
+[ "$aged" -eq 1 ] || { echo "fake find: -cmin +60 is missing: $*" >&2; exit 97; }
+echo "find-cmin $1" >> "$FAKE_DIR/calls"
+exec /usr/bin/find "${args[@]}"
+SH
+chmod +x "$FAKE_BIN/find"
+
 artifact() {
   printf '{"reason":"compiler-artifact","target":{"kind":["%s"],"name":"%s"},"executable":"/t/debug/deps/%s"}\n' "$1" "$2" "$3"
 }
@@ -668,6 +686,39 @@ if ! [ "$(command -v bash)" -ef /bin/bash ]; then
   shells+=(/bin/bash)
 fi
 
+OBJECT_TARGETS=("$TMP_DIR/target" "$TMP_DIR/target/plain" "$TMP_DIR/target/nested")
+
+clear_objects() {
+  local target
+  for target in "${OBJECT_TARGETS[@]}"; do
+    chmod -R u+w "$target/debug" 2>/dev/null || true
+    rm -rf "$target/debug"
+  done
+  rm -rf "$TMP_DIR/elsewhere"
+}
+
+object_fixtures() {
+  local target deps
+  clear_objects
+  for target in "${OBJECT_TARGETS[@]}"; do
+    deps="$target/debug/deps"
+    mkdir -p "$deps/sub.rcgu.o"
+    touch "$deps/old.rcgu.o" "$deps/old.o" "$deps/libold.rlib" "$deps/sub.rcgu.o/deep.rcgu.o" "$target/debug/top.rcgu.o"
+    touch -t 202001010000 "$deps/old.rcgu.o" "$deps/old.o" "$deps/libold.rlib" \
+      "$deps/sub.rcgu.o/deep.rcgu.o" "$target/debug/top.rcgu.o"
+    touch "$deps/fresh.rcgu.o"
+  done
+}
+
+objects_kept() {
+  local target file
+  for target in "${OBJECT_TARGETS[@]}"; do
+    for file in deps/fresh.rcgu.o deps/old.o deps/libold.rlib deps/sub.rcgu.o/deep.rcgu.o top.rcgu.o; do
+      [ -f "$target/debug/$file" ] || fail "pruning deleted $target/debug/$file"
+    done
+  done
+}
+
 for SHELL_BIN in "${shells[@]}"; do
   run=("$SHELL_BIN" "$FAKE_REPO/tools/server-tests.sh")
 
@@ -780,6 +831,61 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   for group in server other nested; do
     [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "$group" ] || fail "$group junit lost"
   done
+
+  CASE="old object files are deleted before the first build"
+  reset_fixtures
+  object_fixtures
+  run_ok "${run[@]}" run
+  for target in "${OBJECT_TARGETS[@]}"; do
+    [ ! -e "$target/debug/deps/old.rcgu.o" ] || fail "old object kept in $target"
+  done
+  objects_kept
+  has "$OUT" "오래된 *.rcgu.o 삭제: 3개"
+  for target in "${OBJECT_TARGETS[@]}"; do
+    called "find-cmin $target/debug/deps"
+  done
+  pruned_line="$(grep -n -m1 -F '오래된 *.rcgu.o 삭제' "$OUT" | cut -d: -f1)"
+  first_job_line="$(grep -n -m1 -E '^==> \[\+[0-9]+s\] [a-z_]+ 시작$' "$OUT" | cut -d: -f1)"
+  [ "$pruned_line" -lt "$first_job_line" ] || fail "a step started before pruning"
+
+  for command in list verify; do
+    CASE="$command deletes no object files"
+    reset_fixtures
+    object_fixtures
+    run_ok "${run[@]}" "$command"
+    for target in "${OBJECT_TARGETS[@]}"; do
+      [ -f "$target/debug/deps/old.rcgu.o" ] || fail "$command deleted an object in $target"
+    done
+  done
+
+  CASE="missing object folders are fine"
+  reset_fixtures
+  clear_objects
+  run_ok "${run[@]}" run
+  has "$OUT" "오래된 *.rcgu.o 삭제: 0개"
+  lacks "$OUT" "경고: 오래된"
+
+  CASE="a symlinked object folder is not followed"
+  reset_fixtures
+  clear_objects
+  mkdir -p "$TMP_DIR/elsewhere" "$TMP_DIR/target/debug"
+  touch -t 202001010000 "$TMP_DIR/elsewhere/old.rcgu.o"
+  ln -s "$TMP_DIR/elsewhere" "$TMP_DIR/target/debug/deps"
+  run_ok "${run[@]}" run
+  [ -f "$TMP_DIR/elsewhere/old.rcgu.o" ] || fail "followed a symlinked folder"
+  has "$OUT" "오래된 *.rcgu.o 삭제: 0개"
+
+  if [ "$(id -u)" -ne 0 ]; then
+    CASE="a failed delete only warns"
+    reset_fixtures
+    object_fixtures
+    chmod a-w "$TMP_DIR/target/debug/deps"
+    run_ok "${run[@]}" run
+    has "$OUT" "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $TMP_DIR/target/debug/deps"
+    has "$OUT" "오래된 *.rcgu.o 삭제: 2개"
+    [ "$(ran_groups)" = "nested other server " ] || fail "groups: $(ran_groups)"
+  fi
+  clear_objects
 
   CASE="given AFDESK_SERVER_BIN is used"
   reset_fixtures
