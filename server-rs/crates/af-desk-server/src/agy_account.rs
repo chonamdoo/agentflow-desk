@@ -204,11 +204,6 @@ pub struct AgyAcpSessionTracker {
     state: Mutex<AgyAcpTrackerState>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn global_agy_acp_session_tracker() -> &'static AgyAcpSessionTracker {
-    crate::providers::agy::process_agy_auth_records().acp_sessions()
-}
-
 pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id: &str) -> String {
     match profile_kind {
         AgyProfileKind::HostSingleLogin => AGY_HOST_SHARED_CACHE_KEY.to_string(),
