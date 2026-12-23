@@ -53,6 +53,9 @@ impl Journey {
     }
 }
 
+#[path = "support/waiting_messages_journey.rs"]
+mod waiting_messages_journey;
+
 fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -97,6 +100,27 @@ if "--input-format" not in argv:
 
 init_line = sys.stdin.readline()
 logs_dir = __LOGS_DIR__
+
+import re, time
+queued = re.findall(r"QUEUE:(\w+):(\w+):(\w+)", init_line)
+if queued:
+    case, name, mode = queued[-1]
+    with open(os.path.join(logs_dir, "queue-" + case), "a", encoding="utf-8") as f:
+        f.write(name + "\n")
+    release = os.path.join(logs_dir, "release-" + case)
+    deadline = time.time() + 90
+    while mode != "go" and not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.05)
+    if mode == "fail":
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "the fake run failed",
+            "session_id": "cl-queue-" + case,
+        }) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
 
 scenarios = {
     "SCENARIO:KEEP": (
@@ -2507,7 +2531,17 @@ async fn run_journey(
         ));
     }
 
-    Ok(())
+    waiting_messages_journey::verify(waiting_messages_journey::Screen {
+        cx,
+        window,
+        app: app_entity,
+        backend,
+        base_url,
+        project_id,
+        workspace_dir,
+        logs_dir,
+    })
+    .await
 }
 
 pub fn run() {
