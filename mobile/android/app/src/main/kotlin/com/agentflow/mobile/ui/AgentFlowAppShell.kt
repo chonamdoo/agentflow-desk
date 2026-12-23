@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -50,6 +51,8 @@ import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
+import com.agentflow.mobile.navigation.followActiveHost
+import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -194,10 +197,13 @@ fun AgentFlowAppShell(
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(personalLifecycleOwner) {
+    val currentActivity = LocalActivity.current
+    DisposableEffect(personalLifecycleOwner, currentActivity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> personalAssistantViewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_STOP -> if (currentActivity?.isChangingConfigurations != true) {
+                    personalAssistantViewModel.onAppBackgrounded()
+                }
                 Lifecycle.Event.ON_START -> personalAssistantViewModel.onAppForegrounded()
                 else -> Unit
             }
@@ -247,6 +253,14 @@ fun AgentFlowAppShell(
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot()
+        }
+    }
+
+    LaunchedEffect(haltState.estop.active) { personalAssistantViewModel.onEstopChanged(haltState.estop.active) }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.estopChanges.collect { active ->
+            personalAssistantViewModel.onEstopChanged(active)
+            homeViewModel.refresh()
         }
     }
 
@@ -448,9 +462,7 @@ fun AgentFlowAppShell(
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
         workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
-        val hostIdentityChanged = lastHost?.id != activeHost?.id ||
-            lastHost?.baseUrl != activeHost?.baseUrl ||
-            lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs
+        val hostIdentityChanged = !isSameHostPairing(lastHost, activeHost)
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
             if (hostIdentityChanged || authJustExpired) {
@@ -461,7 +473,7 @@ fun AgentFlowAppShell(
             } else {
                 briefingViewModel.syncSession(false, null)
             }
-            if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
+            backStack.followActiveHost(lastHost, activeHost)
             lastHost = activeHost
         }
         lastAuthExpired = homeState.authExpired
@@ -891,6 +903,14 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
+                        parityState = sessionParityState,
+                        onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
+                            { requestId, answers ->
+                                sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.Bots> {
@@ -989,6 +1009,7 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
+                        onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
@@ -1095,6 +1116,7 @@ fun AgentFlowAppShell(
                     }
                     PersonalAssistantScreen(
                         state = personalAssistantState,
+                        botNames = snapshot?.bots.orEmpty().associate { it.botId to it.displayName },
                         onRefresh = personalAssistantViewModel::refreshAll,
                         onCalendarPermissionResult = { granted ->
                             personalAssistantViewModel.onCalendarPermissionResult(granted = granted)
@@ -1118,6 +1140,8 @@ fun AgentFlowAppShell(
                         onRejectAction = { action ->
                             personalAssistantViewModel.rejectAction(action)
                         },
+                        onExecuteAction = personalAssistantViewModel::executeAction,
+                        onReconcileAction = personalAssistantViewModel::reconcileAction,
                         onWebHandoffSessionInputChange = personalAssistantViewModel::updateWebHandoffSessionInput,
                         onRefreshWebHandoffStatus = personalAssistantViewModel::refreshWebHandoffStatus,
                         onBack = ::pop,
@@ -1132,8 +1156,11 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
-                        onOpenEntry = { entry ->
-                            when (val route = com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)) {
+                        routeFor = { entry ->
+                            com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)
+                        },
+                        onOpenRoute = { route ->
+                            when (route) {
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.Approval ->
                                     push(AppDestination.Approval(route.approvalId))
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.EvidenceDetail ->
@@ -1142,7 +1169,6 @@ fun AgentFlowAppShell(
                                     push(AppDestination.BotThread(route.botId))
                                 is com.agentflow.mobile.core.model.NotificationEntryRoute.ProjectSession ->
                                     push(AppDestination.ProjectSession(sessionId = route.sessionId, projectName = route.projectName))
-                                null -> Unit
                             }
                         },
                         onBack = ::pop,
@@ -1429,6 +1455,10 @@ fun AgentFlowAppShell(
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onSignOut = settingsViewModel::signOut,
+                        hosts = connectionState.profiles,
+                        hostsBusy = connectionState.isBusy,
+                        onSwitchHost = connectionViewModel::switchHost,
+                        onRemoveHost = connectionViewModel::removeHost,
                         devices = devicesState,
                         nowMs = nowMs,
                         onLoadDevices = devicesViewModel::load,

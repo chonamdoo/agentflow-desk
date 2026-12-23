@@ -712,6 +712,22 @@ fn evaluate_db_probe(report: &DbProbeReport) -> DoctorCheck {
         };
     }
 
+    if !report.unknown_migrations.is_empty() {
+        return DoctorCheck {
+            id: "db_readonly",
+            status: CheckStatus::Fail,
+            summary: format!(
+                "이 버전이 모르는 스키마 마이그레이션이 있어 Desk 서버가 시작을 거부합니다: {}",
+                report.unknown_migrations.join(", ")
+            ),
+            detail,
+            remediation: Some(
+                "데이터베이스를 만든 더 새 버전의 Desk를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요."
+                    .to_string(),
+            ),
+        };
+    }
+
     if !report.missing_migrations.is_empty() {
         return DoctorCheck {
             id: "db_readonly",

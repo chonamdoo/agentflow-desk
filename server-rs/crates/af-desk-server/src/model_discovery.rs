@@ -949,9 +949,14 @@ impl ModelDiscoveryCache {
         entry
             .models
             .iter()
-            .find(|m| m["id"].as_str() == Some(model_id))
-            .and_then(|m| non_empty_str(m.get("resolvedId")))
-            .map(ToString::to_string)
+            .find(|m| {
+                m["resolvedId"].as_str() == Some(model_id) || m["id"].as_str() == Some(model_id)
+            })
+            .map(|m| {
+                non_empty_str(m.get("resolvedId"))
+                    .unwrap_or(model_id)
+                    .to_string()
+            })
     }
 
     pub(crate) fn cached_model_efforts(
@@ -1034,6 +1039,7 @@ impl ModelDiscoveryCache {
                     "planMode": false,
                     "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
                     "reasoningEffort": desc.models.reasoning_effort,
+                    "oneShot": desc.capabilities.text_only_one_shot,
                     "mcp": true,
                     "skills": true,
                     "liveTodoStream": provider.live_todo_stream_support().is_supported(),
@@ -2008,10 +2014,10 @@ mod tests {
                     status: "live".to_string(),
                     error: None,
                     fetched_at: Some(chrono::Utc::now().to_rfc3339()),
-                    models: vec![json!({
-                        "id": "opus",
-                        "resolvedId": "claude-opus-4-6"
-                    })],
+                    models: vec![
+                        json!({ "id": "opus", "resolvedId": "claude-opus-4-6" }),
+                        json!({ "id": "claude-sonnet-4-6" }),
+                    ],
                 },
             )]),
         };
@@ -2035,6 +2041,24 @@ mod tests {
             ),
             Some("claude-opus-4-6".to_string())
         );
+
+        for (requested, expected) in [
+            ("claude-opus-4-6", Some("claude-opus-4-6")),
+            ("claude-sonnet-4-6", Some("claude-sonnet-4-6")),
+            ("claude-unknown-9", None),
+        ] {
+            assert_eq!(
+                cache
+                    .cached_resolved_model_id(
+                        &data_dir,
+                        crate::providers::SupportedProvider::Claude,
+                        requested
+                    )
+                    .as_deref(),
+                expected,
+                "{requested}"
+            );
+        }
 
         fs::write(&claude_bin, "#!/bin/sh\necho changed-binary-length\n").unwrap();
         assert_eq!(

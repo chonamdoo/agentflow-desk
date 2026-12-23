@@ -209,6 +209,7 @@ export function GeneralSettings() {
               help={t("settings.general.prFeedbackHelp")}
             >
               <Switch
+                aria-label={t("settings.general.prFeedback")}
                 checked={settings.sessions.prFeedback}
                 onCheckedChange={(v) => update({ sessions: { prFeedback: v } })}
               />
@@ -432,7 +433,7 @@ export function ProviderSettings({
                     {disabled ? (
                       <CircleMinus className="size-[var(--s3_5u)]" />
                     ) : availability.ready ? (
-                      <CheckCircle2 className="size-[var(--s3_5u)]" />
+                      <CheckCircle2 className="size-[var(--s4u)]" />
                     ) : (
                       <AlertTriangle className="size-[var(--s3_5u)]" />
                     )}
@@ -541,34 +542,75 @@ export function AutonomySettings() {
 export function UtilitySettings() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const providers = useEnabledProviders();
   if (!isCapabilityAvailable(capabilities, "settings.utility_model")) {
     return null;
   }
   const jobs = [
-    ["followups", "Follow-up suggestions", "When the agent didn't suggest any itself."],
-    ["sessionTitles", "Session titles", "Short titles from the first message."],
-    ["noticeSummaries", "Notice summaries", "One-line summaries in PM wake-ups."],
+    [
+      "followups",
+      t("settings.utility.job.followups.label"),
+      t("settings.utility.job.followups.help"),
+    ],
+    [
+      "sessionTitles",
+      t("settings.utility.job.sessionTitles.label"),
+      t("settings.utility.job.sessionTitles.help"),
+    ],
+    [
+      "noticeSummaries",
+      t("settings.utility.job.noticeSummaries.label"),
+      t("settings.utility.job.noticeSummaries.help"),
+    ],
     [
       "handoffSummaries",
-      "Handoff summaries",
-      "What a session did, in the brief of a handoff. Off: its last reply.",
+      t("settings.utility.job.handoffSummaries.label"),
+      t("settings.utility.job.handoffSummaries.help"),
     ],
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const capable = providers.filter((p) => p.capabilities.oneShot === true);
+  const hasConnectedNonOneShot = providers.length > 0 && capable.length === 0;
+  const incapable = providers.find(
+    (p) => p.id === settings.utilityModel.provider && p.capabilities.oneShot !== true,
+  );
   return (
     <div data-testid="settings-utility-model-section">
-      <SettingsSection
-        title="Utility model"
-        description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
-      >
-        <SettingRow label="Model">
+      <SettingsSection title={t("settings.utility.title")} description={t("settings.utility.desc")}>
+        <SettingRow
+          label={t("settings.utility.model")}
+          help={
+            incapable ? (
+              <span
+                role="alert"
+                data-testid="settings-utility-incapable-warning"
+                className="mt-[var(--s1_5u)] flex items-start gap-[var(--s1_5u)] rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] px-[var(--s2_5u)] py-[var(--s2u)] text-status-waiting"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {t("settings.utility.incapableWarning", { provider: incapable.displayName })}
+                </span>
+              </span>
+            ) : (
+              t("settings.utility.modelHelp")
+            )
+          }
+        >
           <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
             <ModelPicker
-              providers={providers}
+              providers={capable}
               align="end"
               effort={false}
-              placeholder="Auto (smallest available)"
+              placeholder={t("settings.utility.autoPlaceholder")}
+              emptyState={
+                hasConnectedNonOneShot
+                  ? {
+                      message: t("settings.utility.noCapableProviders"),
+                      hideConnectShortcut: true,
+                    }
+                  : undefined
+              }
               value={
                 utilityAuto
                   ? null
@@ -589,7 +631,7 @@ export function UtilitySettings() {
                     close();
                   }}
                 >
-                  Auto: the smallest available model
+                  {t("settings.utility.autoFooter")}
                 </PickerFooterChoice>
               )}
             />
@@ -598,6 +640,7 @@ export function UtilitySettings() {
         {jobs.map(([key, label, help]) => (
           <SettingRow key={key} label={label} help={help}>
             <Switch
+              aria-label={label}
               checked={settings.utilityModel.jobs[key]}
               onCheckedChange={(v) => update({ utilityModel: { jobs: { [key]: v } } })}
             />

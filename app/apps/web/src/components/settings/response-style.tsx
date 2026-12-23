@@ -1,6 +1,7 @@
 import { countResponseStyleChars } from "@codeden/contracts";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Well } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { RESPONSE_STYLE_MAX_CUSTOM_CHARS, type ResponseStylePreset } from "@/generated/contracts";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -11,21 +12,25 @@ const PRESETS: readonly {
   value: ResponseStylePreset;
   labelKey: MessageKey;
   descKey: MessageKey;
+  exampleKey?: MessageKey;
 }[] = [
   {
     value: "default",
     labelKey: "settings.responseStyle.preset.default.label",
     descKey: "settings.responseStyle.preset.default.desc",
+    exampleKey: "settings.responseStyle.preset.default.example",
   },
   {
     value: "concise",
     labelKey: "settings.responseStyle.preset.concise.label",
     descKey: "settings.responseStyle.preset.concise.desc",
+    exampleKey: "settings.responseStyle.preset.concise.example",
   },
   {
     value: "friendly",
     labelKey: "settings.responseStyle.preset.friendly.label",
     descKey: "settings.responseStyle.preset.friendly.desc",
+    exampleKey: "settings.responseStyle.preset.friendly.example",
   },
   {
     value: "custom",
@@ -59,6 +64,10 @@ export function ResponseStyleSettingsSection() {
     !overLimit &&
     trimmedDraft.length > 0 &&
     (style.preset === "custom" ? trimmedDraft !== style.customText.trim() : true);
+
+  const inUse =
+    style.preset === selectedPreset &&
+    (selectedPreset !== "custom" || trimmedDraft === style.customText.trim());
 
   const handleSelectPreset = (preset: ResponseStylePreset) => {
     if (preset === "custom") {
@@ -107,7 +116,23 @@ export function ResponseStyleSettingsSection() {
           options={presetOptions}
           wrap
         />
+        {inUse && selectedPreset !== "none" ? (
+          <p className="t-2xs ink3 mt-[var(--s2u)]" data-testid="response-style-in-use">
+            {t("settings.responseStyle.inUse")}
+          </p>
+        ) : null}
       </SettingRow>
+      {activePreset?.exampleKey ? (
+        <SettingRow
+          label={t("settings.responseStyle.exampleLabel")}
+          help={t("settings.responseStyle.exampleHelp")}
+          stacked
+        >
+          <Well data-testid="response-style-example">
+            <p className="t-body leading-relaxed text-foreground">{t(activePreset.exampleKey)}</p>
+          </Well>
+        </SettingRow>
+      ) : null}
       {isCustomOpen && (
         <SettingRow
           label={t("settings.responseStyle.customLabel")}

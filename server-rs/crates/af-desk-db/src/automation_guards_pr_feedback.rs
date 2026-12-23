@@ -240,6 +240,8 @@ pub trait AutomationGuardAdmissionStore {
         now_ms: i64,
     ) -> Result<AutomationReservationReleaseReport, DbError>;
 
+    fn reconcile_orphaned_automation_runs_on_boot(&self) -> Result<usize, DbError>;
+
     fn load_or_advance_automation_cursor(
         &self,
         req: &AdvanceAutomationCursorRequest<'_>,
@@ -329,31 +331,33 @@ fn has_duplicate_slot(
     Ok(count > 0)
 }
 
-fn count_active_concurrent_slots(
-    tx: &Connection,
+pub fn count_active_concurrent_slots_on_conn(
+    conn: &Connection,
     automation_id: &str,
+    project_id: Option<&str>,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
-    let count: i64 = tx.query_row(
+    let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM automation_runs
          WHERE automation_id = ?1
            AND status IN ('queued', 'running')
            AND admission_state = 'reserved'
-           AND (?2 IS NULL OR id != ?2)",
-        params![automation_id, exclude_run_id],
+           AND (?2 IS NULL OR project_id IS NULL OR project_id = ?2)
+           AND (?3 IS NULL OR id != ?3)",
+        params![automation_id, project_id, exclude_run_id],
         |row| row.get(0),
     )?;
     Ok(count)
 }
 
-fn count_active_overlapping_slots(
-    tx: &Connection,
+pub fn count_active_overlapping_slots_on_conn(
+    conn: &Connection,
     automation_id: &str,
     work_key: &str,
     project_id: Option<&str>,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
-    let count: i64 = tx.query_row(
+    let count: i64 = conn.query_row(
         "SELECT COUNT(*)
          FROM automation_runs r
          LEFT JOIN automations a ON a.id = r.automation_id
@@ -372,14 +376,14 @@ fn count_active_overlapping_slots(
     Ok(count)
 }
 
-fn count_utc_day_runs(
-    tx: &Connection,
+pub fn count_utc_day_runs_on_conn(
+    conn: &Connection,
     automation_id: &str,
     now_ms: i64,
     exclude_run_id: Option<&str>,
 ) -> Result<i64, DbError> {
     let (day_start_ms, next_day_start_ms) = utc_calendar_day_bounds_ms(now_ms);
-    let mut stmt = tx.prepare(
+    let mut stmt = conn.prepare(
         "SELECT status, admission_state, slot_started_at_ms, started_at, session_id
          FROM automation_runs
          WHERE automation_id = ?1
@@ -733,9 +737,14 @@ impl AutomationGuardAdmissionStore for DeskDb {
                     );
                 }
 
-                let active_concurrent =
-                    count_active_concurrent_slots(tx, automation_id, promote_run_id)?;
-                let used_today = count_utc_day_runs(tx, automation_id, req.now_ms, promote_run_id)?;
+                let active_concurrent = count_active_concurrent_slots_on_conn(
+                    tx,
+                    automation_id,
+                    project_id,
+                    promote_run_id,
+                )?;
+                let used_today =
+                    count_utc_day_runs_on_conn(tx, automation_id, req.now_ms, promote_run_id)?;
 
                 if req.mode == AutomationAdmissionMode::EnqueueWait {
                     let run_id = new_uuid();
@@ -823,7 +832,7 @@ impl AutomationGuardAdmissionStore for DeskDb {
                 }
 
                 if req.overlap_policy_skip && !req.force {
-                    let overlap_count = count_active_overlapping_slots(
+                    let overlap_count = count_active_overlapping_slots_on_conn(
                         tx,
                         automation_id,
                         base_work_key,
@@ -1122,6 +1131,64 @@ impl AutomationGuardAdmissionStore for DeskDb {
                     terminal_session_released,
                     expired_orphan_released,
                 })
+            })
+        })
+    }
+
+    fn reconcile_orphaned_automation_runs_on_boot(&self) -> Result<usize, DbError> {
+        let now_str = format_millis_rfc3339(Utc::now().timestamp_millis())?;
+        let error_json = serde_json::to_string(&json!({
+            "code": "interrupted_by_restart",
+            "message": "서버가 다시 시작되어 자동화 턴을 시작하지 못했습니다.",
+        }))?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT r.id, r.automation_id
+                     FROM automation_runs r
+                     WHERE r.status IN ('queued', 'running')
+                       AND r.admission_state = 'reserved'
+                       AND (
+                         r.session_id IS NULL
+                         OR NOT EXISTS (
+                           SELECT 1 FROM turns t WHERE t.session_id = r.session_id
+                         )
+                       )",
+                )?;
+                let orphans: Vec<(String, String)> = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut reconciled = 0_usize;
+                for (run_id, automation_id) in orphans {
+                    let updated = tx.execute(
+                        "UPDATE automation_runs
+                         SET status = 'failed',
+                             admission_state = ?1,
+                             finished_at = COALESCE(finished_at, ?2),
+                             error = COALESCE(error, ?3)
+                         WHERE id = ?4
+                           AND status IN ('queued', 'running')
+                           AND admission_state = 'reserved'",
+                        params![AUTOMATION_ADMISSION_RELEASED, now_str, error_json, run_id],
+                    )?;
+                    if updated == 1 {
+                        reconciled += 1;
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "automation.reservation.released",
+                            &json!({
+                                "runId": run_id,
+                                "automationId": automation_id,
+                                "status": "failed",
+                                "reason": "interrupted_by_restart",
+                            }),
+                        )?;
+                    }
+                }
+                Ok(reconciled)
             })
         })
     }
@@ -1650,6 +1717,48 @@ impl SessionPrFeedbackStore for DeskDb {
                     Some(session_id),
                     "inbox.created",
                     &json!({ "item": item, "category": input.category.as_str(), "headSha": head_sha }),
+                )?;
+                let pr_url = input
+                    .pr_json
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .unwrap_or("");
+                let review_ids: Vec<Value> = input
+                    .summary_json
+                    .get("reviewIds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                let comment_ids: Vec<Value> = input
+                    .summary_json
+                    .get("commentIds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                append_event_on_conn(
+                    tx,
+                    Some(session_id),
+                    "session.pr_feedback",
+                    &json!({
+                        "sessionId": session_id,
+                        "projectId": project_id,
+                        "repository": &repository,
+                        "prNumber": pr_number,
+                        "headSha": head_sha,
+                        "category": input.category.as_str(),
+                        "url": pr_url,
+                        "inboxItemId": &inbox_item_id,
+                        "reviewIds": review_ids,
+                        "commentIds": comment_ids,
+                        "untrustedExternal": true,
+                    }),
                 )?;
                 let delivery = SessionPrFeedbackDeliveryRecord {
                     session_id: session_id.to_string(),
@@ -2938,5 +3047,173 @@ mod automation_guards_pr_feedback_tests {
         drop(reopened_db);
         let _ = fs::remove_dir_all(&boot_dir);
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn max_concurrent_counts_per_effective_project() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        seed_automation(&db, "a-multi", true, Some("wk:multi"));
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
+            .single()
+            .expect("utc")
+            .timestamp_millis();
+
+        let mut p1_req = base_admission_req("a-multi", now_ms);
+        p1_req.project_id = Some("p1");
+        p1_req.max_concurrent = 1;
+        p1_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p1_req).expect("admit p1"),
+            AutomationAdmissionOutcome::Admitted { .. }
+        ));
+
+        let mut p1_second = base_admission_req("a-multi", now_ms + 1_000);
+        p1_second.project_id = Some("p1");
+        p1_second.max_concurrent = 1;
+        p1_second.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p1_second)
+                .expect("deny p1 second"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::MaxConcurrent,
+                limit: Some(1),
+                observed: Some(1),
+                ..
+            })
+        ));
+
+        let mut p2_req = base_admission_req("a-multi", now_ms + 2_000);
+        p2_req.project_id = Some("p2");
+        p2_req.max_concurrent = 1;
+        p2_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&p2_req).expect("admit p2"),
+            AutomationAdmissionOutcome::Admitted {
+                active_concurrent: 1,
+                ..
+            }
+        ));
+
+        let mut global_req = base_admission_req("a-multi", now_ms + 3_000);
+        global_req.project_id = None;
+        global_req.max_concurrent = 1;
+        global_req.overlap_policy_skip = false;
+        assert!(matches!(
+            db.try_admit_automation_run(&global_req)
+                .expect("deny global when projects active"),
+            AutomationAdmissionOutcome::Denied(AutomationAdmissionAudit {
+                reason: AutomationGuardDenyReason::MaxConcurrent,
+                limit: Some(1),
+                observed: Some(2),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reconcile_orphaned_automation_runs_marks_no_turn_runs_failed_with_reason() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let now_ms = 1_797_933_600_000_i64;
+        seed_automation(&db, "a-orphan", true, Some("wk:orphan"));
+        seed_session(&db, "s-no-turn", "p1");
+        seed_session(&db, "s-with-turn", "p1");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('s-with-turn', 'th-1', '2026-12-22T10:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s-with-turn', 'tu-1', 'th-1', 'interrupted', '2026-12-22T10:00:01Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+
+        let mut null_sess_req = base_admission_req("a-orphan", now_ms);
+        null_sess_req.max_concurrent = 4;
+        null_sess_req.overlap_policy_skip = false;
+        let null_sess_id = match db
+            .try_admit_automation_run(&null_sess_req)
+            .expect("admit null session run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+
+        let mut no_turn_req = base_admission_req("a-orphan", now_ms + 1_000);
+        no_turn_req.max_concurrent = 4;
+        no_turn_req.overlap_policy_skip = false;
+        no_turn_req.session_id = Some("s-no-turn");
+        let no_turn_id = match db
+            .try_admit_automation_run(&no_turn_req)
+            .expect("admit no-turn run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        db.update_automation_run_state(&no_turn_id, "running", Some("s-no-turn"), None, false)
+            .expect("mark no-turn running");
+
+        let mut with_turn_req = base_admission_req("a-orphan", now_ms + 2_000);
+        with_turn_req.max_concurrent = 4;
+        with_turn_req.overlap_policy_skip = false;
+        with_turn_req.session_id = Some("s-with-turn");
+        let with_turn_id = match db
+            .try_admit_automation_run(&with_turn_req)
+            .expect("admit with-turn run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        db.update_automation_run_state(&with_turn_id, "running", Some("s-with-turn"), None, false)
+            .expect("mark with-turn running");
+
+        let mut waiting_req = base_admission_req("a-orphan", now_ms + 3_000);
+        waiting_req.max_concurrent = 4;
+        waiting_req.mode = AutomationAdmissionMode::EnqueueWait;
+        let waiting_id = match db
+            .try_admit_automation_run(&waiting_req)
+            .expect("enqueue waiting run")
+        {
+            AutomationAdmissionOutcome::Admitted { run_id, .. } => run_id,
+            other => panic!("expected waiting admitted, got {other:?}"),
+        };
+
+        let reconciled = db
+            .reconcile_orphaned_automation_runs_on_boot()
+            .expect("reconcile on boot");
+        assert_eq!(reconciled, 2);
+
+        for rid in [&null_sess_id, &no_turn_id] {
+            let rec = db.get_automation_run(rid).expect("load reconciled run");
+            assert_eq!(rec.status, "failed");
+            assert!(rec.finished_at.is_some());
+            let err = rec.error.expect("restart failure reason");
+            assert_eq!(err["code"], "interrupted_by_restart");
+            assert!(
+                err["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.trim().is_empty()),
+                "error message must not be empty: {err}"
+            );
+            let admission_state: String = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                        [rid.as_str()],
+                        |r| r.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .expect("read admission state");
+            assert_eq!(admission_state, AUTOMATION_ADMISSION_RELEASED);
+        }
+
+        let still_running = db.get_automation_run(&with_turn_id).expect("with-turn run");
+        assert_eq!(still_running.status, "running");
+        let still_waiting = db.get_automation_run(&waiting_id).expect("waiting run");
+        assert_eq!(still_waiting.status, "queued");
     }
 }

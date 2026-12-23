@@ -80,6 +80,8 @@ class SessionParityViewModelTest {
             }
             override suspend fun decideToolApproval(host: HostProfile, sessionId: String, approvalId: String, decision: String, actionHash: String, reason: String?, nowEpochMs: Long): Result<SessionToolApproval> =
                 Result.success(approval(approvalId).copy(status = "approved", decision = decision))
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
         }
         val vm = SessionParityViewModel(repo)
         vm.bind(host, "s1")
@@ -104,6 +106,8 @@ class SessionParityViewModelTest {
                 pending = emptyList()
                 return Result.success(approval(approvalId).copy(status = "approved", decision = decision))
             }
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
         }
         val vm = SessionParityViewModel(repo)
         vm.bind(host, "s1")

@@ -48,6 +48,32 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.nav.codeReview": "코드 리뷰",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "음성",
+  "models.title": "모델 목록",
+  "models.desc":
+    "여기서 끈 모델은 선택 목록에서만 숨겨요. 이미 그 모델을 쓰는 대화와 예약은 그대로 써요.",
+  "models.shown": "{total}개 중 {shown}개 표시",
+  "models.none": "불러온 모델이 없어요. 다시 불러오기를 눌러 보세요.",
+  "models.show": "선택 목록에 {name} 보이기",
+  "models.refresh": "다시 불러오기",
+  "models.refreshNamed": "{name} 모델 다시 불러오기",
+  "models.refreshAll": "모든 모델 다시 불러오기",
+  "models.refreshing": "불러오는 중…",
+  "models.refreshed": "{name} 모델 목록을 다시 불러왔어요.",
+  "models.refreshFailed": "{name} 모델 목록을 다시 불러오지 못했어요",
+  "models.customTitle": "직접 추가한 모델",
+  "models.customDesc":
+    "목록에 아직 없는 모델을 ID로 추가해요. ID를 그대로 보내요. 없는 모델이면 답변이 오류로 끝나요. 생각하는 정도는 기본 모델을 따라요.",
+  "models.customCount": "{count}개 추가함",
+  "models.customNone": "추가한 모델이 없어요.",
+  "models.customId": "모델 ID",
+  "models.customIdFor": "{name} 모델 ID",
+  "models.customLabel": "보일 이름(선택)",
+  "models.customLabelFor": "{name} 모델의 보일 이름",
+  "models.customAdd": "추가",
+  "models.customRemove": "{name} 빼기",
+  "models.customNoId": "모델 ID를 입력하세요",
+  "models.customDuplicate": "{id}은(는) 이미 추가했어요",
+  "models.customListed": "{id}은(는) {name} 목록에 이미 있어요",
   "settings.providers.mediaModels": "이미지와 보조 모델",
   "settings.providers.mediaModelsHelp": "생성 및 요약에 사용할 모델",
   "settings.providers.modelSettings": "모델 설정",
@@ -108,7 +134,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "에이전트 세션을 자동으로 이어가기 위해 AgentFlow가 수행하는 동작입니다.",
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
-    "직접 시작한 세션에서 PR 체크 실패, 리뷰어 수정 요청 또는 병합 충돌이 발생하면 에이전트에 알립니다. 커밋당 1회, PR당 최대 3회까지 전달합니다. 프로젝트 대화에서 시작한 작업은 해당 대화에서 후속 처리합니다.",
+    '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
@@ -136,15 +162,24 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.responseStyle.desc":
     "Claude · Codex · Antigravity에 공통 적용할 답변 말투를 선택합니다. 공통 지침(INSTRUCTIONS.md)과 함께 동작합니다.",
   "settings.responseStyle.presetLabel": "말투 프리셋",
+  "settings.responseStyle.inUse": "지금 이 말투를 쓰고 있어요.",
+  "settings.responseStyle.exampleLabel": "이렇게 답해요",
+  "settings.responseStyle.exampleHelp": "미리 적어 둔 예문이에요. 실제 답변은 조금씩 달라요.",
   "settings.responseStyle.preset.default.label": "쉬운 설명 · 간결체",
   "settings.responseStyle.preset.default.desc":
     "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+  "settings.responseStyle.preset.default.example":
+    "신청 화면에 모집 기간을 넣었어요. 검사 4개도 모두 통과했어요.",
   "settings.responseStyle.preset.concise.label": "실용 · 핵심형",
   "settings.responseStyle.preset.concise.desc":
     "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+  "settings.responseStyle.preset.concise.example":
+    "신청 화면에 모집 기간을 추가했습니다. 검사 4개를 통과했습니다.",
   "settings.responseStyle.preset.friendly.label": "친근 · 협업형",
   "settings.responseStyle.preset.friendly.desc":
     "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+  "settings.responseStyle.preset.friendly.example":
+    "신청 화면 위쪽에 모집 기간을 넣었어요. 마감일이 지나면 신청 버튼을 끄고 이유를 보여 줘요. 검사 4개를 모두 통과했어요. 이어서 안내 글도 고칠까요?",
   "settings.responseStyle.preset.custom.label": "직접 입력",
   "settings.responseStyle.preset.custom.desc":
     "직접 적은 말투 규칙을 Claude · Codex · Antigravity에 공통 적용합니다.",
@@ -518,7 +553,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsNotConnectedBadge": "연결 안 됨",
   "settings.network.tsPairDevice": "모바일 기기 페어링",
   "settings.network.tsPairDeviceHelp":
-    "2분 안에 AgentFlow Mobile에서 QR 코드를 스캔하세요. 각 코드는 한 번만 사용할 수 있습니다.",
+    "휴대폰의 AgentFlow Mobile에서 QR 코드를 읽으세요. 5분 동안 한 번만 쓸 수 있어요.",
   "settings.network.tsScopeAria": "페어링 접근 권한",
   "settings.network.tsScopeStandard": "표준 접근",
   "settings.network.tsScopeReadonly": "읽기 전용",
@@ -529,6 +564,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsCopyUriToast": "페어링 URI가 복사되었습니다",
   "settings.network.tsCopyMobileLink": "모바일 링크 복사",
   "settings.network.tsCopyMobileLinkToast": "모바일 딥링크가 복사되었습니다",
+  "settings.network.tsExpiresAt": "{time}까지 한 번만 쓸 수 있어요.",
+  "settings.network.tsExpired": "이 QR 코드는 이제 쓸 수 없어요.",
+  "settings.network.tsRenew": "새로 만들기",
+  "settings.network.tsRecheck": "다시 확인",
   "settings.network.tsHide": "숨기기",
   "settings.network.tsPairedDevices": "페어링된 모바일 기기 ({count})",
   "settings.network.tsNoPairedDevices": "페어링된 모바일 기기가 없습니다.",
@@ -537,7 +576,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsOnToast": "Tailscale 모바일 페어링이 켜졌습니다",
   "settings.network.tsOffToast": "Tailscale 모바일 페어링이 꺼졌습니다",
   "settings.network.tsChangeError": "Tailscale 모바일 설정을 변경하지 못했습니다",
-  "settings.network.tsQrToast": "페어링 QR이 생성되었습니다 (2분간 유효)",
+  "settings.network.tsQrToast": "페어링 QR을 만들었어요. 5분 동안 쓸 수 있어요",
   "settings.network.tsQrError": "페어링 QR을 생성하지 못했습니다",
   "settings.network.tsState.disabled": "꺼짐",
   "settings.network.tsState.checking": "확인 중…",
@@ -713,4 +752,26 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.features.reasonUnsupportedPlatform": "이 운영체제에서 지원하지 않음",
   "settings.features.reasonReleasePrerequisiteUnmet": "출시 선행 조건 미충족",
   "settings.features.reasonUnknown": "이 서버에서 사용할 수 없음",
+  "settings.utility.title": "유틸리티 모델",
+  "settings.utility.desc":
+    "보조 작업에 쓸 모델입니다. 설치된 프로바이더로 실행되며 추가 API 키가 필요 없습니다. 자동에서는 모델을 부르지 않고, 제목은 첫 답변 글에서 만들며 후속 제안과 요약은 건너뜁니다.",
+  "settings.utility.model": "모델",
+  "settings.utility.modelHelp": "단발 글 호출을 지원하는 프로바이더만 표시됩니다.",
+  "settings.utility.incapableWarning":
+    "{provider} 프로바이더는 단발 글 호출을 지원하지 않아 보조 작업을 실행할 수 없습니다. 다른 모델을 고르기 전까지 모델이 실행되지 않습니다.",
+  "settings.utility.noCapableProviders":
+    "연결된 프로바이더 중 단발 글 호출을 지원하는 항목이 없습니다. 자동(모델 없음)으로 동작합니다.",
+  "settings.utility.autoPlaceholder": "자동 (모델 없음)",
+  "settings.utility.autoFooter": "자동: 모델 없이 로컬 규칙만 사용",
+  "settings.utility.oneShotUnavailableError":
+    "선택한 프로바이더는 단발 글 호출을 지원하지 않아 보조 모델로 저장할 수 없습니다. 다른 프로바이더나 자동(모델 없음)을 선택하세요.",
+  "settings.utility.job.followups.label": "후속 제안",
+  "settings.utility.job.followups.help": "에이전트가 직접 제안하지 않았을 때 후속 질문을 만듭니다.",
+  "settings.utility.job.sessionTitles.label": "세션 제목",
+  "settings.utility.job.sessionTitles.help": "제목이 없는 세션의 첫 답변에서 짧은 제목을 만듭니다.",
+  "settings.utility.job.noticeSummaries.label": "알림 요약",
+  "settings.utility.job.noticeSummaries.help": "긴 확인 항목에 짧은 요약을 붙입니다.",
+  "settings.utility.job.handoffSummaries.label": "인수인계 요약",
+  "settings.utility.job.handoffSummaries.help":
+    "인수인계 브리프에 세션 작업 내용을 요약합니다. 끄면 마지막 답변을 그대로 씁니다.",
 };

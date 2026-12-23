@@ -1771,6 +1771,57 @@ pub(crate) fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime 
     }
 }
 
+fn json_no_store_response(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+fn direct_api_budget_json(snapshot: &af_desk_db::DirectApiBudgetSnapshot) -> Value {
+    json!({
+        "botId": snapshot.bot_id,
+        "capMicroUsd": snapshot.cap_micro_usd,
+        "active": snapshot.active,
+        "budgetLocked": snapshot.budget_locked,
+        "revision": snapshot.revision,
+        "reservedMicroUsd": snapshot.reserved_micro_usd,
+        "unknownMicroUsd": snapshot.unknown_micro_usd,
+        "settledMicroUsd": snapshot.settled_micro_usd,
+        "remainingMicroUsd": snapshot.remaining_micro_usd,
+        "updatedAt": snapshot.updated_at,
+    })
+}
+
+fn parse_direct_api_budget_put(body: &Value) -> Result<(i64, bool, i64), &'static str> {
+    let Some(obj) = body.as_object() else {
+        return Err("Request body must be a JSON object");
+    };
+    if obj
+        .keys()
+        .any(|key| !matches!(key.as_str(), "capMicroUsd" | "active" | "expectedRevision"))
+    {
+        return Err("Direct API budget accepts only capMicroUsd, active, expectedRevision");
+    }
+    let Some(cap_micro_usd) = obj.get("capMicroUsd").and_then(Value::as_i64) else {
+        return Err("capMicroUsd must be an integer");
+    };
+    if cap_micro_usd < 0 {
+        return Err("capMicroUsd must be non-negative");
+    }
+    let Some(active) = obj.get("active").and_then(Value::as_bool) else {
+        return Err("active must be a boolean");
+    };
+    let Some(expected_revision) = obj.get("expectedRevision").and_then(Value::as_i64) else {
+        return Err("expectedRevision must be an integer");
+    };
+    if expected_revision < 0 {
+        return Err("expectedRevision must be non-negative");
+    }
+    Ok((cap_micro_usd, active, expected_revision))
+}
+
 async fn check_bot_agy_read_only(
     ctx: &Batch3Context<'_>,
     bot_id: &str,
@@ -1780,13 +1831,21 @@ async fn check_bot_agy_read_only(
 ) -> Result<(), Response<Full<Bytes>>> {
     let bid = bot_id.to_string();
     let prov = provider_override.map(ToString::to_string);
+    let direct_api = Arc::clone(&ctx.state.direct_api);
+    let data_dir = ctx.data_dir.to_path_buf();
+    let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
     match run_db(ctx.db, move |db| {
-        crate::bot_chat_runner::bot_turn_provider_rejection(
+        let probe_data =
+            direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(direct_api.keystore()));
+        let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+        crate::bot_chat_runner::bot_turn_provider_rejection_with_probe(
             db,
             &bid,
             prov.as_deref(),
             context,
             None,
+            &probe,
+            is_owner,
         )
     })
     .await
@@ -5031,25 +5090,77 @@ pub async fn handle(
                     ctx.skip_csp,
                 ));
             }
-            if let Some((capability, reason)) =
-                crate::capability::direct_api_runtime_unavailable(raw)
-            {
-                return Some(crate::capability::unavailable_response(
-                    capability,
-                    reason,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            let check_bid = binding_id.to_string();
-            let check_body = body.clone();
-            if let Err(err) = run_db(ctx.db, move |db| {
-                db.check_direct_api_binding(&check_bid, &check_body)
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let raw_cap = raw.to_string();
+            let cap_unavail = run_db(ctx.db, move |db| {
+                Ok(direct_api.runtime_unavailable(
+                    &raw_cap,
+                    Some(db),
+                    Some(&data_dir),
+                    Some(direct_api.keystore()),
+                ))
             })
-            .await
-            {
-                return Some(db_error_response(err, &b1));
+            .await;
+            match cap_unavail {
+                Ok(Some((capability, reason))) => {
+                    return Some(crate::capability::unavailable_response(
+                        capability,
+                        reason,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => return Some(db_error_response(err, &b1)),
             }
+            let bid = binding_id.to_string();
+            let actor = ctx.actor.trim().to_string();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let res = run_db(ctx.db, move |db| {
+                use af_desk_db::direct_api_binding::DirectApiBindingStore;
+                let auth = af_desk_db::DeskDb::owner_authorization(&actor)?;
+                let checked = db.check_direct_api_binding(&bid, &body)?;
+                let canonical_runtime = checked["harness"].as_str().unwrap_or_default();
+                let account_id = checked["accountId"].as_str().unwrap_or_default();
+                let model = checked["model"].as_str().unwrap_or_default();
+                if !direct_api.is_account_ready(
+                    db,
+                    &data_dir,
+                    canonical_runtime,
+                    Some(account_id),
+                    direct_api.keystore(),
+                ) {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: "account_unavailable",
+                        message: "Direct API account credential is missing or does not match the registered key".to_string(),
+                    });
+                }
+                if let Some(runtime) =
+                    crate::direct_api::DirectApiRuntime::from_harness(canonical_runtime)
+                    && let Err(err) = direct_api.verified_rates(runtime, model)
+                {
+                    return Ok(Err(err));
+                }
+                db.upsert_verified_direct_api_binding(&bid, &body, &auth)
+                    .map(Ok)
+            })
+            .await;
+            return Some(match res {
+                Ok(Ok(v)) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(Err(err)) => {
+                    use crate::direct_api::DirectApiErrorDetails as _;
+                    json_error_opts(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        err.code(),
+                        err.message(),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         let bid = binding_id.to_string();
         let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
@@ -5485,21 +5596,32 @@ async fn handle_bot_subroute(
         && *method == Method::POST
     {
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
             ctx.actor.to_string()
         };
         let res = run_db(ctx.db, move |db| {
-            db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            if approver_is_owner {
+                db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            } else {
+                db.approve_bot_approval_only_unsigned(&bot_id, &approval_id, &actor)
+            }
         })
         .await;
         return Some(match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -5546,6 +5668,7 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
@@ -5555,7 +5678,7 @@ async fn handle_bot_subroute(
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();
         let res = run_db(ctx.db, move |db| {
-            db.consume_bot_approval_cas(ConsumeBotApprovalInput {
+            let input = ConsumeBotApprovalInput {
                 bot_id: &bot_id,
                 approval_id: &approval_id,
                 decision: &decision,
@@ -5565,7 +5688,12 @@ async fn handle_bot_subroute(
                 expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
                 actor: &actor,
-            })
+            };
+            if approver_is_owner {
+                db.consume_bot_approval_cas(input)
+            } else {
+                db.consume_bot_approval_cas_unsigned(input)
+            }
         })
         .await;
         return Some(match res {
@@ -5584,10 +5712,16 @@ async fn handle_bot_subroute(
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -6018,12 +6152,23 @@ async fn handle_bot_subroute(
             let bid_check = bot_id.clone();
             let sel_prov_check = selection.as_ref().map(|s| s.provider.clone());
             let body_check = body.clone();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let data_dir_check = ctx.data_dir.to_path_buf();
+            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             match run_db(ctx.db, move |db| {
-                crate::bot_chat_runner::bot_direct_message_provider_rejection(
+                let probe_data = direct_api.probe_snapshot(
+                    Some(db),
+                    Some(&data_dir_check),
+                    Some(direct_api.keystore()),
+                );
+                let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+                crate::bot_chat_runner::bot_direct_message_provider_rejection_with_probe(
                     db,
                     &bid_check,
                     sel_prov_check.as_deref(),
                     &body_check,
+                    &probe,
+                    is_owner,
                 )
             })
             .await
@@ -6044,11 +6189,39 @@ async fn handle_bot_subroute(
                     || body.get("input").and_then(|v| v.get("effort")).is_some())
             {
                 let bid_lookup = bot_id.clone();
+                let direct_api_effort = Arc::clone(&ctx.state.direct_api);
+                let data_dir_effort = ctx.data_dir.to_path_buf();
                 let resolved_pair = match run_db(ctx.db, move |db| {
+                    let probe_data = direct_api_effort.probe_snapshot(
+                        Some(db),
+                        Some(&data_dir_effort),
+                        Some(direct_api_effort.keystore()),
+                    );
+                    let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+                    match crate::bot_chat_runner::direct_api_selection_gate_with_probe(
+                        db,
+                        &bid_lookup,
+                        None,
+                        &probe,
+                    )? {
+                        crate::bot_chat_runner::BotSelectionGate::DirectApi(_) => {
+                            return Ok(None);
+                        }
+                        crate::bot_chat_runner::BotSelectionGate::Unavailable(
+                            capability,
+                            reason,
+                        ) => {
+                            return Err(crate::bot_chat_runner::direct_api_unavailable_db_error(
+                                capability, reason,
+                            ));
+                        }
+                        crate::bot_chat_runner::BotSelectionGate::InstalledConflict
+                        | crate::bot_chat_runner::BotSelectionGate::Unchanged => {}
+                    }
                     match crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup) {
                         Ok((provider, model, _)) => Ok(Some((provider, model))),
                         Err(af_desk_db::DbError::Conflict {
-                            code: "provider_disabled",
+                            code: "provider_disabled" | "provider_contract_unsupported",
                             ..
                         }) => Ok(None),
                         Err(err) => Err(err),
@@ -6531,6 +6704,68 @@ async fn handle_bot_subroute(
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
+    }
+
+    if tail == "direct-api-budget" && matches!(*method, Method::GET | Method::PUT) {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(json_no_store_response(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the Desk owner can manage direct API budgets.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        if *method == Method::GET {
+            let bid = bot_id.clone();
+            let res = run_db(ctx.db, move |db| {
+                af_desk_db::DirectApiCallLedger::direct_api_budget(db, &bid)
+            })
+            .await;
+            return Some(json_no_store_response(match res {
+                Ok(snapshot) => json_response_opts(
+                    StatusCode::OK,
+                    &direct_api_budget_json(&snapshot),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            }));
+        }
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(json_no_store_response(*r)),
+        };
+        let (cap_micro_usd, active, expected_revision) = match parse_direct_api_budget_put(&body) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                return Some(json_no_store_response(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    af_desk_db::DIRECT_API_INVALID_BUDGET,
+                    msg,
+                )));
+            }
+        };
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            af_desk_db::DirectApiCallLedger::set_direct_api_budget(
+                db,
+                &bid,
+                cap_micro_usd,
+                active,
+                expected_revision,
+            )
+        })
+        .await;
+        return Some(json_no_store_response(match res {
+            Ok(snapshot) => json_response_opts(
+                StatusCode::OK,
+                &direct_api_budget_json(&snapshot),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        }));
     }
 
     if tail == "binding" && matches!(*method, Method::PUT | Method::POST) {
@@ -7477,13 +7712,24 @@ async fn handle_bot_subroute(
                 Err(r) => return Some(*r),
             };
             let bid = bot_id.clone();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                if let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
+                let probe_data = direct_api.probe_snapshot(
+                    Some(db),
+                    Some(&data_dir),
+                    Some(direct_api.keystore()),
+                );
+                let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+                if let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection_with_probe(
                     db,
                     &bid,
                     None,
                     crate::providers::BotTurnContext::Routine,
                     None,
+                    &probe,
+                    is_owner,
                 )? {
                     return Err(agy_ro_conflict(&err));
                 }
@@ -8365,11 +8611,16 @@ mod tests {
             .expect("payloadSha256")
             .to_string();
         let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
+        let action_class = gate["actionClass"]
+            .as_str()
+            .expect("actionClass")
+            .to_string();
 
         assert!(
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8393,7 +8644,7 @@ mod tests {
             data_dir: &data_dir,
             host_state: &host_state,
             ingress_mode: &ingress,
-            actor: "owner-human",
+            actor: "desktop_owner:local-human",
             install_token: "tok",
             version: "0.1.0",
             port: 0,
@@ -8411,12 +8662,13 @@ mod tests {
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         let body: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(body["status"], "approved");
-        assert_eq!(body["approvedBy"], "owner-human");
+        assert_eq!(body["approvedBy"], "desktop_owner:local-human");
 
         let consumed = db
             .consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8428,6 +8680,7 @@ mod tests {
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",

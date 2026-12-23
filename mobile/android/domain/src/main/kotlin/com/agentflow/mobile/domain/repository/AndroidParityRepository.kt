@@ -89,6 +89,12 @@ interface SessionParityRepository {
         reason: String?,
         nowEpochMs: Long,
     ): Result<SessionToolApproval>
+    suspend fun respondToQuestion(
+        host: HostProfile,
+        sessionId: String,
+        requestId: String,
+        answers: Map<String, List<String>>,
+    ): Result<Unit>
 }
 
 interface AfParityRepository {

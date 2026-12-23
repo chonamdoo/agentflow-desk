@@ -179,6 +179,7 @@ pub struct ServerState {
     pub lsp_manager: Arc<LspManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
+    pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -365,6 +366,11 @@ impl ServerState {
             self.shutdown_tx.subscribe(),
         );
         supervisor.set_attach_supervisor(self.af_attach.clone());
+        supervisor.set_utility_executor(Some(crate::utility_model::make_utility_executor(
+            Arc::clone(db),
+            Arc::clone(&self.batch3_state),
+            dir.clone(),
+        )));
         supervisor.spawn();
         self.batch3_state
             .set_factory_supervisor(Some(Arc::clone(&supervisor)));
@@ -443,9 +449,16 @@ impl ServerState {
         } else {
             DeskServerLock::acquire(&config.lock_home)?
         });
+        let direct_api = Arc::new(crate::direct_api::DirectApiRuntimeState::default());
         let (db, data_dir) = match config.data_dir.as_ref() {
             Some(dir) => {
                 let db_path = dir.join("agentflow.db");
+                if db_path.is_file() {
+                    af_desk_db::migrate::refuse_unknown_migrations(
+                        &db_path,
+                        config.migrations_dir.as_deref(),
+                    )?;
+                }
                 if config.host_mode == HostMode::Normal
                     && config.legacy_upstream.is_none()
                     && db_path.is_file()
@@ -487,9 +500,13 @@ impl ServerState {
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = af_desk_db::AutomationGuardAdmissionStore::reconcile_orphaned_automation_runs_on_boot(&opened)?;
                     let _ = af_desk_db::DirectApiCallLedger::reconcile_direct_api_calls_on_boot(
                         &opened,
                     )?;
+                    direct_api.mark_boot_reconciled(true);
+                    direct_api.refresh_schema_ready(&opened);
+                    direct_api.refresh_vault_accessible(Some(dir.as_path()), None);
                     let _ = opened.expire_pending_session_tool_approvals(
                         false,
                         "server_restarted",
@@ -667,6 +684,8 @@ impl ServerState {
         batch2_inner.usage_cache = Arc::clone(&usage_cache);
         batch2_inner.active_account_turns = Arc::clone(&active_account_turns);
         batch2_inner.logging_out_accounts = Arc::clone(&logging_out_accounts);
+        batch2_inner.direct_api = Arc::clone(&direct_api);
+        batch2_inner.direct_api_lock = direct_api.account_lock();
         #[cfg(any(test, feature = "test-support"))]
         if let Some(raw_manifest) = test_hooks.personal_release_manifest.as_deref() {
             batch2_inner
@@ -706,6 +725,7 @@ impl ServerState {
             usage_cache: Arc::clone(&usage_cache),
             active_account_turns: Arc::clone(&active_account_turns),
             logging_out_accounts: Arc::clone(&logging_out_accounts),
+            direct_api: Arc::clone(&direct_api),
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
@@ -969,6 +989,18 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+                if config.host_mode == HostMode::Normal
+                    && config.legacy_upstream.is_none()
+                    && std::env::var("AFDESK_DISABLE_PR_FEEDBACK_POLL").as_deref() != Ok("1")
+                {
+                    crate::session_pr_feedback::spawn_session_pr_feedback_poller(
+                        Arc::clone(sched_db),
+                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch4_state),
+                        dir.clone(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
             }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
@@ -1049,7 +1081,10 @@ impl ServerState {
         } else {
             None
         };
-        let af_cli_probe = Arc::new(AfCliCapabilityProbe::new(data_dir.clone()));
+        let af_cli_probe = Arc::new(
+            AfCliCapabilityProbe::new(data_dir.clone())
+                .with_publish_isolation(publish_credential.is_some()),
+        );
         Ok(Self {
             config,
             auth,
@@ -1082,6 +1117,7 @@ impl ServerState {
             lsp_manager,
             qa_browser,
             live_browser,
+            direct_api,
             executed_startup_steps,
             shutdown_tx,
             resume_deadline_tx,
@@ -1401,6 +1437,61 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn direct_api_state(&self) -> &Arc<crate::direct_api::DirectApiRuntimeState> {
+        &self.state.direct_api
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_transport(
+        &self,
+        transport: Arc<dyn crate::direct_api::DirectApiTransport>,
+    ) {
+        self.state.direct_api.set_test_transport(transport);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_pricing(
+        &self,
+        pricing: Arc<dyn crate::direct_api::DirectApiPricingCatalog>,
+    ) {
+        self.state.direct_api.set_test_pricing(pricing);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_key_provider(
+        &self,
+        keys: Option<Arc<dyn crate::direct_api::DirectApiKeyProvider>>,
+    ) {
+        self.state.direct_api.set_test_key_provider(keys);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_runtime_enabled(
+        &self,
+        runtime: crate::direct_api::DirectApiRuntime,
+        enabled: bool,
+    ) {
+        self.state
+            .direct_api
+            .set_test_runtime_enabled(runtime, enabled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_vault_accessible(&self, accessible: Option<bool>) {
+        self.state.direct_api.set_test_vault_accessible(accessible);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_schema_ready(&self, ready: Option<bool>) {
+        self.state.direct_api.set_test_schema_ready(ready);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_boot_reconciled(&self, reconciled: bool) {
+        self.state.direct_api.set_test_boot_reconciled(reconciled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_mobile_push_config_override(
         &self,
         cfg: Option<crate::routes_batch3::mobile_parity::PushConfig>,
@@ -1556,6 +1647,49 @@ impl RunningServer {
             .batch3_state
             .completion_checks
             .set_capability_enabled(enabled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_utility_model_outcome(
+        &self,
+        outcome: Option<Result<String, &'static str>>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        struct TestUtilityExec {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            outcome: Result<String, &'static str>,
+        }
+        impl crate::utility_model::UtilityModelExecutor for TestUtilityExec {
+            fn execute<'a>(
+                &'a self,
+                _provider: &'a str,
+                _model: Option<&'a str>,
+                _request: &'a crate::utility_model::UtilityModelRequest,
+            ) -> crate::utility_model::UtilityModelFuture<'a> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let res = match &self.outcome {
+                    Ok(text) => Ok(text.clone()),
+                    Err("timeout") => Err(crate::utility_model::UtilityModelError::Timeout),
+                    Err(code) => Err(crate::utility_model::UtilityModelError::Failed(
+                        (*code).to_string(),
+                    )),
+                };
+                Box::pin(async move { res })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exec = outcome.map(|o| {
+            Arc::new(TestUtilityExec {
+                calls: Arc::clone(&calls),
+                outcome: o,
+            }) as Arc<dyn crate::utility_model::UtilityModelExecutor>
+        });
+        *self
+            .state
+            .batch3_state
+            .test_utility_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = exec;
+        calls
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4013,6 +4147,11 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
             },
         )
+        .with_direct_api(state.direct_api.probe_snapshot(
+            state.db.as_deref(),
+            state.data_dir.as_deref(),
+            Some(state.direct_api.keystore()),
+        ))
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {

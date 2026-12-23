@@ -15,6 +15,7 @@ pub mod mobile_crypto;
 pub mod mobile_parity;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
+pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
@@ -118,6 +119,9 @@ pub struct Batch3State {
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_provider_exec_env: Mutex<Option<crate::providers::drivers::TestProviderExecEnv>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_utility_executor:
+        Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub(crate) report_mcp_host: Option<Arc<crate::self_improvement::report_mcp::ReportMcpHost>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
@@ -163,6 +167,7 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

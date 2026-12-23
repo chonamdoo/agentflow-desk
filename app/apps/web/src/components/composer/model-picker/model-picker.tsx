@@ -15,6 +15,7 @@ import {
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { isCustom, withCustomModels } from "./custom";
@@ -72,6 +73,7 @@ export interface ModelPickerProps {
   effort?: boolean;
   disabled?: boolean;
   placeholder?: string;
+  emptyState?: { message: string; hideConnectShortcut?: boolean };
   /** Extra actions under the picker, e.g. "Use the project default". */
   footer?: (close: () => void) => ReactNode;
   /** Open with the model picker shortcut (one picker per screen should set this). */
@@ -100,6 +102,7 @@ export function ModelPicker({
   effort: offerEffort = true,
   disabled,
   placeholder = "Choose a model",
+  emptyState,
   footer,
   shortcut: listen,
   align = "start",
@@ -154,6 +157,7 @@ export function ModelPicker({
   const showColumn = offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
+  const { t } = useI18n();
   const refreshIds =
     tab?.kind === "provider"
       ? [tab.id]
@@ -163,8 +167,8 @@ export function ModelPicker({
       ? {
           label:
             tab?.kind === "provider"
-              ? `Refresh ${tab.provider.displayName}'s models`
-              : "Refresh every provider's models",
+              ? t("models.refreshNamed", { name: tab.provider.displayName })
+              : t("models.refreshAll"),
           busy: models.refreshing,
           onRefresh: () => void models.refresh(refreshIds),
         }
@@ -345,15 +349,20 @@ export function ModelPicker({
       >
         {openTabs.length === 0 ? (
           <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground">
-            <p>No providers are connected. Check that the runner is running.</p>
-            <button
-              type="button"
-              data-testid="model-picker-connect-shortcut"
-              onClick={() => navigateToConnection("setup")}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
-            >
-              Connect provider <ArrowRight className="size-3" aria-hidden />
-            </button>
+            <p data-testid="model-picker-empty-message">
+              {emptyState?.message ??
+                "No providers are connected. Check that the runner is running."}
+            </p>
+            {!emptyState?.hideConnectShortcut && (
+              <button
+                type="button"
+                data-testid="model-picker-connect-shortcut"
+                onClick={() => navigateToConnection("setup")}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                Connect provider <ArrowRight className="size-3" aria-hidden />
+              </button>
+            )}
           </div>
         ) : (
           <div className="flex h-80 max-sm:h-auto max-sm:flex-col">

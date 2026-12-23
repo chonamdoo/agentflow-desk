@@ -20,7 +20,7 @@ use super::policy::{
     evaluate_selection_conflict, verify_turn_pin,
 };
 use super::pricing::{
-    DirectApiPricingCatalog, compute_max_reservation_micro_usd, pricing_unavailable,
+    DirectApiPricingCatalog, compute_max_reservation_micro_usd, lookup_verified_rates,
 };
 use super::transport::{
     DirectApiHttpRequest, DirectApiHttpResponse, DirectApiTransport, DirectApiTransportError,
@@ -388,12 +388,7 @@ impl DirectApiExecutor for DirectApiCallExecutor {
                 self.capability_gate.as_ref(),
             )
             .await?;
-            let rates = self
-                .pricing
-                .lookup_rates(call.runtime, &call.model)
-                .ok_or_else(|| {
-                    pricing_unavailable("No verified pricing rates for runtime/model")
-                })?;
+            let rates = lookup_verified_rates(self.pricing.as_ref(), call.runtime, &call.model)?;
             if let Some(pin) = call.turn_pin.as_ref()
                 && pin.rate_revision != rates.rate_revision
             {

@@ -79,6 +79,7 @@ import {
   postControlHandoff,
   postCreateBot,
   postCreateBotRoom,
+  postStopBotConversation,
   postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
@@ -96,6 +97,9 @@ import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import { useBotConversationSendStore } from "@/stores/bot-conversation-send";
+import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
+import { useBotDraftSendError } from "@/stores/bot-drafts";
 import {
   getComposerDraftAuthEpoch,
   sameDraftScope,
@@ -511,6 +515,8 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
+  const displayedDispatchError = dispatchError ?? activeBotSendError;
   const libraryEntries = effectiveSelectedBotId
     ? scopedLibrary?.botId === effectiveSelectedBotId
       ? scopedLibrary.entries
@@ -1362,6 +1368,48 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
+  const handleStopBotConversation = useCallback(
+    async (botId: string, conversationId: string): Promise<boolean> => {
+      const authEpoch = pageAuthEpochRef.current;
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      const trimmedBotId = botId.trim();
+      const trimmedConversationId = conversationId.trim();
+      if (!trimmedBotId || !trimmedConversationId) return false;
+      const isSameScope = () => {
+        if (
+          selectedRoomIdRef.current !== null ||
+          effectiveSelectedBotIdRef.current !== trimmedBotId
+        ) {
+          return false;
+        }
+        const currentConversationId =
+          botTranscriptsRef.current[trimmedBotId]?.conversationId?.trim() ?? null;
+        return !currentConversationId || currentConversationId === trimmedConversationId;
+      };
+      if (mountedRef.current && isSameScope()) {
+        setDispatchError(null);
+      }
+      const result = await postStopBotConversation(trimmedBotId, trimmedConversationId);
+      if (authEpoch !== getComposerDraftAuthEpoch()) return false;
+      if (!result.ok) {
+        if (result.statusCode === 401) {
+          useConnectionStore.getState().setAuth("unauthorized");
+          return false;
+        }
+        if (mountedRef.current && isSameScope()) {
+          setDispatchError(result.error);
+        }
+        return false;
+      }
+      if (mountedRef.current && isSameScope()) {
+        triggerRefresh();
+      }
+      return true;
+    },
+    [triggerRefresh],
+  );
+
   const handleStopRoom = useCallback(
     (roomId: string, turnSeq?: number) => {
       setDispatchError(null);
@@ -1469,9 +1517,13 @@ function ScopedBotsPage({
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
         upload?.clientMessageId ??
+        useBotConversationSendStore.getState().pending.find((send) => send.botId === botId)
+          ?.clientMessageId ??
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+      const stopSendToken = useBotConversationStopStore.getState().beginSend(botId);
+      let ownAnswer: BotChatMessageRow | null = null;
       try {
         const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
@@ -1484,6 +1536,7 @@ function ScopedBotsPage({
         });
         if (outcome.kind === "chat") {
           const chatResult = outcome.result;
+          ownAnswer = chatResult.assistantMessage;
           if (mountedRef.current) {
             const currentTranscript =
               botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
@@ -1510,10 +1563,7 @@ function ScopedBotsPage({
           }
           return false;
         }
-        if (!mountedRef.current) return false;
         if (outcome.kind === "error") {
-          setDispatchError(outcome.error);
-          if (!outcome.fromChat) return false;
           return {
             ok: false,
             error: outcome.error,
@@ -1532,6 +1582,9 @@ function ScopedBotsPage({
         }
         return true;
       } finally {
+        useBotConversationStopStore
+          .getState()
+          .endSend(stopSendToken, authEpoch === getComposerDraftAuthEpoch() ? ownAnswer : null);
         if (mountedRef.current) {
           setBotRunBusy(botId, false);
         } else {
@@ -1641,7 +1694,7 @@ function ScopedBotsPage({
 
   useLayoutEffect(() => {
     const el = dispatchErrorRef.current;
-    if (!dispatchError || !el) {
+    if (!displayedDispatchError || !el) {
       setDispatchErrorOverflow(false);
       setDispatchErrorOpen(false);
       return;
@@ -1651,7 +1704,7 @@ function ScopedBotsPage({
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [dispatchError]);
+  }, [displayedDispatchError]);
 
   const estopBusyRef = useRef(false);
   const handleToggleEstop = useCallback(
@@ -1967,7 +2020,7 @@ function ScopedBotsPage({
           )}
         </div>
       </div>
-      {dispatchError ? (
+      {displayedDispatchError ? (
         <div
           data-keep-focus
           className="flex shrink-0 items-start gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s1u)]"
@@ -1979,7 +2032,7 @@ function ScopedBotsPage({
             data-testid="bots-dispatch-error"
             className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
           >
-            {dispatchError}
+            {displayedDispatchError}
           </div>
           {dispatchErrorOverflow ? (
             <Button
@@ -2121,6 +2174,7 @@ function ScopedBotsPage({
             liveComputerFrame={liveComputerFrame}
             liveComputerConnected={liveComputerConnected}
             onToggleBotState={handleToggleBotState}
+            onStopBotConversation={handleStopBotConversation}
             onDeleteBot={handleDeleteBot}
             focusBotTrigger={botFocusNonce}
             botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
@@ -2415,7 +2469,7 @@ function ScopedBotsPage({
           </form>
         </ActionSheetDialog>
         <ActionSheetDialog
-          open={dispatchErrorOpen && dispatchError !== null}
+          open={dispatchErrorOpen && displayedDispatchError !== null}
           onOpenChange={setDispatchErrorOpen}
           testId="bots-dispatch-error-dialog"
           title="운영 오류"
@@ -2425,7 +2479,7 @@ function ScopedBotsPage({
             readOnly
             aria-label="운영 오류 전체 내용"
             data-testid="bots-dispatch-error-text"
-            value={dispatchError ?? ""}
+            value={displayedDispatchError ?? ""}
             className="h-[50dvh] resize-none field-sizing-fixed text-xs wrap-anywhere"
           />
         </ActionSheetDialog>

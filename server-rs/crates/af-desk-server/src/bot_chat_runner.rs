@@ -926,6 +926,31 @@ pub enum BotSelectionGate {
         af_protocol::capabilities::CapabilityId,
         af_protocol::capabilities::CapabilityUnavailableReason,
     ),
+    DirectApi(crate::direct_api::DirectApiRuntime),
+}
+
+struct InstalledBotTarget;
+
+struct DirectApiTarget {
+    runtime: crate::direct_api::DirectApiRuntime,
+    model: String,
+    account_id: String,
+    binding_generation: i64,
+    key_generation: i64,
+}
+
+enum BotExecutionTarget {
+    Installed(InstalledBotTarget),
+    DirectApi(DirectApiTarget),
+}
+
+const DIRECT_API_MAX_ROUNDS: u32 = 8;
+const DIRECT_API_MAX_TOOL_CALLS: usize = 16;
+const DIRECT_API_MAX_OUTPUT_TOKENS: u32 = 1024;
+const DIRECT_API_TURN_DEADLINE: Duration = Duration::from_secs(120);
+
+fn direct_api_runtime_from_harness(raw: &str) -> Option<crate::direct_api::DirectApiRuntime> {
+    crate::direct_api::DirectApiRuntime::from_harness(raw)
 }
 
 pub fn binding_selection_conflict_error() -> DbError {
@@ -935,10 +960,31 @@ pub fn binding_selection_conflict_error() -> DbError {
     }
 }
 
+pub fn direct_api_owner_only_error() -> DbError {
+    DbError::Forbidden {
+        code: "direct_api_owner_only_required",
+        message: "Direct API runtimes are restricted to interactive owner chat".to_string(),
+    }
+}
+
 pub fn direct_api_selection_gate(
     db: &DeskDb,
     bot_id: &str,
     disabled: Option<&[String]>,
+) -> Result<BotSelectionGate, DbError> {
+    direct_api_selection_gate_with_probe(
+        db,
+        bot_id,
+        disabled,
+        &crate::capability::ProbeCtx::default(),
+    )
+}
+
+pub(crate) fn direct_api_selection_gate_with_probe(
+    db: &DeskDb,
+    bot_id: &str,
+    disabled: Option<&[String]>,
+    probe: &crate::capability::ProbeCtx<'_>,
 ) -> Result<BotSelectionGate, DbError> {
     let selection = match db.bot_runtime_selection(bot_id)? {
         af_desk_db::direct_api_binding::BotRuntimeSelection::Unchanged => {
@@ -973,7 +1019,7 @@ pub fn direct_api_selection_gate(
     af_protocol::policy::provider_decision(&selection.harness, disabled)
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
     if let Some((capability, reason)) =
-        crate::capability::direct_api_runtime_unavailable(&selection.harness)
+        crate::capability::direct_api_runtime_unavailable_with_probe(&selection.harness, probe)
     {
         return Ok(BotSelectionGate::Unavailable(capability, reason));
     }
@@ -989,6 +1035,9 @@ pub fn direct_api_selection_gate(
     if selection.conflict {
         return Err(binding_selection_conflict_error());
     }
+    if let Some(runtime) = direct_api_runtime_from_harness(&selection.harness) {
+        return Ok(BotSelectionGate::DirectApi(runtime));
+    }
     Err(DbError::Conflict {
         code: "provider_contract_unsupported",
         message: format!(
@@ -998,7 +1047,7 @@ pub fn direct_api_selection_gate(
     })
 }
 
-fn direct_api_unavailable_db_error(
+pub(crate) fn direct_api_unavailable_db_error(
     capability: af_protocol::capabilities::CapabilityId,
     reason: af_protocol::capabilities::CapabilityUnavailableReason,
 ) -> DbError {
@@ -1028,6 +1077,10 @@ fn gated_bot_provider(
         BotSelectionGate::Unavailable(capability, reason) => {
             Err(direct_api_unavailable_db_error(capability, reason))
         }
+        BotSelectionGate::DirectApi(_) => Err(DbError::Conflict {
+            code: "provider_contract_unsupported",
+            message: "Direct API runtimes do not use installed CLI provider resolution".to_string(),
+        }),
     }
 }
 
@@ -1184,9 +1237,43 @@ fn bot_provider_rejection_for_bot(
     provider_override: Option<&str>,
     context: BotTurnContext,
     room_id: Option<&str>,
+    probe: &crate::capability::ProbeCtx<'_>,
+    is_owner: bool,
 ) -> Result<Option<ProviderError>, DbError> {
     let bid = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
-    let provider_id = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
+    let trimmed_override = provider_override.map(str::trim).filter(|s| !s.is_empty());
+    match direct_api_selection_gate_with_probe(db, bid, None, probe)? {
+        BotSelectionGate::DirectApi(target_runtime) => {
+            if let Some(ov) = trimmed_override
+                && direct_api_runtime_from_harness(ov) != Some(target_runtime)
+            {
+                return Err(binding_selection_conflict_error());
+            }
+            if !is_owner || !matches!(context, BotTurnContext::Direct) {
+                return Err(direct_api_owner_only_error());
+            }
+            return Ok(None);
+        }
+        BotSelectionGate::InstalledConflict => return Err(binding_selection_conflict_error()),
+        BotSelectionGate::Unavailable(capability, reason) => {
+            let err = direct_api_unavailable_db_error(capability, reason);
+            let DbError::CapabilityUnavailable {
+                capability,
+                reason,
+                message,
+            } = err
+            else {
+                return Err(err);
+            };
+            return Ok(Some(ProviderError::CapabilityUnavailable {
+                capability,
+                reason,
+                message,
+            }));
+        }
+        BotSelectionGate::Unchanged => {}
+    }
+    let provider_id = match trimmed_override {
         Some(p) => p.to_string(),
         None => match resolve_bot_provider(db, bid) {
             Ok((id, _, _)) => id,
@@ -1212,6 +1299,27 @@ fn bot_provider_rejection_for_bot(
     Ok(gate_bot_turn(db.data_dir(), bot, Some(&provider_id), context, cwd_kind).rejection)
 }
 
+pub(crate) fn bot_turn_provider_rejection_with_probe(
+    db: &DeskDb,
+    bot_id: &str,
+    provider_override: Option<&str>,
+    context: BotTurnContext,
+    room_id: Option<&str>,
+    probe: &crate::capability::ProbeCtx<'_>,
+    is_owner: bool,
+) -> Result<Option<ProviderError>, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        room_id,
+        probe,
+        is_owner,
+    )
+}
+
 pub fn bot_turn_provider_rejection(
     db: &DeskDb,
     bot_id: &str,
@@ -1219,22 +1327,65 @@ pub fn bot_turn_provider_rejection(
     context: BotTurnContext,
     room_id: Option<&str>,
 ) -> Result<Option<ProviderError>, DbError> {
-    let bot = db.get_bot(bot_id)?;
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, room_id)
+    bot_turn_provider_rejection_with_probe(
+        db,
+        bot_id,
+        provider_override,
+        context,
+        room_id,
+        &crate::capability::ProbeCtx::default(),
+        false,
+    )
 }
 
-pub fn bot_direct_message_provider_rejection(
+fn body_is_non_owner_direct_origin(body: &Value) -> bool {
+    body.get("originClass")
+        .is_some_and(|v| !v.is_null() && v != "owner")
+        || [
+            "senderBotId",
+            "authorBotId",
+            "handoff",
+            "completionId",
+            "parentInvocationId",
+            "delegatedBy",
+            "delegationId",
+        ]
+        .iter()
+        .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
+}
+
+pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     db: &DeskDb,
     bot_id: &str,
     provider_override: Option<&str>,
     body: &Value,
+    probe: &crate::capability::ProbeCtx<'_>,
+    is_owner: bool,
 ) -> Result<Option<ProviderError>, DbError> {
     let mut bot = db.get_bot(bot_id)?;
     if body.get("visualDecision").is_some() {
         bot["writeMode"] = json!("read_only");
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None)
+    let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
+    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+}
+
+#[cfg(test)]
+pub fn bot_direct_message_provider_rejection(
+    db: &DeskDb,
+    bot_id: &str,
+    provider_override: Option<&str>,
+    body: &Value,
+) -> Result<Option<ProviderError>, DbError> {
+    bot_direct_message_provider_rejection_with_probe(
+        db,
+        bot_id,
+        provider_override,
+        body,
+        &crate::capability::ProbeCtx::default(),
+        false,
+    )
 }
 
 #[derive(Clone)]
@@ -1863,6 +2014,9 @@ pub(crate) fn bot_db_error(err: DbError) -> CliTurnError {
         | DbError::Forbidden { code, message }
         | DbError::InvalidInput { code, message }
         | DbError::NotFound { code, message } => CliTurnError::new(code, message),
+        DbError::CapabilityUnavailable { message, .. } => {
+            CliTurnError::new("capability_unavailable", message)
+        }
         _ => CliTurnError::new("bot_chat_db_error", "봇 대화 기록을 처리할 수 없습니다."),
     }
 }
@@ -7411,6 +7565,562 @@ pub(crate) enum BotTurnOutcome {
     Deferred { reason: PowerGateDeferReason },
 }
 
+struct DirectApiAbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for DirectApiAbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn direct_api_tool_defs() -> Vec<crate::direct_api::DirectApiToolDef> {
+    vec![crate::direct_api::DirectApiToolDef {
+        name: "bot_status".to_string(),
+        description: "Return read-only metadata for the active bot.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+    }]
+}
+
+fn validate_direct_api_tool_args(args: &Value) -> Result<(), CliTurnError> {
+    let Some(obj) = args.as_object() else {
+        return Err(CliTurnError::new(
+            "invalid_tool_call",
+            "Direct API tool arguments must be a JSON object",
+        ));
+    };
+    if !obj.is_empty() {
+        return Err(CliTurnError::new(
+            "invalid_tool_call",
+            "bot_status does not accept arguments",
+        ));
+    }
+    Ok(())
+}
+
+fn redact_direct_api_text(raw: &str) -> String {
+    match inspect_chat_markdown_for_persistence(raw) {
+        SecretVerdict::Clean => raw.to_string(),
+        SecretVerdict::Sensitive { .. } | SecretVerdict::Indeterminate { .. } => {
+            redact_sensitive_text_untruncated(raw)
+        }
+    }
+}
+
+async fn resolve_bot_execution_target(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+) -> Result<BotExecutionTarget, CliTurnError> {
+    let bot_id = turn.bot_id().to_owned();
+    let direct_api = Arc::clone(&runtime.state.direct_api);
+    let data_dir = runtime.data_dir.clone();
+    let is_direct_origin = matches!(turn.origin, BotChatOrigin::Direct);
+    let is_owner = turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
+        && turn.initiator_kind == UsageInitiatorKind::Owner
+        && turn.memory_boundary == MemoryInjectionBoundary::DirectOwner
+        && is_direct_origin;
+    let visual_decision = turn.visual_decision;
+    let has_delegation = turn.delegation.is_some();
+    let model_selection = turn.model_selection.clone();
+
+    run_db(&runtime.db, move |db| {
+        let probe_data =
+            direct_api.probe_snapshot(Some(db), Some(&data_dir), Some(direct_api.keystore()));
+        let probe = crate::capability::ProbeCtx::default().with_direct_api(probe_data);
+        let target_runtime = match direct_api_selection_gate_with_probe(db, &bot_id, None, &probe)?
+        {
+            BotSelectionGate::Unchanged => {
+                return Ok(BotExecutionTarget::Installed(InstalledBotTarget));
+            }
+            BotSelectionGate::InstalledConflict => return Err(binding_selection_conflict_error()),
+            BotSelectionGate::Unavailable(capability, reason) => {
+                return Err(direct_api_unavailable_db_error(capability, reason));
+            }
+            BotSelectionGate::DirectApi(rt) => rt,
+        };
+        if !is_owner {
+            return Err(direct_api_owner_only_error());
+        }
+        if visual_decision {
+            return Err(DbError::InvalidInput {
+                code: "invalid_visual_decision",
+                message: "Direct API runtimes do not support visual decision turns".to_string(),
+            });
+        }
+        if has_delegation {
+            return Err(DbError::Conflict {
+                code: "direct_api_delegation_unsupported",
+                message: "Direct API runtimes do not support direct delegation turns".to_string(),
+            });
+        }
+        let binding = af_desk_db::direct_api_binding::DirectApiBindingStore::load_verified_direct_api_binding(
+            db, &bot_id,
+        )?;
+        let binding_runtime = direct_api_runtime_from_harness(&binding.runtime).ok_or_else(|| {
+            DbError::Conflict {
+                code: af_desk_db::direct_api_binding::DIRECT_API_BINDING_INVALID,
+                message: "Direct API binding runtime is unsupported".to_string(),
+            }
+        })?;
+        if binding_runtime != target_runtime {
+            return Err(binding_selection_conflict_error());
+        }
+        if let Some(sel) = model_selection.as_ref() {
+            if sel.subscription_only
+                || direct_api_runtime_from_harness(&sel.provider) != Some(binding_runtime)
+            {
+                return Err(binding_selection_conflict_error());
+            }
+            let req_model = sel.model.trim();
+            if !req_model.is_empty() && req_model != binding.model {
+                return Err(binding_selection_conflict_error());
+            }
+            if let Some(req_account) = sel
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && req_account != binding.account_id
+            {
+                return Err(binding_selection_conflict_error());
+            }
+        }
+        Ok(BotExecutionTarget::DirectApi(DirectApiTarget {
+            runtime: binding_runtime,
+            model: binding.model,
+            account_id: binding.account_id,
+            binding_generation: binding.binding_generation,
+            key_generation: binding.key_generation,
+        }))
+    })
+    .await
+    .map_err(bot_db_error)
+}
+
+fn direct_api_timeout_error() -> crate::direct_api::DirectApiError {
+    crate::direct_api::DirectApiError::new(
+        "direct_api_turn_timeout",
+        504,
+        "Direct API turn exceeded its deadline",
+    )
+}
+
+fn direct_api_cancelled_before_dispatch_error() -> crate::direct_api::DirectApiError {
+    crate::direct_api::DirectApiError::new(
+        "direct_api_cancelled",
+        409,
+        "Direct API call cancelled before dispatch",
+    )
+}
+
+async fn run_direct_api_executor_call(
+    executor: &crate::direct_api::DirectApiCallExecutor,
+    call_ctx: &crate::direct_api::DirectApiCallContext,
+    request: &crate::direct_api::DirectApiRequest,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    deadline: tokio::time::Instant,
+    cancel_watch_tx: &tokio::sync::watch::Sender<bool>,
+    cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<crate::direct_api::DirectApiCallOutcome, crate::direct_api::DirectApiError> {
+    use crate::direct_api::DirectApiExecutor as _;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(direct_api_timeout_error());
+    }
+    match cancel.as_deref_mut().map(oneshot::Receiver::try_recv) {
+        Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed)) => {
+            cancel_watch_tx.send_replace(true);
+            return Err(direct_api_cancelled_before_dispatch_error());
+        }
+        Some(Err(oneshot::error::TryRecvError::Empty)) | None => {}
+    }
+    let exec_fut = executor.execute(call_ctx, request, Some(cancel_watch_rx));
+    tokio::pin!(exec_fut);
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    match cancel {
+        Some(rx) => {
+            tokio::select! {
+                biased;
+                res = &mut exec_fut => res,
+                _ = rx => {
+                    cancel_watch_tx.send_replace(true);
+                    exec_fut.await
+                }
+                () = &mut sleep => {
+                    cancel_watch_tx.send_replace(true);
+                    match exec_fut.await {
+                        Ok(outcome) => Ok(outcome),
+                        Err(_) => Err(direct_api_timeout_error()),
+                    }
+                }
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                res = &mut exec_fut => res,
+                () = &mut sleep => {
+                    cancel_watch_tx.send_replace(true);
+                    match exec_fut.await {
+                        Ok(outcome) => Ok(outcome),
+                        Err(_) => Err(direct_api_timeout_error()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn verify_direct_api_turn_pin_unchanged(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    target: &DirectApiTarget,
+    pin: &crate::direct_api::DirectApiTurnPin,
+) -> Result<(), CliTurnError> {
+    check_bot_active(runtime, turn).await?;
+    let bot_id = turn.bot_id().to_owned();
+    let expected_binding_gen = target.binding_generation.max(pin.binding_generation);
+    let expected_key_gen = target.key_generation.max(pin.key_generation);
+    let expected_account = pin.account_id.clone();
+    let expected_model = pin.model.clone();
+    let expected_runtime = target.runtime.as_str();
+    let expected_estop_epoch = pin.estop_epoch;
+    run_db(&runtime.db, move |db| {
+        let (_, _, estop_epoch) = db.get_estop_state()?;
+        if estop_epoch != expected_estop_epoch {
+            return Err(DbError::Conflict {
+                code: af_desk_db::DIRECT_API_BINDING_CHANGED,
+                message: "Direct API estop epoch changed during tool execution".to_string(),
+            });
+        }
+        let binding = af_desk_db::direct_api_binding::DirectApiBindingStore::load_verified_direct_api_binding(
+            db, &bot_id,
+        )
+        .map_err(|err| match err {
+            DbError::Conflict {
+                code:
+                    af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED | "estop_active",
+                ..
+            }
+            | DbError::Forbidden {
+                code: "direct_api_owner_only_required" | "estop_active",
+                ..
+            } => err,
+            _ => DbError::Conflict {
+                code: af_desk_db::DIRECT_API_BINDING_CHANGED,
+                message: "Direct API binding became unavailable during tool execution".to_string(),
+            },
+        })?;
+        if binding.binding_generation != expected_binding_gen
+            || binding.key_generation != expected_key_gen
+            || binding.account_id != expected_account
+            || binding.model != expected_model
+            || binding.runtime != expected_runtime
+        {
+            return Err(DbError::Conflict {
+                code: af_desk_db::DIRECT_API_BINDING_CHANGED,
+                message: "Direct API binding changed during tool execution".to_string(),
+            });
+        }
+        Ok(())
+    })
+    .await
+    .map_err(bot_db_error)
+}
+
+async fn run_direct_api_turn(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    target: DirectApiTarget,
+    mut cancel: Option<&mut oneshot::Receiver<()>>,
+    tool_events: &mut Vec<Value>,
+    before_delivery: Option<&BeforeDeliveryGate>,
+) -> Result<BotPassesOutcome, CliTurnError> {
+    use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::{
+        DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
+        DirectApiStopReason, DirectApiToolResult,
+    };
+
+    if !matches!(turn.origin, BotChatOrigin::Direct)
+        || turn.initiator_kind != UsageInitiatorKind::Owner
+        || turn.elevation_grant != af_protocol::policy::ElevationGrant::Owner
+        || turn.memory_boundary != MemoryInjectionBoundary::DirectOwner
+    {
+        return Err(bot_db_error(direct_api_owner_only_error()));
+    }
+    if turn.visual_decision {
+        return Err(CliTurnError::new(
+            "invalid_visual_decision",
+            "Direct API runtimes do not support visual decision turns",
+        ));
+    }
+    if turn.delegation.is_some() {
+        return Err(CliTurnError::new(
+            "direct_api_delegation_unsupported",
+            "Direct API runtimes do not support direct delegation turns",
+        ));
+    }
+    let executor = runtime
+        .state
+        .direct_api
+        .build_executor(
+            Arc::clone(&runtime.db),
+            runtime.data_dir.clone(),
+            runtime.state.current_host_mode(),
+            runtime.state.direct_api.keystore(),
+            runtime.state.direct_api.account_lock(),
+            Arc::clone(&runtime.state.direct_api),
+        )
+        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+
+    let (cancel_watch_tx, mut cancel_watch_rx) = tokio::sync::watch::channel(false);
+    let poll_runtime = runtime.clone();
+    let poll_estop_epoch = turn.estop_epoch;
+    let poll_target = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
+    let poll_tx = cancel_watch_tx.clone();
+    let _poll_guard = DirectApiAbortOnDrop(tokio::spawn(async move {
+        let _ = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        poll_tx.send_replace(true);
+    }));
+
+    let tools = direct_api_tool_defs();
+    let mut messages = vec![DirectApiMessage::UserText(turn.prompt.clone())];
+    let mut turn_pin: Option<crate::direct_api::DirectApiTurnPin> = None;
+    let mut seen_tool_call_ids = std::collections::HashSet::new();
+    let mut total_tool_calls = 0usize;
+    let deadline = tokio::time::Instant::now() + DIRECT_API_TURN_DEADLINE;
+
+    for call_index in 0..DIRECT_API_MAX_ROUNDS {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliTurnError::new(
+                "direct_api_turn_timeout",
+                "Direct API turn exceeded its deadline",
+            ));
+        }
+        if *cancel_watch_rx.borrow()
+            || cancel.as_deref_mut().is_some_and(|rx| {
+                matches!(
+                    rx.try_recv(),
+                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+                )
+            })
+        {
+            return Err(CliTurnError::new(
+                "direct_api_cancelled",
+                "Direct API turn was cancelled",
+            ));
+        }
+        if let Some(gate) = before_delivery
+            && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
+        {
+            return Ok(BotPassesOutcome::Deferred(reason));
+        }
+        let call_ctx = DirectApiCallContext {
+            bot_id: turn.bot_id().to_owned(),
+            turn_id: turn.message_id.clone(),
+            call_index,
+            runtime: target.runtime,
+            model: target.model.clone(),
+            account_id: target.account_id.clone(),
+            actor: "desktop_owner:local".to_string(),
+            thread_id: Some(turn.conversation_id.clone()),
+            project_id: None,
+            initiator_kind: turn.initiator_kind,
+            turn_pin: turn_pin.clone(),
+        };
+        let req = DirectApiRequest {
+            model: target.model.clone(),
+            system: None,
+            messages: messages.clone(),
+            tools: tools.clone(),
+            max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
+            max_input_tokens: None,
+        };
+        let outcome = run_direct_api_executor_call(
+            &executor,
+            &call_ctx,
+            &req,
+            cancel.as_deref_mut(),
+            deadline,
+            &cancel_watch_tx,
+            &mut cancel_watch_rx,
+        )
+        .await
+        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+        let (response, pin) = match outcome {
+            DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
+            DirectApiCallOutcome::Replayed(_) => {
+                return Err(CliTurnError::new(
+                    "direct_api_replayed",
+                    "Direct API call was already recorded",
+                ));
+            }
+            DirectApiCallOutcome::OverrunLocked(_) => {
+                return Err(CliTurnError::new(
+                    af_desk_db::DIRECT_API_BUDGET_EXCEEDED,
+                    "Direct API budget locked after overrun",
+                ));
+            }
+        };
+        turn_pin = Some(pin.clone());
+        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+            let final_text = redact_direct_api_text(&response.text);
+            return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+                text: final_text,
+                resume_rotation: None,
+            }));
+        }
+        messages.push(DirectApiMessage::Assistant {
+            text: response.text.clone(),
+            tool_calls: response.tool_calls.clone(),
+            provider_payload: response.provider_payload.clone(),
+        });
+        let mut batch_ids = std::collections::HashSet::new();
+        for tc in &response.tool_calls {
+            let call_id = tc.id.trim();
+            if call_id.is_empty()
+                || seen_tool_call_ids.contains(call_id)
+                || !batch_ids.insert(call_id.to_string())
+            {
+                return Err(CliTurnError::new(
+                    "duplicate_tool_call_id",
+                    "Direct API tool call ID is empty or duplicated",
+                ));
+            }
+            if !tools.iter().any(|def| def.name == tc.name) {
+                return Err(CliTurnError::new(
+                    "unknown_tool",
+                    format!("Unknown direct API tool: {}", tc.name),
+                ));
+            }
+            validate_direct_api_tool_args(&tc.arguments)?;
+        }
+        let mut results = Vec::with_capacity(response.tool_calls.len());
+        for tc in &response.tool_calls {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CliTurnError::new(
+                    "direct_api_turn_timeout",
+                    "Direct API turn exceeded its deadline",
+                ));
+            }
+            let call_id = tc.id.trim();
+            seen_tool_call_ids.insert(call_id.to_string());
+            total_tool_calls += 1;
+            if total_tool_calls > DIRECT_API_MAX_TOOL_CALLS {
+                return Err(CliTurnError::new(
+                    "direct_api_tool_limit_exceeded",
+                    "Direct API turn exceeded maximum tool calls",
+                ));
+            }
+            let tool_def = tools
+                .iter()
+                .find(|def| def.name == tc.name)
+                .expect("validated direct API tool");
+            let bot_id = turn.bot_id().to_owned();
+            let turn_key = turn.message_id.clone();
+            let slot = i64::try_from(total_tool_calls - 1).unwrap_or(0);
+            let tool_name = tc.name.clone();
+            let tool_args = tc.arguments.clone();
+            let tool_schema = tool_def.input_schema.clone();
+            let gate_result = run_db(&runtime.db, move |db| {
+                let registered_tools = [af_desk_db::bot_policy::RegisteredTool {
+                    tool: "bot_status".to_string(),
+                    class: af_desk_db::bot_policy::ActionClass::ReadLocal,
+                    reversible: true,
+                    route: Some(af_desk_db::bot_policy::ToolRoute::Host),
+                    schema_sha256: None,
+                    connector_id: None,
+                    guard_key: None,
+                }];
+                db.evaluate_and_gate_bot_tool_action_with_schema(
+                    af_desk_db::write_bots::ProposeBotToolInput {
+                        bot_id: &bot_id,
+                        run_id: None,
+                        step_id: None,
+                        turn_key: &turn_key,
+                        slot,
+                        tool_name: &tool_name,
+                        caller_action_class: Some(
+                            af_desk_db::bot_policy::ActionClass::ReadLocal.as_str(),
+                        ),
+                        caller_reversible: Some(true),
+                        route: af_desk_db::bot_policy::ToolRoute::Host,
+                        target: af_desk_db::bot_policy::ActionTarget {
+                            kind: af_desk_db::bot_policy::TargetKind::Bot,
+                            value: bot_id.clone(),
+                            url_sha256: None,
+                            element_sha256: None,
+                        },
+                        args: &tool_args,
+                        schema_sha256: None,
+                        tool_manifest_sha256: None,
+                        credential_id: None,
+                        amount: None,
+                        tainted: false,
+                        in_room_handoff: Some(false),
+                        registered_tools: &registered_tools,
+                        known_recipients: &[],
+                        scoped_write_external_targets: &[],
+                        allowed_repos: &[],
+                        credential_grants: &[],
+                        chain_authority_ceiling: None,
+                        channel: Some("desk"),
+                        skill_binding: None,
+                    },
+                    Some(&tool_schema),
+                )
+            })
+            .await
+            .map_err(bot_db_error)?;
+            let effect = gate_result
+                .get("effect")
+                .and_then(Value::as_str)
+                .unwrap_or("deny");
+            if effect != "allow" {
+                let reason = gate_result
+                    .get("reasonCode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool_action_denied");
+                return Err(CliTurnError::new(
+                    "tool_action_denied",
+                    format!("Direct API tool call denied: {reason}"),
+                ));
+            }
+            verify_direct_api_turn_pin_unchanged(runtime, turn, &target, &pin).await?;
+            let bot_id = turn.bot_id().to_owned();
+            let raw_output = run_db(&runtime.db, move |db| {
+                let bot = db.get_bot(&bot_id)?;
+                Ok(json!({
+                    "botId": bot["botId"],
+                    "displayName": bot["displayName"],
+                    "state": bot["state"],
+                })
+                .to_string())
+            })
+            .await
+            .map_err(bot_db_error)?;
+            let redacted_output = redact_direct_api_text(&raw_output);
+            push_activity_event(tool_events, "tool", &tc.name, call_id);
+            results.push(DirectApiToolResult {
+                call_id: call_id.to_string(),
+                wire_id: tc.wire_id.clone(),
+                name: tc.name.clone(),
+                content: redacted_output,
+            });
+        }
+        messages.push(DirectApiMessage::ToolResults(results));
+    }
+
+    Err(CliTurnError::new(
+        "direct_api_tool_limit_exceeded",
+        "Direct API turn exceeded maximum call rounds",
+    ))
+}
+
 enum BotPassesOutcome {
     Completed(BotTurnPassResult),
     Deferred(PowerGateDeferReason),
@@ -7429,6 +8139,20 @@ async fn run_bot_passes(
         && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
     {
         return Ok(BotPassesOutcome::Deferred(reason));
+    }
+    match resolve_bot_execution_target(runtime, turn).await? {
+        BotExecutionTarget::DirectApi(target) => {
+            return run_direct_api_turn(
+                runtime,
+                turn,
+                target,
+                cancel,
+                tool_events,
+                before_delivery,
+            )
+            .await;
+        }
+        BotExecutionTarget::Installed(_) => {}
     }
     if turn.visual_decision {
         return visual_decision::run(runtime, turn, cancel, tool_events).await;
@@ -9814,7 +10538,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ..SubagentPoolResolution::empty()
         };
         let agy_cursor = agy_same_pool.begin_failover("agy", Some("acc-a1"), Some("acc-a1"));
-        assert_eq!(
+        assert!(
             agy_same_pool
                 .eligible_candidates_for_turn(
                     None,
@@ -9823,10 +10547,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     BotTurnContext::Direct,
                     BotCwdKind::Isolated,
                 )
-                .iter()
-                .map(|c| c.harness.as_str())
-                .collect::<Vec<_>>(),
-            vec!["agy"]
+                .is_empty(),
+            "CONTRACTS §26.7 forbids automatic switching between accounts of one provider (#1981, #1982)"
         );
         assert!(
             agy_same_pool
@@ -12719,6 +13441,485 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             MemoryInjectionBoundary::Forbidden
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestStaticDirectApiKey(String);
+
+    impl crate::direct_api::DirectApiKeyProvider for TestStaticDirectApiKey {
+        fn load_verified_key<'a>(
+            &'a self,
+            _account_id: &'a str,
+        ) -> crate::direct_api::executor::DirectApiKeyFuture<'a> {
+            let key = self.0.clone();
+            Box::pin(async move { crate::direct_api::DirectApiSecret::new(key) })
+        }
+    }
+
+    fn seed_direct_api_unit_fixture(
+        label: &str,
+        model: &str,
+        account_id: &str,
+        bot_id: &str,
+    ) -> (PathBuf, PathBuf, Arc<DeskDb>, Arc<Batch3State>) {
+        use af_desk_db::DirectApiCallLedger as _;
+        use af_desk_db::direct_api_binding::{DirectApiBindingStore as _, direct_api_vault_ref};
+
+        let root =
+            std::env::temp_dir().join(format!("bot-direct-{label}-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let settings = json!({
+            "providers": {
+                "disabled": [],
+                "httpEndpointHosts": ["api.openai.com"],
+                "allowlist": [{
+                    "provider": "openai-responses",
+                    "model": model,
+                    "account": account_id
+                }]
+            }
+        });
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_vec(&settings).expect("encode settings"),
+        )
+        .expect("write settings");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations)).expect("open db"),
+        );
+        let vault_ref = direct_api_vault_ref(account_id);
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        db.create_bot(&json!({
+            "botId": bot_id,
+            "slug": bot_id,
+            "displayName": bot_id,
+        }))
+        .expect("create bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, vault_secret_ref, enabled, created_at, updated_at) \
+                 VALUES (?1, 'openai-responses', 'Unit Direct', 'api_key', 'host_default', ?2, 1, ?3, ?3)",
+                af_desk_db::rusqlite::params![account_id, vault_ref, now_rfc],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_account_key_generations (account_id, generation, registration_id) \
+                 VALUES (?1, 1, 'reg-unit-1')",
+                af_desk_db::rusqlite::params![account_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed account");
+        let auth = DeskDb::owner_authorization("desktop_owner:local").expect("owner auth");
+        db.upsert_verified_direct_api_binding(
+            "bind-unit-direct",
+            &json!({
+                "harness": "openai-responses",
+                "accountId": account_id,
+                "model": model,
+                "authMode": "vault_ref"
+            }),
+            &auth,
+        )
+        .expect("upsert binding");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET binding_id = 'bind-unit-direct', binding_generation = 1 WHERE bot_id = ?1",
+                [bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("attach binding");
+        db.set_direct_api_budget(bot_id, 5_000_000, true, 0)
+            .expect("set budget");
+
+        let state = Arc::new(Batch3State::default());
+        state.direct_api.mark_boot_reconciled(true);
+        state.direct_api.refresh_schema_ready(&db);
+        state.direct_api.set_test_vault_accessible(Some(true));
+        state
+            .direct_api
+            .set_test_runtime_enabled(crate::direct_api::DirectApiRuntime::OpenaiResponses, true);
+        let catalog: crate::direct_api::StaticDirectApiPricingCatalog = [(
+            crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model.to_string(),
+            af_desk_db::DirectApiTokenRates {
+                rate_revision: 1,
+                input_micro_usd_per_m: 1_000_000,
+                cache_read_micro_usd_per_m: 100_000,
+                cache_write_micro_usd_per_m: 1_000_000,
+                output_micro_usd_per_m: 2_000_000,
+                reasoning_micro_usd_per_m: 2_000_000,
+            },
+        )]
+        .into_iter()
+        .collect();
+        state.direct_api.set_test_pricing(Arc::new(catalog));
+        state
+            .direct_api
+            .set_test_key_provider(Some(Arc::new(TestStaticDirectApiKey(
+                "sk-unit-test-only".to_string(),
+            ))));
+        (root, data_dir, db, state)
+    }
+
+    #[tokio::test]
+    async fn run_direct_api_executor_call_pre_cancelled_oneshot_does_not_panic() {
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
+        use af_desk_db::DirectApiCallLedger as _;
+
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("precancel", "gpt-5", "acc-pc", "bot-pc");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let transport = crate::direct_api::LoopbackDirectApiTransport::for_loopback(
+            addr,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .expect("transport");
+        state.direct_api.set_test_transport(Arc::new(transport));
+        let executor = state
+            .direct_api
+            .build_executor(
+                Arc::clone(&db),
+                data_dir,
+                af_protocol::host_mode::HostMode::Normal,
+                state.direct_api.keystore(),
+                state.direct_api.account_lock(),
+                Arc::clone(&state.direct_api),
+            )
+            .expect("build executor");
+        let req = crate::direct_api::DirectApiRequest {
+            model: "gpt-5".to_string(),
+            system: None,
+            messages: vec![crate::direct_api::DirectApiMessage::UserText(
+                "hi".to_string(),
+            )],
+            tools: Vec::new(),
+            max_output_tokens: 64,
+            max_input_tokens: None,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for idx in 0..32u32 {
+            let call_ctx = crate::direct_api::DirectApiCallContext {
+                bot_id: "bot-pc".to_string(),
+                turn_id: format!("turn-pc-{idx}"),
+                call_index: 0,
+                runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+                model: "gpt-5".to_string(),
+                account_id: "acc-pc".to_string(),
+                actor: "desktop_owner:local".to_string(),
+                thread_id: Some("conv-pc".to_string()),
+                project_id: None,
+                initiator_kind: UsageInitiatorKind::Owner,
+                turn_pin: None,
+            };
+            let (tx, mut rx) = oneshot::channel::<()>();
+            tx.send(()).expect("send cancel");
+            let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+            let err = run_direct_api_executor_call(
+                &executor,
+                &call_ctx,
+                &req,
+                Some(&mut rx),
+                deadline,
+                &wtx,
+                &mut wrx,
+            )
+            .await
+            .expect_err("pre-cancelled call must error");
+            assert_eq!(err.code(), "direct_api_cancelled");
+            assert!(
+                db.direct_api_call(&af_desk_db::DirectApiCallId {
+                    bot_id: "bot-pc".to_string(),
+                    turn_id: format!("turn-pc-{idx}"),
+                    call_index: 0,
+                })
+                .expect("query call")
+                .is_none()
+            );
+        }
+        let call_ctx = crate::direct_api::DirectApiCallContext {
+            bot_id: "bot-pc".to_string(),
+            turn_id: "turn-pc-closed".to_string(),
+            call_index: 0,
+            runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model: "gpt-5".to_string(),
+            account_id: "acc-pc".to_string(),
+            actor: "desktop_owner:local".to_string(),
+            thread_id: Some("conv-pc".to_string()),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+            turn_pin: None,
+        };
+        let (tx, mut rx) = oneshot::channel::<()>();
+        drop(tx);
+        let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+        let err = run_direct_api_executor_call(
+            &executor,
+            &call_ctx,
+            &req,
+            Some(&mut rx),
+            deadline,
+            &wtx,
+            &mut wrx,
+        )
+        .await
+        .expect_err("dropped cancel sender must error");
+        assert_eq!(err.code(), "direct_api_cancelled");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        srv_task.abort();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_direct_api_executor_call_in_flight_deadline_marks_unknown_outcome() {
+        use crate::direct_api::DirectApiErrorDetails as _;
+        use crate::direct_api::LoopbackTransportBuilder as _;
+        use af_desk_db::DirectApiCallLedger as _;
+
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("deadline", "gpt-5", "acc-dl", "bot-dl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = Arc::clone(&release);
+        let srv_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                accepted_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                release_srv.notified().await;
+            }
+        });
+        let transport = crate::direct_api::LoopbackDirectApiTransport::for_loopback(
+            addr,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        )
+        .expect("transport");
+        state.direct_api.set_test_transport(Arc::new(transport));
+        let executor = state
+            .direct_api
+            .build_executor(
+                Arc::clone(&db),
+                data_dir,
+                af_protocol::host_mode::HostMode::Normal,
+                state.direct_api.keystore(),
+                state.direct_api.account_lock(),
+                Arc::clone(&state.direct_api),
+            )
+            .expect("build executor");
+        let call_ctx = crate::direct_api::DirectApiCallContext {
+            bot_id: "bot-dl".to_string(),
+            turn_id: "turn-dl-1".to_string(),
+            call_index: 0,
+            runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model: "gpt-5".to_string(),
+            account_id: "acc-dl".to_string(),
+            actor: "desktop_owner:local".to_string(),
+            thread_id: Some("conv-dl".to_string()),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+            turn_pin: None,
+        };
+        let req = crate::direct_api::DirectApiRequest {
+            model: "gpt-5".to_string(),
+            system: None,
+            messages: vec![crate::direct_api::DirectApiMessage::UserText(
+                "hang".to_string(),
+            )],
+            tools: Vec::new(),
+            max_output_tokens: 64,
+            max_input_tokens: None,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let (wtx, mut wrx) = tokio::sync::watch::channel(false);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_direct_api_executor_call(
+                &executor, &call_ctx, &req, None, deadline, &wtx, &mut wrx,
+            ),
+        )
+        .await
+        .expect("in-flight deadline must abort before transport timeout");
+        let err = res.expect_err("deadline must fail the call");
+        assert_eq!(err.code(), "direct_api_turn_timeout");
+        assert!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "request must have reached upstream before deadline fired"
+        );
+        let rec = db
+            .direct_api_call(&af_desk_db::DirectApiCallId {
+                bot_id: "bot-dl".to_string(),
+                turn_id: "turn-dl-1".to_string(),
+                call_index: 0,
+            })
+            .expect("query call")
+            .expect("call row must exist");
+        assert_eq!(rec.status, af_desk_db::DirectApiCallStatus::UnknownOutcome);
+        assert!(rec.reserved_micro_usd > 0);
+        release.notify_one();
+        srv_task.abort();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolve_bot_execution_target_rejects_subscription_only_and_model_conflicts() {
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("sub-conf", "gpt-5", "acc-sc", "bot-sc");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir,
+        };
+        let (_, turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-sc",
+            &json!({"content": "check conflict"}),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare turn");
+        let mut turn = turn.expect("turn");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("subscription_only must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "other-model".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("mismatched model must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-other".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let err = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .err()
+            .expect("mismatched account must conflict with direct API binding");
+        assert_eq!(err.code, "binding_selection_conflict");
+
+        turn.model_selection = Some(ChatTurnModel {
+            provider: "openai-responses".to_string(),
+            model: "gpt-5".to_string(),
+            account_id: Some("acc-sc".to_string()),
+            effort: None,
+            clear_effort: false,
+            subscription_only: false,
+            preserve_account_if_same_provider: false,
+        });
+        let target = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .expect("matching direct API selection must resolve");
+        assert!(matches!(target, BotExecutionTarget::DirectApi(_)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_cli_bot_turn_runs_through_resolve_bot_execution_target_and_run_bot_passes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bot-installed-pass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let cli = dir.join("fake-codex.sh");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\nprintf '%s\\n' '{\"thread_id\":\"bot-inst\",\"last_agent_message\":\"installed cli ok\"}'\n",
+        )
+        .expect("write cli");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+
+        db.create_bot(&json!({
+            "botId": "bot-installed-cli",
+            "slug": "bot-installed-cli",
+            "displayName": "Installed CLI Bot",
+            "agentHarness": "codex",
+        }))
+        .expect("create bot");
+        let (_, turn) = prepare_bot_chat_turn(
+            &db,
+            "bot-installed-cli",
+            &json!({"content": "hello installed"}),
+            BotChatOrigin::Direct,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+        };
+        let target = resolve_bot_execution_target(&runtime, &turn)
+            .await
+            .expect("resolve installed target");
+        assert!(matches!(target, BotExecutionTarget::Installed(_)));
+        let mut pass1 = None;
+        let mut tool_events = Vec::new();
+        let outcome = run_bot_passes(&runtime, &turn, None, &mut pass1, &mut tool_events, None)
+            .await
+            .expect("installed CLI turn must succeed through run_bot_passes");
+        match outcome {
+            BotPassesOutcome::Completed(res) => assert_eq!(res.text, "installed cli ok"),
+            BotPassesOutcome::Deferred(reason) => panic!("unexpected defer: {reason:?}"),
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

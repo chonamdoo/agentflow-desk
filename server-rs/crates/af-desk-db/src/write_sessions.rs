@@ -2885,7 +2885,7 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5, \
+                     status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
                      worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
@@ -5555,7 +5555,7 @@ impl DeskDb {
             .get("externalManualHandoff")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let submitted_at = now_iso();
+        let submitted_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let verdict_status = body
             .get("verdict")
             .and_then(|v| v.get("status"))
@@ -5564,7 +5564,6 @@ impl DeskDb {
             .to_string();
         let mut record = body.clone();
         if let Some(obj) = record.as_object_mut() {
-            obj.insert("id".to_string(), Value::String(evidence_id.clone()));
             obj.insert("evidenceId".to_string(), Value::String(evidence_id.clone()));
             obj.insert("projectId".to_string(), Value::String(project_id.clone()));
             obj.insert("layer".to_string(), Value::String(layer.clone()));

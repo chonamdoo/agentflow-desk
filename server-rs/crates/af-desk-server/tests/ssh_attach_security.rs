@@ -1025,12 +1025,29 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     let mobile_qa_get = send_req(ts_port, "GET", "/api/qa-evidence", &ts_headers, None).await;
     assert_eq!(mobile_qa_get.status, StatusCode::OK);
 
+    let valid_qa_payload = json!({
+        "projectId": "proj-ssh",
+        "layer": "release_build",
+        "hostCli": "codex",
+        "build": {
+            "platform": "android",
+            "packageName": "com.example.ssh",
+            "sourceCommitSha": "a".repeat(40),
+            "artifactSha256": "b".repeat(64),
+            "versionCode": 1,
+            "versionName": "1.0.0",
+            "buildVariant": "release",
+            "producer": "ci"
+        },
+        "artifacts": []
+    });
+
     let attach_qa_post = send_req(
         attach_port,
         "POST",
         "/api/qa-evidence",
         &attach_headers,
-        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+        Some(&valid_qa_payload),
     )
     .await;
     assert_eq!(attach_qa_post.status, StatusCode::CREATED);
@@ -1047,7 +1064,7 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
         "POST",
         "/api/qa-evidence",
         &local_headers,
-        Some(&json!({ "layer": "release_build", "artifacts": [] })),
+        Some(&valid_qa_payload),
     )
     .await;
     assert_eq!(local_qa_post.status, StatusCode::CREATED);
@@ -1362,6 +1379,69 @@ async fn ssh_attach_session_cannot_revoke_mobile_devices() {
     )
     .await;
     assert_eq!(alive.status, StatusCode::OK, "mobile session must survive");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ssh_attach_session_opens_a_working_server_terminal() {
+    let root = temp_dir("attach-pty");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-attach-pty",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+    let (attach_port, _code, _exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let mut request =
+        format!("ws://127.0.0.1:{attach_port}/ws/pty?command=/bin/sh&cols=80&rows=24")
+            .into_client_request()
+            .expect("terminal request");
+    for (name, value) in [
+        (HOST, FORWARD_HOST),
+        (ORIGIN, FORWARD_ORIGIN),
+        (COOKIE, cookie_pair.as_str()),
+    ] {
+        request
+            .headers_mut()
+            .insert(name, value.parse().expect("header"));
+    }
+    let (mut terminal, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ssh attach terminal must open");
+    terminal
+        .send(Message::Text(
+            json!({ "type": "input", "data": "printf 'ATTACH_PTY_%s\\n' \"$((3+4))\"\n" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("terminal input");
+    let mut output = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !output.contains("ATTACH_PTY_7") {
+            let frame = terminal
+                .next()
+                .await
+                .expect("terminal closed")
+                .expect("terminal frame");
+            output.push_str(frame.to_text().expect("terminal text"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no shell output: {output:?}"));
+    drop(terminal);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

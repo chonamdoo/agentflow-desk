@@ -23,7 +23,7 @@
 | GPUI | `gpui-id:desk-app-root`, `gpui-id:task-list-pane`, `gpui-id:sidebar-add-project-btn`, `gpui-id:home-new-task-btn`, `gpui-id:project-new-task-btn`, `gpui-id:project-tab-chat`, `gpui-id:project-tab-tasks-pr`, `gpui-id:thread-pane`, `gpui-id:thread-composer-card`, `gpui-id:thread-send-btn`, `gpui-id:header-search-pill-btn`, `gpui-id:global-search-modal` | `desk-doctor` 통과, 격리 `--worktree` | 사이드바에서 프로젝트 추가 또는 선택 → `작업 · PR` / 채팅 탭 전환 → `gpui-id:thread-composer-card` 입력 후 `gpui-id:thread-send-btn` 전송 → `gpui-id:thread-pane`에 턴 표시, `secondary-k`로 `gpui-id:global-search-modal` 열림 |
 | Web | `testid:app-sidebar`, `testid:sidebar-home`, `testid:sidebar-projects`, `testid:add-project-submit`, `testid:project-tabs`, `testid:project-chat-view`, `testid:session-inline-decision`, `testid:project-work-view`, `testid:new-session`, `testid:new-session-preflight`, `testid:mobile-nav-button`, `testid:mobile-nav` | 격리 로컬 서버, 인증 쿠키 | `testid:sidebar-projects`에서 프로젝트 선택 → `testid:new-session`에서 사전 확인(`testid:new-session-preflight`) 완료 후 프롬프트 전송 → 좁은 폭(`390x844`)에서 `testid:mobile-nav-button`으로 `testid:mobile-nav` 열림, 수평 오버플로 0 |
 | iOS | `ios-id:home-drawer-button`, `ios-id:home-status-pill`, `ios-id:home-attention-toggle`, `ios-id:resumable-sessions-banner`, `ios-id:composer-model-chip`, `ios-id:working-card-status`, `ios-id:working-card-stop` | 인증된 Tailscale HTTPS 페어링, 부팅된 시뮬레이터 UDID | 홈에서 `ios-id:home-status-pill`과 `ios-id:home-drawer-button` 확인 → 프로젝트 목록이 `api:/api/snapshot`과 일치 → 지원 모델 선택 시 `ios-id:composer-model-chip`을 열면 `추론 강도` 섹션이 노출됨 확인 → 실행 중 작업 카드(`ios-id:working-card-status`)와 중지 버튼(`ios-id:working-card-stop`) 동작 |
-| Android | `android-tag:composer-voice-mic`, `android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings` | 인증된 Tailscale HTTPS 페어링, `adb devices` 시리얼 지정 | 프로젝트 조회가 `api:/api/snapshot`과 일치하고, 세션 컴포저의 음성 입력 컨트롤(`android-tag:composer-voice-mic`) 및 권한 배너(`android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`)가 UI 계층에 노출됨(기타 화면 요소는 Compose 의미 라벨·텍스트 계층으로 검증) |
+| Android | `android-tag:composer-voice-mic`, `android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings` | 인증된 Tailscale HTTPS 페어링, `adb devices` 시리얼 지정 | 프로젝트 조회가 `api:/api/snapshot`과 일치하고, 세션 컴포저의 음성 입력 컨트롤(`android-tag:composer-voice-mic`) 및 권한 배너(`android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`)가 UI 계층에 노출됨(기타 화면 요소는 Compose 의미 라벨·텍스트 계층으로 검증). 세션이 사용자에게 물으면 대화 안에 "에이전트의 질문" 카드가 뜬다. 답을 고르거나 쓰고 "답변 보내기"를 누르면 `/api/sessions/{id}/respond`로 한 번 보내고 카드가 "답변 전송됨"으로 바뀐다. 거절·연결 끊김이면 이유와 "답변 다시 보내기"가 뜨고 쓴 답은 남는다. 보기만 권한·오프라인·보관된 대화에서는 이유가 뜨고 비활성이다. 답을 고르기 전에는 "답을 고르거나 입력하면 보낼 수 있습니다."가 뜬다. 거절되는 사이 질문이 끝나도 거절 이유는 남는다. 시간이 지난 질문은 "답변 없이 끝난 질문입니다."로 남는다. |
 | Server API | `api:/api/health`, `api:/api/host/status`, `api:/api/snapshot`, `api:/api/projects`, `api:/api/sessions`, `api:/api/sessions/resumable` | 루프백 또는 인증된 세션 | 인증 없는 `api:/api/snapshot`은 `401`, 인증된 호출은 등록된 프로젝트·세션 목록 반환 |
 
 ### 1.1 새 세션 시작 카드·가이드 (New Session Starters)
@@ -94,7 +94,7 @@
 | GPUI | `gpui-id:add-bot-create-room-btn`, `gpui-id:add-room-modal`, `gpui-id:add-room-submit`, `gpui-id:room-feed-scroll`, `gpui-id:room-send-mode-steer`, `gpui-id:room-send-mode-stop-and-send`, `gpui-id:room-submit-btn`, `gpui-id:room-advance-btn`, `gpui-id:room-halted-fallback-resume-btn`, `gpui-id:room-edit-members-btn`, `gpui-id:room-members-editor`, `gpui-id:room-member-edit-save`, `gpui-id:room-archive-btn` | 활성 봇 2개 이상 | `gpui-id:add-bot-create-room-btn`으로 룸 생성(`gpui-id:add-room-modal`) → 진행 중 `gpui-id:room-send-mode-stop-and-send` 선택 후 `gpui-id:room-submit-btn` 전송 시 기존 턴 중단 후 새 지시 실행 → 실행 중 정지 버튼으로 바뀐 `gpui-id:room-submit-btn`으로 정지 및 `gpui-id:room-halted-fallback-resume-btn`으로 재개 |
 | Web | `testid:sidebar-rooms-section`, `testid:room-thread-view`, `testid:room-fsm-states`, `testid:room-composer-resume-btn`, `testid:room-owner-cards`, `testid:room-anti-loop-banner`, `testid:room-af-delegation-link`, `testid:bot-genui-mount` | 생성된 그룹 룸 선택 | `testid:room-thread-view`에 룸 상태(`testid:room-fsm-states`) 표시 → 정지된 룸 재개 시 `testid:room-composer-resume-btn`으로 재개 후 전송 → 소유자 결정 필요 시 `testid:room-owner-cards` 및 A2UI 영역(`testid:bot-genui-mount`) 렌더링 → 루프 상한 도달 시 `testid:room-anti-loop-banner` 표시 |
 | iOS | `ios-id:threads-create-room-button`, `ios-id:create-room-name-field`, `ios-id:create-room-submit`, `ios-id:room-owner-cards-section`, `ios-id:room-awaiting-reply-card`, `ios-id:room-commit-handoff-card`, `ios-id:room-halt-reason-banner`, `ios-id:composer-stop-button`, `ios-id:room-resume-button`, `ios-id:room-edit-members-button`, `ios-id:edit-room-members-save`, `ios-id:room-token-budget-badge`, `ios-id:form-submit`, `ios-id:genui-open-approval`, `ios-id:working-room-stack`, `ios-id:working-room-stop-all` | 페어링된 iOS 세션, 그룹 룸 1개 이상 | `ios-id:threads-create-room-button`으로 룸 생성 → 실행 중 `ios-id:working-room-stack` 및 `ios-id:composer-stop-button` 표시 → 소유자 카드(`ios-id:room-owner-cards-section`, `ios-id:room-commit-handoff-card`) 및 A2UI 폼(`ios-id:form-submit`) 처리 |
-| Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 그룹 룸 1개 이상 | 그룹 룸 피드·소유자 카드·중지/재개 버튼과 컴포저(`android-tag:composer-voice-mic`)를 실제 UI 계층으로 확인 |
+| Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 그룹 룸 1개 이상 | 그룹 룸 피드·소유자 카드·중지/재개 버튼과 컴포저(`android-tag:composer-voice-mic`)를 실제 UI 계층으로 확인. 응답 중인 봇의 작업 카드에서 "멈추기"를 누르고 확인하면 `/api/bots/rooms/{id}/halt`로 그 `botId`를 보낸다. 서버는 그 봇과 그룹 진행을 함께 멈춘다. 보기만 권한에서는 카드에 "멈추기"가 없고, 입력창은 비활성이며 "지금은 메시지를 보낼 수 없습니다"와 이유가 뜬다. 직접 멈춘 방은 "직접 멈춤"으로 뜨고 "반복 중단"으로 뜨지 않는다. 확인 창은 테마를 바꿔도 남는다 |
 | Web (그룹 재전송) | `testid:room-composer-retry-btn`, `testid:room-composer-recheck-btn` | 그룹 룸에 전송 결과를 확인하지 못한 요청이 있음 | 재시도할 수 있으면 ‘같은 요청 다시 보내기’로 최초 요청 ID와 내용을 유지한다. 서버가 `409`와 함께 `unknown` 또는 `reserved`를 반환하면 재전송 대신 ‘전송 상태 다시 확인’이 표시된다. 이 버튼은 방을 새로고침하며 메시지를 다시 보내지 않는다. |
 | Server API | `api:/api/rooms`, `api:/api/bots/rooms` | 인증된 세션 | 룸 생성·조회·메시지 전송·정지·소유자 카드 커밋 라우트 처리 |
 
@@ -118,7 +118,7 @@
 | GPUI | `gpui-id:header-confirm-bell-btn`, `gpui-id:settings-toggle-estop`, `gpui-id:header-global-stop-btn`, `gpui-id:bots-estop-btn`, `gpui-id:inbox-pane`, `gpui-id:inbox-detail-approve`, `gpui-id:inbox-detail-deny`, `gpui-id:inbox-detail-dismiss`, `gpui-id:inbox-detail-jump`, `gpui-id:host-mode-resume-btn` | `secondary-2` 또는 `gpui-id:header-confirm-bell-btn`으로 인박스 진입 | `gpui-id:inbox-pane`에서 항목 선택 후 `gpui-id:inbox-detail-approve` / `gpui-id:inbox-detail-deny` 실행 → 상단에는 전체 정지 버튼이 없는지 확인 → 설정 → 봇 관리에서 `gpui-id:settings-toggle-estop`(버튼 안 라벨의 기존 ID는 `gpui-id:header-global-stop-btn`)으로 전체 정지 후 신규 봇 실행 차단 확인 → 설정 또는 봇 화면의 `gpui-id:bots-estop-btn`으로 해제 후 기존 활성 봇은 활성으로 돌아오고 개별 일시정지 봇은 정지를 유지하며 끊긴 실행은 다시 시작하지 않는지 확인 |
 | Web | `testid:sidebar-inbox`, `testid:sidebar-inbox-total-badge`, `testid:inbox-filter-bar`, `testid:inbox-inspector`, `testid:af-inbox-approve`, `testid:af-inbox-abort`, `testid:af-inbox-publish`, `testid:af-inbox-reconcile`, `testid:estop-toggle-btn`, `testid:ambient-actions`, `testid:ambient-estop-btn`, `testid:ambient-estop-dialog`, `testid:ambient-estop-confirm`, `testid:ambient-estop-latched` | `/inbox` 또는 상단 바 노출 | `testid:inbox-filter-bar` 필터 전환 및 `testid:af-inbox-approve` / `testid:af-inbox-abort` 동작 → `testid:ambient-actions` 메뉴 열기 → `testid:ambient-estop-btn` → `testid:ambient-estop-dialog` → `testid:ambient-estop-confirm` 후 `testid:ambient-estop-latched` 표시 |
 | iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, `boot-hold` 시 `ios-id:host-boot-hold-resume-button` 표시 |
-| Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인) |
+| Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인). 알림함에서 승인·세션·봇·검토로 갈 곳이 있는 항목만 눌리고, 없는 항목은 누름 동작이 없음 |
 | Server API | `api:/api/inbox`, `api:/api/inbox/counts`, `api:/api/bots/estop`, `api:/api/host/resume` | 인증된 소유자 세션 | 인박스 집계·승인, E-Stop 래치 토글, `boot-hold` 해제 처리 |
 
 ### 4.1 승인 검토 카드·확인 대화창·수정 제안 초안·모호 식별자 복귀 (#1299)
@@ -173,7 +173,7 @@
 | GPUI | `gpui-id:settings-pane-root`, `gpui-id:settings-net-devices-revoke-all`, `gpui-id:mobile-pairing-modal`, `gpui-id:mobile-pairing-header`, `gpui-id:mobile-issue-qr`, `gpui-id:mobile-revoke-all-devices`, `gpui-id:mobile-pairing-close`, `gpui-id:pair-submit-btn` | `secondary-5`로 설정 진입 | `gpui-id:settings-pane-root`에서 모바일 기기 연결 모달(`gpui-id:mobile-pairing-modal`) 열기 → `gpui-id:mobile-issue-qr`로 일회용 QR 발급 → 기기 목록 확인 및 `gpui-id:mobile-revoke-all-devices` / `gpui-id:settings-net-devices-revoke-all`로 세션 회수 |
 | Web | `testid:sidebar-settings-link`, `testid:settings-rail`, `testid:settings-nav-connections`, `testid:settings-nav-safety`, `testid:network-settings`, `testid:tailscale-mobile-section`, `testid:tailscale-state`, `testid:tailscale-toggle`, `testid:tailscale-vpn-probe`, `testid:tailscale-pair-scope`, `testid:tailscale-pair-button`, `testid:tailscale-pairing-card`, `testid:tailscale-devices`, `testid:tailscale-revoke-device` | `/settings` 로컬 소유자 세션 | `testid:tailscale-mobile-section`에서 상태(`testid:tailscale-state`)와 VPN 프로브(`testid:tailscale-vpn-probe`) 확인 → 권한 범위(`testid:tailscale-pair-scope`) 선택 후 `testid:tailscale-pair-button` 클릭 → `testid:tailscale-pairing-card` 표시, 연결 기기 목록(`testid:tailscale-devices`)에서 `testid:tailscale-revoke-device`로 해제 |
 | iOS | `ios-id:quiet-hours-row`, `ios-id:read-aloud-toggle`, `ios-id:settings-connectors-desktop-only-notice` | 페어링된 iOS 설정 화면 | 설정 화면에서 방해 금지(`ios-id:quiet-hours-row`), 음성 읽기(`ios-id:read-aloud-toggle`), 데스크톱 전용 안내(`ios-id:settings-connectors-desktop-only-notice`) 확인 및 인증된 `api:/api/snapshot` 조회 성공 |
-| Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패) |
+| Android | `android-tag:settings-registered-hosts` | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패). "등록한 컴퓨터"에서 다른 컴퓨터로 바꾸거나 확인 창을 거쳐 목록에서 지울 수 있음. 지우면 휴대폰에 저장된 연결 정보만 사라지고 그 컴퓨터의 기기 등록은 남음. 쓰는 컴퓨터가 바뀌면 이전 컴퓨터의 세션·봇·방·승인·검토 상세 화면은 닫힘 |
 | Server API | `api:/api/network/tailscale`, `api:/api/network/tailscale/enable`, `api:/api/network/tailscale/disable`, `api:/api/network/tailscale/pair`, `api:/api/network/tailscale/probe`, `api:/api/auth/pair/exchange` | 로컬 소유자 세션(발급), 일회용 코드(교환) | 페어링 발급·교환 후 새 세션 토큰으로 `api:/api/snapshot` 200 확인, 회수 후 `401` 확인 |
 
 ### 6.1 설정 단일 레일 탐색·전역 자동 압축·예약 일정 복구
@@ -300,7 +300,7 @@
 
 소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 웹에서 미배선·보류 상태인 아래 표의 표면을 서버 능력 표지(`unavailable(disabled)`)로 가립니다. 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
-워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))와 아래 `#2362`(PR `#2532`)로 서버 표지가 `available`로 전환된 3종은 조건부/사용 가능 표시이므로 아래 숨김 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`, `server-rs/crates/af-desk-server/src/capability/channels.rs`)의 상태는 모두 `available`입니다.
+워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))와 아래 `#2362`(PR `#2532`) 3종·`#2363`(PR `#2539`) 2종, 모두 5종은 서버 표지가 `available`로 전환된 조건부/사용 가능 표시이므로 아래 숨김 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`, `server-rs/crates/af-desk-server/src/capability/channels.rs`, `server-rs/crates/af-desk-server/src/capability/sessions.rs`, `server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 모두 `available`입니다.
 
 - `testid:workflow-add-step-kind`의 `delegate_af` 선택지는 `isCapabilityAvailable`이 `bots.workflow_handoff_steps`를 사용 가능으로 판정할 때만 보입니다. 판정이 거짓이면 숨깁니다.
 - `ai`·`review` 선택지는 웹 화면에서 표지 상태와 무관하게 아직 숨깁니다(`UNSUPPORTED_STEP_KINDS`, `workflow-builder.tsx`).
@@ -309,6 +309,8 @@
 - 워크플로 트리거·스킬 지정(`bots.workflow_triggers_skills`, ADR-0035 §5.1 (L187)): `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시는 표지가 `available`일 때 노출됩니다(`workflow-builder.tsx`).
 - 루틴의 "깨어나면 한 번 실행"(`bots.routine_run_once_on_wake`, ADR-0035 §5.1 (L208)): `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지는 표지가 `available`일 때 노출됩니다(신규 기본값 `skip`, 기존 저장값 편집 시 보존; `routine-editor.tsx`).
 - 웹훅으로 봇 깨우기 카드(`channels.webhook_bot_wake`, ADR-0035 §5.2 (L224)): `testid:catalog-webhook-ingress-card`는 표지가 `available`일 때 노출됩니다(`connector-catalog.tsx`).
+- `prFeedback` 설정(`sessions.pr_feedback`, ADR-0035 §5.1 (L201)): `testid:settings-pr-feedback-row`는 표지가 `available`일 때 노출됩니다(`sections-core.tsx`). 서버는 받은편지함 항목과 `session.pr_feedback` 자동화 이벤트를 만들며, 세션에 메시지를 직접 보내지 않습니다.
+- 보조 모델 설정(`utilityModel`, `settings.utility_model`, ADR-0035 §5.1 (L202)): `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목은 표지가 `available`일 때 노출됩니다(`sections-core.tsx`, `settings.tsx`, `command-palette.tsx`).
 
 단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.
 
@@ -316,24 +318,29 @@
 - `testid:af-task-effort-select`의 `max` 선택지는 `af.effort_max`가 `available`이고 고른 모델이 `max`를 지원할 때만 보입니다. codex의 모델·노력 수준 선택은 아래 `af.unverified_start_models` 행대로 숨깁니다.
 - `testid:af-wf-default-effort-select`는 `testid:af-workflow-model-summary` 안에 있어 `af.stage_models`도 `available`이어야 보입니다. `max` 선택지는 `af.effort_max`가 `available`이 아니면 뺍니다.
 
+자동화 확장 가드(`automations.extended_guards`, ADR-0035 §5.1 (L191–L192))는 조건부 표시이므로 아래 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 `available`입니다(`routes: []`).
+
+- `testid:automation-extended-guards`는 `isCapabilityAvailable`이 `automations.extended_guards`를 `available`로 판정할 때만 보입니다.
+- `overlapPolicy`의 `queue`는 크론·이벤트 겹침을 `skip-if-running`처럼 `overlap`으로 건너뜁니다. 자동 대기 실행은 아직 없습니다.
+- `maxConcurrent`는 유효 프로젝트별 동시 실행 수(저장값 `1`은 `run-anyway`와 수동 `force`를 막지 않음), `maxPerDay`는 UTC 달력일 기준, `quietHours`는 기본 프로젝트 시간대의 일정·이벤트 실행 전용(`catchUpMissed=false`일 때 건너뛴 크론 슬롯을 `skipped`로 기록, 수동 실행·수동 대기 승격 제외, 시작과 끝이 같으면 빈 구간), `catchUpMissed`는 비활성화 시간을 제외한 다운타임 복구입니다.
+
 | 기능 | 능력 표지 ID | 숨긴 선택자 | ADR §5 근거 | 상태 |
 |---|---|---|---|---|
-| 자동화 확장 가드 (`maxConcurrent`·`maxPerDay`·`quietHours`·`catchUpMissed`) | `automations.extended_guards` | `testid:automation-extended-guards` (`overlapPolicy`만 표시; hidden: `automations.extended_guards`) | ADR-0035 §5.1 (L191–L192) | `hidden` |
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지·코드 리뷰 설정 | `af.parallel_review` | `testid:af-review-panel`, `testid:af-review-preflight-banner`, `testid:af-review-stage-summary`, `testid:af-run-reviewers`, `testid:af-run-review-independence`, `testid:code-review-settings`, `testid:code-review-project-select`, `testid:code-review-refresh-btn`, `testid:code-review-parallel-switch`, `testid:code-review-max-rounds-select`, `testid:code-review-floor-toggle-btn`, `testid:code-review-floor-confirm-btn`, `testid:code-review-floor-cancel-btn`, `testid:code-review-slot-add-btn`, `testid:code-review-slot-remove-btn`, `testid:code-review-backup-add-btn`, `testid:code-review-backup-up-btn`, `testid:code-review-backup-down-btn`, `testid:code-review-backup-remove-btn`, `testid:code-review-save-btn`, `testid:code-review-reset-btn`, `testid:code-review-reload-conflict-btn` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex일 때 `testid:af-task-model-select`·`testid:af-task-effort-select` 대신 `testid:af-start-codex-model-hidden`(사유 "codex 관리 모드 비용 미관측" 하나). claude 모델은 표지와 무관하게 서버 조회 목록(`runner.providers[].models`)을 그대로 보이고, 모델을 고르면 `testid:af-start-managed-notice`로 관리 모드를 알림(`CONTRACTS.md` §30.7; hidden: `af.unverified_start_models`) | ADR-0035 §5.2 (L225)·§5.3 (L231) | `hidden` |
-| `prFeedback` 설정 | `sessions.pr_feedback` | `testid:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
-| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목 (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 
 ### 10.2 미배선·보류 Mac 앱(GPUI) 표면 숨김 (ADR-0035 §5, PR10)
 
 소유자 결정 3과 ADR-0035 §5·`CONTRACTS.md` §28에 따라 Mac 앱(`experiments/desk-gpui/`)에서 화면이 존재하는 아래 표의 미배선·보류 표면을 서버 정본 능력 표지(`unavailable(disabled)`)로 가립니다(`bots.routine_run_once_on_wake`·`automations.extended_guards`·`channels.webhook_bot_wake`는 Mac 앱에 해당 화면이 없어 해당 없음). 코드·DB 열·설정 키는 지우지 않으며, 효과 여정이 통과하는 후속 PR(PR17 이후)에서 표지를 켭니다.
 
-워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))와 트리거·스킬 지정(`bots.workflow_triggers_skills`, ADR-0035 §5.1 (L187))은 조건부/사용 가능 표시이므로 아래 숨김 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`)의 상태는 둘 다 `available`입니다.
+워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))·트리거·스킬 지정(`bots.workflow_triggers_skills`, ADR-0035 §5.1 (L187))·`prFeedback` 설정(`sessions.pr_feedback`, ADR-0035 §5.1 (L201))·보조 모델 설정(`settings.utility_model`, ADR-0035 §5.1 (L202))은 조건부/사용 가능 표시이므로 아래 숨김 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`, `server-rs/crates/af-desk-server/src/capability/sessions.rs`, `server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 넷 다 `available`입니다.
 
 - 단계 추가 팔레트(`gpui-id:wf-add-step-palette`)는 표지가 `available`일 때만 `delegate_af` 칩을 표시하고 추가를 허용합니다. `ai`·`review`는 Mac 앱 화면에서 표지 상태와 무관하게 칩을 숨기고 추가 요청도 무시합니다.
 - 표지가 `unavailable`(사유 무관)이거나 능력 목록을 받지 못하면 `delegate_af`도 칩을 숨기고 추가 요청을 무시합니다. 이미 저장된 세 종류의 단계는 표지 상태 때문에 지우거나 바꾸지 않으며, 편집 후 저장해도 유지합니다.
 - 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs`의 `workflow_step_executable`에서 `ai`·`review`를 실행 가능(`true`)으로, `delegate_af`를 표지가 `available`일 때만 실행 가능으로 판정합니다(`#2362`, PR `#2532`).
 - 워크플로 트리거·스킬 지정(`bots.workflow_triggers_skills`): `gpui-id:wf-trigger-section`, `gpui-id:wf-cron-field`, `gpui-id:wf-skills-section`은 서버 표지가 `available`일 때 조건부로 노출됩니다.
+- `prFeedback` 설정(`sessions.pr_feedback`): `gpui-id:settings-pr-feedback-row`는 서버 표지가 `available`일 때 노출됩니다.
+- 보조 모델 설정(`settings.utility_model`): `gpui-id:settings-utility-model-section`은 서버 표지가 `available`일 때 노출됩니다.
 - 승인은 완료가 아닙니다.
 
 단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.
@@ -345,8 +352,6 @@
 |---|---|---|---|---|
 | 리뷰 패널·구독 슬롯·실행 리뷰어 배지 | `af.parallel_review` | `gpui-id:af-review-panel`, `gpui-id:af-review-subscription-summary`, `gpui-id:af-review-refresh-status`, `gpui-id:af-review-parallel-1`, `gpui-id:af-review-parallel-2`, `gpui-id:af-review-degraded-notice`, `gpui-id:af-review-floor-toggle`, `gpui-id:af-review-stage-summary`, `gpui-id:af-review-preflight-banner`, `gpui-id:af-run-reviewers`, `gpui-id:af-run-review-independence` (hidden: `af.parallel_review`) | ADR-0035 §5.1 (L198) | `hidden` |
 | `af start` codex 관리 모드 모델 선택 | `af.unverified_start_models` | codex 관리 모드 비용 미관측. codex는 `gpui-id:af-start-codex-model-hidden`에 사유를 보인다. claude 모델은 서버 조회 목록에서 고르며 `gpui-id:af-start-managed-notice`에 실행 방식을 보인다 (hidden: `af.unverified_start_models`) | ADR-0035 §5.3 · CONTRACTS §30.7 | `hidden` |
-| `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
-| 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 
 ### 10.3 모바일(Android·iOS) 숨김 및 해당 없음 (ADR-0035 §5, PR11)
 
@@ -421,7 +426,7 @@
 | 작업판 취소 요청 배너 | `testid:af-request-banner-retry`, `testid:af-request-banner-reread` | 배너 제목이 "이번 요청 거절됨" 또는 "접수 여부 미확인"일 때만 표시. 연결 끊김, 같은 대상 취소 처리 중, 변경 잠금이면 비활성 | "같은 대상으로 다시 누르기"는 같은 대상에 취소를 다시 보내고 배너가 "요청 중"으로 바뀐다. "보드 다시 읽기"는 토스트 없이 작업판 스냅샷을 다시 읽는다. |
 | 작업판 보장 한계 안내 | `testid:af-best-effort-dismiss` | 보장 한계 환경에서 시작 요청이 처음 받아들여졌거나 취소 요청이 종료 코드 0·4를 받았을 때만 표시 | 닫기 버튼을 누른다. 안내가 사라진다. |
 | 작업판 카드 PR 만들기 | `testid:af-action-publish` | 실행 완료 확인, 상태 READY_TO_MERGE. 변경 잠금이나 처리 중이면 비활성 | "PR 만들기"를 누른다. "PR 작성을 요청했습니다." 토스트가 뜬다. |
-| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. |
+| 작업판 카드 머지 | `testid:af-action-merge` | 실행 완료 확인, 상태 PR_OPEN, PR 미머지, 커밋 값 있음. 변경 잠금이나 처리 중이면 비활성 | "머지"를 누른다. 기대 커밋 값과 함께 요청이 나가고 "머지를 요청했습니다." 토스트가 뜬다. 병합 결과를 확인하지 못하면(종료 코드 4) "병합됐는지 확인하지 못했어요" 토스트가 뜬다. |
 | 작업판 카드 PR 표시 | `testid:af-card-pr-link` | 실행 완료 확인, 상태 PR_OPEN 또는 MERGED, PR 정보 있음 | 누르지 않고 표시만 확인한다. "PR" 또는 "PR 머지됨"과 커밋 앞 7자리가 보인다. 주소가 http나 https로 시작할 때만 새 탭 링크다. |
 | 작업판 카드 정리 다시 하기 | `testid:af-action-reconcile` | 실행 번호 있음, 또는 요청 번호와 정리 대기 항목 있음. 변경 잠금이나 처리 중이면 비활성 | "정리 다시 하기"를 누른다. 실행이 있으면 정리 요청, 없으면 요청 번호로 취소 요청이 나가고 "정리 다시 하기를 요청했습니다." 토스트가 뜬다. |
 | 작업판 카드 여기에 연결 | `testid:af-action-claim` | 출처가 카드 출처. 변경 잠금이나 처리 중이면 비활성 | "여기에 연결"을 누른다. "작업을 이 호스트에 연결했습니다." 토스트가 뜬다. |
@@ -435,7 +440,7 @@
 | 앱 상단 미등록 저장소 배너 | `testid:af-unregistered-scope-register` | 미등록 저장소에 살아 있는 범위가 있을 때 배너 표시. 경로 있는 항목에만 표시, 그 경로 등록 중 비활성 | 테스트용 경로의 "등록"을 누른다. "저장소가 등록되었습니다." 또는 "저장소 등록 실패" 토스트가 뜬다. |
 | 이슈 시작 창 모델·권한 | `testid:issue-start-model`, `testid:issue-start-permission` | 모델 목록은 쓸 수 있는 프로바이더가 있을 때만, 없으면 "No provider ready" 글자. 고른 프로바이더가 읽기 전용을 지원하지 않으면 권한 목록에서 읽기 전용 제외 | 모델과 권한을 고른다. 고른 값이 목록에 보인다. |
 | 이슈 시작 창 시작 | `testid:issue-start-confirm` | 충돌 카드 표시, 프로바이더 없음, 요청 중이면 비활성 | "Start session"을 누른다. 요청 중 "Starting…"으로 바뀐다. 세션 번호를 받으면 창이 닫히고 세션 화면으로 이동, 건너뜀이면 창만 닫힘, 충돌이면 충돌 카드, 실패면 "Couldn't start the session" 토스트가 보인다. |
-| 사이드바 대화 삭제 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 휴지통으로 "대화 삭제" 창 열림. 삭제 처리 중 "삭제"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "삭제"를 누른다. 매니저 대화는 기록 비움 문구와 "새 대화가 시작되었습니다", 그 밖은 대화만 삭제 문구와 "대화가 삭제되었습니다" 토스트가 뜨고 창이 닫힌다. 진행 중 대화나 대기 요청이면 "대화를 새로 시작할 수 없습니다", 그 밖 실패는 "대화를 삭제하지 못했습니다" 토스트가 뜬다. |
+| 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `Unarchive`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
 | 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
@@ -471,7 +476,8 @@
 | 재발 판정·재오픈 이동 | `testid:incident-evaluate-reopen-btn`, `testid:incident-goto-reopen-approval-btn` | 재발 판정 영역 (재오픈 이동은 마지막 판정이 승인 필요 재오픈일 때만) | 재발/구 kit 판정을 누른다. 처리 중에만 비활성이고 빈 바이너리 버전은 0.2.0으로 보낸다. 성공 시 판정 배지와 같은 문구 안내가 보인다. 재오픈 이동을 누르면 초안 확인 탭으로 가고 발송 동작이 reopen이 된다. 연결 이슈 번호를 읽으면 번호 칸에 채운다. 승인·발송은 하지 않는다. |
 | 작업 QA 새 요청 닫기 | `testid:qa-create-cancel-btn` | QA 요청 1개 이상, 쓰기 가능 세션, 새 QA 요청으로 카드 열림 (빈 화면·읽기 전용 세션에는 없음) | 닫기를 누른다. 새 모바일 QA 요청 만들기 카드가 사라지고 상단 버튼이 새 QA 요청으로 돌아온다. 요청은 만들지 않는다. |
 | 작업 QA 증거 뷰어 | `testid:qa-evidence-download`, `testid:qa-evidence-close` | 초안 아닌 요청의 플랫폼 카드에서 테스트 산출물 열기 (초안 요청은 뷰어 없음) | 내려받기 링크와 '세션 인증 필요' 표시가 보이는지 본다. 닫기를 누르면 뷰어가 사라진다. 다른 요청이나 시도를 골라도 뷰어가 닫힌다. |
-| QaEvidencePanel (컴포넌트 전용) | `testid:qa-layer-filter-all` | 제품 화면 진입점 없음, harness-progress-panels.test.tsx 컴포넌트 렌더로만 검증 | 다른 층 필터를 누른 뒤 전체를 누른다. 모든 기록 카드가 다시 보이고 전체 버튼이 강조된다. 괄호 숫자는 전체 기록 수다. '관찰·참고 자료 전용 · 최종 완료 검증 및 스토어 승인 아님' 문구가 보인다. 이 패널은 스토어 결정이 아니다. |
+| 작업 QA 수동 관찰·심사 자료 | `testid:qa-layer-filter-all` | 프로젝트 작업 탭(`/projects/:id?tab=work`) → 작업 카드 선택 → QA 탭 하단 (`GET /api/qa-evidence`) | 다른 층 필터를 누른 뒤 전체를 누른다. 모든 기록 카드가 다시 보이고 전체 버튼이 강조된다. 괄호 숫자는 전체 기록 수다. '관찰·참고 자료 전용 · 최종 완료 검증 및 스토어 승인 아님' 문구가 보인다. 정상 관찰 카드도 '관찰 기록됨 · 승인 아님'으로 보인다. 수동 확인 카드는 제출 빌드와 확인 대상을 따로 보여 준다. 이 패널은 스토어 결정이 아니다. |
+| 작업 QA 수동 자료 다시 시도 | `testid:qa-manual-evidence-retry-btn` | 작업 카드 선택 → QA 탭 하단, `GET /api/qa-evidence`가 실패했을 때만 | 다시 시도를 누른다. 불러오는 중 문구가 보이고, 성공하면 자료 패널로 바뀐다. 다시 실패하면 오류 문구와 버튼이 남는다. |
 
 ### 13.3 채널 연결과 API 키
 
@@ -523,7 +529,7 @@
 | 브라우저 화면 캡처 | `testid:bot-browser-screenshot-trigger`, `testid:bot-browser-screenshot-lightbox`, `testid:bot-browser-lightbox-close-btn` | 테스트 페이지 캡처가 있는 봇 대화 | 캡처 이미지를 누른다. 크게 보기 창이 열린다. 창은 표시 영역이라 누르지 않는다. "닫기"나 창 안 Escape 키로 닫힌다. |
 | 브라우저 조작 승인 | `testid:bot-browser-approve-btn` | 테스트 페이지 클릭·입력 승인 카드 | "승인"을 누른다. 카드 식별 정보가 모두 있을 때만 승인 요청을 보낸다. 카드는 바로 사라지지 않는다. 전체 봇 멈춤·시작 확인 중·처리 중이면 비활성이다. |
 | 브라우저 거절과 보류 | `testid:bot-browser-reject-btn`, `testid:bot-browser-later-btn` | 테스트 페이지 클릭·입력 승인 카드 | "거절"을 누른다. 카드가 바로 사라지고, 카드 식별 정보가 모두 있을 때만 거절 요청을 보낸다. "나중에"는 요청 없이 카드만 숨긴다. 처리 중이면 둘 다 비활성이다. |
-| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-later-btn` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "나중에"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 설정 탭 내장 브라우저 영역에 오류가 나온다. 처리 중이면 비활성이다. |
+| 보안 확인 멈춤 | `testid:bot-browser-wall-finish-btn`, `testid:bot-browser-wall-abort-btn`, `testid:bot-browser-wall-later-btn`, `testid:bot-browser-wall-later-note` | 테스트 페이지 보안 확인·로그인 화면으로 멈춘 카드 | "작업 끝내기"는 끝내기, "그만두기"는 중단을 요청한다. 성공하면 카드가 사라지고 작업 공간을 다시 불러온다. 실패하면 카드가 남고 카드 안에 오류가 나온다. "나중에"는 요청 없이 카드를 한 줄로 접고, 그 줄을 누르면 다시 펼친다. 새로 고쳐도 봇이 기다리는 동안 카드가 다시 나온다. 처리 중이면 단추가 비활성이다. |
 | 그룹 대화 보내기 | `testid:room-composer-input`, `testid:room-composer-submit-btn` | 테스트 봇만 있는 격리 그룹 대화, 연결됨 | 테스트 문장을 넣고 Shift 없이 Enter를 누른다. 메시지를 보낸다. 한글 조합 중 Enter는 보내지 않는다. 실패하면 입력창 아래 오류가 나온다. 글·첨부 없음, 연결 끊김, 전체 봇 멈춤, 보기 전용, 방 중단·보관이면 보내기가 비활성이다. 예산·반복 멈춤 방은 다른 버튼이 대신 나온다. |
 | 그룹 대화 입력 잠김 | `testid:room-composer-form` | 전송 중, 재시도 대기, 전체 봇 멈춤, 보기 전용 연결 중 하나 | 폼 위로 테스트 파일을 끌어 놓는다. 놓기가 막히고 입력창이 비활성이다. 폼은 묶음 영역이라 직접 누르지 않는다. |
 | 그룹 대화 멈추기 | `testid:room-composer-stop-btn` | 봇이 답하는 중, 입력창·첨부 비어 있음 | 보내기 자리의 멈춤 버튼을 누른다. 현재 대화 차례를 멈추는 요청을 보낸다. 보기 전용 연결이면 비활성이다. |
@@ -574,6 +580,8 @@
 | 설정 "네트워크 접근" 섹션 | `testid:network-password-input` | 이 컴퓨터에서 연 설정. 원격 기기에서는 칸 없음 | 시험 값을 넣는다. 규칙에 어긋나면 아래 문구가 붉은 경고로 바뀌고 제출 버튼이 비활성이 된다. 비밀번호가 이미 있으면 변경 시 모든 휴대폰과 태블릿이 로그아웃된다는 안내가 보인다. |
 | 설정 "네트워크 접근" 섹션 | `testid:network-toggle` | 이 컴퓨터, 비밀번호 설정됨. 원격 기기, 비밀번호 없음, 전환 요청 중이면 비활성 | "네트워크 접근 허용"을 켜거나 끈다. 결과가 알림으로 뜬다. 켜면 다른 기기 접속 허용을 요청하므로 확인 뒤 다시 끈다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-copy-uri`, `testid:tailscale-copy-deeplink` | 이 컴퓨터, 서버 기능 켜짐, 모바일 인그레스 스위치 켬, "페어링 QR 생성"으로 카드 표시. 모바일 링크 복사는 앱 링크가 있을 때만 | "URI 복사"나 "모바일 링크 복사"를 누른다. 클립보드에 넣고 성공 알림을 띄운다. 실패하면 실패 알림이 뜬다. 복사한 값은 공유하지 않는다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-recheck` | 이 컴퓨터, 서버 기능 켜짐. 확인하는 동안 비활성 | "다시 확인"을 누른다. Tailscale 상태와 VPN 상태를 다시 읽어 화면을 바꾼다. |
+| 설정 모바일 페어링 섹션 | `testid:tailscale-pairing-expired` | 서버가 준 `expiresAt`이 지남 | QR과 주소가 사라지고 "이 QR 코드는 이제 쓸 수 없어요."가 보인다. "새로 만들기"를 누르면 새 QR이 나온다. |
 | 설정 모바일 페어링 섹션 | `testid:tailscale-dismiss-pairing` | 페어링 카드 표시 | "숨기기"를 누른다. 페어링 카드가 사라진다. 인그레스 스위치를 꺼도 카드가 사라진다. |
 | 설정 "HTTP 엔드포인트 허용 호스트" 섹션 | `testid:http-endpoint-host-input`, `testid:http-endpoint-host-add` | 저장 중이면 "추가" 비활성 | 틀린 형식이나 이미 있는 호스트로 "추가"를 누르면 오류 문구가 뜬다. 칸을 고치면 사라진다. 시험용 호스트를 추가하면 저장을 요청한다. 성공하면 칸이 비고 호스트 칩이 생긴다. |
 | 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn` | 연결 계정 섹션 열림 | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 실제 계정 로그인은 진행하지 않는다. |
@@ -595,7 +603,7 @@
 | 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |
 | 상태 바 전체 작업 멈춤 메뉴 | `testid:statusbar-stop-trigger` | 범위는 등록된 모든 저장소의 자동 작업이다. 요청 처리 중에는 버튼이 비활성이다. | 오른쪽 끝 일시정지 아이콘을 누른다. 실행과 잠금이 없으면 "Nothing running to stop" 안내만 있다. 실행 중이면 "Pause new work only"와 "Stop active runs too"가 있다. 잠금 중이면 "Resume all work"가 있고, 멈춤 잠금이면 "Stop active runs too"도 있다. 자동 작업 상태가 없으면 세션 수 안내만 있다. "Stop active runs too"는 확인 창을 먼저 띄우고 "닫기"는 요청하지 않는다. |
 | 호스트 연결 다시 확인 | `testid:host-disconnect-retry` | "연결 끊김 — 시각 기준" 배너가 보일 때만 나온다. | "다시 확인"을 누른다. 확인이 끝날 때까지 아이콘이 돌고 버튼이 비활성이다. |
-| 호스트 재개 | `testid:host-mode-resume-button` | 재부팅 뒤 멈춤 배너에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 격리 배너와 복원 볼륨 배너에는 버튼이 없다. 연결이 끊기면 비활성이다. | "재개"를 누른다. 요청 중에는 "재개 요청 중…"과 비활성이다. 성공하면 "호스트 재개를 요청했습니다. 서버가 일반 모드로 다시 시작됩니다." 알림이 뜬다. 배너는 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 "호스트 재개 실패" 알림이 뜬다. |
+| 호스트 재개 | `testid:host-mode-resume-button` | 컴퓨터를 다시 켠 뒤 멈춘 알림에서 서버가 재개 가능을 알릴 때만 나온다. 재개 전에는 새 작업과 자동 실행이 막힌다. 읽기만 되는 알림과 데이터를 확인하는 알림에는 버튼이 없다. 연결이 끊기면 비활성이다. | "다시 시작"을 누른다. 요청 중에는 "다시 시작하는 중…"과 비활성이다. 성공하면 "다시 시작을 요청했어요."로 시작하는 알림이 뜬다. 멈춘 알림은 서버가 일반 모드를 알린 뒤 사라진다. 실패하면 멈춘 알림 안에 까닭이 나오고 버튼은 남는다. "멈춘 채로 두기"를 누르면 한 줄로 줄고, 버튼은 그대로 보인다. "펼치기"로 되돌린다. |
 | 팩토리 마무리 후 중지 | `testid:kill-switch-drain` | 팩토리 패널이나 팩토리 뷰 머리글이다. 범위는 이 프로젝트 팩토리다. "Kill switch" 메뉴는 중지 설정이 꺼져 있고 마무리 중이 아닐 때만 나온다. | "Kill switch"에서 "Finish current work, then stop"을 고른다. "Finish current work, then stop?" 창과 시간 제한 선택(기본 "No time limit")이 뜬다. "Cancel"은 요청 없이 닫는다. |
 | 팩토리 즉시 중지 | `testid:kill-switch-now` | "Kill switch" 메뉴가 보일 때다. 마무리 중에는 메뉴 대신 별도 "Stop now" 버튼이 있다. | "Stop now"를 고른다. "Stop this factory now?" 창이 뜬다. "Cancel"은 요청 없이 닫는다. 중지 설정이 켜지면 "Kill switch"와 "Resume" 없이 "Release kill switch"만 남는다. |
 | 팩토리 마무리 재개 | `testid:factory-drain-resume` | 마무리가 진행 중일 때만 나온다. 팩토리 뷰 머리글의 루프 일시정지용 "Resume"은 마무리 중에 숨는다. | "Resume"을 누른다. 확인 창 없이 바로 요청한다. 루프가 일시정지면 루프 재개를, 아니면 마무리 취소를 요청한다. 요청 중에는 비활성이다. 성공 알림은 "Factory resumed"나 "Project stop setting is off"다. |
@@ -689,6 +697,7 @@
 | 채널 연결 탭 개인 작업 | `testid:personal-action-execute-btn` | 승인된 pending_approval 작업일 때만 보인다. 격리 환경의 가짜 연결에서만 누른다. | 누르면 최신 승인 정보를 다시 확인한다. 어긋나면 승인 변경 문구가 뜨고, 맞으면 상태와 결과 코드 문구가 뜬다. |
 | 채널 연결 탭 개인 작업 | `testid:personal-action-reconcile-form`, `testid:personal-action-provider-result-input`, `testid:personal-action-reconcile-btn` | outcome_uncertain 작업일 때만 폼이 보인다. 처리 중에는 칸과 버튼이 비활성이다. | 결과 ID는 선택 입력이다. 대조를 누르면 상태와 결과 코드 문구가 뜬다. 성공하면 입력 칸이 비워진다. |
 | 채널 연결 탭 개인 작업 | `testid:personal-action-audit-btn` | 작업 상세가 보인다. 처리 중에는 비활성이다. | 감사 기록을 누른다. 기록 목록이나 빈 기록 문구가 뜨고, 실패하면 상태 문구가 뜬다. |
+| Android 기기 조회 · 외부 작업 확인 | `android-tag:personal_assistant_screen`, `/api/personal-connections/actions` | 소유자 권한 연결이고 personal_assist.action이 가능하며 전체 정지가 꺼져 있어야 한다. 보기만 권한이거나 기능이 꺼져 있으면 작업 목록이 뜨지 않는다. 전체 정지 중이면 버튼이 비활성이다. | 승인된 작업에서 "외부 작업 실행"을 누른다. 최신 승인 정보를 다시 확인한 뒤 한 번만 실행한다. 결과가 불확실하면 실행 버튼 대신 "실행 결과 확인"이 뜬다. 실패하면 이유와 최신 상태가 뜬다. 결과 안내는 그 작업 카드 안에도 뜬다. 실패·철회·거절·만료에는 "처리 완료"가 뜨지 않는다. 다른 기기에서 전체 정지를 켜면 새로 고치지 않아도 버튼이 꺼진다. |
 | 설정 일반 응답 스타일 | `testid:personal-suggestions-opt-in` | personal_assist.reply_style이 가능하고 소유자 확인이 끝나야 한다. 수신 거부 상태일 때만 보인다. | 다시 받기를 누른다. 처리 중 비활성화된다. 성공하면 서버 설정으로 상태 문구가 바뀌고, 실패하면 실패 알림이 뜬다. |
 | 설정 일반 응답 스타일 | `testid:personal-suggestion-dismiss`, `testid:personal-suggestion-opt-out` | 초안을 만든 뒤 서버가 보여주기로 한 제안 카드가 있을 때만 보인다. | 닫기나 그만 받기를 누른다. 처리 중 비활성화된다. 성공하면 카드가 사라지고, 기한이 지났으면 만료 알림이 뜬다. |
 

@@ -2071,3 +2071,66 @@ async fn g3_r3_map_null_delete_idempotent_on_default_and_corrupted_containers() 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn utility_model_accepts_only_providers_that_declare_the_one_shot_capability() {
+    let root = unique_temp_dir("utility-one-shot");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let mut accepted = 0;
+    let mut refused = 0;
+    let mut saved = json!("auto");
+    for provider in SupportedProvider::ALL {
+        let (status, body) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "utilityModel": { "provider": provider.id(), "model": null } })),
+        )
+        .await;
+        if provider.descriptor().capabilities.text_only_one_shot {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            saved = json!(provider.id());
+            accepted += 1;
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "capability_unavailable");
+            let message = body["error"]["message"].as_str().expect("message");
+            assert!(message.contains(provider.id()), "{message}");
+            assert!(message.contains("text_only_one_shot"), "{message}");
+            refused += 1;
+        }
+        let (_, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(snap["settings"]["utilityModel"]["provider"], saved);
+    }
+    assert!(accepted > 0 && refused > 0, "{accepted} {refused}");
+
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "utilityModel": { "provider": "future-cli" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_provider");
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "utilityModel": { "provider": "auto", "model": null } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["utilityModel"]["provider"], "auto");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

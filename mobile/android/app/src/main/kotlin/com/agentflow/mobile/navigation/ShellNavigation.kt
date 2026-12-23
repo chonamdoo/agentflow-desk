@@ -6,6 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.Key
 import androidx.navigation3.runtime.NavKey
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMobileDepth
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 
 @Immutable
@@ -71,6 +72,53 @@ internal fun MutableList<NavKey>.settingsCloseFor(child: AppDestination): (() ->
             dispatchShell(ShellAction.Back)
             dispatchShell(ShellAction.Back)
         }
+    }
+}
+
+private fun AppDestination.belongsToOneHost(): Boolean = when (this) {
+    is AppDestination.Approval,
+    is AppDestination.EvidenceDetail,
+    is AppDestination.ProjectSession,
+    is AppDestination.BotThread,
+    is AppDestination.RoomThread,
+    is AppDestination.QaDetail,
+    is AppDestination.StopHandoff,
+    -> true
+    AppDestination.Home,
+    AppDestination.Approvals,
+    is AppDestination.Projects,
+    AppDestination.Search,
+    AppDestination.Bots,
+    AppDestination.Notifications,
+    AppDestination.GlobalHalt,
+    is AppDestination.Settings,
+    AppDestination.AppUpdates,
+    AppDestination.Scope,
+    AppDestination.Usage,
+    AppDestination.Incidents,
+    AppDestination.Pairing,
+    is AppDestination.Reference,
+    AppDestination.BotCatalog,
+    AppDestination.Schedules,
+    AppDestination.HealthStudio,
+    AppDestination.PersonalAssistant,
+    AppDestination.QaList,
+    AppDestination.HostModeDetail,
+    -> false
+}
+
+internal fun isSameHostPairing(first: HostProfile?, second: HostProfile?): Boolean =
+    first?.id == second?.id &&
+        first?.baseUrl == second?.baseUrl &&
+        first?.pairedAtEpochMs == second?.pairedAtEpochMs
+
+internal fun MutableList<NavKey>.followActiveHost(previous: HostProfile?, current: HostProfile?) {
+    if (previous == null || previous == current) return
+    if (!isSameHostPairing(previous, current)) {
+        removeAll { (it as? AppDestination)?.belongsToOneHost() == true }
+        ensureShellRoot()
+    } else if (lastOrNull() is AppDestination.ProjectSession) {
+        dispatchShell(ShellAction.Back)
     }
 }
 

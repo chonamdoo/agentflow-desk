@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{AutomationRunRecord, DeskDb};
 use af_desk_server::automation_engine::{
     AutomationRuntime, AutomationSchedulerState, run_automation_scheduler_tick,
 };
@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "policy-stop-enforce-e2e-token-0123456789";
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const CRON_MINUTE_MS: i64 = 60_000;
 
 struct StopFx {
     srv: Option<RunningServer>,
@@ -186,6 +187,15 @@ fn write_fake_provider_script(path: &Path, log_path: &Path, pid_path: &Path, slo
     let mut perms = fs::metadata(path).expect("metadata").permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).expect("chmod");
+}
+
+async fn tick_over_cron_slot(
+    rt: &AutomationRuntime,
+    power_gate: &PowerGate,
+    slot_ms: i64,
+) -> Vec<AutomationRunRecord> {
+    let mut sched_state = AutomationSchedulerState::new(slot_ms - 10_000);
+    run_automation_scheduler_tick(rt, power_gate, &mut sched_state, slot_ms + 5_000).await
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -733,9 +743,12 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     let awake_provider = FakePowerStateProvider::new(false, true, 1);
     let power_gate =
         PowerGate::from_provider(Arc::clone(&awake_provider) as Arc<dyn PowerStateProvider>);
-    let mut sched_state = AutomationSchedulerState::new(1_760_000_000_000);
-    let scheduled =
-        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, 1_760_000_180_000).await;
+    let first_slot_ms = (chrono::Utc::now()
+        .timestamp_millis()
+        .div_euclid(CRON_MINUTE_MS)
+        + 3)
+        * CRON_MINUTE_MS;
+    let scheduled = tick_over_cron_slot(&rt, &power_gate, first_slot_ms).await;
     assert!(
         scheduled.is_empty(),
         "scheduler must not start an enabled=false automation"
@@ -820,7 +833,7 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     assert_eq!(st, StatusCode::OK, "{pause_res}");
 
     let scheduled_after_pause =
-        run_automation_scheduler_tick(&rt, &power_gate, &mut sched_state, 1_760_000_360_000).await;
+        tick_over_cron_slot(&rt, &power_gate, first_slot_ms + CRON_MINUTE_MS).await;
     assert!(
         scheduled_after_pause.is_empty(),
         "scheduler must not start a globally paused automation: {scheduled_after_pause:?}"
@@ -893,6 +906,64 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     assert_eq!(st, StatusCode::CONFLICT, "{forced_paused_run}");
     assert_eq!(forced_paused_run["error"]["code"], "project_paused");
     assert_eq!(fx.invocation_count(), 3);
+
+    let deadline_idle = Instant::now() + POLL_TIMEOUT;
+    for automation_id in [&disabled_auto_id, &paused_auto_id] {
+        while !rt
+            .db
+            .find_active_automation_runs(automation_id, automation_id, None)
+            .expect("active runs")
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline_idle,
+                "timed out waiting for manual runs to finish"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    for body in [json!({}), json!({ "projectId": "proj-d2" })] {
+        let (st, resumed) = fx
+            .req(
+                Method::POST,
+                &format!("/api/automations/{paused_auto_id}/resume"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{resumed}");
+    }
+    let (st, enabled_auto) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/automations/{disabled_auto_id}"),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{enabled_auto}");
+    let started = tick_over_cron_slot(&rt, &power_gate, first_slot_ms + 2 * CRON_MINUTE_MS).await;
+    let mut started_ids: Vec<&str> = started.iter().map(|r| r.automation_id.as_str()).collect();
+    started_ids.sort_unstable();
+    let mut expected_ids = [disabled_auto_id.as_str(), paused_auto_id.as_str()];
+    expected_ids.sort_unstable();
+    assert_eq!(
+        started_ids, expected_ids,
+        "scheduler must start each automation once after enable and resume: {started:?}"
+    );
+    assert!(
+        started
+            .iter()
+            .all(|r| r.triggered_by == "cron" && r.status == "running" && r.session_id.is_some()),
+        "{started:?}"
+    );
+    let deadline_cron = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_count() < 5 {
+        assert!(
+            Instant::now() < deadline_cron,
+            "timed out waiting for fake provider invocations on scheduled runs"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.invocation_count(), 5);
 
     let (st, bot_res) = fx
         .req(
