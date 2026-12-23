@@ -1720,9 +1720,7 @@ pub struct BotApprovalCard {
 
 impl BotApprovalCard {
     pub fn is_stopped_run(&self) -> bool {
-        self.source == "needs_you_run"
-            && self.approval_id.starts_with("needs_you:")
-            && self.question_options.is_empty()
+        self.source == "needs_you_run" && self.descriptor.action_class == "resume_run"
     }
 }
 

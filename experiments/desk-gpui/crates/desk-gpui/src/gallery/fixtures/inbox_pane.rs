@@ -20,7 +20,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(InboxPane, SOURCES;
     "long-text", LongText, long_text, || sv(&["결정 1건이 기다립니다", LONG_TITLE]), None;
     "stopped-run", Typical, |fx| stopped_run(fx, false), || stopped_run_expectations(false), None;
     "stopped-run-en", Typical, |fx| stopped_run(fx, true), || stopped_run_expectations(true), None;
-    "waiting-run", Typical, waiting_run, || sv(&["승인", "거절", "!text:실행 취소"]), None;
+    "stopped-run-options", Typical, stopped_run_with_options, stopped_run_options_expectations, None;
 );
 
 fn sample_item(id: &str, kind: &str, priority: &str, title: &str, body: &str) -> InboxItemView {
@@ -45,6 +45,7 @@ fn sample_bot_card() -> BotApprovalCard {
         "botId": "bot-code",
         "botName": "코딩",
         "runId": "run_1",
+        "descriptor": { "tool": "custom", "actionClass": "resume_run", "target": "run_1" },
         "payloadSha256": "a".repeat(64),
         "policyEpoch": 1,
         "source": "needs_you_run"
@@ -69,11 +70,18 @@ fn stopped_run(fx: &mut FixtureCx, english: bool) -> GalleryView {
     })
 }
 
-fn waiting_run(fx: &mut FixtureCx) -> GalleryView {
+fn stopped_run_options_expectations() -> Vec<String> {
+    let mut expected = stopped_run_expectations(false);
+    expected.extend(sv(&["!text:답변 보내기", "!text:오전 9시"]));
+    expected
+}
+
+fn stopped_run_with_options(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |pane| {
         pane.set_bot_approvals(vec![BotApprovalCard {
             card_id: "apr:resume-1".to_string(),
             approval_id: "resume-1".to_string(),
+            question_options: sv(&["오전 9시", "오후 2시"]),
             ..sample_bot_card()
         }]);
     })

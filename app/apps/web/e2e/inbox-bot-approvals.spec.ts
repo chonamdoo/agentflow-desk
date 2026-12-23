@@ -171,6 +171,27 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     writeDb(server, (db) => {
       const run = db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-ask'").get();
       expect(run?.state).toBe("CANCELLED");
+      db.exec("UPDATE bot_runs SET state = 'NEEDS_YOU', finished_at = NULL");
+    });
+    const [waiting] = (await api("GET", "/bots/approvals")).cards;
+    const recorded = await api("POST", `/bots/${encodeURIComponent(waiting.botId)}/approvals`, {
+      runId: "run-ask",
+      stepId: "resume",
+      actionClass: "resume_run",
+      questionOptions: ["09:00", "14:00"],
+    });
+    const [card] = (await api("GET", "/bots/approvals")).cards;
+    expect(card.approvalId).toBe(recorded.approvalId);
+    await page.goto(`${server.url}/inbox`);
+    await expect(cards).toHaveCount(1);
+    await expect(cards).toContainText("다른 컴퓨터로 옮기면서 멈춘 실행이에요.");
+    await expect(cards.getByRole("radio")).toHaveCount(0);
+    await expect(cards.getByRole("button")).toHaveText(["실행 취소"]);
+    await cards.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await expect(cards).toHaveCount(0);
+    writeDb(server, (db) => {
+      const run = db.prepare("SELECT state FROM bot_runs WHERE run_id = 'run-ask'").get();
+      expect(run?.state).toBe("CANCELLED");
     });
   } finally {
     await server.stop();

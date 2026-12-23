@@ -107,11 +107,7 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
 }
 
 export function isStoppedRunCard(card: BotCardItem): boolean {
-  return (
-    card.source === "needs_you_run" &&
-    card.approvalId.startsWith("needs_you:") &&
-    !card.questionOptions?.length
-  );
+  return card.source === "needs_you_run" && card.descriptor.actionClass === "resume_run";
 }
 
 const CARD_KIND_META: Record<
@@ -362,6 +358,7 @@ export function BotCardView({
       ) : null}
 
       {!isAfReadOnlyLink &&
+      !stoppedRun &&
       card.kind === "question" &&
       card.questionOptions &&
       card.questionOptions.length > 0 ? (

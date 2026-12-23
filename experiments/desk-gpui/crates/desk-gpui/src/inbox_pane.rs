@@ -1935,7 +1935,8 @@ fn render_bot_approval_inbox_card(
         pane.gate_blocked,
         pane.bot_action_busy,
     );
-    let has_question_options = !question_options.is_empty();
+    let stopped_run = card.is_stopped_run();
+    let has_question_options = !stopped_run && !question_options.is_empty();
     let (action_bg, action_fg) = primary_action_style(palette, can_primary_submit);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let bot_label = if card.bot_name.trim().is_empty() {
@@ -1943,7 +1944,6 @@ fn render_bot_approval_inbox_card(
     } else {
         card.bot_name.clone()
     };
-    let stopped_run = card.is_stopped_run();
     let question_text = if stopped_run {
         stopped_run_notice(pane.english).to_string()
     } else {
@@ -2536,17 +2536,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_waiting_run_without_an_approval_record_counts_as_stopped() {
-        let card = |source: &str, approval_id: &str, options: &[&str]| BotApprovalCard {
-            source: source.to_string(),
-            approval_id: approval_id.to_string(),
-            question_options: options.iter().map(|o| o.to_string()).collect(),
-            ..Default::default()
+    fn every_run_the_server_will_not_continue_counts_as_stopped() {
+        let card = |source: &str, approval_id: &str, action_class: &str, options: &[&str]| {
+            serde_json::from_value::<BotApprovalCard>(serde_json::json!({
+                "cardId": approval_id,
+                "approvalId": approval_id,
+                "source": source,
+                "descriptor": { "actionClass": action_class },
+                "questionOptions": options,
+            }))
+            .expect("parse card")
         };
-        assert!(card("needs_you_run", "needs_you:run-1", &[]).is_stopped_run());
-        assert!(!card("needs_you_run", "resume-1", &[]).is_stopped_run());
-        assert!(!card("needs_you_run", "needs_you:run-1", &["09:00"]).is_stopped_run());
-        assert!(!card("bot_approval", "approval-1", &[]).is_stopped_run());
+        assert!(card("needs_you_run", "needs_you:run-1", "resume_run", &[]).is_stopped_run());
+        assert!(card("needs_you_run", "resume-1", "resume_run", &[]).is_stopped_run());
+        assert!(card("needs_you_run", "resume-1", "resume_run", &["09:00"]).is_stopped_run());
+        assert!(!card("needs_you_run", "ask-1", "read", &["09:00"]).is_stopped_run());
+        assert!(!card("bot_approval", "approval-1", "write_external", &[]).is_stopped_run());
     }
 
     #[test]

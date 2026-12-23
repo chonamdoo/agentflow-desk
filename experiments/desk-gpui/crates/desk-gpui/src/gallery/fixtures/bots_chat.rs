@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use desk_protocol::{
-    BotApprovalCard, BotDirectWriteScope, BotEffectiveWriteScope, BotMessagePhase,
-    BotWriteScopeReason, EffectiveWriteScopeView,
+    BotApprovalCard, BotApprovalDescriptor, BotDirectWriteScope, BotEffectiveWriteScope,
+    BotMessagePhase, BotWriteScopeReason, EffectiveWriteScopeView,
 };
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
@@ -318,6 +318,10 @@ fn stopped_run(fx: &mut FixtureCx) -> GalleryView {
         bot_id: BOT_ID.to_string(),
         run_id: "run-1".to_string(),
         source: "needs_you_run".to_string(),
+        descriptor: BotApprovalDescriptor {
+            action_class: "resume_run".to_string(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let messages = vec![message(1, "user", "아침 뉴스를 정리해 주세요.")];

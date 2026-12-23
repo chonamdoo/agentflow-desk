@@ -398,5 +398,53 @@ async fn stopped_run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(), St
     .await?;
     hydrate_window_approval(cx, &h.primary_win, id, false).await?;
     println!("LIVE stopped run cancelled");
+    recorded_stopped_run(cx, h).await
+}
+
+async fn recorded_stopped_run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(), String> {
+    let (url, token) = h.base_url_and_token()?;
+    isolated_db(
+        h,
+        "UPDATE bot_runs SET state = 'NEEDS_YOU', finished_at = NULL WHERE run_id = 'run-stopped'",
+    )?;
+    let (status, raw) = http_json_request(
+        &url,
+        Some(&token),
+        "POST",
+        &format!("/api/bots/{APPROVAL_BOT_ID}/approvals"),
+        Some(&json!({ "runId": "run-stopped", "stepId": "resume", "actionClass": "resume_run" })),
+    )?;
+    if status != 201 {
+        return Err(format!("create resume approval: {status} {raw}"));
+    }
+    let approval = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?["approvalId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "resume approval has no ID".to_owned())?;
+    hydrate_window_approval(cx, &h.primary_win, &approval, true).await?;
+    let recognised = h
+        .primary_win
+        .app
+        .read_with(cx, |app, cx| {
+            app.inbox_pane
+                .read(cx)
+                .visible_bot_approvals()
+                .iter()
+                .any(|card| card.approval_id == approval && card.is_stopped_run())
+        })
+        .map_err(|e| e.to_string())?;
+    if !recognised {
+        return Err("the recorded server card was not recognised as a stopped run".into());
+    }
+    decide(cx, &h.primary_win, &approval, false).await?;
+    wait_for_condition(cx, LIMIT, "recorded stopped run cancelled", |_| {
+        Ok(
+            isolated_db(h, "SELECT state FROM bot_runs WHERE run_id = 'run-stopped'")?
+                == "CANCELLED",
+        )
+    })
+    .await?;
+    hydrate_window_approval(cx, &h.primary_win, &approval, false).await?;
+    println!("LIVE recorded stopped run cancelled");
     Ok(())
 }

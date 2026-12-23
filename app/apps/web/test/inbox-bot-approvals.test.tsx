@@ -109,21 +109,35 @@ it.each([
   });
 });
 
-it("leaves a waiting run that has an approval record as it was", async () => {
+it("offers only cancel for a stopped run with an approval record and options", async () => {
+  useLocaleStore.setState({ language: "ko" });
   const sent = recordRequests();
-  renderWithClient(<InboxBotApprovals cards={[waitingRun("resume-1")]} />);
-  const waiting = screen.getByRole("article");
-  expect(within(waiting).queryByText(/멈춘 실행이에요/)).toBeNull();
-  const answer = within(waiting).getByRole<HTMLButtonElement>("button", {
-    name: "Answer & Resume",
-  });
-  expect(answer.disabled).toBe(true);
-  fireEvent.click(within(waiting).getByRole("button", { name: "Cancel" }));
-  await waitFor(() => expect(sent.length).toBeGreaterThan(0));
+  const stopped = { ...waitingRun("resume-1"), questionOptions: ["09:00", "14:00"] };
+  renderWithClient(<InboxBotApprovals cards={[stopped]} />);
+  const view = within(screen.getByRole("article"));
+  expect(view.getByText(/멈춘 실행이에요/)).toBeTruthy();
+  expect(view.queryByRole("radio")).toBeNull();
+  expect(view.getAllByRole("button").map((button) => button.textContent)).toEqual(["실행 취소"]);
+  fireEvent.click(view.getByRole("button", { name: "실행 취소" }));
+  await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toMatchObject({
-    path: "/api/bots/tickets/issue",
-    body: { approvalId: "resume-1", action: "deny" },
+    path: "/api/bots/tickets/dispatch",
+    body: { kind: "answer", approvalId: "resume-1", runId: "run-1", selectedOption: "cancel" },
   });
+});
+
+it("still lets the owner answer a question that is not a stopped run", async () => {
+  const sent = recordRequests();
+  const question: BotCardItem = {
+    ...waitingRun("ask-1"),
+    descriptor: { tool: "ask:owner", actionClass: "read", target: "window" },
+    questionOptions: ["09:00", "14:00"],
+  };
+  renderWithClient(<InboxBotApprovals cards={[question]} />);
+  fireEvent.click(screen.getByRole("radio", { name: "14:00" }));
+  fireEvent.click(screen.getByRole("button", { name: "Answer & Resume" }));
+  await waitFor(() => expect(sent).toHaveLength(1));
+  expect(sent[0]).toMatchObject({ body: { kind: "answer", selectedOption: "14:00" } });
 });
 
 function CountAndState() {
