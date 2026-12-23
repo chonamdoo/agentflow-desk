@@ -593,8 +593,10 @@ internal fun UnifiedChatComposer(
                             VoiceToolbar(
                                 finishing = activeVoice.finishing || activeVoice.pendingSend != null,
                                 running = isRunning || isStopping,
+                                stopping = isStopping,
                                 onCancel = activeVoice::stopListening,
                                 onFinish = activeVoice::finishDictation,
+                                onStop = onStop,
                             )
                             return@toolbar
                         }

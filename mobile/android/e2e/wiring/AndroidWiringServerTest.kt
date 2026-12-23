@@ -8,11 +8,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
+import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
@@ -335,7 +337,7 @@ class AndroidWiringServerTest {
     }
 
     @Test
-    fun aRunningRealRoomIsStoppedFromTheComposer() {
+    fun onlyTheRespondingBotOfARealRoomCanBeStoppedFromTheScreen() {
         call(
             "PATCH",
             "/api/settings",
@@ -369,6 +371,7 @@ class AndroidWiringServerTest {
                     onDiscardDelivery = {},
                     onUpdateRoom = { _, _, _ -> },
                     onStopRoom = { vm.stopRoom() },
+                    onStopBot = { vm.stopRoom(botId = it) },
                     onRetry = {},
                     onBack = {},
                 )
@@ -380,16 +383,19 @@ class AndroidWiringServerTest {
         waitForFile("room.started")
         await { vm.state.value.activeProgress?.botId == "bot-a" }
 
-        val readonlyRefusal = runBlocking { staleReadonly.rooms.stopRoom("room-1") }
+        val readonlyRefusal = runBlocking { staleReadonly.rooms.stopRoom("room-1", null, "bot-a") }
+        val wrongBotRefusal = runBlocking { owner.rooms.stopRoom("room-1", null, "bot-b") }
         assertTrue(readonlyRefusal.isFailure)
+        assertEquals("현재 응답 중인 봇이 아니어서 멈출 수 없습니다.", wrongBotRefusal.exceptionOrNull()?.message)
         assertTrue(!runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
 
-        compose.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
-        compose.onNodeWithTag("composer-primary-action").performClick()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(WorkingCopy.ACTION_STOP))
+        compose.onNodeWithText(WorkingCopy.ACTION_STOP).performClick()
+        compose.onNodeWithText("이 봇 멈추기").performClick()
         await { vm.state.value.room?.isHalted == true }
         assertTrue(runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
         compose.waitForIdle()
-        compose.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
     }
 
     @Test
