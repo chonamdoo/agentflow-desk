@@ -63,6 +63,7 @@ fun BotCatalogScreen(
     modifier: Modifier = Modifier,
     onDeleteBot: (String) -> Unit = {},
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDeleteBot by remember { mutableStateOf<BotSummary?>(null) }
@@ -75,7 +76,13 @@ fun BotCatalogScreen(
     }
     val filtered = state.filteredTemplates
 
-    SettingsLayerList(onCloseSettings, modifier, onBack, standaloneLabel = "봇") {
+    SettingsLayerList(
+        onCloseSettings,
+        modifier,
+        onBack,
+        standaloneLabel = "봇",
+        onReconnectExpired = onReconnectExpired,
+    ) {
         item(key = "title", contentType = "title") {
             ScreenTitle(
                 text = "봇 템플릿 카탈로그",
@@ -202,7 +209,7 @@ fun BotCatalogScreen(
                 )
             }
         } else if (state.errorMessage != null && state.templates.isEmpty()) {
-            item(key = "error", contentType = "error") {
+            if (onReconnectExpired == null) item(key = "error", contentType = "error") {
                 NoticeBox("봇 템플릿을 불러오지 못했습니다", state.errorMessage, tone = NoticeTone.DANGER)
             }
             item(key = "retry", contentType = "retry") {

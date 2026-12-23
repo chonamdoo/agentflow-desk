@@ -47,6 +47,7 @@ fun UpdateStatusSection(
     onRequestProviderCliUpdate: (CliProviderId) -> Unit = {},
     onOpenCliUpdatesSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    connectionExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveScope = host?.scope ?: updatesState.activeScope
@@ -154,7 +155,7 @@ fun UpdateStatusSection(
                     }
                 }
             }
-            updatesState.lastActionError?.let { err ->
+            updatesState.lastActionError?.takeUnless { connectionExpired }?.let { err ->
                 NoticeBox(
                     title = "원격 업데이트 차단 · 오류",
                     body = err,

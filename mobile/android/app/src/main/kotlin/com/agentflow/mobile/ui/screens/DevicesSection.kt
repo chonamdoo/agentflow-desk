@@ -41,6 +41,7 @@ fun DevicesSection(
     onRetry: () -> Unit,
     onRevokeCurrent: () -> Unit,
     modifier: Modifier = Modifier,
+    connectionExpired: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     var confirmRevoke by rememberSaveable { mutableStateOf(false) }
@@ -50,7 +51,7 @@ fun DevicesSection(
             Loadable.Idle, Loadable.Loading ->
                 Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             is Loadable.Failed -> {
-                NoticeBox("기기 목록을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER)
+                if (!connectionExpired) NoticeBox("기기 목록을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER)
                 SecondaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
             }
             is Loadable.Loaded -> {

@@ -78,6 +78,7 @@ internal fun CodeReviewSettingsRoute(
     afParityViewModel: AfParityViewModel? = null,
     changingConfigurations: () -> Boolean = LocalActivity.current.let { activity -> { activity?.isChangingConfigurations == true } },
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val entry = rememberSaveable { UUID.randomUUID().toString() }
     LaunchedEffect(host, writable, entry) {
@@ -98,6 +99,7 @@ internal fun CodeReviewSettingsRoute(
         onOpenPairing = onOpenPairing,
         modifier = modifier,
         onCloseSettings = onCloseSettings,
+        onReconnectExpired = onReconnectExpired,
         settingFloor = afParityState?.settingFloor ?: false,
         floorError = afParityState?.floorError,
         floorSavedMessage = afParityState?.floorSavedMessage,
@@ -124,19 +126,26 @@ internal fun CodeReviewSettingsScreen(
     floorError: String? = null,
     floorSavedMessage: String? = null,
     onSetFloor: ((String, ReviewFloorValue) -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var picker by remember { mutableStateOf<ReviewPicker?>(null) }
     val status = state.context?.status
     val draft = state.draft
-    SettingsLayerList(onCloseSettings, modifier, onBack, listModifier = Modifier.testTag("code-review-settings")) {
+    SettingsLayerList(
+        onCloseSettings,
+        modifier,
+        onBack,
+        listModifier = Modifier.testTag("code-review-settings"),
+        onReconnectExpired = onReconnectExpired,
+    ) {
         item { ScreenTitle("코드 리뷰", subtitle = "병렬 리뷰, 계정별 리뷰어와 최대 라운드") }
         if (!connected) {
             item { SettingsRow("기기 연결", subtitle = "연결한 뒤 프로젝트의 리뷰 설정을 확인하세요.", onClick = onOpenPairing) }
             return@SettingsLayerList
         }
         state.loadError?.let { message ->
-            item {
+            if (onReconnectExpired == null) item {
                 NoticeBox("리뷰 설정을 불러오지 못했습니다", message, Modifier.testTag("code-review-load-error"), tone = NoticeTone.DANGER)
             }
             item { SecondaryActionButton("다시 불러오기", viewModel::reload, Modifier.fillMaxWidth()) }
@@ -154,7 +163,7 @@ internal fun CodeReviewSettingsScreen(
             return@SettingsLayerList
         }
         if (state.capabilityAvailable == null && !state.loading) {
-            item {
+            if (onReconnectExpired == null) item {
                 NoticeBox(
                     title = "병렬 리뷰 설정 가능 여부를 확인하지 못했습니다",
                     body = "서버 기능 표지 af.parallel_review를 확인할 때까지 조회와 저장을 하지 않습니다.",

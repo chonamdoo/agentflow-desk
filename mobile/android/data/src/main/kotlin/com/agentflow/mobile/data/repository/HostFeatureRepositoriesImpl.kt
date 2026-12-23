@@ -278,6 +278,7 @@ class DeviceRepositoryImpl @Inject constructor(
     override suspend fun load(): Result<DeviceOverview> = runCatching {
         hostRepository.requireActiveHost()
         val response = api.getMobileDevices()
+        if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             throw IllegalStateException("기기 목록 조회 실패 (HTTP ${response.code()})")
@@ -301,6 +302,7 @@ class DeviceRepositoryImpl @Inject constructor(
     override suspend fun revokeCurrent(): Result<Unit> = runCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val response = api.revokeCurrentDevice()
+        if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful || response.body()?.revoked != true) {
             val code = parseApiError(response.errorBody()?.string())?.code
             throw IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()}${code?.let { " · $it" }.orEmpty()})")
@@ -378,6 +380,7 @@ class BiometricKeyRepositoryImpl @Inject constructor(
         // One prompt proves the key works before the host is asked to trust it.
         signer.sign(BiometricSignRequest("지문 인증", "이 기기를 승인 키로 등록합니다", BiometricSigning.REGISTRATION_PROOF_PAYLOAD)).getOrThrow()
         val response = api.registerBiometricKey(BiometricKeyRequestDto(publicKey))
+        if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful) {
             val code = parseApiError(response.errorBody()?.string())?.code
             throw IllegalStateException(

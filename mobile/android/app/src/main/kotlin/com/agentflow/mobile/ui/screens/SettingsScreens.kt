@@ -136,6 +136,7 @@ fun SettingsScreen(
     hostsBusy: Boolean = false,
     onSwitchHost: (String) -> Unit = {},
     onRemoveHost: (String) -> Unit = {},
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -191,7 +192,10 @@ fun SettingsScreen(
     BackHandler { page = null }
     if (current == SettingsPage.CHANNELS && host != null) {
         androidx.compose.runtime.key(host) {
-            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier, onCloseSettings = onBack)
+            ConnectionBrowser(
+                host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier,
+                onCloseSettings = onBack, onReconnectExpired = onReconnectExpired,
+            )
         }
         return
     }
@@ -215,6 +219,7 @@ fun SettingsScreen(
             modifier = modifier,
             afParityViewModel = afParityViewModel,
             onCloseSettings = onBack,
+            onReconnectExpired = onReconnectExpired,
         )
         return
     }
@@ -227,10 +232,16 @@ fun SettingsScreen(
             onCloseSettings = onBack,
             onOpenPairing = onOpenPairing,
             modifier = modifier,
+            onReconnectExpired = onReconnectExpired,
         )
         return
     }
-    SettingsLayerList(onClose = onBack, modifier = modifier, onBack = { page = null }) {
+    SettingsLayerList(
+        onClose = onBack,
+        modifier = modifier,
+        onBack = { page = null },
+        onReconnectExpired = onReconnectExpired.takeIf { current == SettingsPage.DEVICES },
+    ) {
         item { ScreenTitle(current.title, subtitle = current.detail) }
         if (current == SettingsPage.GENERAL) {
             item { SectionLabel("화면 테마") }
@@ -367,7 +378,9 @@ fun SettingsScreen(
                 )
             }
         }
-        if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+        if (host != null) item {
+            DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice, connectionExpired = onReconnectExpired != null)
+        }
         item {
             SettingsRow(
                 title = "CLI 업데이트 · 도구별 버전 보기",
@@ -387,6 +400,7 @@ fun SettingsScreen(
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
                 onOpenCliUpdatesSettings = null,
+                connectionExpired = onReconnectExpired != null,
             )
         }
         item {
@@ -620,18 +634,19 @@ fun UsageScreen(
     modifier: Modifier = Modifier,
     onBudget: (suspend (Double) -> Result<String>)? = null,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var editing by rememberSaveable { mutableStateOf(false) }
     if (editing && onBudget != null) {
         BudgetDialog({ editing = false }) { amount -> onBudget(amount).onSuccess { onRetry() } }
     }
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, onReconnectExpired = onReconnectExpired) {
         item { ScreenTitle("사용량") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
             is Loadable.Failed -> {
-                item { NoticeBox("사용량을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
+                if (onReconnectExpired == null) item { NoticeBox("사용량을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> {
@@ -816,14 +831,15 @@ fun IncidentsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    SettingsLayerList(onCloseSettings, modifier, onBack) {
+    SettingsLayerList(onCloseSettings, modifier, onBack, onReconnectExpired = onReconnectExpired) {
         item { ScreenTitle("장애 접수") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
             is Loadable.Failed -> {
-                item { NoticeBox("장애 초안을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
+                if (onReconnectExpired == null) item { NoticeBox("장애 초안을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> {

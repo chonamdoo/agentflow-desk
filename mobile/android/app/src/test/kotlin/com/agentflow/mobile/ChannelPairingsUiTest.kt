@@ -113,6 +113,40 @@ class ChannelPairingsUiTest {
         WorkspaceViewModel(fake, DevicePrefs(RuntimeEnvironment.getApplication()))
 
     @Test
+    fun expiredConnectionListShowsOneLineInsteadOfARowPerSource() {
+        val expired = IllegalStateException("연결이 만료됐어요. 다시 연결해 주세요.")
+        val fake = object : Workspace by FakeWorkspace() {
+            override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = Result.failure(expired)
+            override suspend fun installs(host: HostProfile): Result<List<InstalledTool>> = Result.failure(expired)
+            override suspend fun connectors(host: HostProfile): Result<List<ConnectorHealthSummary>> = Result.failure(expired)
+        }
+        val vm = WorkspaceViewModel(fake, DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ConnectionBrowser(
+                        host = host("mac-1", "Mac Studio"),
+                        workspace = vm,
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        pair = {},
+                        devices = {},
+                        close = {},
+                        modifier = Modifier.fillMaxSize(),
+                        initialTab = "탐색",
+                        onReconnectExpired = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onAllNodesWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertCountEquals(1)
+        compose.onAllNodesWithText("설치 상태").assertCountEquals(0)
+    }
+
+    @Test
     fun pairingTabRendersReadOnlyChannelPairingsWithoutOpeningDeviceQrOrWriting() {
         val sample = ChannelPairingsOverview(
             pending = listOf(

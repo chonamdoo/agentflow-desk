@@ -373,7 +373,7 @@ sealed interface ConversationRecallBlockReason {
         get() = when (this) {
             is Checking -> "서버 기능을 확인하는 중입니다."
             is Offline -> "서버와 연결이 끊겨 확인할 수 없습니다."
-            is Unauthorized -> "다시 로그인해야 합니다."
+            is Unauthorized -> ConnectionExpiredNotice.MESSAGE_KO
             is OldServer -> "이 서버는 이 기능을 지원하지 않습니다(구형 서버)."
             is FeatureDisabled -> "서버에서 이 기능이 꺼져 있습니다."
             is NotBuilt -> "이 서버에는 이 기능이 포함되어 있지 않습니다."

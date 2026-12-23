@@ -808,6 +808,34 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun unauthorizedDeviceCallsReportTheExpiredConnectionAndKeepTheProfile() = runTest {
+        val body = """{"error":{"code":"session_revoked","message":"Session revoked"}}"""
+        val api = object : StubApiService() {
+            override suspend fun getMobileDevices(): Response<MobileDevicesResponseDto> =
+                Response.error(401, body.toResponseBody())
+            override suspend fun revokeCurrentDevice(): Response<RevokeDeviceResponseDto> =
+                Response.error(401, body.toResponseBody())
+            override suspend fun registerBiometricKey(request: com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto): Response<Unit> =
+                Response.error(401, body.toResponseBody())
+        }
+        val keys = object : com.agentflow.mobile.domain.repository.BiometricKeyProvider {
+            override fun publicKeyBase64(): String = "U1BLSQ=="
+        }
+        val host = FakeHostRepository()
+        val devices = DeviceRepositoryImpl(host, api)
+
+        for (failure in listOf(
+            devices.load().exceptionOrNull(),
+            devices.revokeCurrent().exceptionOrNull(),
+            BiometricKeyRepositoryImpl(host, api, keys, FakeSigner()).register().exceptionOrNull(),
+        )) {
+            assertTrue(failure is UnauthorizedSessionException)
+            assertEquals("연결이 만료됐어요. 다시 연결해 주세요.", failure?.message)
+        }
+        assertTrue(host.removed.isEmpty())
+    }
+
+    @Test
     fun pushRegistrationSendsAnFcmTokenAndReportsWhetherTheServerCanPush() = runTest {
         var sent: PushTokenRequestDto? = null
         val api = object : StubApiService() {

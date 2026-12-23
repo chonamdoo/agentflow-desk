@@ -92,6 +92,7 @@ fun HealthStudioScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onCloseSettings: (() -> Unit)? = null,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     SettingsLayerList(
@@ -100,6 +101,7 @@ fun HealthStudioScreen(
         onBack,
         standaloneLabel = "뒤로",
         listModifier = Modifier.testTag("health-studio-screen"),
+        onReconnectExpired = onReconnectExpired,
         action = {
             if (connected) {
                 HeaderActionButton(
@@ -162,6 +164,7 @@ fun HealthStudioScreen(
                 onSelectBotFilter = onSelectBotFilter,
                 onRetry = onRetryHealth,
                 loadingTextColor = tokens.fg3,
+                showFailure = onReconnectExpired == null,
             )
             HealthStudioTab.ONCALL_REPRO -> oncallReproTabItems(
                 state = state,
@@ -176,11 +179,13 @@ fun HealthStudioScreen(
                 onSubmitReproPlan = onSubmitReproPlan,
                 onRetry = onRetryRepro,
                 loadingTextColor = tokens.fg3,
+                showFailure = onReconnectExpired == null,
             )
             HealthStudioTab.HILL_CLIMB -> hillClimbTabItems(
                 state = state,
                 onRetry = onRetryHillClimb,
                 loadingTextColor = tokens.fg3,
+                showFailure = onReconnectExpired == null,
             )
         }
     }
@@ -192,6 +197,7 @@ private fun LazyListScope.botHealthTabItems(
     onSelectBotFilter: (BotHealthFilter) -> Unit,
     onRetry: () -> Unit,
     loadingTextColor: Color,
+    showFailure: Boolean,
 ) {
     item(key = "bot-health-intro") {
         NoticeBox(
@@ -234,7 +240,7 @@ private fun LazyListScope.botHealthTabItems(
             }
         }
         is Loadable.Failed -> {
-            item(key = "health-error") {
+            if (showFailure) item(key = "health-error") {
                 NoticeBox(
                     title = "봇·스킬 상태 정보를 불러오지 못했습니다",
                     body = loadable.message,
@@ -407,6 +413,7 @@ private fun LazyListScope.oncallReproTabItems(
     onSubmitReproPlan: () -> Unit,
     onRetry: () -> Unit,
     loadingTextColor: Color,
+    showFailure: Boolean,
 ) {
     item(key = "repro-safety-notice") {
         NoticeBox(
@@ -512,7 +519,7 @@ private fun LazyListScope.oncallReproTabItems(
             }
         }
         is Loadable.Failed -> {
-            if (!state.reproCapabilityUnavailable) {
+            if (showFailure && !state.reproCapabilityUnavailable) {
                 item(key = "repro-error") {
                     NoticeBox(
                         title = "점검 계획 목록을 불러오지 못했습니다",
@@ -562,6 +569,7 @@ private fun LazyListScope.hillClimbTabItems(
     state: HealthStudioUiState,
     onRetry: () -> Unit,
     loadingTextColor: Color,
+    showFailure: Boolean,
 ) {
     val hardCap = (state.hillClimbRuns as? Loadable.Loaded)?.value?.hardMaxRoundsCap
         ?: HillClimbRunsReport.HARD_MAX_ROUNDS_CAP
@@ -588,7 +596,7 @@ private fun LazyListScope.hillClimbTabItems(
             }
         }
         is Loadable.Failed -> {
-            item(key = "hill-error") {
+            if (showFailure) item(key = "hill-error") {
                 NoticeBox(
                     title = "스킬 자동 개선 시험 기록을 불러오지 못했습니다",
                     body = loadable.message,

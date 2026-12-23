@@ -183,6 +183,23 @@ class CodeReviewSettingsScreenTest {
     }
 
     @Test
+    fun expiredConnectionShowsOneLineInsteadOfTheReviewCards() {
+        val vm = ReviewConfigViewModel(FakeRepo(capability = null, statuses = ArrayDeque(listOf(status()))))
+        vm.bind(host, true)
+        composeRule.setContent {
+            AgentFlowTheme {
+                val state by vm.state.collectAsState()
+                CodeReviewSettingsScreen(state, vm, connected = true, onBack = {}, onOpenPairing = {}, onReconnectExpired = {})
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertIsDisplayed()
+        composeRule.onNodeWithTag("code-review-load-error").assertDoesNotExist()
+        composeRule.onNodeWithTag("code-review-capability-unknown").assertDoesNotExist()
+    }
+
+    @Test
     fun capabilityOffLocksScreenWithoutReadingOrWritingPolicy() {
         val repo = FakeRepo(capability = false, statuses = ArrayDeque(listOf(status())))
         render(repo)
