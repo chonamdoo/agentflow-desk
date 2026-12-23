@@ -694,7 +694,10 @@ clear_objects() {
     chmod -R u+w "$target/debug" 2>/dev/null || true
     rm -rf "$target/debug"
   done
-  rm -rf "$TMP_DIR/elsewhere"
+  rm -rf "$TMP_DIR/elsewhere" "$TMP_DIR/target/release"
+  for target in "$TMP_DIR/target/plain" "$TMP_DIR/target/nested"; do
+    [ ! -L "$target" ] || rm "$target"
+  done
 }
 
 object_fixtures() {
@@ -707,7 +710,11 @@ object_fixtures() {
     touch -t 202001010000 "$deps/old.rcgu.o" "$deps/old.o" "$deps/libold.rlib" \
       "$deps/sub.rcgu.o/deep.rcgu.o" "$target/debug/top.rcgu.o"
     touch "$deps/fresh.rcgu.o"
+    ln -s "$deps/old.o" "$deps/link.rcgu.o"
+    touch -h -t 202001010000 "$deps/link.rcgu.o"
   done
+  mkdir -p "$TMP_DIR/target/release/deps"
+  touch -t 202001010000 "$TMP_DIR/target/release/deps/old.rcgu.o"
 }
 
 objects_kept() {
@@ -716,7 +723,9 @@ objects_kept() {
     for file in deps/fresh.rcgu.o deps/old.o deps/libold.rlib deps/sub.rcgu.o/deep.rcgu.o top.rcgu.o; do
       [ -f "$target/debug/$file" ] || fail "pruning deleted $target/debug/$file"
     done
+    [ -L "$target/debug/deps/link.rcgu.o" ] || fail "pruning deleted a symlink in $target"
   done
+  [ -f "$TMP_DIR/target/release/deps/old.rcgu.o" ] || fail "pruning left debug/deps"
 }
 
 for SHELL_BIN in "${shells[@]}"; do
@@ -875,6 +884,23 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   run_ok "${run[@]}" run
   [ -f "$TMP_DIR/elsewhere/old.rcgu.o" ] || fail "followed a symlinked folder"
   has "$OUT" "오래된 *.rcgu.o 삭제: 0개"
+
+  for link in debug plain nested; do
+    CASE="a symlinked $link folder is not followed"
+    reset_fixtures
+    clear_objects
+    case "$link" in
+      debug) linked="$TMP_DIR/target/debug" inside=deps ;;
+      *) linked="$TMP_DIR/target/$link" inside=debug/deps ;;
+    esac
+    rm -rf "$linked"
+    mkdir -p "$TMP_DIR/elsewhere/$inside"
+    touch -t 202001010000 "$TMP_DIR/elsewhere/$inside/old.rcgu.o"
+    ln -s "$TMP_DIR/elsewhere" "$linked"
+    run_ok "${run[@]}" run
+    [ -f "$TMP_DIR/elsewhere/$inside/old.rcgu.o" ] || fail "followed a symlinked $link folder"
+    has "$OUT" "오래된 *.rcgu.o 삭제: 0개"
+  done
 
   if [ "$(id -u)" -ne 0 ]; then
     CASE="a failed delete only warns"

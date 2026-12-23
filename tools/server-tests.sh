@@ -806,7 +806,7 @@ prune_objects() (
   errors="$2"
   dir="$target/debug/deps"
   [ "$target" = "$TARGET_DIR" ] || [ ! -L "$target" ] || return 0
-  [ -d "$dir" ] && [ ! -L "$target/debug" ] && [ ! -L "$dir" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$target/debug" ] || return 0
   rc=0
   find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete 2> "$errors" || rc=$?
   if [ "$rc" -ne 0 ] || [ -s "$errors" ]; then
