@@ -1238,6 +1238,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               members: ["bot-chief"],
               activeChainStatus: roomRunning ? "running" : "idle",
               state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+              turnOwner: roomRunning ? "bot-chief" : null,
             },
           ],
         });
@@ -1265,6 +1266,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
             members: ["bot-chief"],
             activeChainStatus: roomRunning ? "running" : "idle",
             state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+            turnOwner: roomRunning ? "bot-chief" : null,
             messages: [],
             ownerCards: [],
           },

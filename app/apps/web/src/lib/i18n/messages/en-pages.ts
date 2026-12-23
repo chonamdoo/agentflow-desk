@@ -6,6 +6,18 @@ export const enPages = {
   "bots.send.unconfirmed":
     "Could not confirm whether the message was sent. Check {channel} before asking the bot to send it again. ({reason})",
   "bots.send.closed": "This approval was already handled. Nothing was sent this time.",
+  "bots.say.label": "Say it in words",
+  "bots.say.placeholder": "e.g. Every weekday at 9:30 am summarize PRs",
+  "bots.say.fill": "Fill in",
+  "bots.say.filling": "Filling in",
+  "bots.say.help":
+    "Fills in the fields below. Without a time it uses 09:00, and without a repeat day it uses every day. A schedule cannot run just once.",
+  "bots.say.filled": "The fields below are filled in. Check them before you add the schedule.",
+  "bots.say.repeats": "Filled in to repeat every day at {time}, not just once.",
+  "bots.say.deep":
+    "You asked for a deep look, so it uses the model twice: first to refine the request, then to run it.",
+  "bots.say.failed":
+    "Could not read the schedule sentence. Try again, or fill in the fields below yourself.",
   "bots.pauseTitle": "Pause this bot",
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
@@ -680,6 +692,19 @@ export const enPages = {
   "project.startSession": "Start a session",
   "project.automations": "Automations",
   "project.manageAutomations": "Manage, runs and templates →",
+  "usage.spend.title": "Spend",
+  "usage.spend.titleApi": "API-equivalent spend",
+  "usage.spend.mostly": "mostly {model}",
+  "usage.spend.report": "Full report",
+  "usage.spend.today": "Today",
+  "usage.spend.week": "7 days",
+  "usage.spend.month": "This month",
+  "usage.spend.chart": "Daily spend over the last 14 days",
+  "usage.spend.budgetDaily": "Daily budget",
+  "usage.spend.budgetMonthly": "Monthly budget",
+  "factory.digest.ready": "Digest for {day} is ready",
+  "factory.digest.title": "Digest {day}:",
+  "factory.digest.counts": "{shipped} shipped, {rejected} rejected, {waiting} waiting",
   "reports.title": "Usage and cost",
   "reports.exportCsv": "Export CSV",
   "reports.field.provider": "Provider",
@@ -865,6 +890,41 @@ export const enPages = {
   "authRetry.sent": "Request sent again.",
   "authRetry.retry": "Retry only this request",
   "authRetry.changed": "Could not verify the original request. Check the conversation.",
+  "limit.title": "{account} reached its usage limit",
+  "limit.plainTitle": "Usage limit reached",
+  "limit.windowTitle": "{account} reached its {window} limit",
+  "limit.outlook.resumes":
+    "Available again {when}. Keep AgentFlow running and this conversation usually continues after the limit resets. If it does not, send your message again.",
+  "limit.outlook.manual":
+    "Available again {when}. Send your message again after that. Turning the setting on now does not resume a conversation that already stopped.",
+  "limit.outlook.unsure":
+    "Available again {when}. If the conversation does not continue then, send your message again.",
+  "limit.outlook.passed":
+    "The reset time has passed. If the conversation does not continue, send your message again.",
+  "limit.outlook.unknown": "The reset time is unknown. Send your message again later.",
+  "limit.outlook.other":
+    "This may be the limit of an account a bot uses, so the reset time is unknown. Send your message again later.",
+  "limit.otherAccount":
+    "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
+  "limit.pick": "Account for the new conversation",
+  "limit.noQuota": "No limit information",
+  "limit.start": "Start a new conversation",
+  "limit.retry": "Try again",
+  "limit.settings": "Limit settings",
+  "limit.started": "Started a new conversation with another account",
+  "limit.startedHint":
+    "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
+  "limit.startError": "Couldn't start a new conversation",
+  "limit.otherAccountHere":
+    "To continue now, switch this conversation to another account. It continues here. Send the stopped request again after you switch.",
+  "limit.pickHere": "Account for this conversation",
+  "limit.switch": "Switch to this account",
+  "limit.switched": "Switched the account for this conversation",
+  "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
+  "limit.switchedResumes":
+    "This conversation now uses {account}. Send the stopped request again to continue now. Otherwise it usually continues on the new account after the limit resets.",
+  "limit.unconfirmed": "Couldn't confirm the account. Check it again above the message box.",
+  "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",
   "setup.details": "Troubleshooting details",

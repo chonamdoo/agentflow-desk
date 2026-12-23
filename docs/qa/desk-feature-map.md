@@ -231,6 +231,14 @@
 |---|---|---|---|
 | Web | `testid:device-ask`, `testid:device-ask-phone`, `testid:device-ask-bot`, `testid:device-ask-prepare` | 로컬 소유자 세션(`!remote`). 서버가 `personal_assist.device_query` 표지를 알려 줄 때만 보인다. 표지가 꺼져 있으면 질문마다 `켜기`만 보이고 조회 경로를 부르지 않는다. 휴대폰이 없으면 연결 화면으로 가는 단추만 보인다 (`device-ask.tsx`) | 휴대폰과 봇을 고르고 질문마다 `켜기`를 누르면 `PUT /api/personal-connections/device-permission`으로 저장한다. 휴대폰이 준비되기 전에는 `testid:device-ask-prepare` 안내만 보이고 `물어보기`는 보이지 않는다. 준비되면 `물어보기`가 `POST /api/personal-connections/device/query`를 한 번 보낸다. 답은 화면에만 보이고 휴대폰·봇을 바꾸거나 `지우기`를 누르면 사라진다. 거절·시간 초과·꺼짐은 서로 다른 글로 보인다. |
 
+### 6.6 사용 한도에 걸린 대화 이어 가기 (#2765)
+
+사용 한도로 멈춘 대화에서 다시 쓸 시각을 보고, 같은 프로바이더의 다른 계정으로 이어 가는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:usage-limit-card`, `testid:usage-limit-outlook` | 마지막 턴이 `usage_limit_reached`로 실패한 대화(`/sessions/:id`). 계정 고르기는 같은 프로바이더의 확인된 다른 계정이 있을 때만 보인다 (`usage-limit-card.tsx`) | 계정을 고르고 단추를 누르면 `POST /api/sessions/:id/switch-account`를 부른다. 여러 계정 로그인(`providers.multi_account_login`)이 꺼져 있으면 같은 대화의 계정이 바뀌고 `다시 시도하기`가 나온다. 켜져 있으면 새 대화가 열리고 이전 대화는 그대로 남는다. `@봇`을 부른 턴처럼 누구의 한도인지 모르면 계정 이름, 계정 고르기, `다시 시도하기`가 없다. |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
@@ -579,6 +587,7 @@
 | 봇 가져오기 패널 | `testid:import-approve-btn` | 안전 요약 표시. 차단 항목, 차단된 미리보기, 추가 중이면 비활성 | "승인"을 누른다. 넘길 파일이 없으면 고르기 창이 닫히고 설치 확인 창이 열린다. 파일이 있으면 추가를 요청한다. 성공하면 패널이 닫히고 실패하면 오류 문구가 남는다. |
 | 봇 설치 확인 창 | `testid:pack-hash-expand-toggle` | "상세 검증 정보 보기" 펼침 | "해시 전체 보기"를 누른다. 두 SHA-256 값이 줄바꿈되어 다 보이고 버튼이 "해시 접기"로 바뀐다. 다시 누르면 잘려 보인다. |
 | 에이전트 화면 "MCP 서버" 탭 | `testid:agents-mcp-subtab-manual` | 처음에는 "마켓플레이스" 선택 | "설치됨 · 수동 설정"을 누른다. 그 칩이 강조되고 마켓플레이스 대신 수동 설정 화면이 보인다. 상단 범위 선택이 그대로 쓰인다. |
+| MCP 서버 추가 창, 프로바이더 선택 | `testid:mcp-provider-choice` | "설치됨 · 수동 설정"에서 "Add server"를 누른 상태 | 서버가 보낸 프로바이더가 서버의 순서대로 모두 보인다. 하나를 골라 저장하면 그 프로바이더 id로 저장되고 새로고침 뒤에도 남는다. 서버가 모르는 프로바이더의 항목은 목록에 그 id로 보이고, 시험·수정·삭제를 누르면 서버가 거절한 까닭이 뜬다. |
 | MCP 설치 창, 설정 단계 | `testid:mcp-install-preview-btn` | 마켓플레이스 항목의 설치 창 열림. 자격 증명 칸에는 가짜 값만 입력 | "1단계 · 실행 미리보기"를 누른다. 에이전트나 필수 값이 빠지면 오류 문구가 뜬다. 다 채우면 "실행 내용 및 권한 확인" 단계로 넘어간다. 생성 중에는 비활성이다. |
 | MCP 설치 창, 확인 단계 | `testid:mcp-owner-confirm-checkbox`, `testid:mcp-preview-test-btn` | 확인 단계. 시험용 서버만 사용 | 상자를 체크하지 않고 "연결 테스트"를 누르면 체크하라는 오류가 뜬다. 체크 후 누르면 연결을 시도한다. 도구 수, 도구 0개 경고, 실패 단계 중 하나가 보인다. |
 | MCP 설치 창, 확인 단계 | `testid:mcp-install-confirm-btn` | 미리보기 있음, 상자 체크, 필수 값 채움. 테스트 없이도 켜짐 | "2단계 · 설치 확정"을 누른다. 테스트 중, 설치 중, 테스트 실패면 꺼져 있다. 성공하면 창이 닫힌다. 요청이 만료되거나 충돌하면 설정 단계로 돌아가 오류가 뜬다. |

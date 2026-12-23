@@ -34,6 +34,7 @@ import { ProviderDiagnosticsSection } from "./provider-diagnostics";
 import { ProviderHistorySettings } from "./provider-history";
 import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { SkillAutoLoadSetting } from "./skill-auto-load-setting";
 import { TokenSaverSettingsSection } from "./token-saver";
 import { UpdateModeSetting } from "./update-mode";
 
@@ -165,6 +166,7 @@ export function GeneralSettings() {
         </SettingRow>
         <CompactionSettings />
       </SettingsSection>
+      <SkillAutoLoadSetting />
       <GeneralFeatureControls />
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />
