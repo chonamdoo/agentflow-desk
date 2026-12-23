@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountDetailDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
@@ -43,7 +44,7 @@ class AnyProviderRepositoryTest {
     fun everyAccountIsKeptWithTheServerNameAndItsOwnLimit() = runTest {
         val api = object : StubApiService() {
             override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
-                Response.success(SnapshotResponseDto(providers = newProviderDescriptors))
+                Response.success(SnapshotResponseDto(settings = DeskSettingsDto(), providers = newProviderDescriptors))
 
             override suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto> = Response.success(
                 ProviderAccountsResponseDto(
