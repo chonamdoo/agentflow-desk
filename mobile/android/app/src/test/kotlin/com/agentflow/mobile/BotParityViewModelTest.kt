@@ -546,6 +546,30 @@ class BotParityViewModelTest {
     }
 
     @Test
+    fun aLateConfirmAnswerDoesNotDropTheNextBotsDashboard() = runTest {
+        val repo = DecisionRepo(listOf(decision("a")))
+        val vm = BotParityViewModel(repo)
+        vm.bind(hostA, "b1")
+        advanceUntilIdle()
+        val confirmRead = CompletableDeferred<Unit>()
+        repo.slowRead = confirmRead
+        vm.confirmDecision("a")
+        advanceUntilIdle()
+
+        val nextRead = CompletableDeferred<Unit>()
+        repo.slowRead = nextRead
+        vm.bind(hostA, "b2")
+        advanceUntilIdle()
+        confirmRead.complete(Unit)
+        advanceUntilIdle()
+        nextRead.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("b2", (vm.state.value.dashboard as? BotDashboardSnapshot.Active)?.botId)
+        assertTrue(repo.writes.isEmpty())
+    }
+
+    @Test
     fun aDecisionRemovedMeanwhileIsNotCreatedAgain() = runTest {
         val repo = DecisionRepo(listOf(decision("a")))
         val vm = BotParityViewModel(repo)

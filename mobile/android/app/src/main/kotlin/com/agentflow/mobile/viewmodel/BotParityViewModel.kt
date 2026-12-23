@@ -549,8 +549,8 @@ class BotParityViewModel @Inject constructor(
                     }
                 }
             } finally {
-                dashboardEdits++
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
