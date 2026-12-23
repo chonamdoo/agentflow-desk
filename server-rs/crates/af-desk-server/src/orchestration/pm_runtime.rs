@@ -30,9 +30,10 @@ use super::pm_work_plan::{PmWorkFields, check_dependencies, new_work_task, store
 use super::pm_work_view::{RunFacts, RunStatus};
 use super::pm_workflow;
 use super::role_wake::{RoleTarget, TurnWake};
+use super::run_start::run_start_commits;
 use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
-    live_dirty_leases, plan_slices_scope_check_for_project_at_oid,
+    live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
 };
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach_plan::{
@@ -58,8 +59,7 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
-    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, detect_worktree_dirty_paths_with_timeout,
-    resolve_fork_point_with_timeout, resolve_head_oid_with_timeout,
+    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
@@ -731,15 +731,14 @@ fn lookup_card<'a>(board: &'a BoardSnapshot, project_id: &str, id: &str) -> Card
     CardLookup::Missing
 }
 
-fn diff_summary_lines(project_root: &Path, worktree: &Path) -> Result<Vec<String>, String> {
+pub(super) fn diff_summary_lines(
+    project_root: &Path,
+    worktree: &Path,
+    started_at: Option<&str>,
+) -> Result<Vec<String>, String> {
     let head = resolve_head_oid_with_timeout(project_root, DEFAULT_STERILE_GIT_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let fork = resolve_fork_point_with_timeout(worktree, &head, DEFAULT_STERILE_GIT_TIMEOUT)
-        .map_err(|err| err.to_string())?;
-    let dirty =
-        detect_worktree_dirty_paths_with_timeout(worktree, &fork, DEFAULT_STERILE_GIT_TIMEOUT)
-            .map_err(|err| err.to_string())?
-            .without_harness_runtime_paths();
+    let dirty = scan_run_changes(worktree, started_at, &head, None)?;
     let mut lines = vec![format!(
         "- {WORKER_DIGEST_LABEL} changed paths: {} committed, {} uncommitted, {} total",
         dirty.committed.len(),
@@ -1028,6 +1027,7 @@ impl DeskPmBackend {
         let excluded = BTreeSet::new();
         let status = match compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             project_root,
             board.as_ref(),
@@ -1164,7 +1164,16 @@ impl DeskPmBackend {
             if let Some(worktree) = run.worktree.as_deref().filter(|w| !w.is_empty()) {
                 let root = project_root.clone();
                 let tree = PathBuf::from(worktree);
-                match tokio::task::spawn_blocking(move || diff_summary_lines(&root, &tree)).await {
+                let started_at =
+                    run_start_commits(&self.data_dir, vec![(root.clone(), run.run.clone())])
+                        .await
+                        .into_values()
+                        .next();
+                match tokio::task::spawn_blocking(move || {
+                    diff_summary_lines(&root, &tree, started_at.as_deref())
+                })
+                .await
+                {
                     Ok(Ok(diff)) => lines.extend(diff),
                     Ok(Err(reason)) => {
                         lines.push(format!(
@@ -1233,6 +1242,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1672,6 +1682,7 @@ impl DeskPmBackend {
         let board = self.read_board(&root).await.ok();
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -1879,6 +1890,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -2004,6 +2016,7 @@ impl DeskPmBackend {
         };
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             board.as_ref(),
@@ -2219,6 +2232,7 @@ impl DeskPmBackend {
         }
         let scope_measure = compute_project_scope_status_for_board(
             &self.db,
+            &self.data_dir,
             &self.project_id,
             &root,
             Some(&board),
