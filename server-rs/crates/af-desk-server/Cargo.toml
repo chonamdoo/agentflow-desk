@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [features]
-test-support = []
+test-support = ["af-test-support-guard/enabled-by-af-desk-server"]
 synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider"]
 skills-sync = ["dep:af-skills-sync"]
 
@@ -56,9 +56,9 @@ chrono-tz = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 
 [dev-dependencies]
-af-desk-server = { path = ".", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
+af-test-support-guard = { path = "../af-test-support-guard" }
 tokio = { version = "1", features = ["test-util"] }
 
 [[test]]
