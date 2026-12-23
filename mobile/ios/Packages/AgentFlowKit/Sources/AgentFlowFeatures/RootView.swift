@@ -783,6 +783,7 @@ public struct RootView: View {
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
+                chatLoads: stores.bots.state.chatLoadsByBotId[botId] ?? 0,
                 chatMessagesError: stores.bots.state.chatMessagesErrorByBotId[botId],
                 isFetchingChatMessages: stores.bots.state.fetchingChatBotIds.contains(botId),
                 checkActiveChatMessageIds: {

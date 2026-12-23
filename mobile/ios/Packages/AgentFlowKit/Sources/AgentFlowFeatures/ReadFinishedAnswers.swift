@@ -26,45 +26,34 @@ extension EnvironmentValues {
 struct ReadAloudMoment: Equatable {
     let conversation: String?
     let loaded: Bool
-    let sending: Bool
-    let answering: Bool
-    let answer: SpokenAnswer?
-    let announced: String?
+    let loads: Int
+    let stopped: Bool
+    let answers: [SpokenAnswer]
 
     static func bot(
         hostId: String?,
         botId: String,
         conversationId: String?,
         messages: [BotChatMessage],
-        sending: Bool,
-        terminal: BotChatMessageEvent?
+        loads: Int,
+        stopped: Bool
     ) -> ReadAloudMoment {
         ReadAloudMoment(
             conversation: conversationId.map { "\(hostId ?? "")/\(botId)/\($0)" },
             loaded: conversationId != nil,
-            sending: sending,
-            answering: messages.contains {
-                $0.role == .assistant && ($0.phase.isInProgress || (!$0.phase.isFinal && $0.isFinal == false))
-            },
-            answer: SpokenAnswer.latest(in: messages),
-            announced: terminal.flatMap { $0.phase == .done ? $0.messageId : nil }
+            loads: loads,
+            stopped: stopped,
+            answers: SpokenAnswer.all(in: messages)
         )
     }
 
-    static func session(
-        hostId: String?,
-        sessionId: String,
-        state: ProjectSessionState,
-        cached: ProjectSessionSummary?
-    ) -> ReadAloudMoment {
-        let shown = state.sessionId == sessionId
-        return ReadAloudMoment(
+    static func session(hostId: String?, sessionId: String, state: ProjectSessionState) -> ReadAloudMoment {
+        ReadAloudMoment(
             conversation: "\(hostId ?? "")/\(sessionId)",
-            loaded: shown && !state.isLoading && state.errorMessage == nil,
-            sending: shown && state.isSending,
-            answering: state.isTurnInFlight || (state.session == nil && cached?.isActiveTurn == true),
-            answer: SpokenAnswer.latest(in: state.messages),
-            announced: nil
+            loaded: state.sessionId == sessionId,
+            loads: state.loads,
+            stopped: state.isInterrupting,
+            answers: SpokenAnswer.all(in: state.messages)
         )
     }
 }
@@ -85,31 +74,46 @@ struct ReadFinishedAnswers: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: moment, initial: true) { _, next in observe(next) }
+            .onChange(of: moment, initial: true) { _, next in observe(next, phase: scenePhase) }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
+                    answers = FinishedAnswers()
+                } else {
+                    observe(moment, phase: phase)
+                }
+            }
             .onReceive(
                 NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                     .receive(on: DispatchQueue.main)
             ) { _ in
                 if reader.isSpeaking, !DevicePreferences.readAloud(defaults) { reader.stop() }
             }
-            .onAppear { visible = true }
+            .onAppear {
+                visible = true
+                observe(moment, phase: scenePhase)
+            }
             .onDisappear {
                 visible = false
+                answers = FinishedAnswers()
                 reader.stop()
             }
     }
 
-    private func observe(_ moment: ReadAloudMoment) {
+    private func observe(_ moment: ReadAloudMoment, phase: ScenePhase) {
+        guard visible, phase != .background else { return }
         if answers.enter(moment.conversation) { reader.stop() }
-        guard let finished = answers.next(
+        let finished = answers.next(
             loaded: moment.loaded,
-            sending: moment.sending,
-            answering: moment.answering,
-            answer: moment.answer,
-            announced: moment.announced
-        ), visible, scenePhase != .background, DevicePreferences.readAloud(defaults),
+            loads: moment.loads,
+            stopped: moment.stopped,
+            answers: moment.answers
+        )
+        guard !finished.isEmpty, DevicePreferences.readAloud(defaults),
               !DevicePreferences.quietHours(defaults).contains(Date())
         else { return }
-        reader.speak(ReadAloudScope.saved(in: defaults).shortened(ReadAloudText.spoken(finished.markdown)))
+        let scope = ReadAloudScope.saved(in: defaults)
+        for answer in finished {
+            reader.enqueue(scope.shortened(ReadAloudText.spoken(answer.markdown)))
+        }
     }
 }
