@@ -3213,33 +3213,39 @@ pub(crate) mod tests {
                 .expect("create session")
                 .0;
             assert_eq!(session.provider, id);
-            let refused = db
-                .create_live_session_user_question_unless_estopped(
-                    &af_desk_db::CreateLiveSessionQuestionInput {
-                        session_id: &session.id,
-                        turn_id: "turn-1",
-                        request_id: "request-1",
-                        title: "title",
-                        body: "body",
-                        questions: &[json!({
-                            "id": "q1",
-                            "question": "Which?",
-                            "options": [{"label": "A"}, {"label": "B"}],
-                        })],
-                    },
+            let questions = [json!({
+                "id": "q1",
+                "question": "Which?",
+                "options": [{"label": "A"}, {"label": "B"}],
+            })];
+            let ask = |provider_asks_questions: fn(&str) -> bool| {
+                let refused = db
+                    .create_live_session_user_question_unless_estopped(
+                        &af_desk_db::CreateLiveSessionQuestionInput {
+                            session_id: &session.id,
+                            turn_id: "turn-1",
+                            request_id: "request-1",
+                            title: "title",
+                            body: "body",
+                            questions: &questions,
+                            provider_asks_questions,
+                        },
+                    )
+                    .expect_err("the session has no turn to attach a question to");
+                matches!(
+                    refused,
+                    af_desk_db::DbError::Conflict {
+                        code: "unsupported_provider",
+                        ..
+                    }
                 )
-                .expect_err("the session has no turn to attach a question to");
-            let unsupported = matches!(
-                refused,
-                af_desk_db::DbError::Conflict {
-                    code: "unsupported_provider",
-                    ..
-                }
-            );
+            };
             assert_eq!(
-                !unsupported, declared.interactive_question,
-                "{id} question: {refused:?}"
+                !ask(feature_flags::asks_interactive_questions),
+                declared.interactive_question,
+                "{id} question"
             );
+            assert!(!ask(|_| true), "{id} question follows the caller's flag");
 
             assert_eq!(
                 coordinator.register_local_agent_handle(

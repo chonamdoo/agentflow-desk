@@ -413,22 +413,22 @@ pub(super) fn read_slash_commands_for_context(
             if !is_missing_or_symlink_dir(&commands_dir) {
                 scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
             }
-            let claude_skills = claude_dir.join("skills");
-            if !is_missing_or_symlink_dir(&claude_skills) {
+        }
+        for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
+            let linked_part = Path::new(dir)
+                .components()
+                .scan(root.to_path_buf(), |path, part| {
+                    path.push(part);
+                    Some(path.clone())
+                })
+                .any(|path| is_missing_or_symlink_dir(&path));
+            if !linked_part {
                 scan_skills_dir(
-                    &claude_skills,
-                    Some(SupportedProvider::Claude.id()),
+                    &root.join(dir),
+                    crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
                     &mut out,
                 );
             }
-        }
-        let agents_skills = root.join(".agents").join("skills");
-        if !is_missing_or_symlink_dir(&agents_skills) {
-            scan_skills_dir(
-                &agents_skills,
-                crate::providers::feature_flags::sole_reader_of_project_skill_dir(".agents/skills"),
-                &mut out,
-            );
         }
         let af_dir = root.join(".agent-flow");
         if !is_missing_or_symlink_dir(&af_dir) {

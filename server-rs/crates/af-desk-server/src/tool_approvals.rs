@@ -524,9 +524,7 @@ impl TurnToolApprovalContext {
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> (Value, ToolApprovalVerdict) {
-        if !crate::providers::feature_flags::capabilities_of(&self.provider)
-            .is_some_and(|capabilities| capabilities.interactive_question)
-        {
+        if !crate::providers::feature_flags::asks_interactive_questions(&self.provider) {
             return (
                 json!({}),
                 ToolApprovalVerdict::Deny {
@@ -592,6 +590,8 @@ impl TurnToolApprovalContext {
                 title: &title_c,
                 body: &body_c,
                 questions: &questions_c,
+                provider_asks_questions:
+                    crate::providers::feature_flags::asks_interactive_questions,
             })
         })
         .await

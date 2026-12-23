@@ -26,7 +26,9 @@ use std::io::Read as _;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::providers::feature_flags::{capabilities_of, reads_project_skill_dir};
+use crate::providers::feature_flags::{
+    capabilities_of, project_skill_dirs, reads_project_skill_dir,
+};
 use crate::providers::{SkillOverrideStore, SupportedProvider};
 
 /// Canonical filename for unified AgentFlow agent instructions.
@@ -2952,23 +2954,11 @@ fn discover_native_skill_file_entries(
         );
     }
     if let Some(proj_dir) = project_dir {
-        let proj_claude_skills = proj_dir.join(".claude").join("skills");
-        let proj_agents_skills = proj_dir.join(".agents").join("skills");
-        for (dir, provider, rel_prefix) in [
-            (
-                proj_claude_skills.as_path(),
-                SupportedProvider::Claude.id(),
-                ".claude/skills",
-            ),
-            (
-                proj_agents_skills.as_path(),
-                SupportedProvider::Codex.id(),
-                ".agents/skills",
-            ),
-        ] {
+        for (rel_prefix, provider) in project_skill_dirs() {
+            let dir = proj_dir.join(rel_prefix);
             collect_native_skill_files(
                 NativeScanSpec {
-                    dir,
+                    dir: &dir,
                     root: "project",
                     provider,
                     scope: "project",
@@ -3542,6 +3532,9 @@ fn as_seen_by_session_provider(
         read_skill_switch(session_provider, home, project_dir, name, abs_path);
     let object = skill.as_object_mut()?;
     object.insert("provider".to_string(), json!(session_provider));
+    if let Some(file) = object.get_mut("file").and_then(Value::as_object_mut) {
+        file.insert("provider".to_string(), json!(session_provider));
+    }
     object.insert("enabled".to_string(), json!(enabled));
     object.insert("setIn".to_string(), json!(set_in));
     match visibility {
@@ -5085,7 +5078,7 @@ mod tests {
                 provider,
                 json!([]),
             );
-            let mut names: Vec<(String, String)> = snapshot["skills"]
+            let mut names: Vec<(String, String, String)> = snapshot["skills"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -5093,17 +5086,33 @@ mod tests {
                     (
                         skill["name"].as_str().unwrap().to_string(),
                         skill["provider"].as_str().unwrap().to_string(),
+                        skill["file"]["provider"].as_str().unwrap().to_string(),
                     )
                 })
                 .collect();
             names.sort();
             names
         };
-        let one = |name: &str, provider: &str| vec![(name.to_string(), provider.to_string())];
-        assert_eq!(listed("codex"), one("shared-one", "codex"));
-        assert_eq!(listed("agy"), one("shared-one", "agy"));
-        assert_eq!(listed("antigravity"), one("shared-one", "agy"));
-        assert_eq!(listed("claude"), one("claude-one", "claude"));
+        let expected = |provider: SupportedProvider| {
+            let name = match provider.descriptor().skills.project_dir {
+                Some(".claude/skills") => "claude-one",
+                Some(".agents/skills") => "shared-one",
+                _ => return Vec::new(),
+            };
+            let id = provider.id().to_string();
+            vec![(name.to_string(), id.clone(), id)]
+        };
+        for provider in SupportedProvider::ALL {
+            assert_eq!(
+                listed(provider.id()),
+                expected(provider),
+                "{}",
+                provider.id()
+            );
+            for alias in provider.descriptor().aliases {
+                assert_eq!(listed(alias), expected(provider), "{alias}");
+            }
+        }
         assert!(listed("newcli").is_empty());
         fs::remove_dir_all(&root).unwrap();
     }

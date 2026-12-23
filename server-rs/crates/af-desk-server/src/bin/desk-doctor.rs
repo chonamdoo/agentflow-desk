@@ -1003,7 +1003,11 @@ fn check_provider_clis() -> DoctorCheck {
             "PATH에서 프로바이더 CLI {provider_found}종을 확인했습니다 (실행·인증 파일 읽기 없음)."
         )
     } else {
-        "PATH에서 프로바이더 CLI(claude, codex, agy)를 찾지 못했습니다.".to_string()
+        let names = SupportedProvider::ALL.map(|provider| provider.descriptor().binary_name);
+        format!(
+            "PATH에서 프로바이더 CLI({})를 찾지 못했습니다.",
+            names.join(", ")
+        )
     };
 
     let remediation = if provider_found > 0 {

@@ -386,13 +386,13 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let engines = [
         ImageEngineDescriptor {
             id: SupportedProvider::Codex.id(),
-            label: "Codex",
+            label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
             requires_api_key: false,
             reference_images: true,
             exact_size: false,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::CLI.default_model(),
         },
         ImageEngineDescriptor {
             id: ImageEngine::Gemini.id(),

@@ -20,6 +20,10 @@ pub(crate) fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
         .map(|provider| &provider.descriptor().capabilities)
 }
 
+pub(crate) fn asks_interactive_questions(raw: &str) -> bool {
+    capabilities_of(raw).is_some_and(|capabilities| capabilities.interactive_question)
+}
+
 pub(crate) fn supports_subagent_stop(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
 }
@@ -31,6 +35,18 @@ pub(crate) fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
 pub(crate) fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
     SupportedProvider::from_id(raw)
         .is_ok_and(|provider| provider.descriptor().skills.project_dir == Some(dir))
+}
+
+pub(crate) fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
+    let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
+    for provider in SupportedProvider::ALL {
+        if let Some(dir) = provider.descriptor().skills.project_dir
+            && dirs.iter().all(|(known, _)| *known != dir)
+        {
+            dirs.push((dir, provider.id()));
+        }
+    }
+    dirs
 }
 
 pub(crate) fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str> {
@@ -91,6 +107,23 @@ mod tests {
             }
             if let Some(dir) = descriptor.skills.project_dir {
                 assert!(reads_project_skill_dir(provider.id(), dir));
+            }
+        }
+        for provider in SupportedProvider::ALL {
+            let descriptor = provider.descriptor();
+            assert_eq!(
+                asks_interactive_questions(provider.id()),
+                descriptor.capabilities.interactive_question
+            );
+            if let Some(dir) = descriptor.skills.project_dir {
+                assert_eq!(
+                    project_skill_dirs()
+                        .iter()
+                        .filter(|(known, _)| *known == dir)
+                        .count(),
+                    1,
+                    "{dir}"
+                );
             }
         }
         assert!(capabilities_of("newcli").is_none());
