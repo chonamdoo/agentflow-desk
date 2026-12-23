@@ -343,7 +343,12 @@ fn git_ok(root: &Path, args: &[&str]) {
 
 fn listed_test_binaries() -> Option<af_desk_tools::test_binaries::TestBinaries> {
     std::env::var_os("AFDESK_TEST_BINARIES").map(|files| {
-        af_desk_tools::test_binaries::TestBinaries::load(&files).expect("AFDESK_TEST_BINARIES")
+        af_desk_tools::test_binaries::TestBinaries::load(
+            &files,
+            std::env::var_os("AFDESK_TEST_BINARIES_TREE").as_deref(),
+            &workspace_root(),
+        )
+        .expect("AFDESK_TEST_BINARIES")
     })
 }
 

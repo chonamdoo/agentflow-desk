@@ -81,7 +81,12 @@ struct ListedBinary {
 }
 
 impl TestBinaries {
-    pub fn load(list_files: &OsStr) -> Result<Self, String> {
+    pub fn load(
+        list_files: &OsStr,
+        built_tree: Option<&OsStr>,
+        repo_root: &Path,
+    ) -> Result<Self, String> {
+        require_built_from(built_tree, repo_root)?;
         let mut binaries: Vec<TestBinary> = Vec::new();
         for file in std::env::split_paths(list_files) {
             let shown = file.display();
@@ -186,6 +191,99 @@ fn default_library_path() -> OsString {
         .into_iter()
         .chain(["/usr/local/lib", "/usr/lib"].map(PathBuf::from));
     std::env::join_paths(dirs).unwrap_or_default()
+}
+
+pub fn worktree_tree_hash(repo_root: &Path) -> Result<String, String> {
+    let index = git_path(repo_root, "index")?;
+    let objects = git_path(repo_root, "objects")?;
+    let scratch = tempfile::tempdir().map_err(|e| format!("create temporary index dir: {e}"))?;
+    let scratch_index = scratch.path().join("index");
+    let scratch_objects = scratch.path().join("objects");
+    fs::create_dir(&scratch_objects).map_err(|e| format!("create temporary object dir: {e}"))?;
+    if index.is_file() {
+        copy_keeping_modified_time(&index, &scratch_index)
+            .map_err(|e| format!("copy `{}`: {e}", index.display()))?;
+    }
+    let in_scratch = |args: &[&str]| {
+        let mut cmd = git_command(repo_root);
+        cmd.env("GIT_INDEX_FILE", &scratch_index)
+            .env("GIT_OBJECT_DIRECTORY", &scratch_objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects);
+        git_stdout(cmd, args)
+    };
+    in_scratch(&["add", "-A"])?;
+    in_scratch(&["write-tree"])
+}
+
+fn copy_keeping_modified_time(from: &Path, to: &Path) -> std::io::Result<()> {
+    let modified = fs::metadata(from)?.modified()?;
+    fs::copy(from, to)?;
+    fs::File::options()
+        .write(true)
+        .open(to)?
+        .set_modified(modified)
+}
+
+fn git_command(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|n| n.starts_with("GIT_")) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.arg("-C").arg(repo_root).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    ]);
+    cmd
+}
+
+fn git_stdout(mut cmd: Command, args: &[&str]) -> Result<String, String> {
+    let shown = args.join(" ");
+    let out = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("git {shown} exec failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {shown} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_path(repo_root: &Path, name: &str) -> Result<PathBuf, String> {
+    git_stdout(
+        git_command(repo_root),
+        &["rev-parse", "--path-format=absolute", "--git-path", name],
+    )
+    .map(PathBuf::from)
+}
+
+fn require_built_from(built_tree: Option<&OsStr>, repo_root: &Path) -> Result<(), String> {
+    let current = worktree_tree_hash(repo_root)?;
+    let built = built_tree.map(|tree| tree.to_string_lossy());
+    let problem = match built.as_deref() {
+        None => "no source tree hash came with the listed test binaries",
+        Some(tree)
+            if tree.len() != 40
+                || !tree.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            "the source tree hash of the listed test binaries is not 40 lowercase hex characters"
+        }
+        Some(tree) if tree != current => {
+            "the listed test binaries were built from another source tree"
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(format!(
+        "{problem} (built from `{}`, this worktree `{current}`)",
+        built.as_deref().unwrap_or("unset")
+    ))
 }
 
 pub(crate) fn remove_cargo_package_env(cmd: &mut Command) {
