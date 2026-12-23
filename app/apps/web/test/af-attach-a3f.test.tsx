@@ -562,4 +562,49 @@ describe("A3f board card attach blocked reason line", () => {
     await screen.findByTestId("af-card-card:stalled");
     expect(screen.queryByTestId("af-card-attach-blocked")).toBeNull();
   });
+
+  it.each([
+    ["ko", "대화형 세션이 필요합니다.", "프로젝트 권한과 권한 상한 설정을 확인해 주세요."],
+    ["en", "it needs an interactive session.", "the permission limit in Settings."],
+  ] as const)(
+    "says what to do when a task may not run on its own (%s)",
+    async (lang, reason, next) => {
+      const snapshot = await buildSnapshot({
+        projectState: {
+          id: PROJECT_ID,
+          path: "/repos/proj-1",
+          cards: [{ key: "card:ask", origin: "card:ask", run: "run-1", card_state: "IDLE" }],
+          runs: [],
+        },
+        attach: {
+          running: true,
+          host_id: "host-1",
+          reason: null,
+          active_runs: [],
+          blocked: [
+            {
+              project: PROJECT_ID,
+              card: "card:ask",
+              run: "run-1",
+              code: "needs_interactive_session",
+              until: null,
+              count: null,
+              inbox_id: null,
+            },
+          ],
+        },
+      });
+      useLocaleStore.setState({ language: lang });
+      renderWithClient(
+        <AfCardList projectId={PROJECT_ID} />,
+        { ...createMockClient(), getSnapshot: async () => snapshot },
+        { withRouter: true },
+      );
+      const blocked = within(await screen.findByTestId("af-card-card:ask")).getByTestId(
+        "af-card-attach-blocked",
+      );
+      expect(blocked.textContent).toContain(reason);
+      expect(within(blocked).getByTestId("af-card-attach-next").textContent).toContain(next);
+    },
+  );
 });

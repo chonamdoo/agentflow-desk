@@ -98,8 +98,6 @@ export function formatAttachBlockedReason(blocked: AfAttachBlocked, now?: number
       return "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.";
     case "unsupported":
       return "자동 연결을 지원하지 않는 프로바이더입니다.";
-    case "needs_interactive_session":
-      return "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.";
     case "provider_not_locked":
       return "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.";
     case "backed_off": {

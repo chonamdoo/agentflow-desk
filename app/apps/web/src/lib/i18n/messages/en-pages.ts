@@ -543,6 +543,10 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
+  "af.attach.needsPerson":
+    "This task has no permission to run on its own, so it needs an interactive session.",
+  "af.attach.needsPersonNext":
+    "Next: continue this task yourself on the computer, or check the project permission and the permission limit in Settings. A changed permission applies to tasks you start after that.",
   "agents.mcp.subtab.marketplace": "Marketplace",
   "agents.mcp.subtab.manual": "Installed & Manual",
   "agents.tab.hooks": "Hooks",

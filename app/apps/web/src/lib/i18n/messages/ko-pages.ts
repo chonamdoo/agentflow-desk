@@ -539,6 +539,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
+  "af.attach.needsPerson": "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.",
+  "af.attach.needsPersonNext":
+    "다음에 할 일: 컴퓨터에서 이 작업을 직접 이어 하거나, 프로젝트 권한과 권한 상한 설정을 확인해 주세요. 바꾼 권한은 새로 시작한 작업부터 적용됩니다.",
   "agents.mcp.subtab.marketplace": "마켓플레이스",
   "agents.mcp.subtab.manual": "설치됨 · 수동 설정",
   "agents.tab.hooks": "훅",
