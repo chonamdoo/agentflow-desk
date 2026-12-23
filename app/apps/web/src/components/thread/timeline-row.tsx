@@ -51,11 +51,11 @@ function TurnFooter({
   sessionId: string;
 }) {
   const { turn } = row;
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const cost = useTurnCostText(sessionId, turn.id);
   const parts: string[] = [];
   if (row.durationMs !== null && row.durationMs > 0)
-    parts.push(t("thread.turn.worked", { duration: duration(row.durationMs) }));
+    parts.push(t("thread.turn.worked", { duration: duration(row.durationMs, lang) }));
   if (row.filesChanged > 0)
     parts.push(
       t(row.filesChanged === 1 ? "thread.turn.fileChanged" : "thread.turn.filesChanged", {
