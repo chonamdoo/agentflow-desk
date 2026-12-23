@@ -1,6 +1,5 @@
-import type { Session, UserInputInit } from "@codeden/contracts";
+import type { MaterialRef, Session, UserInputInit } from "@codeden/contracts";
 import type { CodeDenClient, SendMode } from "@/lib/api";
-import type { SendMessageOptions } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 
 export async function sendToSession(
@@ -8,7 +7,7 @@ export async function sendToSession(
   session: Session,
   input: UserInputInit,
   mode: SendMode,
-  opts?: SendMessageOptions,
+  opts?: { materialRef?: MaterialRef },
 ): Promise<void> {
   if (session.role === "agent" || session.role === "worker") {
     return client.sendMessage(session.id, input, mode, opts);

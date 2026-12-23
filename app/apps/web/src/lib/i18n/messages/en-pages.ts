@@ -1,7 +1,6 @@
 export const enPages = {
   "account.unavailable":
     "The account this chat used isn't available. Pick an account and send again.",
-  "account.sendDefault": "Send with default login",
   "account.pick": "Pick account",
   "account.manage": "Manage accounts",
   "bots.send.sent": "Sent to {target} on {channel}.",

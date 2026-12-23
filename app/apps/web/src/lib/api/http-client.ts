@@ -293,7 +293,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         input,
         whenBusy: whenBusy[mode],
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
-        ...(opts?.modelSelection ? { modelSelection: opts.modelSelection } : {}),
       };
       await post(`/sessions/${enc(id)}/messages`, body);
     },
