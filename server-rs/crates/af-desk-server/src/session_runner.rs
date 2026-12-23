@@ -3667,7 +3667,12 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
 
 fn real_project_folder(registered: &str) -> PathBuf {
     let registered = PathBuf::from(registered.trim());
-    if !registered.is_absolute() || verify_dir_no_symlinks_from_root(&registered) {
+    if !registered.is_absolute()
+        || registered
+            .components()
+            .any(|part| part == Component::ParentDir)
+        || verify_dir_no_symlinks_from_root(&registered)
+    {
         return registered;
     }
     std::fs::canonicalize(&registered).unwrap_or(registered)
@@ -19062,6 +19067,67 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 super::real_project_folder(registered),
                 std::path::Path::new(registered)
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_folder_with_parent_steps_is_not_resolved() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "af-runner-parent-project-{}",
+                af_desk_db::write::new_uuid()
+            ));
+        let data_dir = base.join("data");
+        for dir in ["data", "dir-a", "dir-b", "dir-c"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("dir-c"), base.join("linked")).unwrap();
+
+        for folder in ["dir-a/../dir-b", "dir-a/../linked"] {
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(
+                    &af_desk_db::test_support::migrations_dir(),
+                ))
+                .unwrap(),
+            );
+            let registered = base.join(folder);
+            let (project, _) = db
+                .create_project(&json!({
+                    "name": "parent-steps",
+                    "path": registered.to_string_lossy()
+                }))
+                .unwrap();
+            assert_eq!(std::path::Path::new(&project.path), registered);
+            let (mut session, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": project.id,
+                        "provider": "claude",
+                        "role": "worker",
+                        "cwd": registered.to_string_lossy()
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            session.cwd = ".".to_string();
+
+            let resolved = super::resolve_effective_session_cwd(&db, &data_dir, &session)
+                .await
+                .unwrap();
+            assert_eq!(std::path::Path::new(&resolved), registered, "{folder}");
+            let metadata = super::resolve_session_project_metadata(
+                &db,
+                &data_dir,
+                session.project_id.as_deref(),
+                session.worktree_path.as_deref(),
+                &resolved,
+            )
+            .await;
+            assert_eq!(metadata.project_path, Some(registered), "{folder}");
         }
 
         let _ = std::fs::remove_dir_all(&base);
