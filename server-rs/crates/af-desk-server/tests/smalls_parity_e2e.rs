@@ -50,6 +50,15 @@ impl Harness {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        Self::boot(root).await
+    }
+
+    async fn restart(self) -> Self {
+        self.server.shutdown().await;
+        Self::boot(self.root).await
+    }
+
+    async fn boot(root: PathBuf) -> Self {
         let lock_home = root.join("home");
         let data_dir = root.join("data");
         let discovery_home = root.join("discovery-home");
@@ -317,7 +326,21 @@ async fn images_test_asks_for_the_saved_size_and_quality() {
             json!({ "quality": "auto" }),
             json!({}),
             "1024x1024",
+            "low",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": true }),
+            json!({}),
+            "1024x1024",
             "auto",
+            "1:1",
+        ),
+        (
+            json!({ "quality": "auto", "qualityChosen": "true" }),
+            json!({}),
+            "1024x1024",
+            "low",
             "1:1",
         ),
         (saved.clone(), json!({}), "1536x1024", "high", "3:2"),
@@ -363,6 +386,146 @@ async fn images_test_asks_for_the_saved_size_and_quality() {
             }
         }
     }
+}
+
+async fn record_image_requests(h: &Harness) -> std::sync::mpsc::Receiver<Value> {
+    let (api, requests) = spawn_recording_image_server();
+    h.server
+        .state()
+        .batch2_state
+        .set_test_image_api_bases(Some(format!("{api}/v1")), Some(api));
+    let (status, body) = send_req(
+        h.port(),
+        TOKEN,
+        "PUT",
+        "/api/secrets/openai.apiKey",
+        Some(r#"{"value":"test-key"}"#),
+    )
+    .await;
+    assert!(status.is_success(), "save key: {body}");
+    requests
+}
+
+async fn assert_shown_and_sent_quality(
+    h: &Harness,
+    requests: &std::sync::mpsc::Receiver<Value>,
+    project: Option<&str>,
+    want: &str,
+) {
+    let (status, settings) = send_req(h.port(), TOKEN, "GET", "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let images = &settings["imageGeneration"];
+    let shown = match project {
+        Some(id) => &images["projects"][id]["quality"],
+        None => &images["quality"],
+    };
+    assert_eq!(*shown, want, "shown for {project:?}: {images}");
+    assert!(
+        !images.to_string().contains("qualityChosen"),
+        "the mark stays in the server: {images}"
+    );
+
+    let mut body = json!({ "engine": "openai", "generate": true });
+    if let Some(id) = project {
+        body["projectId"] = json!(id);
+    }
+    let (status, reply) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/images/test",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let sent = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("image request");
+    assert_eq!(sent["quality"], want, "sent for {project:?}");
+}
+
+fn stored_images(h: &Harness) -> Value {
+    let raw = fs::read_to_string(h.data_dir.join("settings.json")).expect("settings");
+    let settings: Value = serde_json::from_str(&raw).expect("settings json");
+    settings["imageGeneration"].clone()
+}
+
+async fn patch_images(h: &Harness, images: Value) {
+    let patch = json!({ "imageGeneration": images }).to_string();
+    let (status, body) = send_req(h.port(), TOKEN, "PATCH", "/api/settings", Some(&patch)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn images_quality_auto_counts_only_when_picked_and_saved_by_this_server() {
+    let h = Harness::start("img-auto").await;
+    let old = json!({
+        "imageGeneration": {
+            "quality": "auto",
+            "projects": { "proj-a": { "quality": "auto" } }
+        }
+    })
+    .to_string();
+    fs::write(h.data_dir.join("settings.json"), &old).expect("old settings");
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert_eq!(
+        fs::read_to_string(h.data_dir.join("settings.json")).expect("settings"),
+        old,
+        "reading must not rewrite the old file"
+    );
+
+    patch_images(&h, json!({ "dailyCap": 40 })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    assert_eq!(stored_images(&h)["quality"], "auto");
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "dailyCap": 7, "quality": "low" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+    assert!(!stored_images(&h).to_string().contains("qualityChosen"));
+
+    patch_images(&h, json!({ "quality": "auto" })).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "low").await;
+
+    patch_images(
+        &h,
+        json!({ "projects": { "proj-a": { "quality": "auto" } } }),
+    )
+    .await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    let h = h.restart().await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "auto").await;
+    assert_shown_and_sent_quality(&h, &requests, Some("proj-a"), "auto").await;
+
+    for quality in ["low", "medium", "high"] {
+        patch_images(&h, json!({ "quality": quality })).await;
+        assert_shown_and_sent_quality(&h, &requests, None, quality).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_test_without_saved_settings_shows_and_sends_low_quality() {
+    let h = Harness::start("img-unsaved").await;
+    let requests = record_image_requests(&h).await;
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    patch_images(&h, json!({ "dailyCap": 9 })).await;
+    let stored = stored_images(&h);
+    assert!(
+        stored.get("quality").is_none(),
+        "a filled-in value must not be saved: {stored}"
+    );
+    assert_shown_and_sent_quality(&h, &requests, None, "low").await;
+    h.shutdown().await;
 }
 
 #[tokio::test]
