@@ -42,9 +42,7 @@ const card = (id: string): BotCardItem => ({
 function Approvals({ cards }: { readonly cards?: readonly BotCardItem[] }) {
   const loaded = useBotApprovals(cards === undefined).data ?? [];
   const [failures, setFailures] = useState<DecisionFailures>({});
-  return (
-    <InboxBotApprovals cards={cards ?? loaded} failures={failures} onFailures={setFailures} />
-  );
+  return <InboxBotApprovals cards={cards ?? loaded} failures={failures} onFailures={setFailures} />;
 }
 
 async function emptyInboxClient() {
@@ -253,9 +251,7 @@ it("keeps the reason when the approval was already handled elsewhere", async () 
   renderWithClient(<Approvals />);
   fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
   await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe(
-    "Copy editor · publish_post: Already handled",
-  );
+  expect(screen.getByRole("alert").textContent).toBe("Copy editor · publish_post: Already handled");
 });
 
 it("drops a not sent yet warning once the card is handled elsewhere", async () => {
