@@ -104,6 +104,12 @@ final class ProviderFollowUpTests: XCTestCase {
             viewModel.accountOverride(defaultProvider: "claude-code", selected: [:], providers: ProviderDirectory()),
             NewChatAccountOverride()
         )
+        XCTAssertEqual(
+            viewModel.accountOverride(
+                defaultProvider: "codex", selected: selected, providers: ProviderDirectory(isReceived: true)
+            ),
+            NewChatAccountOverride()
+        )
     }
 
     func testReviewSettingsResolveAliasesFromTheServerListWithoutRewritingThePolicy() {

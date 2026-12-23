@@ -10,7 +10,7 @@ public struct ProviderDescriptorDTO: Decodable, Sendable {
 
 extension ProviderDirectory {
     public init(descriptors: [ProviderDescriptorDTO]?) {
-        self.init((descriptors ?? []).compactMap { descriptor in
+        let entries: [ProviderEntry] = (descriptors ?? []).compactMap { descriptor in
             guard let id = descriptor.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
                 return nil
             }
@@ -22,7 +22,8 @@ extension ProviderDirectory {
                 aliases: descriptor.aliases ?? [],
                 usesLogin: !login.isEmpty
             )
-        })
+        }
+        self.init(entries, isReceived: true)
     }
 }
 
