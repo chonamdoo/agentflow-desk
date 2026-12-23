@@ -456,13 +456,11 @@ async fn the_bot_preview_shows_equal_copies_once_and_different_ones_apart() {
         .into_iter()
         .chain([second])
         .map(|provider| entry(provider, "alpha", shared_spec("alpha")));
-    desk.write(&json!({
-        "servers": {},
-        "entries": [entry(first, "alpha", new_spec())]
-            .into_iter()
-            .chain(copies)
-            .collect::<Vec<_>>()
-    }));
+    let entries: Vec<_> = [entry(first, "alpha", new_spec())]
+        .into_iter()
+        .chain(copies)
+        .collect();
+    desk.write(&json!({ "servers": {}, "entries": entries }));
     assert_eq!(
         desk.previewed().await,
         [row("alpha", "stdio"), row("alpha", "streamable-http")]
