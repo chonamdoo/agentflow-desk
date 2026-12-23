@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import androidx.activity.ComponentActivity
@@ -36,6 +37,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -182,6 +184,76 @@ class AppReleaseLaunchCheckTest {
         composeRule.onNodeWithTag("app-update-open-store").performScrollTo().performClick()
 
         composeRule.onNodeWithTag("app-update-open-store-failed").performScrollTo().assertIsDisplayed()
+    }
+
+    private fun openApp() = AppReleaseUpdateViewModel(source, DevicePrefs(context))
+
+    private fun offers(versionCode: Long) = AppReleaseCheckOutcome.Available(
+        AppReleaseAvailability(versionName = "빌드 $versionCode", versionCode = versionCode, checkedAtEpochMs = 1L),
+    )
+
+    @Test
+    fun aHiddenVersionStaysHiddenAfterTheAppIsOpenedAgain() {
+        assertTrue(openApp().toggleDeferCurrentVersion())
+
+        val state = openApp().state.value
+        assertFalse(state.shouldShowHomeNotice)
+        composeRule.setContent {
+            AgentFlowTheme {
+                AppReleaseUpdateCard(
+                    state = state,
+                    onCheckForUpdates = {},
+                    onToggleReleaseNotes = {},
+                    onOpenGuideSheet = {},
+                    onToggleDefer = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText("알림 숨기기 취소").assertExists()
+        composeRule.onNodeWithText("이 버전의 알림을 숨겼어요. 더 새로운 버전이 나오면 다시 알려요.").assertExists()
+    }
+
+    @Test
+    fun aNewerVersionIsAnnouncedAndForgetsTheHiddenOne() {
+        openApp().toggleDeferCurrentVersion()
+
+        answer = { offers(27L) }
+        assertTrue(openApp().state.value.shouldShowHomeNotice)
+
+        answer = { offers(26L) }
+        assertTrue(openApp().state.value.shouldShowHomeNotice)
+    }
+
+    @Test
+    fun undoingTheHideLastsAfterTheAppIsOpenedAgain() {
+        openApp().toggleDeferCurrentVersion()
+
+        assertFalse(openApp().toggleDeferCurrentVersion())
+
+        assertTrue(openApp().state.value.shouldShowHomeNotice)
+    }
+
+    @Test
+    fun aFailedCheckOrTheSameVersionAgainKeepsItHidden() {
+        openApp().toggleDeferCurrentVersion()
+
+        answer = { throw IllegalStateException("offline") }
+        val app = openApp()
+        answer = { AppReleaseCheckOutcome.Current(2L) }
+        app.checkForUpdates()
+        answer = { offers(26L) }
+        app.checkForUpdates()
+
+        assertFalse(app.state.value.shouldShowHomeNotice)
+        assertFalse(openApp().state.value.shouldShowHomeNotice)
+    }
+
+    @Test
+    fun aStoredValueThatCannotBeReadShowsTheNoticeAndDoesNotStopTheApp() {
+        context.getSharedPreferences("agentflow_device_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("app_update_hidden_version", 26).commit()
+
+        assertTrue(openApp().state.value.shouldShowHomeNotice)
     }
 
     private fun showGuide() {
