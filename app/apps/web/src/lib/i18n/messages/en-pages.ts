@@ -796,7 +796,9 @@ export const enPages = {
   "bots.helpers.autoReady": "Work is split across {n} of your registered accounts.",
   "bots.helpers.autoShort":
     "Auto needs at least 2 active accounts in Settings that support automatic splitting. You have {n}. Choose works with fewer.",
-  "bots.helpers.accountGone": "This account is off or removed, so no work goes to it",
+  "bots.helpers.accountGone": "This account or provider is off or removed, so no work goes to it",
+  "bots.helpers.changedElsewhere":
+    "These settings changed somewhere else, so they were loaded again. Check them and choose again.",
   "bots.helpers.ownerOnly":
     "Other people can message this bot in a connected channel. Limit the channel to yourself, then save again.",
   "bots.helpers.corrupt": "The saved helper settings can't be read. Reset them to choose again.",

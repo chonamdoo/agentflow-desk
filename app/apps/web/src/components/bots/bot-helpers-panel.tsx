@@ -39,15 +39,21 @@ function canonicalId(descriptors: readonly SnapshotProviderDescriptor[], provide
 }
 
 function isLive(account: ProviderAccount) {
-  return account.enabled && account.archivedAt === null;
+  return (
+    account.enabled &&
+    account.archivedAt === null &&
+    (account.authMode !== "api_key" || account.vaultSecretRef !== null)
+  );
 }
 
 function hasLiveAccount(
   spec: HelperSpec,
   accounts: readonly ProviderAccount[],
   descriptors: readonly SnapshotProviderDescriptor[],
+  disabled: readonly string[],
 ) {
   const provider = canonicalId(descriptors, spec.harness);
+  if (disabled.includes(provider)) return false;
   const own = accounts.filter(
     (account) => canonicalId(descriptors, account.providerKind) === provider,
   );
@@ -91,9 +97,16 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
   });
   const accounts = useProviderAccountsList();
   const descriptors = useSnapshotData((s) => s.providers ?? EMPTY_DESCRIPTORS, EMPTY_DESCRIPTORS);
+  const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
   const save = useMutation({
-    mutationFn: (config: HelperConfig | null) =>
-      saveBotHelpers(botId, config, t("bots.helpers.saveFailed")),
+    mutationFn: async (config: HelperConfig | null) => {
+      const latest = await fetchBotHelpers(botId, t("bots.helpers.saveFailed"));
+      if (JSON.stringify(latest) !== JSON.stringify(helpers.data)) {
+        queryClient.setQueryData(queryKey, latest);
+        throw new Error(t("bots.helpers.changedElsewhere"));
+      }
+      return saveBotHelpers(botId, config, t("bots.helpers.saveFailed"));
+    },
     onSuccess: (next) => {
       queryClient.setQueryData(queryKey, next);
       onSaved?.();
@@ -134,19 +147,28 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
     [
       registered.find((account) => account.id === spec.accountId)?.label,
       spec.role,
-      hasLiveAccount(spec, registered, descriptors) ? null : t("bots.helpers.accountGone"),
+      hasLiveAccount(spec, registered, descriptors, disabled)
+        ? null
+        : t("bots.helpers.accountGone"),
     ]
       .filter(Boolean)
       .join(" · ");
-  const isRegistered = (accountId: string) => registered.some(({ id }) => id === accountId);
-  const providerId = (provider: string) => canonicalId(descriptors, provider);
-  const accepts = ({ provider, accountId }: BotModelSelection) =>
-    isRegistered(accountId) ||
-    !registered.some((account) => providerId(account.providerKind) === providerId(provider));
-  const specOf = ({ provider, accountId, model }: BotModelSelection): HelperSpec => ({
-    harness: provider,
-    accountId: isRegistered(accountId) ? accountId : null,
-    model,
+  const accountFor = ({ provider, accountId }: BotModelSelection) => {
+    const id = canonicalId(descriptors, provider);
+    const own = registered.filter(
+      (account) => canonicalId(descriptors, account.providerKind) === id,
+    );
+    if (own.length === 0) return null;
+    return (
+      own.find((account) => account.id === accountId) ??
+      own.find((account) => isLive(account) && account.authMode !== "subscription_cli")
+    );
+  };
+  const accepts = (option: BotModelSelection) => accountFor(option) !== undefined;
+  const specOf = (option: BotModelSelection): HelperSpec => ({
+    harness: option.provider,
+    accountId: accountFor(option)?.id ?? null,
+    model: option.model,
   });
   const locked = readOnly || save.isPending;
   const update = (patch: Partial<HelperConfig>) => save.mutate({ ...config, ...patch });
@@ -194,7 +216,12 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
             />
           </div>
           {config.mode === "auto" ? (
-            <AutoNote config={config} accounts={registered} descriptors={descriptors} />
+            <AutoNote
+              config={config}
+              accounts={registered}
+              descriptors={descriptors}
+              disabled={disabled}
+            />
           ) : null}
           {config.mode === "manual" ? (
             <ul className="flex flex-col gap-2" data-testid="bot-helpers-list">
@@ -289,13 +316,14 @@ function AutoNote({
   config,
   accounts,
   descriptors,
+  disabled,
 }: {
   readonly config: HelperConfig;
   readonly accounts: readonly ProviderAccount[];
   readonly descriptors: readonly SnapshotProviderDescriptor[];
+  readonly disabled: readonly string[];
 }) {
   const { t } = useI18n();
-  const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
   if (descriptors.length === 0) return null;
 
   const splits = (provider: string) => {
@@ -306,7 +334,7 @@ function AutoNote({
     (account) => isLive(account) && splits(account.providerKind),
   ).length;
   const chosen = config.subAgents.filter(
-    (spec) => splits(spec.harness) && hasLiveAccount(spec, accounts, descriptors),
+    (spec) => splits(spec.harness) && hasLiveAccount(spec, accounts, descriptors, disabled),
   ).length;
   return (
     <p data-testid="bot-helpers-auto-note" className="text-muted-foreground">

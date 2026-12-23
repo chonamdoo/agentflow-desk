@@ -791,7 +791,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.helpers.autoReady": "등록한 계정 {n}개로 나눠 맡겨요.",
   "bots.helpers.autoShort":
     "자동은 설정에 켜 둔 계정 가운데 자동으로 나눌 수 있는 것이 2개 이상이어야 해요. 지금은 {n}개예요. 직접 고르기는 계정이 적어도 돼요.",
-  "bots.helpers.accountGone": "꺼졌거나 없는 계정이라 일을 맡기지 않아요",
+  "bots.helpers.accountGone": "계정이나 프로바이더가 꺼졌거나 없어서 일을 맡기지 않아요",
+  "bots.helpers.changedElsewhere":
+    "다른 곳에서 도우미 설정이 바뀌어서 새로 불러왔어요. 확인하고 다시 골라 주세요.",
   "bots.helpers.ownerOnly":
     "이 봇은 다른 사람도 말을 걸 수 있는 채널에 연결돼 있어요. 채널을 나만 쓰게 바꾼 뒤 다시 저장해 주세요.",
   "bots.helpers.corrupt":

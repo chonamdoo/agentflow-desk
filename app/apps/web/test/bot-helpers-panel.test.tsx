@@ -50,11 +50,19 @@ function serveBot(config: unknown, status = "valid", refusal?: string) {
   return saved;
 }
 
-async function openPanel(enabled: readonly boolean[] = [true, true], readOnly = false) {
+async function openPanel(
+  enabled: readonly boolean[] = [true, true],
+  readOnly = false,
+  { extra = [], disabled = [] }: { extra?: readonly object[]; disabled?: string[] } = {},
+) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
   const next: Snapshot = {
     ...snapshot,
+    settings: {
+      ...snapshot.settings,
+      providers: { ...snapshot.settings.providers, disabled },
+    },
     providers: [
       { id: "alpha", capabilities: { autoFallback: true } },
       { id: "beta", capabilities: { autoFallback: true } },
@@ -62,13 +70,21 @@ async function openPanel(enabled: readonly boolean[] = [true, true], readOnly = 
     ],
   };
   const account = (id: string, providerKind: string, on: boolean) => ({
-    account: { id, providerKind, label: `Label ${id}`, enabled: on, archivedAt: null },
+    account: {
+      id,
+      providerKind,
+      label: `Label ${id}`,
+      enabled: on,
+      archivedAt: null,
+      authMode: "subscription_cli",
+    },
   });
   const list = {
     accounts: [
       account("acct-1", "alpha", enabled[0] ?? false),
       account("acct-2", "beta", enabled[1] ?? false),
       account("acct-3", "gamma", true),
+      ...extra.map((account) => ({ account })),
     ] as unknown as { account: ProviderAccount }[],
   };
   const client = {
@@ -189,6 +205,54 @@ describe("bot helpers", () => {
       subAgents: [{ harness: "acme", accountId: null, model: "acme-1" }],
     });
     expect(screen.queryByText(/off or removed/)).toBeNull();
+  });
+
+  it.each([
+    ["an API key", "api_key", "vault:1"],
+    ["no login", "local_none", null],
+  ])("offers a provider whose only account uses %s", async (_, authMode, vaultSecretRef) => {
+    const saved = serveBot({ ...SAVED, subAgents: [] });
+    const own = {
+      id: "acct-acme",
+      providerKind: "acme",
+      label: "Studio",
+      enabled: true,
+      archivedAt: null,
+      authMode,
+      vaultSecretRef,
+    };
+    await openPanel([true, true], false, { extra: [own] });
+    const add = await screen.findByTestId("bot-helpers-add");
+    fireEvent.keyDown(within(add).getByRole("button"), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Local model" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toEqual({
+      ...SAVED,
+      subAgents: [{ harness: "acme", accountId: "acct-acme", model: "acme-1" }],
+    });
+    expect(await screen.findByText("Studio")).toBeTruthy();
+  });
+
+  it("says a saved helper whose provider is switched off gets no work", async () => {
+    serveBot(SAVED);
+    await openPanel([true, true], false, { disabled: ["alpha"] });
+    expect(await screen.findByText(/off or removed/)).toBeTruthy();
+  });
+
+  it("does not overwrite helpers that were changed somewhere else", async () => {
+    const saved = serveBot(SAVED);
+    await openPanel();
+    await screen.findByTestId("bot-helpers-list");
+    const elsewhere = { ...SAVED, maxConcurrency: 1, subAgents: [PICKED, PICKED] };
+    const later = serveBot(elsewhere);
+    press("bot-helpers-max", "3");
+    expect((await screen.findByRole("alert")).textContent).toContain("changed somewhere else");
+    expect(pressed("bot-helpers-max")).toEqual(["1"]);
+    expect(screen.getByRole("button", { name: "Remove helper 2" })).toBeTruthy();
+    press("bot-helpers-max", "3");
+    await waitFor(() => expect(later).toEqual([{ ...elsewhere, maxConcurrency: 3 }]));
+    expect(saved).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("counts only accounts whose provider can take split work", async () => {
