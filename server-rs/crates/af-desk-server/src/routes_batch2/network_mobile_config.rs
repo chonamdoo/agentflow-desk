@@ -1750,13 +1750,8 @@ async fn resolve_agent_config_file_target(
             ));
         };
         (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
-    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
-        let root_enum = match provider {
-            SupportedProvider::Claude => ConfigWriteRoot::Claude,
-            SupportedProvider::Codex => ConfigWriteRoot::Codex,
-            SupportedProvider::Agy => ConfigWriteRoot::Agy,
-        };
-        (PathBuf::from(home).join(cr.dir), root_enum)
+    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
+        (PathBuf::from(home).join(cr.dir), cr.write_root)
     } else {
         return Err(json_error_opts(
             StatusCode::BAD_REQUEST,

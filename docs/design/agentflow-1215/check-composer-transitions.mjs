@@ -229,42 +229,37 @@ try {
     });
   }
 
-  await run("web-base-home-real-destination-reroute-and-clear", async page => {
-    const label = "Web-1280-dark-base-home-reroute";
+  await run("web-base-home-project-title-keeps-draft-per-project", async page => {
+    const label = "Web-1280-dark-base-home-project-title";
     const frame = await openPreview(page, "Web", "base-home");
-    const { plus, menu, chips } = composerLocators(frame);
+    const { plus, menu, options } = composerLocators(frame);
     const field = frame.getByRole("textbox", { name: "요청 내용" });
-    const webRegion = frame.getByRole("region", { name: "받는 곳 atlas-web" });
-    const apiRegion = frame.getByRole("region", { name: "받는 곳 atlas-api" });
+    const title = name => frame.getByRole("button", { name: new RegExp("^프로젝트 바꾸기 · " + name) });
+    const choose = async name => {
+      await frame.getByRole("button", { name: /^프로젝트 바꾸기/ }).click();
+      await frame.getByRole("dialog").getByRole("button", { name: new RegExp("^" + name) }).first().click();
+      await title(name).waitFor({ state: "visible" });
+    };
     const draft = "전달 전 초안";
 
+    await title("atlas-api").waitFor({ state: "visible" });
     await field.fill(`${draft} /project atlas-web`);
-    await frame.getByRole("option", { name: "atlas-web" }).click();
-    await webRegion.waitFor({ state: "visible" });
-    assert.equal((await field.inputValue()).trimEnd(), draft, `${label} draft after initial route`);
-
+    await waitFrames(frame);
+    assert.equal(await options.filter({ hasText: "atlas-web" }).count(), 0, `${label} no typed destination`);
+    await field.fill(draft);
     await plus.click();
     await menu.waitFor({ state: "visible" });
-    await menu.getByRole("menuitem", { name: /받는 곳.*atlas-web/ }).click();
-    await frame
-      .getByRole("button", { name: "atlas-api", exact: true })
-      .and(frame.locator(":not(aside *)"))
-      .click();
-    await apiRegion.waitFor({ state: "visible" });
-    assert.equal(await webRegion.count(), 0, `${label} stale atlas-web region replaced`);
-    assert.equal((await field.inputValue()).trimEnd(), draft, `${label} draft retained after reroute`);
-
-    await plus.click();
-    await menu.waitFor({ state: "visible" });
-    await menu.getByRole("menuitem", { name: /받는 곳.*atlas-api/ }).waitFor({ state: "visible" });
-
+    assert.equal(await menu.getByRole("menuitem", { name: /받는 곳|프로젝트/ }).count(), 0, `${label} no destination in plus menu`);
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "hidden" });
-    await frame.getByRole("button", { name: "받는 곳 해제" }).click();
-    await apiRegion.waitFor({ state: "hidden" });
-    assert.equal(await frame.getByRole("region", { name: /받는 곳/ }).count(), 0, `${label} no destination region after clear`);
-    assert.equal(await chips.count(), 0, `${label} no target chip after clear`);
-    assert.equal((await field.inputValue()).trimEnd(), draft, `${label} draft retained after clear`);
+
+    await choose("atlas-web");
+    assert.equal(await field.inputValue(), "", `${label} other project starts empty`);
+    await field.fill("다른 프로젝트 초안");
+    await choose("atlas-api");
+    assert.equal(await field.inputValue(), draft, `${label} draft restored`);
+    await choose("atlas-web");
+    assert.equal(await field.inputValue(), "다른 프로젝트 초안", `${label} second draft restored`);
   });
 
   await run("web-d-start-plus-menu-keyboard-focus-return", async page => {

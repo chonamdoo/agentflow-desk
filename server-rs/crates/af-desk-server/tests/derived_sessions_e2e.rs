@@ -19,6 +19,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/read_only_chats.rs"]
+mod read_only_chats;
+
 const TEST_TOKEN: &str = "derived-sessions-e2e-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -167,6 +170,16 @@ printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"inp
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_as(TEST_TOKEN, method, path, body).await
+    }
+
+    async fn call_as(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let port = self.server().port();
         let stream = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -180,12 +193,15 @@ printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"inp
         let payload = body
             .map(|v| serde_json::to_vec(&v).expect("json body"))
             .unwrap_or_default();
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {TEST_TOKEN}"))
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        if !token.is_empty() {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let req = req
             .body(Full::new(bytes::Bytes::from(payload)))
             .expect("request");
         let resp = sender.send_request(req).await.expect("send request");

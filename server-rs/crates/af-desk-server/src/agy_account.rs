@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -188,6 +188,7 @@ struct AgyAcpTrackedSession {
     binding: AgyAcpConnectionBinding,
     acp_resume_session_id: Option<String>,
     invalidated: bool,
+    history_blocked: bool,
     touched_seq: u64,
 }
 
@@ -203,13 +204,6 @@ pub struct AgyAcpSessionTracker {
     state: Mutex<AgyAcpTrackerState>,
 }
 
-static GLOBAL_AGY_ACP_SESSION_TRACKER: LazyLock<AgyAcpSessionTracker> =
-    LazyLock::new(AgyAcpSessionTracker::default);
-
-pub fn global_agy_acp_session_tracker() -> &'static AgyAcpSessionTracker {
-    &GLOBAL_AGY_ACP_SESSION_TRACKER
-}
-
 pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id: &str) -> String {
     match profile_kind {
         AgyProfileKind::HostSingleLogin => AGY_HOST_SHARED_CACHE_KEY.to_string(),
@@ -221,6 +215,19 @@ pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id:
                 trimmed.to_string()
             }
         }
+    }
+}
+
+pub(crate) fn acp_account_scope_key(
+    provider_id: &str,
+    profile_kind: AgyProfileKind,
+    account_id: &str,
+) -> String {
+    let key = canonical_agy_account_scope_key(profile_kind, account_id);
+    if key == AGY_HOST_SHARED_CACHE_KEY {
+        format!("host:{provider_id}")
+    } else {
+        key
     }
 }
 
@@ -260,12 +267,17 @@ impl AgyAcpSessionTracker {
         }
         state.next_seq = state.next_seq.saturating_add(1);
         let seq = state.next_seq;
+        let history_blocked = state
+            .sessions
+            .get(desk_session_id)
+            .is_some_and(|entry| entry.history_blocked);
         state.sessions.insert(
             desk_session_id.to_string(),
             AgyAcpTrackedSession {
                 binding,
                 acp_resume_session_id,
                 invalidated: false,
+                history_blocked,
                 touched_seq: seq,
             },
         );
@@ -306,7 +318,10 @@ impl AgyAcpSessionTracker {
                     if current_binding.auth_generation >= entry.binding.auth_generation
                         || current_binding.account_id != entry.binding.account_id
                     {
+                        let same_account = current_binding.account_id == entry.binding.account_id;
+                        let known_identity = entry.binding.identity.take().filter(|_| same_account);
                         entry.binding = current_binding.clone();
+                        entry.binding.identity = entry.binding.identity.take().or(known_identity);
                     }
                     entry.acp_resume_session_id = None;
                     entry.invalidated = false;
@@ -341,6 +356,57 @@ impl AgyAcpSessionTracker {
             entry.invalidated = true;
             entry.acp_resume_session_id = None;
         }
+    }
+
+    pub fn block_history(&self, desk_session_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+            entry.history_blocked = true;
+        }
+    }
+
+    pub fn reject_identity(&self, desk_session_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+            entry.history_blocked = true;
+            if !entry.invalidated {
+                entry.binding.identity = None;
+            }
+        }
+    }
+
+    pub fn is_history_blocked(&self, desk_session_id: &str) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .sessions
+            .get(desk_session_id)
+            .is_some_and(|entry| entry.history_blocked)
+    }
+
+    pub fn awaits_identity_check(
+        &self,
+        desk_session_id: &str,
+        current_binding: &AgyAcpConnectionBinding,
+    ) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sessions.get(desk_session_id).is_some_and(|entry| {
+            entry.invalidated
+                || entry.binding.account_id == current_binding.account_id
+                    && (entry.acp_resume_session_id.is_none()
+                        || entry.binding.auth_generation < current_binding.auth_generation)
+        })
     }
 
     pub fn tracked_binding(&self, desk_session_id: &str) -> Option<AgyAcpConnectionBinding> {

@@ -34,12 +34,14 @@ use crate::providers::drivers::{
     non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
     resolve_account_env_for_spec, run_turn_with_evidence,
 };
+use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
     EffectiveInstructions, IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError,
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
+use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 #[cfg(any(test, feature = "test-support"))]
@@ -163,6 +165,22 @@ const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+    if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
+        return prompt;
+    }
+    [
+        RESPONSE_GUIDANCE,
+        ROOM_RESPONSE_GUIDANCE,
+        DEEP_DRILL_PASS1_PROMPT,
+    ]
+    .into_iter()
+    .fold(prompt, |text, fixed| {
+        let english = fixed.replacen("Answer in Korean unless", "Answer in English unless", 1);
+        text.replace(fixed, &english)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacySubagentHarness {
     Cursor,
@@ -282,6 +300,7 @@ fn legacy_readonly_subagent_invocation(
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
+        login_guard: LoginDirGuard::Unguarded,
     }
 }
 
@@ -4791,7 +4810,10 @@ async fn run_delegated_bot_turn(
     merge_activity_events(&mut delegated_events, &cli.skill_events);
     let display_name = sanitize_progress_display_name(mentioned_bot["displayName"].as_str());
     let role = mentioned_bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
     let delegated_turn_base = format!("{}:delegated:{}", host_turn.message_id, trace.invocation_id);
@@ -4850,7 +4872,10 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
@@ -5304,7 +5329,7 @@ fn is_bot_cli_provider(provider: &str) -> bool {
 }
 
 pub(crate) fn read_vault_secret_keys(data_dir: &Path) -> BTreeMap<String, Value> {
-    let file = data_dir.join("secrets.json");
+    let file = data_dir.join(crate::provider_secrets_store::SECRETS_FILE_NAME);
     let Ok(raw) = std::fs::read_to_string(file) else {
         return BTreeMap::new();
     };
@@ -6918,7 +6943,10 @@ async fn run_single_subagent_task(
         .as_deref()
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role_name);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role_name),
+        &runtime.data_dir,
+    );
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let shared_instructions = resolve_bot_shared_instructions(
         &runtime.data_dir,
@@ -8318,7 +8346,10 @@ async fn run_bot_passes(
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let execution_mode = if turn.is_deep_drill() {
         REWRITE_AND_EXECUTE
     } else {
@@ -8610,7 +8641,10 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
@@ -9679,6 +9713,24 @@ mod tests {
             ToolProfile::WriteWorker,
         );
         assert!(claude_clamped.args.windows(2).any(|w| w == ["--tools", ""]));
+    }
+
+    #[test]
+    fn answer_language_rewrites_only_the_fixed_guidance() {
+        let dir = std::env::temp_dir().join(format!("af-answer-language-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join("settings.json"),
+            json!({"locale": "en", "appearance": {"language": "en"}}).to_string(),
+        )
+        .expect("settings");
+        let user_text = "Answer in Korean unless I write in French.";
+        let identity = build_bot_identity_prompt("Helper", "assistant");
+        let localized = localize_answer_language(format!("{identity}\n\n{user_text}"), &dir);
+        assert!(localized.contains("Answer in English unless the user asks otherwise."));
+        assert!(localized.ends_with(user_text));
+        assert_eq!(localized.matches("Answer in Korean unless").count(), 1);
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
@@ -12509,6 +12561,26 @@ while [ "$i" -lt 1100 ]; do
 done
 "#;
 
+    #[test]
+    fn the_unregistered_subagent_still_runs_without_a_wrapper() {
+        for profile in [
+            ToolProfile::NoTools,
+            ToolProfile::ReadOnlyExplorer,
+            ToolProfile::WriteWorker,
+        ] {
+            let spawn = legacy_readonly_subagent_invocation(
+                LegacySubagentHarness::Cursor,
+                "check",
+                None,
+                None,
+                None,
+                None,
+                profile,
+            );
+            assert_eq!(spawn.login_guard, LoginDirGuard::Unguarded, "{profile:?}");
+        }
+    }
+
     async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
         let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -12529,6 +12601,7 @@ done
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
+            login_guard: Default::default(),
         };
         let output = run_legacy_readonly_subagent_one_shot(
             &cli,
