@@ -640,10 +640,10 @@ public extension RoomRealtimeClient {
 public protocol AccountFailoverRepository: Sendable {
     func load() async throws -> AccountFailoverSnapshot
     func patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Bool?,
         backupAccountIds: [String]?
-    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData]
+    ) async throws -> [ProviderId: ProviderFailoverPolicyData]
 }
 
 public protocol InboxRepository: Sendable {

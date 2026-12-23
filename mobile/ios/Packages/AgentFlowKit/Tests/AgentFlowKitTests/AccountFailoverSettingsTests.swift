@@ -141,7 +141,8 @@ final class AccountFailoverSettingsTests: XCTestCase {
             enabled: true,
             priority: 1,
             verificationState: "needs_login",
-            failureClass: "cli_auth_expired"
+            failureClass: "cli_auth_expired",
+            providerName: "Claude"
         )
         let expiredBanner = AccountRecoveryClassifier.classify(expired)
         XCTAssertEqual(expiredBanner?.title, "Claude · 계정 2에 다시 로그인하세요")

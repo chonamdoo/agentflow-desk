@@ -399,7 +399,7 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         let recordCountBeforeReadOnly = RealServerForwardingGateProtocol.recorded().count
         let workspaceBReadOnly = liveRepo.workspace(for: profileBReadOnly)
         do {
-            try await workspaceBReadOnly.addAccount(.claude, label: "ReadOnly-Should-Not-Write")
+            try await workspaceBReadOnly.addAccount(ProviderId("claude"), label: "ReadOnly-Should-Not-Write")
             XCTFail("Readonly profile must reject workspace write before network")
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "mobile_readonly")

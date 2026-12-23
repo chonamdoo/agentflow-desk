@@ -8,7 +8,7 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
     public let displayState: String?
     public let checkedAt: String?
 
-    public func toDomain() -> ProviderCliUpdateStatusSummary? {
+    public func toDomain(providers: ProviderDirectory = ProviderDirectory()) -> ProviderCliUpdateStatusSummary? {
         guard let rawProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawProvider.isEmpty else {
             return nil
@@ -26,6 +26,7 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
         )
         return ProviderCliUpdateStatusSummary(
             provider: rawProvider,
+            displayName: ProviderCliUpdateCopy.providerDisplayName(rawProvider, providers: providers),
             installed: current != nil,
             currentVersion: current,
             latestVersion: latest,
@@ -53,7 +54,9 @@ public enum MobileCliUpdateSummaryResult: Sendable, Equatable {
 }
 
 extension WorkspaceClient {
-    package func cachedCliUpdateSummary() async -> MobileCliUpdateSummaryResult {
+    package func cachedCliUpdateSummary(
+        providers: ProviderDirectory = ProviderDirectory()
+    ) async -> MobileCliUpdateSummaryResult {
         do {
             let context = try await profiles.boundRequestContext(for: host, requireWrite: false)
             return try await profiles.executeIsolated(context: context) { bound in
@@ -65,7 +68,7 @@ extension WorkspaceClient {
                 guard let items = envelope.cliUpdateSummary else {
                     return .unsupportedCheckOnHost
                 }
-                let mapped = items.compactMap { $0.toDomain() }
+                let mapped = items.compactMap { $0.toDomain(providers: providers) }
                 return mapped.isEmpty ? .unsupportedCheckOnHost : .available(mapped)
             }
         } catch {
