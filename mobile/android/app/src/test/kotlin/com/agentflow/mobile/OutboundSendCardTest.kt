@@ -133,13 +133,17 @@ class OutboundSendCardTest {
         settled(OutboundSendResult.NotSent("binding was removed"))
         shows("메시지를 보내지 못했어요", "binding was removed")
         hides("다시 보내기", "승인", "보내기", "결과 확인")
+
+        settled(OutboundSendResult.NotSent("전체 봇 멈춤이 켜져 있어 보내지 않았습니다."))
+        shows("메시지를 보내지 못했어요", "전체 봇 멈춤이 켜져 있어 보내지 않았습니다.")
+        hides("다시 보내기", "승인", "보내기", "결과 확인")
     }
 
     @Test
     fun anUnknownResultHasNoButtonAndIsNotShownAsSent() {
         show()
         settled(OutboundSendResult.Unknown("Sending started, but its result was never recorded"))
-        shows("보냈는지 확인할 수 없어요", "Sending started, but its result was never recorded")
+        shows("보냈는지 확인하지 못했어요", "Sending started, but its result was never recorded")
         hides("다시 보내기", "보내기", "결과 확인", "승인", "보냈어요", "메시지를 보내지 못했어요")
     }
 
@@ -147,7 +151,7 @@ class OutboundSendCardTest {
     fun aMissingAnswerIsUnknownAndCanOnlyBeChecked() {
         show()
         settled(OutboundSendResult.Unanswered)
-        shows("보냈는지 확인할 수 없어요")
+        shows("보냈는지 확인하지 못했어요")
         hides("다시 보내기", "보내기", "승인", "보냈어요", "메시지를 보내지 못했어요")
         compose.onNodeWithText("결과 확인").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(listOf<InboxUiIntent>(InboxUiIntent.CheckOutboundSend("send-1")), intents.toList())
