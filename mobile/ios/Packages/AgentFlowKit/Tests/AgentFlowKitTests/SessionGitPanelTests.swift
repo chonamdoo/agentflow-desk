@@ -228,6 +228,24 @@ final class SessionGitPanelTests: XCTestCase {
         XCTAssertEqual(store.gitNotice, SessionGitNotice(title: "푸시하지 못했어요", detail: "! [rejected] non-fast-forward (git_push_failed)"))
     }
 
+    func testPartialCommitThatGitCannotFindSaysToChooseEveryFile() async {
+        let service = FakeSessionGitService(
+            statuses: [SessionGitStatus(branch: "feat/a", files: [edited, added])], links: [link(nil)],
+            commitError: .serverRefused(
+                code: "git_commit_failed", message: "fatal: pathspec 'packages/sub/a.ts' did not match any files"
+            )
+        )
+        let store = await loaded(service)
+        store.toggle(added)
+        store.message = "고침"
+        await store.commit(access: nil)
+        XCTAssertNil(store.lastCommit)
+        XCTAssertEqual(store.message, "고침")
+        XCTAssertEqual(store.gitNotice?.title, "커밋하지 못했어요")
+        XCTAssertEqual(store.gitNotice?.detail.contains("파일을 모두 골라야 커밋할 수 있어요."), true)
+        XCTAssertEqual(store.gitNotice?.detail.contains("did not match any files"), true)
+    }
+
     func testTimeoutSaysTheServerMayHaveFinished() async {
         let service = FakeSessionGitService(
             statuses: [SessionGitStatus(branch: "feat/a", files: [edited])], links: [link(nil)],

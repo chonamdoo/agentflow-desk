@@ -21,7 +21,8 @@ struct SessionGitNotice: Equatable {
         switch failure {
         case .serverRefused(let code, let message):
             title = Self.title(for: code)
-            detail = "\(message) (\(code))"
+            let missing = code == "git_commit_failed" && message.contains("did not match any files")
+            detail = missing ? "\(Self.pathsNotFound)\n\(message) (\(code))" : "\(message) (\(code))"
         case .transportFailure(let kind, let message):
             let reached = sending && !kind.requestNeverLeftDevice
             title = reached ? "결과를 확인하지 못했어요" : "서버에 닿지 못했어요"
@@ -40,6 +41,9 @@ struct SessionGitNotice: Equatable {
             detail = failure.errorDescription ?? ""
         }
     }
+
+    private static let pathsNotFound =
+        "고른 파일을 찾지 못했어요. 저장소의 하위 폴더에서 시작한 대화는 파일을 모두 골라야 커밋할 수 있어요."
 
     private static func uncertain(_ message: String) -> String {
         "\(message) 서버에서 이미 끝났을 수 있어요. 새로 읽은 상태를 보고 다시 누르세요."
