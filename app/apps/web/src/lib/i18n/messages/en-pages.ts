@@ -1,4 +1,11 @@
 export const enPages = {
+  "bots.send.sent": "Sent to {target} on {channel}.",
+  "bots.send.retry": "Not sent yet. Fix the cause, then approve again to send. ({reason})",
+  "bots.send.rejected":
+    "The message was not sent, and this approval is finished. Ask the bot to send it again. ({reason})",
+  "bots.send.unconfirmed":
+    "Could not confirm whether the message was sent. Check {channel} before asking the bot to send it again. ({reason})",
+  "bots.send.closed": "This approval was already handled. Nothing was sent this time.",
   "bots.pauseTitle": "Pause this bot",
   "bots.pauseScope":
     "Only {name} will pause. Other bots and schedule settings will stay unchanged.",

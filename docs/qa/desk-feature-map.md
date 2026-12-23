@@ -157,6 +157,7 @@
 |---|---|---|---|
 | 봇별 중지 | `testid:bot-pause-confirm` | 격리된 시험 봇 두 개 | 창에서 대상 이름을 확인한다. 취소 후 두 봇이 유지되고 다시 열어 확인하면 선택한 봇만 중지되는지 관찰한다. |
 | 봇 첨부 | `testid:bot-attach-btn`, `testid:bot-attach-input` | 첨부 가능한 대화 | 시험 파일을 선택한 뒤 전송 전에 첨부 상태를 확인한다. |
+| 봇이 보내려는 메시지 승인 | `testid:bot-inline-approvals`, `testid:send-preview-target-*`, `testid:bots-dispatch-error` | 보낼 내용이 보이는 승인 카드, 가짜 메신저 | 승인을 한 번 누르면 메신저에 한 번 나가고 카드가 사라진다. 거절하면 나가지 않는다. 메신저가 받지 않으면 보냈다고 알리지 않고 오류를 보인다. |
 | 봇 전송 오류 | `testid:bots-dispatch-error-more`, `testid:bots-dispatch-error-text` | 긴 전송 오류 | 전체 보기를 열고 기존 오류와 본문을 대조한다. |
 | 연결 | `testid:connection-today` | 연결 메뉴 열림 | 오늘 사용량으로 이동하고 기존 메뉴가 닫히는지 확인한다. |
 | 화면 판단 | `testid:decision-mode`, `testid:decision-bot`, `testid:decision-model`, `testid:decision-effort`, `testid:decision-goal`, `testid:decision-run` | 격리된 시험 페이지와 가짜 제공자 | 모드별 선택 항목을 확인한다. 실행 뒤 목표와 실제 시험 페이지의 상태를 대조한다. |

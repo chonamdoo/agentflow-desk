@@ -41,6 +41,7 @@ import type {
   WorkspaceLinkItem,
 } from "./bot-workspace";
 import { readEffectiveWriteScope } from "./bot-write-scope";
+import { approveOutboundSend, denyOutboundSend, type OutboundSendResult } from "./outbound-send";
 import { type PagePreview, readPagePreview } from "./p45-pages/page-preview";
 
 export type { RoomActionKind, RoomReplyTarget };
@@ -1533,7 +1534,7 @@ export async function postControlHandoff(
 export async function dispatchCardTicket(
   ticket: CardTicketDispatch,
   sourceCard?: BotCardItem,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<OutboundSendResult> {
   if (ticket.action === "take_control" || ticket.action === "hand_back") {
     return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
   }
@@ -1563,6 +1564,19 @@ export async function dispatchCardTicket(
     } catch {
       return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
     }
+  }
+
+  if (sourceCard?.sendPreview && (ticket.action === "approve" || ticket.action === "deny")) {
+    const settle = ticket.action === "approve" ? approveOutboundSend : denyOutboundSend;
+    const result = await settle({
+      approvalId: ticket.approvalId,
+      botId: sourceCard.botId,
+      runId: sourceCard.runId,
+      payloadSha256: ticket.payloadSha256,
+      policyEpoch: ticket.policyEpoch,
+      preview: sourceCard.sendPreview,
+    });
+    return result.ok ? result : { ...result, error: result.error || SERVER_UNREACHABLE_MESSAGE };
   }
 
   if (ticket.action === "approve" && sourceCard?.botId) {

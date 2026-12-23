@@ -1,6 +1,13 @@
 import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
+  "bots.send.sent": "{channel}의 {target}에 보냈어요.",
+  "bots.send.retry": "아직 보내지 않았어요. 원인을 고친 뒤 다시 승인하면 보내요. ({reason})",
+  "bots.send.rejected":
+    "메시지를 보내지 못했고 이 승인은 끝났어요. 봇에게 다시 보내 달라고 해 주세요. ({reason})",
+  "bots.send.unconfirmed":
+    "메시지가 나갔는지 확인하지 못했어요. 봇에게 다시 요청하기 전에 {channel}에서 먼저 확인해 주세요. ({reason})",
+  "bots.send.closed": "이미 처리된 승인이에요. 이번에는 아무것도 보내지 않았어요.",
   "bots.pauseTitle": "이 봇 멈추기",
   "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "멈추기",

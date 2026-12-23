@@ -15,6 +15,8 @@ import type {
 import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { sendChannelName } from "@/components/bots/approval-send-preview-card";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
@@ -248,7 +250,7 @@ function ScopedBotsPage({
   initialInstallPreview = null,
   onTicketDispatched,
 }: BotsPageProps) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     routeBotId ?? initialBots[0]?.botId ?? "",
@@ -514,6 +516,7 @@ function ScopedBotsPage({
   selectedRoomIdRef.current = selectedRoomId;
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
+  const settlingSendsRef = useRef(new Set<string>());
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const displayedDispatchError = dispatchError ?? activeBotSendError;
@@ -1252,20 +1255,39 @@ function ScopedBotsPage({
 
   const handleDispatchTicket = useCallback(
     (ticket: CardTicketDispatch) => {
-      setDispatchError(null);
       const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
+      const preview = sourceCard?.sendPreview;
+      if (preview && settlingSendsRef.current.has(ticket.approvalId)) return;
+      if (preview) settlingSendsRef.current.add(ticket.approvalId);
+      setDispatchError(null);
       void dispatchCardTicket(ticket, sourceCard).then((result) => {
         if (result.ok) {
+          if (preview && ticket.action === "approve") {
+            toast.success(
+              t("bots.send.sent", {
+                channel: sendChannelName(preview),
+                target: preview.recipientsOrTarget.join(", "),
+              }),
+            );
+          }
           setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
           onTicketDispatched?.(ticket);
           triggerRefresh();
           return;
         }
-        setDispatchError(result.error);
+        settlingSendsRef.current.delete(ticket.approvalId);
+        setDispatchError(
+          preview && result.problem
+            ? t(`bots.send.${result.problem}`, {
+                channel: sendChannelName(preview),
+                reason: result.error,
+              })
+            : result.error,
+        );
         triggerRefresh();
       });
     },
-    [onTicketDispatched, triggerRefresh],
+    [onTicketDispatched, t, triggerRefresh],
   );
 
   const handleTakeControl = useCallback(
