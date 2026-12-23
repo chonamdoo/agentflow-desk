@@ -227,6 +227,7 @@ class BotParityViewModelsAndContractTest {
         val copySamples = listOf(
             BotBrowserWallAlert.HEADLINE_KO,
             BotBrowserWallAlert.FINISH_LABEL_KO,
+            BotBrowserWallAlert.ABORT_LABEL_KO,
             BotBrowserWallAlert.LATER_LABEL_KO,
             "데스크톱에서 설치할 수 있습니다",
             "스케줄 추가·수정은 데스크톱에서만",
