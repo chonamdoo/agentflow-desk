@@ -88,6 +88,15 @@ fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .completion_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsSideChat,
@@ -166,6 +175,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/*/work-tasks/**"),
         ],
         state: pm_work_tasks_state,
+    },
+    Row {
+        capability: Capability::SessionsCompletionChecks,
+        routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
+        state: completion_checks_state,
     },
 ];
 

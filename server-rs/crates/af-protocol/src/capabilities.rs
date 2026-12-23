@@ -112,6 +112,7 @@ define_capability_ids!(
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
     SessionsPmWorkTasks => "sessions.pm_work_tasks",
+    SessionsCompletionChecks => "sessions.completion_checks",
 );
 
 impl CapabilityId {
