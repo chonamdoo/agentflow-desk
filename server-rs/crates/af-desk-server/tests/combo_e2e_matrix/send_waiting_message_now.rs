@@ -17,6 +17,8 @@ use crate::common::waiting_messages::{
     answer, answers_when_idle, calls, install, send, snapshot, start_held,
 };
 
+const MISSING_SESSION: &str = "00000000-0000-4000-8000-000000000000";
+
 pub(super) async fn call_as(
     harness: &SandboxHarness,
     token: &str,
@@ -477,10 +479,10 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     let before = waiting(&harness, &sid).await;
     let own = waiting_path(&harness, &sid, "from phone").await;
     let owners = waiting_path(&harness, &sid, "two").await;
-    for (token, path, code) in [
-        (&mine, &owners, "owner_required"),
-        (&stranger, &own, "project_forbidden"),
-        (&viewer, &own, "forbidden"),
+    for (token, path, denied, code) in [
+        (&mine, &owners, StatusCode::FORBIDDEN, "owner_required"),
+        (&stranger, &own, StatusCode::NOT_FOUND, "session_not_found"),
+        (&viewer, &own, StatusCode::FORBIDDEN, "forbidden"),
     ] {
         for (method, path) in [
             (Method::PATCH, path.clone()),
@@ -495,8 +497,24 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
                 json!({ "text": "changed" }),
             )
             .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+            assert_eq!(status, denied, "{method} {path}: {refused}");
             assert_eq!(refused["error"]["code"], code, "{method} {path}: {refused}");
+            if denied == StatusCode::NOT_FOUND {
+                let (status, missing) = call_as(
+                    &harness,
+                    token,
+                    method.clone(),
+                    &path.replace(&sid, MISSING_SESSION),
+                    json!({ "text": "changed" }),
+                )
+                .await;
+                assert_eq!(status, denied, "{method} {path}: {missing}");
+                assert_eq!(
+                    refused.to_string().replace(&sid, MISSING_SESSION),
+                    missing.to_string(),
+                    "{method} {path}"
+                );
+            }
         }
     }
     assert_eq!(waiting(&harness, &sid).await, before);
@@ -537,7 +555,7 @@ async fn a_phone_changes_only_what_a_phone_sent_in_a_project_it_may_use() {
     );
     for (token, status, code) in [
         (&mine, StatusCode::CONFLICT, "already_sent"),
-        (&stranger, StatusCode::FORBIDDEN, "project_forbidden"),
+        (&stranger, StatusCode::NOT_FOUND, "session_not_found"),
     ] {
         for path in [&own, &dropped] {
             for (method, path) in [

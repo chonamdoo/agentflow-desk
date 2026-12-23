@@ -113,6 +113,7 @@ async fn refuse_other_senders(
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
+    let unseen = format!("No such session {sid}");
     let (sid, turn_id) = (sid.to_string(), turn_id.to_string());
     let checked = run_db(ctx.db, move |db| {
         let project = db.get_session(&sid)?.project_id;
@@ -133,11 +134,7 @@ async fn refuse_other_senders(
     match checked {
         Ok((true, true)) => None,
         Ok((true, false)) => owner_required(),
-        Ok((false, _)) => Some(ctx.err(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "This session is not permitted to access this project.",
-        )),
+        Ok((false, _)) => Some(ctx.err(StatusCode::NOT_FOUND, "session_not_found", &unseen)),
         Err(err) => Some(db_error_response(err, &ctx.as_batch1())),
     }
 }
