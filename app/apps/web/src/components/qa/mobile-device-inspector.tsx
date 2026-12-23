@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, Camera, GitCompare, Layers, Play, RefreshCw, ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -99,8 +99,9 @@ export function MobileDeviceInspector({
 
   const devicesQuery = useQuery({
     queryKey: ["qa", "mobile", "devices", projectId, afRun, authEpoch] as const,
-    queryFn: ({ signal }) => client.qa.mobile.listMobileDevices({ signal }),
-    enabled: mobileToolingAvailable,
+    queryFn: mobileToolingAvailable
+      ? ({ signal }) => client.qa.mobile.listMobileDevices({ signal })
+      : skipToken,
     staleTime: 10_000,
     retry: false,
   });
