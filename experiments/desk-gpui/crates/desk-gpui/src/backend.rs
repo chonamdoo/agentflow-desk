@@ -2566,6 +2566,15 @@ impl BackendController {
         }
     }
 
+    pub(crate) fn leave_managed_server_running(&self) {
+        self.stop_managed_server_supervisor();
+        if let Ok(mut slot) = self.managed_server_slot.lock()
+            && let Some(server) = slot.take()
+        {
+            server.leave_running();
+        }
+    }
+
     pub fn current_base_url(&self) -> Option<String> {
         let guard = self.client_slot.lock().expect("client slot");
         let client = guard.as_ref()?;
