@@ -277,8 +277,6 @@ public struct RootView: View {
     private func conversationTitles(
         _ sessionId: String, projectName: String, fallback: String
     ) -> (title: String, subtitle: String?) {
-        let opened = stores.projectSession.state
-        if opened.sessionId == sessionId, opened.isUnavailable { return ("프로젝트 대화", nil) }
         let title = sessionTitle(sessionId, fallback: fallback)
         return projectName.isEmpty ? (title, nil) : (projectName, title)
     }

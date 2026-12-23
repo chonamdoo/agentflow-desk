@@ -37,7 +37,7 @@ final class ConversationUnavailableTests: XCTestCase {
         }
     }
 
-    func testAConversationThePhoneMayNotSeeIsForgottenWhetherHiddenOrDeleted() async throws {
+    func testAConversationThePhoneMayNotSeeKeepsWhatWasReceivedAndSaysWhy() async throws {
         for (status, code) in [(403, "project_forbidden"), (404, "session_not_found"), (404, "project_not_found")] {
             let desk = try await ScreenActionDesk()
             desk.server.reply(session, opened)
@@ -52,10 +52,10 @@ final class ConversationUnavailableTests: XCTestCase {
                 screen.settle()
                 return screen.element("conversation-unavailable") != nil
             }
-            XCTAssertNil(store.state.session, code)
-            XCTAssertTrue(store.state.messages.isEmpty, code)
-            XCTAssertTrue(store.state.projectName.isEmpty, code)
-            XCTAssertEqual(composers(screen), [], code)
+            XCTAssertEqual(store.state.session?.title, "봄 모집 준비", code)
+            XCTAssertEqual(store.state.messages.map(\.content), ["저장된 내용"], code)
+            XCTAssertEqual(store.state.composerText, "쓰던 글", code)
+            XCTAssertFalse(composers(screen).isEmpty, code)
 
             desk.server.reply(session, opened)
             store.send(.forceRefresh)

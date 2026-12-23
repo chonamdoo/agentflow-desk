@@ -3252,6 +3252,17 @@ public struct ProjectSessionPollPolicy: Sendable, Equatable {
 public struct ProjectSessionReducer: MviReducer {
     public init() {}
 
+    private func finishFailedLoad(_ state: ProjectSessionState) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
+        var next = state
+        next.isFetching = false
+        next.isLoading = false
+        guard next.hasPendingResync, !next.sessionId.isEmpty else { return ReduceResult(state: next) }
+        next.hasPendingResync = false
+        next.loadGeneration += 1
+        next.isFetching = true
+        return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
+    }
+
     public func reduce(
         state: ProjectSessionState,
         intent: ProjectSessionIntent
@@ -3422,34 +3433,19 @@ public struct ProjectSessionReducer: MviReducer {
             guard generation == next.loadGeneration else {
                 return ReduceResult(state: next)
             }
-            return ReduceResult(state: ProjectSessionState(
-                sessionId: next.sessionId,
-                composerText: next.composerText,
-                attachments: next.attachments,
-                attachedMaterial: next.attachedMaterial,
-                draftsBySessionId: next.draftsBySessionId,
-                pendingSubmissionsBySessionId: next.pendingSubmissionsBySessionId,
-                loadGeneration: next.loadGeneration,
-                nextSendToken: next.nextSendToken,
-                confirmedChoiceCount: next.confirmedChoiceCount,
-                isUnavailable: true
-            ))
+            next.errorMessage = nil
+            next.isOffline = false
+            next.isUnavailable = true
+            return finishFailedLoad(next)
 
         case .loadFailed(let message, let generation):
             guard generation == next.loadGeneration else {
                 return ReduceResult(state: next)
             }
-            next.isFetching = false
-            next.isLoading = false
+            next.isUnavailable = false
             next.errorMessage = message
             next.isOffline = UserFacingCopy.isConnectionErrorMessage(message)
-            if next.hasPendingResync, !next.sessionId.isEmpty {
-                next.hasPendingResync = false
-                next.loadGeneration += 1
-                next.isFetching = true
-                return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
-            }
-            return ReduceResult(state: next)
+            return finishFailedLoad(next)
 
         case .selectModel(let model):
             next.selectedModel = model
