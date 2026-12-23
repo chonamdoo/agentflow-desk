@@ -2789,10 +2789,23 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let allowed_hosts = match af_desk_db::read_mcp_remote_registry_hosts(ctx.data_dir) {
+            Ok(hosts) => hosts,
+            Err(_) => {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "remote_registry_hosts_unreadable",
+                    "The saved allowed host list (mcp.remoteRegistryHosts) could not be read, so no remote catalog was fetched. Save the list again in settings.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
         return Some(
             match crate::mcp_marketplace_runtime::refresh_remote_catalog(
                 &ctx.state.mcp_remote_catalog,
                 &body,
+                &allowed_hosts,
             )
             .await
             {
