@@ -397,7 +397,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               routineId: "rt-morning",
               triggerKind: "cron",
               state: "ok",
-              lastTickResult: "ok",
             },
           ],
           deliverables: [
