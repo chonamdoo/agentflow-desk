@@ -626,6 +626,7 @@ pub async fn handle(
                         &srv.batch3_state,
                     )
                     .await;
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }

@@ -38,6 +38,7 @@ use hyper::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -50,7 +51,7 @@ use crate::policy_shadow::{
     resolve_session_write_targets_on_db, seed_provider_policy_logged,
 };
 use crate::providers::SupportedProvider;
-use crate::providers::drivers::reap_child_process_group;
+use crate::providers::drivers::reap_held_process_group;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_batch3::Batch3State;
@@ -58,9 +59,11 @@ use crate::routes_batch3::connectors_runtime::with_no_store;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, routes_batch2 and routes_batch3, the sessions.completion_checks capability row, af-desk-db completion_checks.rs with its stop hooks, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
 pub const MAX_FAILURE_LOG_TAIL_BYTES: usize = 8192;
 const REAP_GRACE_DURATION: Duration = Duration::from_secs(2);
+const ENDED_CHECK_WAIT: Duration = Duration::from_millis(200);
+const CHECK_LEADER_SCRIPT: &str = r#"/bin/sh -c "$1" </dev/null >&2; echo "$?"; read -r _"#;
 const START_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_LOG_READ_BYTES: u64 = 1024 * 1024;
 const ALLOWED_CHECK_ENV_VARS: [&str; 4] = ["PATH", "HOME", "LANG", "TMPDIR"];
@@ -692,43 +695,41 @@ pub async fn handle(
             });
 
     let hash_to_save = if body.enabled {
-        if !is_remote_project(&project) {
-            match eval.unavailable_reason {
-                Some("config_invalid") => {
-                    return Some(with_no_store(json_error_opts(
-                        StatusCode::CONFLICT,
-                        "project_config_invalid",
-                        "Project config validation failed.",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )));
-                }
-                Some("no_checks") => {
-                    return Some(with_no_store(json_error_opts(
-                        StatusCode::CONFLICT,
-                        "completion_checks_empty",
-                        "No checks are defined in project config.",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )));
-                }
-                _ => {}
-            }
-            let expected = eval.current_hash.as_deref().unwrap_or_default();
-            let provided = body
-                .approved_hash
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default();
-            if expected != provided {
+        match eval.unavailable_reason {
+            Some("config_invalid") => {
                 return Some(with_no_store(json_error_opts(
                     StatusCode::CONFLICT,
-                    "completion_checks_changed",
-                    "approvedHash does not match the current project checks.",
+                    "project_config_invalid",
+                    "Project config validation failed.",
                     ctx.csp_host,
                     ctx.skip_csp,
                 )));
             }
+            Some("no_checks") => {
+                return Some(with_no_store(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "completion_checks_empty",
+                    "No checks are defined in project config.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
+            _ => {}
+        }
+        let expected = eval.current_hash.as_deref().unwrap_or_default();
+        let provided = body
+            .approved_hash
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        if expected != provided {
+            return Some(with_no_store(json_error_opts(
+                StatusCode::CONFLICT,
+                "completion_checks_changed",
+                "approvedHash does not match the current project checks.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
         }
         body.approved_hash
             .as_deref()
@@ -808,6 +809,13 @@ pub async fn compute_code_fingerprint(cwd: &Path) -> Result<String, String> {
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
         return Err("cwd is not inside a git work tree".to_string());
     }
+    let top = git_output(cwd, &["rev-parse", "--show-toplevel"]).await?;
+    let top_path = String::from_utf8_lossy(&top.stdout);
+    let top_path = top_path.trim_end_matches(['\r', '\n']);
+    if !top.status.success() || top_path.is_empty() {
+        return Err("git rev-parse --show-toplevel failed".to_string());
+    }
+    let cwd = Path::new(top_path);
     let mut hasher = Sha256::new();
     let head = git_output(cwd, &["rev-parse", "HEAD"]).await?;
     if head.status.success() {
@@ -1455,10 +1463,11 @@ fn read_check_log_tail(path: &Path) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     file.take(MAX_LOG_READ_BYTES).read_to_end(&mut bytes)?;
     if start > 0 {
-        let first_full_line = bytes
+        let before_tail = bytes.len().saturating_sub(MAX_FAILURE_LOG_TAIL_BYTES);
+        let first_full_line = bytes[..before_tail]
             .iter()
             .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |pos| pos + 1);
+            .map_or(0, |pos| pos + 1);
         bytes.drain(..first_full_line);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -1467,12 +1476,14 @@ fn read_check_log_tail(path: &Path) -> std::io::Result<String> {
 pub fn build_check_command(command: &str, cwd: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg("-c")
+        .arg(CHECK_LEADER_SCRIPT)
+        .arg("completion-check")
         .arg(command)
         .current_dir(cwd)
         .env_clear()
         .env("CI", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for key in ALLOWED_CHECK_ENV_VARS {
         if let Some(val) = std::env::var_os(key) {
@@ -1482,6 +1493,35 @@ pub fn build_check_command(command: &str, cwd: &Path) -> tokio::process::Command
     #[cfg(unix)]
     cmd.process_group(0);
     cmd
+}
+
+struct HeldCheck {
+    leader: tokio::process::Child,
+    pgid: u32,
+    exit_code_line: BufReader<tokio::process::ChildStdout>,
+}
+
+impl HeldCheck {
+    fn spawn(mut cmd: tokio::process::Command) -> Option<Self> {
+        let mut leader = cmd.spawn().ok()?;
+        let pgid = leader.id()?;
+        let exit_code_line = BufReader::new(leader.stdout.take()?);
+        Some(Self {
+            leader,
+            pgid,
+            exit_code_line,
+        })
+    }
+
+    async fn command_exit_code(&mut self) -> Option<i32> {
+        let mut line = String::new();
+        self.exit_code_line.read_line(&mut line).await.ok()?;
+        line.trim().parse().ok()
+    }
+
+    async fn reap(&mut self) {
+        reap_held_process_group(&mut self.leader, self.pgid, REAP_GRACE_DURATION).await;
+    }
 }
 
 async fn run_single_check_command(
@@ -1498,25 +1538,19 @@ async fn run_single_check_command(
     let Ok((log_path, log_file)) = create_check_log(&env.data_dir, spec.chain, spec.index) else {
         return CommandOutcome::LaunchFailed;
     };
-    let Ok(log_file_for_stderr) = log_file.try_clone() else {
-        return CommandOutcome::LaunchFailed;
-    };
     let mut cmd = build_check_command(spec.command, spec.cwd);
-    cmd.stdout(log_file).stderr(log_file_for_stderr);
-    let Ok(mut child) = cmd.spawn() else {
+    cmd.stderr(log_file);
+    let Some(mut check) = HeldCheck::spawn(cmd) else {
         return CommandOutcome::LaunchFailed;
     };
-    drop(cmd);
-    let Some(pgid) = child.id() else {
-        return CommandOutcome::LaunchFailed;
-    };
+    let pgid = check.pgid;
     let identity = tokio::task::spawn_blocking(move || {
         capture_restart_check_identity(pgid, &restore_generation)
     })
     .await
     .ok()
     .flatten();
-    let early_exit = match identity {
+    let already_ended = match identity {
         Some(identity) => {
             let stored = env
                 .db
@@ -1526,15 +1560,15 @@ async fn run_single_check_command(
                 )
                 .unwrap_or(false);
             if !stored {
-                reap_live_check(&mut child, pgid).await;
+                check.reap().await;
                 return CommandOutcome::Stopped;
             }
             None
         }
-        None => match child.try_wait() {
-            Ok(Some(status)) => Some(status),
-            _ => {
-                reap_live_check(&mut child, pgid).await;
+        None => match tokio::time::timeout(ENDED_CHECK_WAIT, check.command_exit_code()).await {
+            Ok(exit_code) => Some(exit_code),
+            Err(_) => {
+                check.reap().await;
                 return CommandOutcome::LaunchFailed;
             }
         },
@@ -1542,13 +1576,12 @@ async fn run_single_check_command(
 
     let timeout = Duration::from_secs(spec.timeout_sec.clamp(1, CHECK_MAX_TIMEOUT_SEC));
     let mut timed_out = false;
-    let exit_status = if early_exit.is_some() {
-        reap_child_process_group(Some(pgid), REAP_GRACE_DURATION).await;
-        early_exit
+    let mut stopped = false;
+    let exit_code = if let Some(exit_code) = already_ended {
+        exit_code
     } else {
-        let mut stopped = false;
-        let exited = tokio::select! {
-            res = child.wait() => res.ok(),
+        tokio::select! {
+            exit_code = check.command_exit_code() => exit_code,
             _ = tokio::time::sleep(timeout) => {
                 timed_out = true;
                 None
@@ -1561,29 +1594,25 @@ async fn run_single_check_command(
                 stopped = true;
                 None
             }
-        };
-        reap_live_check(&mut child, pgid).await;
-        if stopped {
-            return CommandOutcome::Stopped;
         }
-        let _ = env.db.clear_completion_check_identity(&spec.chain.id);
-        exited
     };
+    check.reap().await;
+    if stopped {
+        return CommandOutcome::Stopped;
+    }
+    if already_ended.is_none() {
+        let _ = env.db.clear_completion_check_identity(&spec.chain.id);
+    }
     let log = tokio::task::spawn_blocking(move || read_check_log_tail(&log_path))
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
     CommandOutcome::Exited {
-        exit_code: exit_status.and_then(|status| status.code()),
+        exit_code,
         timed_out,
         log,
     }
-}
-
-async fn reap_live_check(child: &mut tokio::process::Child, pgid: u32) {
-    reap_child_process_group(Some(pgid), REAP_GRACE_DURATION).await;
-    let _ = child.wait().await;
 }
 
 enum StartAttempt {
@@ -2054,4 +2083,31 @@ pub fn usage_origin_for_turn_on_conn(
         .ok()
         .filter(|&is_cc| is_cc)
         .map(|_| af_desk_db::completion_checks::COMPLETION_CHECK_USAGE_ORIGIN.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_log_without_a_newline_near_its_end_keeps_its_tail() {
+        let path =
+            std::env::temp_dir().join(format!("af-check-log-tail-{}.log", std::process::id()));
+        let filler = "x".repeat(MAX_LOG_READ_BYTES as usize + 10);
+        for (log, dropped_first_line) in [
+            (format!("{filler}the failure"), false),
+            (format!("{filler}\nthe failure"), false),
+            (
+                format!("cut {filler}\n{}the failure", "y".repeat(9000)),
+                true,
+            ),
+        ] {
+            std::fs::write(&path, &log).expect("write log");
+            let tail = read_check_log_tail(&path).expect("read log");
+            assert!(tail.ends_with("the failure"));
+            assert!(tail.len() >= MAX_FAILURE_LOG_TAIL_BYTES);
+            assert_eq!(!tail.contains('x'), dropped_first_line);
+        }
+        std::fs::remove_file(&path).expect("remove log");
+    }
 }

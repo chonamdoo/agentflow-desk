@@ -48,6 +48,7 @@ use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
 const TEST_TOKEN: &str = "completion-checks-test-token-0123456789";
@@ -698,6 +699,7 @@ fn invariant_t1_descriptor_driven_no_provider_name_branching() {
     ] {
         assert!(!can_auto_retry_provider(direct), "direct={direct}");
     }
+    assert!(!can_auto_retry_provider(UNSEEN_PROVIDER));
     assert_eq!(
         parse_autonomy_level_fail_closed("corrupt"),
         AutonomyLevel::ReadOnly
@@ -824,7 +826,9 @@ async fn restart_identity_rules_b_c_tz_utc_and_macos_boot_uuid() {
     assert_eq!(matched_outcome, RestartReapOutcome::Reaped);
     assert!(!is_process_group_alive(matching_pgid));
 
-    let _ = unrelated.kill().await;
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{unrelated_pgid}")])
+        .status();
     let _ = unrelated.wait().await;
 
     let repo = root.join("repo");
@@ -881,6 +885,53 @@ async fn restart_identity_rules_b_c_tz_utc_and_macos_boot_uuid() {
     let _ = Command::new("/bin/kill")
         .args(["-KILL", "--", &format!("-{unprov_pgid}")])
         .status();
+}
+
+#[tokio::test]
+async fn rule_a_the_group_leader_outlives_the_command_until_the_server_lets_go() {
+    let root = unique_temp_dir("held-leader");
+    for (command, reported) in [
+        ("exit 3", "3"),
+        ("sleep 60 & exit 0", "0"),
+        ("kill -KILL $$", "137"),
+    ] {
+        let mut leader = build_check_command(command, &root).spawn().expect("spawn");
+        let pgid = leader.id().expect("leader pid");
+        let mut line = String::new();
+        BufReader::new(leader.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .await
+            .expect("exit code line");
+        assert_eq!(line.trim(), reported, "{command}");
+        assert!(
+            capture_restart_check_identity(pgid, "").is_some(),
+            "{command}: the leader must stay alive after its command"
+        );
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .status();
+        let _ = leader.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn a_fingerprint_from_a_subfolder_covers_the_whole_work_tree() {
+    let root = unique_temp_dir("subfolder-fingerprint");
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let package = repo.join("packages/app");
+    fs::create_dir_all(&package).expect("subfolder");
+    let clean = compute_code_fingerprint(&package).await.expect("clean");
+    fs::write(repo.join("outside.txt"), "one").expect("write");
+    let added = compute_code_fingerprint(&package).await.expect("added");
+    assert_ne!(clean, added);
+    fs::write(repo.join("outside.txt"), "two").expect("rewrite");
+    let changed = compute_code_fingerprint(&package).await.expect("changed");
+    assert_ne!(added, changed);
+    assert_eq!(
+        changed,
+        compute_code_fingerprint(&repo).await.expect("top level")
+    );
 }
 
 #[tokio::test]
@@ -1237,6 +1288,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     srv.shutdown().await;
 }
 
+const UNSEEN_PROVIDER: &str = "unseen-local-llm";
 const CHECK_PASSES_WHEN_FIXED: &str = "test -f ok.txt";
 const WORK_FIXES_ON_FIRST_TURN: &str = "touch \"$REPO/ok.txt\"";
 const WORK_FIXES_ON_SECOND_TURN: &str =
@@ -1915,7 +1967,7 @@ async fn assert_live_stop(stop: LiveStop) {
     let chat = Chat::start(
         "live-stop",
         json!([
-            "[ -f .git/skip ] && exit 0; trap 'sleep 0.7; exit 0' TERM; echo $$ > .git/check-pid; i=0; while [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done",
+            "[ -f .git/skip ] && exit 0; trap 'sleep 0.7; exit 0' TERM; ps -o pgid= -p $$ > .git/check-pid; i=0; while [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done",
             "touch .git/second-ran"
         ]),
         WORK_NEVER_FIXES,
@@ -2101,7 +2153,7 @@ async fn a_timed_out_check_leaves_no_process_and_supervised_sessions_get_no_retr
     let chat = Chat::start(
         "timeout",
         json!([{
-            "command": "sleep 60 & echo $! > .git/child-pid; echo $$ > .git/check-pid; wait",
+            "command": "sleep 60 & echo $! > .git/child-pid; ps -o pgid= -p $$ > .git/check-pid; wait",
             "timeoutSec": 1
         }]),
         WORK_NEVER_FIXES,
@@ -2313,12 +2365,33 @@ async fn k2_a_restart_sends_the_waiting_retry_once_and_keeps_the_cap() {
 
 #[tokio::test]
 async fn direct_api_sessions_are_checked_but_never_recalled() {
-    let chat = Chat::start(
-        "direct-api",
-        json!([CHECK_PASSES_WHEN_FIXED]),
+    assert_checked_but_never_recalled(
+        "anthropic-messages",
         WORK_NEVER_FIXES,
+        (STATUS_FAILED, Some(REASON_RETRY_UNAVAILABLE)),
     )
     .await;
+}
+
+#[tokio::test]
+async fn an_unseen_provider_gets_the_check_result_and_never_a_recall() {
+    for (work, result) in [
+        (WORK_FIXES_ON_FIRST_TURN, (STATUS_PASSED, None)),
+        (
+            WORK_NEVER_FIXES,
+            (STATUS_FAILED, Some(REASON_RETRY_UNAVAILABLE)),
+        ),
+    ] {
+        assert_checked_but_never_recalled(UNSEEN_PROVIDER, work, result).await;
+    }
+}
+
+async fn assert_checked_but_never_recalled(
+    provider: &str,
+    work: &str,
+    (status, reason): (&str, Option<&str>),
+) {
+    let chat = Chat::start("no-recall", json!([CHECK_PASSES_WHEN_FIXED]), work).await;
     let hash = chat.approve().await;
     chat.srv.set_test_completion_checks_enabled(false);
     let session = chat.ask("claude", "full").await;
@@ -2331,8 +2404,8 @@ async fn direct_api_sessions_are_checked_but_never_recalled() {
         .db
         .with_write_tx(|tx| {
             tx.execute(
-                "UPDATE sessions SET provider = 'anthropic-messages' WHERE id = ?1",
-                [&session],
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                [session.as_str(), provider],
             )?;
             Ok(tx.query_row(
                 "SELECT id, thread_id FROM turns WHERE session_id = ?1 LIMIT 1",
@@ -2346,9 +2419,9 @@ async fn direct_api_sessions_are_checked_but_never_recalled() {
     reconcile_on_boot(&chat.check_env()).await;
     let chains = chat.reported(&session, 1).await;
     chat.turns_settled(&session).await;
-    assert_eq!(chains[0].status.as_deref(), Some(STATUS_FAILED));
-    assert_eq!(chains[0].reason.as_deref(), Some(REASON_RETRY_UNAVAILABLE));
-    assert!(chains[0].auto_turn_ids().is_empty());
+    assert_eq!(chains[0].status.as_deref(), Some(status), "{provider}");
+    assert_eq!(chains[0].reason.as_deref(), reason, "{provider}");
+    assert!(chains[0].auto_turn_ids().is_empty(), "{provider}");
     assert_eq!(chat.provider_calls(), 1);
     chat.stop().await;
 }
@@ -2376,6 +2449,62 @@ async fn remote_projects_report_remote_host_and_run_no_command() {
     assert_eq!(chains[0].reason.as_deref(), Some(REASON_REMOTE_HOST));
     assert!(!chat.repo.join(".git/check-ran").exists());
     assert_eq!(chat.provider_calls(), 1);
+
+    let checks = chat.checks_path();
+    chat.call(Method::PUT, &checks, json!({ "enabled": false }))
+        .await;
+    let (status, _, reply) = http_req_full(
+        chat.port,
+        Method::PUT,
+        &checks,
+        Some(TEST_TOKEN),
+        Some(json!({ "enabled": true, "approvedHash": "a".repeat(64) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "completion_checks_changed");
+    let after = chat.call(Method::GET, &checks, json!({})).await;
+    assert_eq!(after["enabled"], false, "{after}");
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn disabling_a_provider_in_settings_sends_the_closed_result_at_once() {
+    let chat = Chat::start("notify", json!(["true"]), "true").await;
+    let hash = chat.approve().await;
+    let session = chat.ask("claude", "full").await;
+    wait_until("the first turn", || {
+        (chat.provider_calls() == 1).then_some(())
+    })
+    .await;
+    chat.turns_settled(&session).await;
+    let (turn, thread) = chat.first_turn(&session);
+    create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
+    chat.call(
+        Method::PATCH,
+        "/api/settings",
+        json!({ "providers": { "disabled": ["claude"] } }),
+    )
+    .await;
+    let chain = chat.chains(&session).remove(0);
+    assert_eq!(chain.stopped_by.as_deref(), Some(STOP_PROVIDER_DISABLED));
+    let closed_seq = chat
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT MAX(seq) FROM events WHERE session_id = ?1 AND type = 'agent.item.completed'",
+                [&session],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("closed event");
+    let sent_seq = chat
+        .srv
+        .state()
+        .batch4_state
+        .last_broadcast_seq
+        .load(Ordering::Acquire);
+    assert!(sent_seq >= closed_seq, "{sent_seq} < {closed_seq}");
     chat.stop().await;
 }
 
