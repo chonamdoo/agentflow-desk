@@ -5730,9 +5730,37 @@ impl DeskDb {
         resolution: Option<&Value>,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, None, status, resolution, allowed_project_ids)
+    }
+
+    pub fn dismiss_open_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("open"), "dismissed", None, allowed_project_ids)
+    }
+
+    pub fn reopen_dismissed_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("dismissed"), "open", None, allowed_project_ids)
+    }
+
+    fn update_inbox_items(
+        &self,
+        ids: &[String],
+        current: Option<&str>,
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
         crate::pm_swarm::work::refuse_direct_inbox_change(ids.iter().map(String::as_str))?;
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
+        let current_status = current.map(str::to_string);
         let res_str = json_text(resolution);
         let now = now_iso();
         let resolved_at = if matches!(target_status.as_str(), "resolved" | "dismissed") {
@@ -5743,8 +5771,8 @@ impl DeskDb {
         let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
-             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
-            crate::read::row_or_session_in_allowed_projects("inbox_items", 6)
+             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
+            crate::read::row_or_session_in_allowed_projects("inbox_items", 7)
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -5752,7 +5780,15 @@ impl DeskDb {
                 for item_id in &owned_ids {
                     let changed = tx.execute(
                         &update_sql,
-                        params![item_id, target_status, res_str, resolved_at, now, allowed],
+                        params![
+                            item_id,
+                            target_status,
+                            res_str,
+                            resolved_at,
+                            now,
+                            current_status,
+                            allowed
+                        ],
                     )?;
                     if changed > 0 {
                         count += changed;
@@ -9825,5 +9861,56 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bulk_dismiss_and_restore_leave_finished_notices_alone() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        db.with_conn(|conn| {
+            for (id, status) in [("open", "open"), ("done", "resolved"), ("gone", "dismissed")] {
+                conn.execute(
+                    "INSERT INTO inbox_items (id, kind, status, title, created_at, updated_at) VALUES (?1, 'message', ?2, ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                    [id, status],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = ["open", "done", "gone"].map(str::to_string);
+        let states = || ids.clone().map(|id| db.get_inbox_item(&id).unwrap().status);
+        let changed_ids = |after: i64| {
+            db.list_events_after(after, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "inbox.updated")
+                .map(|event| (event.seq, event.payload["id"].as_str().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(db.dismiss_open_inbox_items(&ids, None).unwrap(), 1);
+        assert_eq!(states(), ["dismissed", "resolved", "dismissed"]);
+        let dismissed = changed_ids(0);
+        assert_eq!(
+            dismissed
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
+
+        let after = dismissed.last().unwrap().0;
+        assert_eq!(
+            db.reopen_dismissed_inbox_items(&["open".into(), "done".into()], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(states(), ["open", "resolved", "dismissed"]);
+        assert_eq!(
+            changed_ids(after)
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
     }
 }
