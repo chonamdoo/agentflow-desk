@@ -428,6 +428,7 @@ export interface BotRoomSummary {
   members?: readonly string[];
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
+  turnOwner?: string | null;
   haltReason?: string;
   pipelineMaxHops?: number;
   taint?: 0 | 1;
@@ -5345,37 +5346,22 @@ export function BotWorkspace({
               const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
                 roomWorkingItems && roomWorkingItems.length > 0
                   ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
-                  : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
-                    ? (() => {
-                        const participants = activeRoomMembers
-                          .map((member) => botsById.get(member.botId))
-                          .filter((bot): bot is BotRosterItem => bot !== undefined);
-                        const hasActive = participants.some(
-                          (b) =>
-                            b.status === "thinking" ||
-                            b.status === "browsing" ||
-                            b.status === "delegating",
-                        );
-                        return participants.map((participant, idx) => {
-                          const isBotActive =
-                            participant.status === "thinking" ||
-                            participant.status === "browsing" ||
-                            participant.status === "delegating" ||
-                            (!hasActive && idx === 0);
-                          return {
-                            id: participant.botId,
-                            bot: { id: participant.botId, name: participant.name },
-                            stage: participant.status === "browsing" ? "reading" : "thinking",
-                            status:
-                              participant.status === "paused"
-                                ? "stopped"
-                                : isBotActive
-                                  ? "running"
-                                  : "waiting",
-                            startedAt: roomStartedAt,
-                          } satisfies WorkingRoomItem;
-                        });
-                      })()
+                  : activeRoom.activeChainStatus === "running" && activeRoom.turnOwner
+                    ? activeRoomMembers
+                        .map((member) => botsById.get(member.botId))
+                        .filter((bot): bot is BotRosterItem => bot !== undefined)
+                        .map((participant) => ({
+                          id: participant.botId,
+                          bot: { id: participant.botId, name: participant.name },
+                          stage: "thinking",
+                          status:
+                            participant.status === "paused"
+                              ? "stopped"
+                              : participant.botId === activeRoom.turnOwner
+                                ? "running"
+                                : "waiting",
+                          startedAt: roomStartedAt,
+                        }))
                     : [];
               const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
                 (item) => item.status === "running" || item.status === "late",
