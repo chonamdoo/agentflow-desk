@@ -40,6 +40,7 @@ use crate::features::af_cli::cli::{
     resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
     with_exec_args, with_host_arg, worker_pin_from_start_body,
 };
+use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::providers::drivers::ProviderCli;
@@ -614,11 +615,6 @@ impl DeskPmBackend {
         Ok(PathBuf::from(project.path))
     }
 
-    async fn start_root(&self, project_id: &str) -> Result<PathBuf, PmToolError> {
-        let project_root = self.project_root().await?;
-        Ok(resolve_af_project_cwd(&self.data_dir, project_id).unwrap_or(project_root))
-    }
-
     async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
         let argv = vec![
             "status".to_string(),
@@ -746,8 +742,10 @@ impl DeskPmBackend {
 
     async fn collect_status(&self, query: PmStatusQuery) -> Result<Vec<PmStatusRow>, PmToolError> {
         if pm_workflow::is_list_filter(query.filter.as_deref()) {
-            let root = self.start_root(&self.project_id).await?;
-            return pm_workflow::rows(&self.data_dir, &root, query.card.as_deref()).await;
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            return pm_workflow::rows(&self.data_dir, &project, query.card.as_deref()).await;
         }
         let project_root = self.project_root().await?;
         let mut rows = self.fleet_rows();
@@ -2010,7 +2008,8 @@ impl DeskPmBackend {
         prompt: &str,
         composition: Option<&str>,
     ) -> Result<PmStartedRun, PmToolError> {
-        let cwd = self.start_root(&slice.project_id).await?;
+        let project_root = self.project_root().await?;
+        let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
         let mut body = json!({
             "requestId": af_request_id_for_slice(slice),
             "origin": format!("card:{}", slice.slice_id),
@@ -2060,7 +2059,8 @@ impl DeskPmBackend {
         let pm_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let pm_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let worker_model = pm_workflow::worker_model(&body, &argv);
+        let pm_explicit_model = worker_model.clone();
         run_db(&self.db, move |db| {
             if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2088,7 +2088,7 @@ impl DeskPmBackend {
         let shadow_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
-        let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+        let shadow_explicit_model = worker_model;
         crate::policy_shadow::spawn_shadow_task("af_start_pm_slice", move || {
             let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                 crate::policy_shadow::AfStartShadowParams {
@@ -2331,8 +2331,10 @@ impl PmMcpBackend for DeskPmBackend {
         worker_provider: String,
     ) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
         Box::pin(async move {
-            let root = self.start_root(&self.project_id).await?;
-            pm_workflow::check(&self.data_dir, &root, &composition, &worker_provider).await
+            let project = find_project(&self.db, &self.data_dir, &self.project_id)
+                .await
+                .map_err(db_error)?;
+            pm_workflow::check(&self.data_dir, &project, &composition, &worker_provider).await
         })
     }
 

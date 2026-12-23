@@ -4235,7 +4235,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
 
-`§18.4`의 `afdesk_pm` 계약에 `start_session`의 선택 인자 `composition`과 거절 코드 3개, `get_project_status`의 `filter: "workflow"` 목록을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 흐름을 고르지 않은 시작은 `af`로 가는 인자가 전과 같다. `plan_slices`는 전처럼 `composition`을 받지 않는다. 계획 본문, `plan_sha`, 승인 화면을 함께 바꾸는 것은 다음 PR의 몫이다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
+`§18.4`의 `afdesk_pm` 계약에 `start_session`의 선택 인자 `composition`과 거절 코드 3개, `get_project_status`의 `filter: "workflow"` 목록을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 프로젝트의 kit가 `afdesk/5`를 지원하지 않으면 사용자가 만든 흐름은 화면과 똑같이 쓸 수 없는 흐름이고 `composition_invalid`다. 흐름을 고르지 않은 시작은 `af`로 가는 인자가 전과 같다. `plan_slices`는 전처럼 `composition`을 받지 않는다. 계획 본문, `plan_sha`, 승인 화면을 함께 바꾸는 것은 다음 PR의 몫이다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

@@ -2,11 +2,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::write::sha256_lower_hex;
-use af_desk_db::{DbError, ProjectionReader, read_settings_json};
+use af_desk_db::{DbError, DeskDb, ProjectionReader, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -560,8 +561,8 @@ pub(super) async fn resolve_project_root(
     raw_project_id: &str,
     ctx: &Batch2Context<'_>,
 ) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
-    let project_id = raw_project_id.trim().to_string();
-    if !is_valid_project_id(&project_id) {
+    let project_id = raw_project_id.trim();
+    if !is_valid_project_id(project_id) {
         return Err(comp_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -569,8 +570,19 @@ pub(super) async fn resolve_project_root(
             ctx,
         ));
     }
-    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
-    run_db(ctx.db, move |db| {
+    find_project(ctx.db, ctx.data_dir, project_id)
+        .await
+        .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
+}
+
+pub(crate) async fn find_project(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+) -> Result<(String, PathBuf), DbError> {
+    let project_id = project_id.to_string();
+    let reader = ProjectionReader::for_data_dir(data_dir);
+    run_db(db, move |db| {
         let ambiguous = || DbError::Conflict {
             code: "ambiguous_project",
             message: format!("Multiple projects match: {project_id}"),
@@ -633,7 +645,6 @@ pub(super) async fn resolve_project_root(
         Ok((id, root))
     })
     .await
-    .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
 }
 
 fn read_kit_from_disk(project_root: &Path) -> Option<Value> {
@@ -724,6 +735,15 @@ fn read_kit_and_active_runs(
         "differsFromMachine": differs,
     });
     (kit, active_count)
+}
+
+pub(crate) fn supports_custom_workflows(
+    data_dir: &Path,
+    project_id: &str,
+    project_root: &Path,
+) -> bool {
+    read_kit_and_active_runs(data_dir, project_id, project_root).0["supportsCustomWorkflows"]
+        == true
 }
 
 fn summarize_nodes(nodes: &Value) -> Value {

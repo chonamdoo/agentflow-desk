@@ -22,7 +22,7 @@ if [ "${1:-}" = --version ]; then
   exit 0
 fi
 if [ "${1:-}" = capabilities ] && [ -f "__ROOT__/stage-models" ]; then
-  printf '%s\n' '{"schema":1,"version":"2.5.0","capabilities":{"stage_models":{"supported":true,"syntax":"stage_model_flag"}}}'
+  printf '{"schema":1,"version":"2.5.0","capabilities":{"stage_models":{"supported":true,"syntax":"%s"}}}\n' "$(cat "__ROOT__/stage-models")"
   exit 0
 fi
 exec "__ROOT__/fake-af-base.sh" "$@"
@@ -39,6 +39,16 @@ fn commit_flows(project: &Path) {
     git(project, &["commit", "-q", "-m", "workflows"]);
 }
 
+fn write_kit(project: &Path, capabilities: &[&str]) {
+    let dir = project.join(".git/agent-flow/kit");
+    fs::create_dir_all(&dir).expect("kit dir");
+    fs::write(
+        dir.join("kit.json"),
+        json!({"kit": {"version": "2.5.0", "capabilities": capabilities}}).to_string(),
+    )
+    .expect("kit");
+}
+
 async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) {
     let sandbox = [("AFDESK_AGY_PM_SANDBOX", "1")];
     let fx = Fx::start(tag, if provider == "agy" { &sandbox } else { &[] }).await;
@@ -48,6 +58,7 @@ async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) {
         &fx.sub("fake-af.sh"),
         &WORKFLOW_AF.replace("__ROOT__", &fx.root.display().to_string()),
     );
+    write_kit(&fx.sub("alpha"), &["afdesk/1", "afdesk/5"]);
     write_flow(&fx.sub("alpha"), "ad-copy", "id: ad-copy\n");
     commit_flows(&fx.sub("alpha"));
     (fx, seeded)
@@ -324,6 +335,129 @@ async fn unusable_workflows_start_nothing_and_leave_the_next_start_free() {
 }
 
 #[tokio::test]
+async fn old_project_engine_refuses_user_made_workflows_before_anything_is_saved() {
+    let (fx, seeded) = workflow_fixture("wf-old-kit", "claude").await;
+    write_kit(&fx.sub("alpha"), &["afdesk/1", "afdesk/4"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "choose a workflow on an old engine",
+        json!([
+            ["list", "get_project_status", {"filter": "workflow"}],
+            ["user_made", "start_session", start_args("req-old-kit", Some(AD_FLOW))],
+        ]),
+    )
+    .await;
+    let list = assert_ok_envelope(pm_entry(&record, "list"), "afdesk.pm-status/1");
+    let rows = list["rows"].as_array().expect("rows");
+    let user_made = workflow_row(rows, AD_FLOW);
+    assert_eq!(user_made["state"], "invalid");
+    assert!(
+        user_made["summary"].as_str().unwrap().contains("afdesk/5"),
+        "{user_made}"
+    );
+    assert_eq!(workflow_row(rows, "bugfix")["state"], "ready");
+    assert_eq!(
+        error_code(pm_entry(&record, "user_made")).as_deref(),
+        Some("composition_invalid"),
+        "{record}"
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "use a built-in workflow instead",
+        json!([
+            [
+                "again",
+                "start_session",
+                start_args("req-old-kit-2", Some(AD_FLOW))
+            ],
+            [
+                "built_in",
+                "start_session",
+                start_args(FIXED_REQUEST, Some("bugfix"))
+            ],
+        ]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "again")).as_deref(),
+        Some("composition_invalid")
+    );
+    let start = assert_ok_envelope(pm_entry(&record, "built_in"), "afdesk.pm-start-session/1");
+    let slice_id = start["slice_id"].as_str().expect("slice id");
+    assert_eq!(
+        fx.af_start_lines(),
+        vec![expected_start(slice_id, Some("bugfix"))]
+    );
+}
+
+#[tokio::test]
+async fn policy_checks_the_worker_model_when_step_models_use_the_same_flag() {
+    let (fx, seeded) = workflow_fixture("wf-policy", "claude").await;
+    fs::write(fx.sub("stage-models"), "model_role_prefix").expect("stage models");
+    let allowed = ["default", "claude-sonnet-4-5", "claude-opus-5-5"]
+        .map(|model| json!({"provider": "claude", "model": model, "account": "default"}));
+    let (status, body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {"allowlist": allowed},
+                "af": {"workflowDefaults": {"bugfix": {
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-5",
+                    "steps": {
+                        "plan": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}
+                    },
+                }}},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", redact_api_payload(&body));
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start with an allowed worker model",
+        json!([[
+            "allowed",
+            "start_session",
+            start_args(FIXED_REQUEST, Some("bugfix"))
+        ]]),
+    )
+    .await;
+    assert_ok_envelope(pm_entry(&record, "allowed"), "afdesk.pm-start-session/1");
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0].contains("--model plan=claude:claude-opus-5-5 --effort plan=high"),
+        "{}",
+        starts[0]
+    );
+
+    let mut other_model = start_args("0190a1b2-c3d4-7e5f-8a9b-000000001235", Some("bugfix"));
+    other_model["model"] = json!("claude-haiku-4-5");
+    other_model["ownedPaths"] = json!(["src/b.rs"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start with a worker model that is not allowed",
+        json!([["denied", "start_session", other_model]]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "denied")).as_deref(),
+        Some("model_not_allowed"),
+        "{record}"
+    );
+    assert_eq!(fx.af_start_lines().len(), 1, "{:?}", fx.af_start_lines());
+}
+
+#[tokio::test]
 async fn workflow_step_models_follow_the_settings_or_refuse_to_start() {
     let (fx, seeded) = workflow_fixture("wf-steps", "claude").await;
     let (status, body) = fx
@@ -360,7 +494,7 @@ async fn workflow_step_models_follow_the_settings_or_refuse_to_start() {
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
     assert_eq!(stored_slices(&fx, &seeded), 0);
 
-    fs::write(fx.sub("stage-models"), "1").expect("stage models");
+    fs::write(fx.sub("stage-models"), "stage_model_flag").expect("stage models");
     let record = pm_calls(
         &fx,
         &seeded,
