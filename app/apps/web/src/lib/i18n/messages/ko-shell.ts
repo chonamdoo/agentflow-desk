@@ -136,7 +136,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.activeTitle": "전체 봇 멈춤이 켜져 있어요",
   "stopAll.since": "{time}에 멈췄어요.",
   "stopAll.activeBody":
-    "다시 켜기 전에는 봇, 예약, 팩토리가 시작하지 않고, 대화에 새로 보낸 말에도 답하지 않아요.",
+    "다시 켜기 전에는 봇, 예약, 팩토리가 시작하지 않고, 대화에 새로 보낸 말에도 답하지 않아요. 기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 됐어요.",
   "stopAll.now": "지금 켜져 있는 것",
   "stopAll.bots": "봇",
   "stopAll.schedules": "예약",
@@ -153,6 +153,10 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.effectNew": "봇, 예약, 팩토리가 새 일을 시작하지 않아요.",
   "stopAll.effectBots": "진행 중이던 봇 답변은 바로 멈춰요. 쓰던 내용은 남아요.",
   "stopAll.effectChats": "직접 시작한 대화와 작업 세션의 답변도 바로 멈춰요.",
+  "stopAll.effectApprovals":
+    "기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 돼요. 다시 켜도 돌아오지 않아요.",
+  "stopAll.statusFailed": "멈춤 상태를 읽지 못했어요",
+  "stopAll.retry": "다시 읽기",
   "stopAll.effectDev":
     "이미 시작한 개발 작업은 멈추지 않아요. 프로젝트의 작업 · PR에서 따로 멈춰요.",
   "stopAll.stop": "전체 봇 멈춤",

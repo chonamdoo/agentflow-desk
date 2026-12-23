@@ -47,9 +47,9 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "./bots-status";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
-import { useBotsStatus } from "./stop-all-dialog";
 
 const REMAINING_WARN_THRESHOLD = 20;
 
@@ -257,6 +257,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
             <Button
               type="button"
               data-testid="ambient-actions"
+              data-opens-stop-all=""
               aria-label={t("ambient.actions")}
               className="pointer-coarse:size-11"
               variant="ghost"

@@ -39,7 +39,9 @@ describe("stop all on any provider", () => {
       renderWithClient(<StopAllDialog live={false} />, client);
 
       const dialog = await screen.findByTestId("ambient-estop-dialog");
-      expect(within(dialog).getAllByRole("listitem").length).toBeGreaterThan(3);
+      expect(within(dialog).getByText("Bots")).toBeTruthy();
+      expect(within(dialog).getByText("Schedules")).toBeTruthy();
+      expect(dialog.textContent).toContain("Answers in chats you started");
       fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
       await waitFor(() => expect(bodies.map((body) => body.active)).toEqual([true]));
     },

@@ -17,37 +17,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { isMockMode, useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { automationKeys } from "@/lib/automations";
 import { factoryKeys } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
+import { BOTS_STATUS_KEY, LIVE_BOTS_STATUS, useBotsStatus } from "./bots-status";
 
-const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
 const UPCOMING_LIMIT = 100;
-const LIVE = !isMockMode && import.meta.env.MODE !== "test";
-
-async function fetchShellBotsStatus(): Promise<BotsStatusPayload | null> {
-  try {
-    const res = await fetch(`${serverOrigin}/api/bots/status`, { credentials: "include" });
-    if (!res.ok) return null;
-    return (await res.json()) as BotsStatusPayload;
-  } catch {
-    return null;
-  }
-}
-
-export function useBotsStatus(enabled = LIVE, staleTime = 0) {
-  return useQuery({
-    queryKey: BOTS_STATUS_KEY,
-    queryFn: fetchShellBotsStatus,
-    enabled,
-    staleTime,
-    retry: false,
-  });
-}
 
 function useClock() {
   const { lang } = useI18n();
@@ -157,7 +136,10 @@ function BotRow() {
 function RunningNow() {
   const { t } = useI18n();
   const { data: snapshot } = useSnapshot();
-  const factories = (snapshot?.projects ?? []).filter(
+  const factory = snapshot?.settings.factory;
+  const factories = (
+    factory?.enabled && !factory.killSwitch ? (snapshot?.projects ?? []) : []
+  ).filter(
     (project) => isFactoryMode(project.autonomyMode) && !project.killSwitch && !project.archivedAt,
   );
   return (
@@ -173,7 +155,7 @@ function RunningNow() {
   );
 }
 
-export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
+export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
   const { t } = useI18n();
   const clock = useClock();
   const queryClient = useQueryClient();
@@ -200,7 +182,7 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
       from instanceof HTMLElement && from.isConnected && from !== document.body
         ? from
         : document.querySelector<HTMLElement>("[data-opens-stop-all]");
-    (target?.closest("details:not([open])")?.querySelector("summary") ?? target)?.focus();
+    target?.focus();
   };
 
   const toggle = async (next: boolean) => {
@@ -213,7 +195,9 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
         next ? "shell_ambient_estop_engage" : "shell_ambient_estop_release",
       );
       if (!result.ok) {
-        setError(`${t(next ? "stopAll.stopError" : "stopAll.startError")}. ${result.error}`);
+        const message = `${t(next ? "stopAll.stopError" : "stopAll.startError")}. ${result.error}`;
+        if (useUiStore.getState().stopAllOpen) setError(message);
+        else toast.error(message);
         return;
       }
       queryClient.setQueryData<BotsStatusPayload | null>(BOTS_STATUS_KEY, (old) => ({
@@ -257,6 +241,21 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
               : t("stopAll.body")}
           </DialogDescription>
         </DialogHeader>
+        {live && !status.data ? (
+          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+            <p role="status">{t(status.isError ? "stopAll.statusFailed" : "stopAll.loading")}</p>
+            {status.isError ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => void status.refetch()}
+              >
+                {t("stopAll.retry")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {active ? null : (
           <>
             <RunningNow />
@@ -268,6 +267,7 @@ export function StopAllDialog({ live = LIVE }: { live?: boolean }) {
                 <li>{t("stopAll.effectNew")}</li>
                 <li>{t("stopAll.effectBots")}</li>
                 <li>{t("stopAll.effectChats")}</li>
+                <li>{t("stopAll.effectApprovals")}</li>
                 <li>{t("stopAll.effectDev")}</li>
               </ul>
             </section>

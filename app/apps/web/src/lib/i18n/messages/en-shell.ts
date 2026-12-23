@@ -131,7 +131,7 @@ export const enShell = {
   "stopAll.activeTitle": "Global E-Stop is on",
   "stopAll.since": "Stopped {time}.",
   "stopAll.activeBody":
-    "Until you turn it back on, bots, schedules and factories don't start, and new chat messages get no answer.",
+    "Until you turn it back on, bots, schedules and factories don't start, and new chat messages get no answer. Pending approvals, channel tickets and broker tokens were voided.",
   "stopAll.now": "On right now",
   "stopAll.bots": "Bots",
   "stopAll.schedules": "Schedules",
@@ -148,6 +148,10 @@ export const enShell = {
   "stopAll.effectNew": "Bots, schedules and factories don't start anything new.",
   "stopAll.effectBots": "Bot answers in progress stop right away. What was written stays.",
   "stopAll.effectChats": "Answers in chats you started and in work sessions stop right away too.",
+  "stopAll.effectApprovals":
+    "Pending approvals, channel tickets and broker tokens are voided. Turning it back on doesn't bring them back.",
+  "stopAll.statusFailed": "Couldn't read whether everything is stopped",
+  "stopAll.retry": "Try again",
   "stopAll.effectDev":
     "Development work already started keeps going. Stop it under Tasks · PR in the project.",
   "stopAll.stop": "Engage E-Stop",

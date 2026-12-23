@@ -150,10 +150,17 @@ test("an answer in progress and a running factory are named, then the answer sto
     await expect(answering).toBeVisible();
     expect(await status()).toBe("running");
 
-    await page.getByTestId("ambient-actions").click();
+    const actions = page.getByTestId("ambient-actions");
+    await actions.click();
     await page.getByTestId("ambient-estop-btn").click();
     const dialog = page.getByRole("dialog", { name: "전체 봇 멈춤" });
     await expect(dialog.getByRole("button", { name: "취소" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(actions).toBeFocused();
+    await actions.click();
+    await page.getByTestId("ambient-estop-btn").click();
+    await expect(dialog).toContainText("기다리던 승인");
     await expect(dialog.getByRole("listitem").filter({ hasText: "팩토리demo-repo" })).toBeVisible();
     await expect(dialog).toContainText("봇이 정해진 때에 하는 일도 함께 멈춰요.");
     await page.screenshot({ path: info.outputPath("running.png"), animations: "disabled" });
