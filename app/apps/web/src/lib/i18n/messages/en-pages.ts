@@ -1255,6 +1255,8 @@ export const enPages = {
   "bots.routing.err.mcpUnsupported":
     "Selected harness does not support the mcp capability required by this step.",
   "bots.routing.err.bindingNotFound": "Referenced provider binding was not found.",
+  "bots.routing.err.sharedOutOfScope":
+    "Bots in other projects also use this connection, so this device can't change it. Change it on the computer that runs the server.",
   "bots.routing.err.changedElsewhere":
     "It was changed somewhere else first. Check the refreshed values and try again.",
   "bots.routing.err.ownerOnlyChat":
