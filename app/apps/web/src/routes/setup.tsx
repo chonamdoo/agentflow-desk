@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ArrowRight, Check, Loader2, Mic, Volume2 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { localSttCanRun, useLocalStt } from "@/components/settings/local-whisper";
 import { useSettings } from "@/components/settings/settings-ui";
 import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { SetupChecklist, useSetupStatus } from "@/components/setup/checklist";
@@ -27,6 +28,7 @@ function Extras() {
   const { t } = useI18n();
   const readAloudId = useId();
   const browserStt = stt.supported;
+  const local = useLocalStt();
   return (
     <div className="space-y-4">
       <div className="wlist" data-testid="setup-voice-list">
@@ -39,7 +41,11 @@ function Extras() {
                 ? t("setup.dictationSupported", {
                     shortcut: formatCombo(shortcut("dictate").combo),
                   })
-                : t("setup.dictationUnsupported")}
+                : t(
+                    localSttCanRun(local.data)
+                      ? "setup.dictationUnsupported"
+                      : "setup.dictationUnsupportedSetup",
+                  )}
             </div>
           </div>
           <span

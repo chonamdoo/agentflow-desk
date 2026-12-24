@@ -203,9 +203,10 @@ pub fn set_account_rate_limit(
         account_id,
         auth_generation,
         "account",
-        resets_at,
-        limited,
-        session_id,
+        limited.then_some(RateLimitHit {
+            resets_at,
+            session_id,
+        }),
     );
 }
 
@@ -273,15 +274,18 @@ pub fn classify_usage_limit_scope(
     }
 }
 
+pub struct RateLimitHit<'a> {
+    pub resets_at: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+}
+
 pub fn set_scoped_rate_limit(
     db: &DeskDb,
     provider: &str,
     account_id: Option<&str>,
     auth_generation: Option<i64>,
     window_id: &str,
-    resets_at: Option<&str>,
-    limited: bool,
-    session_id: Option<&str>,
+    hit: Option<RateLimitHit<'_>>,
 ) {
     let Some(auth_gen) = auth_generation.filter(|g| *g >= 0) else {
         return;
@@ -305,13 +309,14 @@ pub fn set_scoped_rate_limit(
             account_id: resolved_account_id,
             provider: norm,
             window_id: effective_window.to_string(),
-            status: if limited { "limited" } else { "ok" }.to_string(),
-            used_percent: limited.then_some(100.0),
-            resets_at: limited
-                .then(|| non_empty(resets_at).map(str::to_string))
-                .flatten(),
+            status: if hit.is_some() { "limited" } else { "ok" }.to_string(),
+            used_percent: hit.as_ref().map(|_| 100.0),
+            resets_at: hit
+                .as_ref()
+                .and_then(|h| non_empty(h.resets_at))
+                .map(str::to_string),
             observed_at: None,
-            session_id: limited.then(|| session_id.map(str::to_string)).flatten(),
+            session_id: hit.and_then(|h| h.session_id).map(str::to_string),
         },
     );
 }
@@ -331,9 +336,10 @@ pub fn record_model_rate_limit(
         account_id,
         auth_generation,
         window_id,
-        resets_at,
-        true,
-        session_id,
+        Some(RateLimitHit {
+            resets_at,
+            session_id,
+        }),
     );
 }
 

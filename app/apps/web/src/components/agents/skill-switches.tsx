@@ -13,7 +13,7 @@ export function useSkillSwitches(projectId: string | null) {
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
     const skill = byFile.get(fileKey(f));
-    if (!skill || !agentConfigFeatures[skill.provider].skillSwitches) return undefined;
+    if (!skill || !agentConfigFeatures[skill.provider]?.skillSwitches) return undefined;
     const label = skillStateLabel(skill);
     const title = skillStateTitle(skill);
     return {
