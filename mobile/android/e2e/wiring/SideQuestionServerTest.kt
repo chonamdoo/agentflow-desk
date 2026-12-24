@@ -1,5 +1,9 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
@@ -7,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.model.HostProfile
@@ -36,10 +41,14 @@ class SideQuestionServerTest : PhoneServerCase() {
         await { compose.onAllNodesWithTag("composer-plus-button").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("composer-plus-button").performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag("composer-side-chat-option").performClick()
+        compose.onNodeWithTag("composer-side-chat-option").pressInSheet()
         compose.waitForIdle()
         compose.onNode(hasSetTextAction() and inSheet).performTextInput(question)
-        compose.onNode(hasTestTag("composer-primary-action") and inSheet).performClick()
+        compose.onNode(hasTestTag("composer-primary-action") and inSheet).pressInSheet()
+    }
+
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
     }
 
     @Test
@@ -74,8 +83,8 @@ class SideQuestionServerTest : PhoneServerCase() {
         onPhone(LastChat(project, main)) {
             askAside("어디에 배포해?")
             await { compose.onAllNodesWithTag("session-question-option-req-1-q0_o1").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("session-question-option-req-1-q0_o1").performScrollTo().performClick()
-            compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().performClick()
+            compose.onNodeWithTag("session-question-option-req-1-q0_o1").performScrollTo().pressInSheet()
+            compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().pressInSheet()
             waitForFile("replies.log")
         }
         val delivered = File(root, "replies.log").readLines().single()
