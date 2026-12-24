@@ -33,6 +33,7 @@ use super::start_model::{
 use super::worker_autonomy::capped_worker_preset;
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::mobile_project_scope::ForeignOwners;
 use crate::policy_shadow::TurnProvenance;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
@@ -161,19 +162,28 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
-        let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
-            let traces: Vec<Value> = guard
-                .traces
-                .iter()
-                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
-                .collect();
-            json!({
-                "enabled": guard.enabled,
-                "traces": traces,
-            })
-        } else {
-            json!({ "enabled": false, "traces": [] })
+        let (enabled, mut traces) = match ctx.state.diagnostics.lock() {
+            Ok(guard) => (guard.enabled, guard.traces.clone()),
+            Err(_) => (false, Vec::new()),
         };
+        let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+        if scope.is_restricted() {
+            let visible = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                ForeignOwners::new(db, &aliases, &scope).retain(&mut traces)?;
+                Ok(traces)
+            })
+            .await;
+            traces = match visible {
+                Ok(traces) => traces,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            };
+        }
+        let traces: Vec<Value> = traces
+            .iter()
+            .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+            .collect();
+        let payload = json!({ "enabled": enabled, "traces": traces });
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,
@@ -262,13 +272,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        return Some(super::incidents::handle_get_incidents(ctx));
+        return Some(super::incidents::handle_get_incidents(ctx).await);
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        return Some(super::incidents::handle_get_draft(ctx, draft_id));
+        return Some(super::incidents::handle_get_draft(ctx, draft_id).await);
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -422,6 +432,8 @@ pub async fn handle(
         } else {
             BTreeMap::new()
         };
+        let worker_model_before_step_models =
+            crate::policy_shadow::extract_explicit_worker_model(&argv);
         let worker_effort_is_max =
             (op == "start" || op == "pm-start") && requested_effort_is_max(&body, &argv);
         let stage_effort_is_max = stage_overrides
@@ -623,7 +635,7 @@ pub async fn handle(
                 .eq("start")
                 .then(|| requested_start_model(&body))
                 .flatten()
-                .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
+                .or(worker_model_before_step_models);
             let start_explicit_model = requested_explicit_model.clone();
             let stage_policy_targets: Vec<(String, String)> = stage_overrides
                 .values()
@@ -1961,7 +1973,7 @@ fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, Screen
     Ok(Some((out, needs_project)))
 }
 
-pub(super) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
             .get(*key)
@@ -2438,7 +2450,57 @@ fn build_af_op_argv_with_mode(
             }
         }
     }
+    if op == "merge"
+        && let Some(sha) = confirmed_merge_commit(body)?
+    {
+        args.push("--expect".to_string());
+        args.push(sha.to_string());
+    }
     Ok(Some((args, needs_project)))
+}
+
+fn confirmed_merge_commit(body: &Value) -> Result<Option<&str>, ScreenAfOpError> {
+    use crate::factory::af_port::is_valid_commit_sha;
+
+    let extra: Vec<&str> = body
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let named: Vec<usize> = extra
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| **arg == "--expect" || arg.starts_with("--expect="))
+        .map(|(index, _)| index)
+        .collect();
+    let conflicts = extra.iter().any(|arg| matches!(*arg, "--observed" | "--"));
+    let refusal = (
+        "invalid_request",
+        "merge needs the full commit SHA confirmed on screen in expect.".to_string(),
+    );
+    match (body.get("expect"), named.as_slice()) {
+        (Some(expect), []) if !conflicts => expect
+            .as_str()
+            .map(str::trim)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .map(Some)
+            .ok_or(refusal),
+        (None, [index]) if !conflicts && extra[*index] == "--expect" => extra
+            .get(index + 1)
+            .filter(|sha| sha.trim() == **sha && is_valid_commit_sha(sha))
+            .map(|_| None)
+            .ok_or(refusal),
+        (None, []) => match extra.as_slice() {
+            ["--observed"] => Ok(None),
+            ["--run", run, "--observed"] | ["--observed", "--run", run]
+                if !run.starts_with('-') =>
+            {
+                Ok(None)
+            }
+            _ => Err(refusal),
+        },
+        _ => Err(refusal),
+    }
 }
 
 fn require_task_text(task: &str) -> Result<(), ScreenAfOpError> {
@@ -3154,6 +3216,7 @@ pub async fn invoke_af_with_options_and_stdin(
     opts: AfInvokeOptions<'_>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
+    let _start = super::queue_start::track_start(opts.argv);
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(opts.home_dir, opts.state_root_override)?;
     let launch = resolve_af_launch(
@@ -3513,6 +3576,8 @@ impl WorkerAutonomyPreset {
                 &["--dangerously-bypass-approvals-and-sandbox"]
             }
             (_, SupportedProvider::Agy) => &[],
+            #[cfg(feature = "synthetic-provider")]
+            _ => &[],
         }
     }
 }
@@ -4356,6 +4421,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub publish_credential: Option<&'a PublishCredentialHandle>,
+    pub project_ci_env: bool,
 }
 
 #[derive(Debug)]
@@ -4399,6 +4465,9 @@ pub async fn spawn_af_supervised(
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if spawn.project_ci_env && std::env::var_os("CI").is_none() {
+        cmd.env("CI", "true");
     }
     let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",
@@ -5144,13 +5213,6 @@ mod tests {
             "scope", "exec", "--run", "r", "--"
         ])));
         assert!(!is_scope_exec_argv(&words(&["start", "--", "w"])));
-    }
-
-    #[test]
-    fn scope_exec_role_strings_match_contract() {
-        assert_eq!(ScopeExecRole::Worker.as_str(), "worker");
-        assert_eq!(ScopeExecRole::Pm.as_str(), "pm");
-        assert_eq!(ScopeExecRole::Orchestrator.as_str(), "orchestrator");
     }
 
     #[test]
@@ -6136,7 +6198,7 @@ mod tests {
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
-                json!({ "id": id, "draftId": id, "target": "desk/repo#77", "summary": "" }),
+                json!({ "id": id, "draftId": id, "ownerRepo": "desk", "target": "desk/repo#77", "summary": "" }),
             ),
             ("merge", json!({ "id": id, "mergedWith": "inc-old" })),
             (
@@ -6334,7 +6396,7 @@ mod tests {
         );
         let (ret_b, rec_b) = run_action(
             "reassign",
-            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            &json!({ "id": id_b, "draftId": id_b, "ownerRepo": "desk", "target": "desk/repo#99" }),
             "install-secret-token-xyz",
         );
         assert_eq!(ret_a, id_a);

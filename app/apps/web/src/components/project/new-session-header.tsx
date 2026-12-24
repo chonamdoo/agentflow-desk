@@ -31,7 +31,7 @@ export function NewSessionHeader({
   return (
     <header
       data-project-id={project.id}
-      className="ph @container h-[52px] shrink-0 bg-[color-mix(in_oklch,var(--bg)_82%,transparent)] px-4 backdrop-blur-md sm:px-6"
+      className="ph @container h-[52px] shrink-0 bg-[var(--bg)] px-4 sm:px-6"
     >
       <MobileNavButton />
       <span className="pi shrink-0">

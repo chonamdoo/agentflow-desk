@@ -1,8 +1,9 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use af_desk_server::providers::SupportedProvider;
 
 use super::*;
 
-const REQUEST_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-0000000028a4";
 const LEVELS: [&str; 4] = ["read_only", "supervised", "auto", "full"];
 
 fn coding_providers() -> Vec<SupportedProvider> {
@@ -28,12 +29,22 @@ fn permission_arguments(provider: SupportedProvider, level: &str) -> Vec<&'stati
     }
 }
 
+fn request_id(card: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    card.hash(&mut hasher);
+    format!(
+        "0190a1b2-c3d4-7e5f-8a9b-{:012x}",
+        hasher.finish() & 0xffff_ffff_ffff
+    )
+}
+
 fn start_argv(provider: SupportedProvider, card: &str, level: &str) -> Vec<String> {
     let origin = format!("card:{card}");
+    let id = request_id(card);
     let mut argv = vec![
         "start",
         "--request-id",
-        REQUEST_ID,
+        &id,
         "--origin",
         &origin,
         "--host",
@@ -49,6 +60,27 @@ fn start_argv(provider: SupportedProvider, card: &str, level: &str) -> Vec<Strin
 struct CapFixture {
     fx: AttachFixture,
     repo: PathBuf,
+    project: String,
+}
+
+async fn register_project(fx: &AttachFixture, repo: &Path) -> String {
+    let (status, registered) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-cap",
+                "name": "Cap Repo",
+                "path": repo.display().to_string(),
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    registered["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string()
 }
 
 impl CapFixture {
@@ -62,20 +94,8 @@ impl CapFixture {
         )
         .await;
         let repo = fx.create_git_repo("repo-cap");
-        let (status, project) = fx
-            .request(
-                Method::POST,
-                "/api/projects",
-                json!({
-                    "id": "proj-cap",
-                    "name": "Cap Repo",
-                    "path": repo.display().to_string(),
-                    "defaultBranch": "main"
-                }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{project}");
-        Self { fx, repo }
+        let project = register_project(&fx, &repo).await;
+        Self { fx, repo, project }
     }
 
     async fn patch(&self, path: &str, body: Value) {
@@ -84,8 +104,8 @@ impl CapFixture {
     }
 
     async fn set_project_autonomy(&self, level: &str) {
-        self.patch("/api/projects/proj-cap", json!({ "autonomy": level }))
-            .await;
+        let path = format!("/api/projects/{}", self.project);
+        self.patch(&path, json!({ "autonomy": level })).await;
     }
 
     async fn set_caps(&self, owner: Value, unattended: Value) {
@@ -103,7 +123,7 @@ impl CapFixture {
                 "/api/af/start",
                 json!({
                     "project": self.repo.display().to_string(),
-                    "requestId": REQUEST_ID,
+                    "requestId": request_id(card),
                     "card": card,
                     "provider": provider,
                     "task": "hello"
@@ -144,7 +164,7 @@ impl CapFixture {
                 approved_delegation_body!(
                     self.fx,
                     bot,
-                    json!({ "projectId": "proj-cap", "task": "hello", "provider": provider.id() })
+                    json!({ "projectId": self.project, "task": "hello", "provider": provider.id() })
                 ),
             )
             .await;
@@ -334,5 +354,184 @@ async fn providers_that_cannot_code_are_refused_the_same_with_or_without_caps() 
             .collect::<Vec<_>>(),
         Vec::<Vec<String>>::new()
     );
+    cap.fx.shutdown_server().await;
+}
+
+async fn queued_under_full(tag: &str) -> (CapFixture, Vec<(SupportedProvider, String)>) {
+    let fx = AttachFixture::start_with(
+        tag,
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    init_git_repo_with_fixed_commit(&fx.af.state);
+    let repo = fx.af.state.clone();
+    let project = register_project(&fx, &repo).await;
+    let cap = CapFixture { fx, repo, project };
+    cap.set_project_autonomy("full").await;
+    cap.fx.af.knob("turns_to_done", "1000");
+    cap.fx.af.knob("max_live_runs", "2");
+    for card in ["first", "second"] {
+        cap.fx.start_card(card, "claude").await;
+    }
+    let mut queued = Vec::new();
+    for provider in coding_providers() {
+        let card = format!("queued-{}", provider.id());
+        cap.fx.start_card(&card, provider.id()).await;
+        queued.push((provider, format!("card:{card}")));
+    }
+    assert_eq!(cap.fx.queued(), queued.len());
+    (cap, queued)
+}
+
+fn end_the_running_cards(fx: &AttachFixture) {
+    fx.end_run("card:first");
+    fx.end_run("card:second");
+}
+
+fn request_id_of(call: &[String]) -> String {
+    call.iter()
+        .find_map(|arg| arg.strip_prefix("--request-id "))
+        .filter(|id| !id.is_empty())
+        .expect("--request-id")
+        .to_string()
+}
+
+fn cancelled_requests(fx: &AttachFixture) -> Vec<String> {
+    fx.af
+        .calls_of(("abort", "--request"))
+        .into_iter()
+        .map(|call| call.argv[2].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_queued_before_the_cap_was_lowered_is_recorded_again_with_the_lower_permission() {
+    let (mut cap, queued) = queued_under_full("cap-queued").await;
+    let old: Vec<(String, usize)> = queued
+        .iter()
+        .map(|(provider, origin)| {
+            let calls = cap.fx.start_calls(origin);
+            let sent = calls.last().expect("the call that was queued");
+            for argument in permission_arguments(*provider, "full") {
+                assert!(sent.iter().any(|arg| arg == argument), "{origin}: {sent:?}");
+            }
+            (request_id_of(sent), calls.len())
+        })
+        .collect();
+
+    cap.set_caps(json!("supervised"), json!("full")).await;
+    end_the_running_cards(&cap.fx);
+    for (_, origin) in &queued {
+        cap.fx.tick_until_origin_runs(origin).await;
+    }
+
+    for ((_, origin), (old_id, seen)) in queued.iter().zip(&old) {
+        let calls = &cap.fx.start_calls(origin)[*seen..];
+        assert!(!calls.is_empty(), "{origin} was not called again");
+        for call in calls {
+            assert_ne!(&request_id_of(call), old_id, "{origin}: {call:?}");
+            assert!(
+                !call.iter().any(|arg| arg.starts_with("--exec-arg")),
+                "{origin}: {call:?}"
+            );
+            assert_eq!(call.last(), Some(&format!("work on {}", &origin[5..])));
+        }
+    }
+    let old_ids: Vec<String> = old.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(cancelled_requests(&cap.fx), old_ids);
+    cap.fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn a_queued_start_that_the_caps_still_allow_keeps_its_request() {
+    let (mut cap, queued) = queued_under_full("cap-queued-kept").await;
+    let old: Vec<Vec<String>> = queued
+        .iter()
+        .map(|(_, origin)| cap.fx.start_calls(origin).pop().expect("queued call"))
+        .collect();
+
+    cap.set_caps(json!("full"), json!("supervised")).await;
+    end_the_running_cards(&cap.fx);
+    for (_, origin) in &queued {
+        cap.fx.tick_until_origin_runs(origin).await;
+    }
+
+    for ((_, origin), old) in queued.iter().zip(old) {
+        assert_eq!(cap.fx.start_calls(origin).pop(), Some(old), "{origin}");
+    }
+    assert!(cancelled_requests(&cap.fx).is_empty());
+    cap.fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn a_queued_start_that_is_no_longer_queued_is_not_cancelled() {
+    let (mut cap, queued) = queued_under_full("cap-queued-running").await;
+    let seen: Vec<usize> = queued
+        .iter()
+        .map(|(_, origin)| cap.fx.start_calls(origin).len())
+        .collect();
+    cap.fx.af.knob("project_board_running", "1");
+    cap.set_caps(json!("supervised"), json!("full")).await;
+    end_the_running_cards(&cap.fx);
+
+    let attach = cap.fx.server().af_attach().expect("attach supervisor");
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while cap.fx.af.calls_of(("status", "--board")).len() < 2 {
+        assert!(Instant::now() < deadline, "the queue was not read again");
+        attach.tick_once().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cap.fx.tick_and_settle().await;
+
+    assert!(cancelled_requests(&cap.fx).is_empty());
+    for ((_, origin), seen) in queued.iter().zip(seen) {
+        assert_eq!(cap.fx.start_calls(origin).len(), seen, "{origin}");
+    }
+    cap.fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_start_that_could_not_be_recorded_again_stays_cancelled_and_can_be_restarted() {
+    let (mut cap, queued) = queued_under_full("cap-queued-lost").await;
+    let old_ids: Vec<String> = queued
+        .iter()
+        .map(|(_, origin)| request_id_of(&cap.fx.start_calls(origin).pop().expect("queued call")))
+        .collect();
+    cap.fx.af.knob("start_busy_unrecorded", "1");
+    cap.set_caps(json!("supervised"), json!("full")).await;
+    end_the_running_cards(&cap.fx);
+
+    let attach = cap.fx.server().af_attach().expect("attach supervisor");
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while cancelled_requests(&cap.fx).len() < queued.len() {
+        assert!(
+            Instant::now() < deadline,
+            "the queued starts were not cancelled"
+        );
+        attach.tick_once().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fs::remove_file(cap.fx.af.state.join("start_busy_unrecorded")).expect("free the lock");
+    cap.fx.tick_and_settle().await;
+
+    assert_eq!(cancelled_requests(&cap.fx), old_ids);
+    let board = String::from_utf8_lossy(&cap.fx.af.run(&["status", "--board", "--all"]).stdout)
+        .into_owned();
+    for ((provider, origin), old_id) in queued.iter().zip(&old_ids) {
+        assert!(
+            !cap.fx.origins().contains(origin),
+            "{origin} must not start by itself"
+        );
+        assert!(
+            board.contains(&format!("\"request_id\":\"{old_id}\"")),
+            "{board}"
+        );
+        cap.fx.start_card(&origin[5..], provider.id()).await;
+        cap.fx.tick_until_origin_runs(origin).await;
+    }
+    assert!(board.contains("\"state\":\"cancelled\""), "{board}");
     cap.fx.shutdown_server().await;
 }

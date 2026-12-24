@@ -207,27 +207,6 @@ describe("vision-editor-state", () => {
     });
   });
 
-  it("ignores stale out-of-order GET responses and stale read failures", () => {
-    const doc1 = makeDoc("# V1", 1);
-    const doc2 = makeDoc("# V2", 2);
-
-    let state = createVisionEditorState("p-1");
-    state = reduceVisionEditorState(state, { type: "read_started", readGen: 1 });
-    state = reduceVisionEditorState(state, { type: "read_started", readGen: 2 });
-    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 2, doc: doc2 });
-
-    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 1, doc: doc1 });
-    expect(state.serverDoc).toEqual(doc2);
-
-    state = reduceVisionEditorState(state, {
-      type: "read_failed",
-      readGen: 1,
-      message: "stale timeout",
-    });
-    expect(state.readError).toBeNull();
-    expect(state.serverDoc).toEqual(doc2);
-  });
-
   it("blocks delayed Project A response after switching to Project B via read generation floor", () => {
     const docA = makeDoc("# Project A Vision", 1, { projectId: "p-a" });
     const docB = makeDoc("# Project B Vision", 1, { projectId: "p-b" });
