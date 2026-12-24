@@ -25,8 +25,8 @@ use crate::http_primitives::is_owner_approval_actor;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::incident_store::empty_incidents_store;
 use crate::incident_store::{
-    INCIDENT_ID_KEYS, default_schema_1, foreign_incident_ids, incident_entry_id,
-    incident_publish_supported, load_incidents_store_strict, non_empty_json_str,
+    INCIDENT_ID_KEYS, foreign_incident_ids, incident_entry_id, incident_publish_supported,
+    load_incidents_store_strict, non_empty_json_str,
 };
 pub use crate::incident_store::{
     IncidentDispatchLedger, IncidentDispatchRecord, IncidentHttpError, IncidentPublishConfig,
@@ -528,6 +528,10 @@ impl IncidentTrackingRecord {
             connection_only_success: false,
         };
     }
+}
+
+fn default_schema_1() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

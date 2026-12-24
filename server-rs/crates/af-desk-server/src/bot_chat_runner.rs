@@ -9946,6 +9946,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("limited pool");
         assert!(limited_pool.slots.is_empty());
 
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "acc-claude-1".to_string(),

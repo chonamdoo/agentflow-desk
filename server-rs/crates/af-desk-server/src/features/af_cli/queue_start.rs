@@ -8,7 +8,7 @@ use tokio::sync::{Notify, watch};
 
 use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
 use super::delegation::parse_af_start_output;
-pub use crate::af_exec::is_start_in_flight as is_in_flight;
+pub use crate::af_exec::is_in_flight;
 #[cfg(test)]
 use crate::af_exec::track_start;
 use crate::config::HostMode;

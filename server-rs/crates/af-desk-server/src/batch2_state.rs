@@ -453,6 +453,7 @@ impl Batch2State {
         self.power_gate.lock().ok().and_then(|guard| guard.clone())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn issue_pair_code(
         &self,
         bound_host: String,
@@ -546,6 +547,7 @@ impl Batch2State {
         f()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn exchange_pair_code(
         &self,
         input: PairExchangeInput,
@@ -865,6 +867,7 @@ impl Batch2State {
         Ok(sessions.remove(device_id).is_some())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn revoke_all_devices(&self) {
         let _ = self.revoke_all_devices_with_persist(|| Ok::<(), std::convert::Infallible>(()));
     }

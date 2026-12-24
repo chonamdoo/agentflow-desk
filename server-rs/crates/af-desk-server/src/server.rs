@@ -203,6 +203,7 @@ impl ServerState {
         self.auth.ui_base_url()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn ui_launch_url(&self) -> String {
         self.auth.ui_launch_url()
     }
@@ -1395,6 +1396,7 @@ impl RunningServer {
         self.state.ui_base_url()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn ui_launch_url(&self) -> String {
         self.state.ui_launch_url()
     }
@@ -1825,6 +1827,7 @@ impl RunningServer {
             .set_override_free_bytes(bytes);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
         self.state.batch4_state.set_ws_reconcile_interval(interval);
     }

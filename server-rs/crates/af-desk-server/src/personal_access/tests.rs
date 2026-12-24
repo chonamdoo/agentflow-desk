@@ -19,7 +19,7 @@ fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let db = Arc::new(db);
     let mut state = Batch2State::default();
     state.personal.release = ReleaseGate::from_manifest(
-        &crate::personal_release::fixtures::synthetic_manifest("deploy-a").to_string(),
+        &crate::personal_release::test_support::synthetic_manifest("deploy-a").to_string(),
     );
     state.personal.enabled.store(true, Ordering::Release);
     let state = Arc::new(state);
@@ -216,7 +216,7 @@ async fn personal_access_second_server_state_cannot_stop_the_owners_work() {
     assert!(before > 0);
     let mut released = Batch2State::default();
     released.personal.release = ReleaseGate::from_manifest(
-        &crate::personal_release::fixtures::synthetic_manifest("deploy-b").to_string(),
+        &crate::personal_release::test_support::synthetic_manifest("deploy-b").to_string(),
     );
     released.personal.enabled.store(true, Ordering::Release);
     for other in [released, Batch2State::default()] {
@@ -251,7 +251,7 @@ fn personal_access_stop_waits_for_a_write_in_progress_and_refuses_the_next() {
     writer.join().unwrap().unwrap();
     assert!(owner.confirm::<()>(|| panic!("late write")).is_err());
     let next = ReleaseGate::from_manifest(
-        &crate::personal_release::fixtures::synthetic_manifest("deploy-b").to_string(),
+        &crate::personal_release::test_support::synthetic_manifest("deploy-b").to_string(),
     );
     next.check(&db).unwrap();
 }

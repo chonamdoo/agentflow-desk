@@ -116,6 +116,7 @@ impl AuthConfig {
         format!("http://{}:{}", self.ui_host, self.port)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn ui_launch_url(&self) -> String {
         format!(
             "{}/?token={}",

@@ -144,7 +144,7 @@ impl Default for IncidentDispatchLedger {
     }
 }
 
-pub fn default_schema_1() -> u32 {
+pub(crate) fn default_schema_1() -> u32 {
     1
 }
 

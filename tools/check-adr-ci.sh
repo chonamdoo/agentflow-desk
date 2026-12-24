@@ -371,6 +371,10 @@ SERVER_LIB_TEST_FILTERS=(
   "conversation_grounding"
   "policy_shadow"
   "worktree_retirement"
+  "tests::core::empty_or_missing_quote_is_rejected"
+  "tests::core::t_ref_corpus_server_side_matches_shared_fixture"
+  "tests::routes3::real_http_router_returns_503_by_default"
+  "tests::sessions::running_server_guards_every_provider_login_path"
 )
 
 G1_SERVER_PKGS=(

@@ -27,7 +27,7 @@ fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let db = Arc::new(db);
     let mut state = Batch2State::default();
     state.personal.release = ReleaseGate::from_manifest(
-        &crate::personal_release::fixtures::synthetic_manifest("deploy-a").to_string(),
+        &crate::personal_release::test_support::synthetic_manifest("deploy-a").to_string(),
     );
     state.personal.enabled.store(true, Ordering::Release);
     let state = Arc::new(state);

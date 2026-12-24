@@ -799,7 +799,7 @@ impl LiveBrowserManager {
         *self.browser_binary.write().await = binary;
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn allow_test_bot_fixture_port(&self, port: u16) {
         if port != 0
             && let Ok(mut guard) = self.allowed_test_bot_ports.write()

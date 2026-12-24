@@ -936,7 +936,7 @@ pub fn track_start(argv: &[String]) -> Option<StartInFlight> {
     Some(StartInFlight(request_id))
 }
 
-pub fn is_start_in_flight(request_id: &str) -> bool {
+pub fn is_in_flight(request_id: &str) -> bool {
     STARTS_IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

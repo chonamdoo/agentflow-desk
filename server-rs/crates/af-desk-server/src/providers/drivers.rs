@@ -1660,6 +1660,7 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary(
     provider: SupportedProvider,
     home_dir: Option<&Path>,
@@ -1674,6 +1675,7 @@ pub fn resolve_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary_with_system_dirs(
     provider: SupportedProvider,
     home_dir: Option<&Path>,

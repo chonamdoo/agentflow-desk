@@ -1,4 +1,4 @@
-use super::fixtures::synthetic_manifest;
+use super::test_support::synthetic_manifest;
 use super::*;
 use af_desk_db::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
 use serde_json::{Value, json};
