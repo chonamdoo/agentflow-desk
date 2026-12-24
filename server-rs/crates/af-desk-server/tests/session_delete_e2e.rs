@@ -5,13 +5,17 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::Connection;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::disk_guard::{DiskGuard, StorageGate};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
 use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::storage_maintenance_task::spawn_storage_maintenance;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -465,5 +469,151 @@ async fn switching_delete_off_refuses_new_deletes_and_still_finishes_accepted_on
     }
     assert_content_purged(&root, "s-accepted");
     drop(off);
+    let _ = fs::remove_dir_all(root);
+}
+
+fn maintenance_db(root: &Path) -> Arc<DeskDb> {
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open desk db");
+    Arc::new(db)
+}
+
+fn start_maintenance(root: &Path, db: &Arc<DeskDb>) -> tokio::sync::watch::Sender<bool> {
+    let (shutdown, stopped) = tokio::sync::watch::channel(false);
+    spawn_storage_maintenance(
+        Arc::clone(db),
+        Arc::new(Batch4State::default()),
+        Arc::new(StorageGate::default()),
+        Arc::new(DiskGuard::new()),
+        root.join("data"),
+        stopped,
+    );
+    shutdown
+}
+
+fn hold_database(db: &Arc<DeskDb>) -> impl FnOnce() {
+    let (locked, wait_locked) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel::<()>();
+    let db = Arc::clone(db);
+    let holder = std::thread::spawn(move || {
+        db.with_conn(|_| {
+            locked.send(()).expect("report lock");
+            let _ = wait_release.recv();
+            Ok(())
+        })
+        .expect("hold database");
+    });
+    wait_locked.recv().expect("database locked");
+    move || {
+        drop(release);
+        holder.join().expect("release database");
+    }
+}
+
+fn unfinished_deletes(root: &Path, id: &str) -> i64 {
+    count(
+        root,
+        &format!("SELECT COUNT(*) FROM history_purge WHERE owner_id = '{id}' AND done = 0"),
+    )
+}
+
+async fn delete_finishes(root: &Path, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unfinished_deletes(root, id) != 0 {
+        assert!(Instant::now() < deadline, "accepted delete did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_content_purged(root, id);
+}
+
+#[tokio::test]
+async fn accepted_delete_waits_for_a_busy_database_and_then_runs() {
+    let root = temp_root("busy");
+    let db = maintenance_db(&root);
+    seed_conversation(&root, "s-gone");
+    db.delete_session("s-gone").expect("accept delete");
+    let release = hold_database(&db);
+    let skipped = db.run_history_purge_batch(50).expect("purge while busy");
+    assert_eq!((skipped.deleted_rows, skipped.jobs_completed), (0, 0));
+
+    let shutdown = start_maintenance(&root, &db);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(unfinished_deletes(&root, "s-gone"), 1);
+    release();
+
+    delete_finishes(&root, "s-gone").await;
+    assert!(!attachment_dir(&root, "s-gone").exists());
+    let _ = shutdown.send(true);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn long_conversation_delete_finishes_in_one_round() {
+    let root = temp_root("long");
+    let db = maintenance_db(&root);
+    seed_conversation(&root, "s-long");
+    database(&root)
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+             INSERT INTO items
+                 (session_id, id, thread_id, turn_id, position, kind, status, data, created_at,
+                  updated_at)
+             SELECT 's-long', 'more-' || i, 'main', 'turn-1', i, 'message', 'completed', '{}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z' FROM n;",
+        )
+        .expect("add items");
+    db.delete_session("s-long").expect("accept delete");
+
+    let shutdown = start_maintenance(&root, &db);
+    delete_finishes(&root, "s-long").await;
+    let _ = shutdown.send(true);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn shutdown_stops_a_waiting_delete_and_the_next_start_finishes_it() {
+    let root = temp_root("stop");
+    let db = maintenance_db(&root);
+    seed_conversation(&root, "s-gone");
+    db.delete_session("s-gone").expect("accept delete");
+    let release = hold_database(&db);
+
+    let first = start_maintenance(&root, &db);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    first.send(true).expect("signal shutdown");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(unfinished_deletes(&root, "s-gone"), 1);
+
+    let second = start_maintenance(&root, &db);
+    delete_finishes(&root, "s-gone").await;
+    let _ = second.send(true);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn older_room_delete_does_not_hold_up_a_conversation_delete() {
+    let root = temp_root("queue");
+    let db = maintenance_db(&root);
+    database(&root)
+        .execute_batch(
+            "INSERT INTO history_purge
+                 (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+             VALUES ('room', 'room-old', -1, 1, 0, NULL);",
+        )
+        .expect("queue older room delete");
+    seed_conversation(&root, "s-gone");
+    db.delete_session("s-gone").expect("accept delete");
+
+    let shutdown = start_maintenance(&root, &db);
+    delete_finishes(&root, "s-gone").await;
+    assert_eq!(unfinished_deletes(&root, "room-old"), 1);
+    db.run_history_purge_batch(50).expect("room purge batch");
+    assert_eq!(unfinished_deletes(&root, "room-old"), 0);
+    let _ = shutdown.send(true);
     let _ = fs::remove_dir_all(root);
 }

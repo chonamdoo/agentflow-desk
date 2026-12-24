@@ -2008,14 +2008,8 @@ impl DeskDb {
                 };
 
                 if kind == "session" {
-                    let (deleted_rows, finished) = purge_session_batch_on_conn(tx, &owner_id, cap)?;
-                    if finished {
-                        tx.execute(
-                            "UPDATE history_purge SET done = 1, finished_ms = ?1
-                             WHERE kind = 'session' AND owner_id = ?2",
-                            params![now, owner_id],
-                        )?;
-                    }
+                    let (deleted_rows, finished) =
+                        purge_session_batch_on_conn(tx, &owner_id, cap, now)?;
                     return Ok(HistoryPurgeOutcome {
                         deleted_rows,
                         jobs_completed: usize::from(finished),

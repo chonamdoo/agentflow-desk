@@ -4,6 +4,7 @@ use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
+use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
 const SESSION_OWNED_TABLES: [&str; 12] = [
@@ -77,16 +78,43 @@ impl DeskDb {
     }
 
     pub fn pending_session_purges(&self) -> Result<Vec<String>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT owner_id FROM history_purge WHERE kind = 'session' AND done = 0",
-            )?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ids)
+        self.with_conn(pending_session_purges_on_conn)
+    }
+
+    pub fn try_pending_session_purges(&self) -> Result<Option<Vec<String>>, DbError> {
+        self.try_with_conn_maintenance(pending_session_purges_on_conn)
+    }
+
+    pub fn try_run_session_purge_batch(
+        &self,
+        session_id: &str,
+        batch_limit: usize,
+    ) -> Result<Option<(usize, bool)>, DbError> {
+        let cap = batch_limit.clamp(1, MAINTENANCE_BATCH_ROWS);
+        self.try_with_conn_maintenance(|conn| {
+            with_write_tx(conn, |tx| {
+                let pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge
+                     WHERE kind = 'session' AND owner_id = ?1 AND done = 0)",
+                    [session_id],
+                    |r| r.get(0),
+                )?;
+                if !pending {
+                    return Ok((0, true));
+                }
+                purge_session_batch_on_conn(tx, session_id, cap, now_millis())
+            })
         })
     }
+}
+
+fn pending_session_purges_on_conn(conn: &Connection) -> Result<Vec<String>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT owner_id FROM history_purge WHERE kind = 'session' AND done = 0")?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
 }
 
 fn unfinished_session_reason(
@@ -180,6 +208,7 @@ pub(crate) fn purge_session_batch_on_conn(
     conn: &Connection,
     session_id: &str,
     cap: usize,
+    now_ms: i64,
 ) -> Result<(usize, bool), DbError> {
     let deleted = conn.execute(
         "DELETE FROM items
@@ -196,6 +225,11 @@ pub(crate) fn purge_session_batch_on_conn(
     }
     delete_session_rows(conn, session_id, &SESSION_BACKGROUND_TABLES)?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
+    conn.execute(
+        "UPDATE history_purge SET done = 1, finished_ms = ?1
+         WHERE kind = 'session' AND owner_id = ?2",
+        params![now_ms, session_id],
+    )?;
     Ok((deleted, true))
 }
 
