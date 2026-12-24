@@ -319,7 +319,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "홈 어시스턴트",
   "settings.tokenSaver.rolePm": "프로젝트 대화",
   "settings.tokenSaver.roleAgent": "에이전트 세션",
   "settings.tokenSaver.projectHelp":
