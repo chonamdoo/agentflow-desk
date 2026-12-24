@@ -20,7 +20,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
     AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
     ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
-    TurnRequest, TurnTransport, all_provider_dtos,
+    TurnOutput, TurnRequest, TurnTransport, all_provider_dtos,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -31,6 +31,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/archived_turns.rs"]
+mod archived_turns;
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
 
@@ -71,6 +73,14 @@ fn disable_non_test_providers(data_dir: &Path) {
 }
 
 async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> RunningServer {
+    spawn_test_server_in(root, isolate_setup_path, HostMode::Normal).await
+}
+
+async fn spawn_test_server_in(
+    root: &Path,
+    isolate_setup_path: Option<PathBuf>,
+    host_mode: HostMode,
+) -> RunningServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
@@ -95,7 +105,7 @@ async fn spawn_test_server(root: &Path, isolate_setup_path: Option<PathBuf>) -> 
         instance_id: format!("conformance-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
         attach_port: None,
         headless_host: true,
-        host_mode: HostMode::Normal,
+        host_mode,
         resume_cmd: None,
     };
     let discovery_bin = isolate_setup_path.clone().unwrap_or(empty_bin);
@@ -264,7 +274,7 @@ fn assert_instructions_delivered(
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
             let spec = transport.spawn_spec();
-            let last_arg = spec.args.last().expect("codex prompt arg");
+            let last_arg = spec.input.as_deref().expect("codex prompt input");
             if is_resume {
                 assert!(
                     !last_arg.contains(needle),
@@ -364,6 +374,16 @@ async fn every_provider_injects_default_and_project_instructions() {
             extra_readable_dirs: &[],
             cwd: None,
         });
+        let launched = match &first {
+            TurnTransport::OneShotCli { dialect, .. } => TurnOutput::Stream(*dialect),
+            TurnTransport::AcpSession { .. } => TurnOutput::AcpEvents,
+        };
+        assert_eq!(
+            launched,
+            provider.descriptor().turn.output,
+            "{}",
+            provider.id()
+        );
         assert_instructions_delivered(
             provider,
             &first,
@@ -1488,6 +1508,16 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         .filter_map(|p| p["id"].as_str())
         .collect();
     assert_eq!(snap_ids, all_ids);
+    for provider in SupportedProvider::ALL {
+        let path = format!("/api/providers/{}/history", provider.id());
+        let (status, body) = http_req(port, Method::GET, &path, None).await;
+        let expected = if provider.descriptor().capabilities.history_hide {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected, "{path}: {body}");
+    }
 
     for (provider, dto) in SupportedProvider::ALL
         .into_iter()
@@ -1505,12 +1535,45 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             json!(expected_routing == BotRouting::DeskMcpTools)
         );
         assert_eq!(dto["displayName"], desc.display_name);
+        assert_eq!(dto["limitScope"], desc.limit_scope.as_str());
+        assert_eq!(dto["usageMode"], desc.capabilities.usage_mode.as_str());
+        assert_eq!(
+            dto["usageTokens"],
+            json!({
+                "inputIncludesCacheWrites":
+                    desc.capabilities.usage_tokens.input_includes_cache_writes,
+                "reasoningOutsideOutput":
+                    desc.capabilities.usage_tokens.reasoning_outside_output,
+            })
+        );
+        assert_eq!(dto["minUsageIntervalSecs"], desc.min_usage_interval_secs);
+        for (field, declared) in [
+            (
+                "interactiveQuestion",
+                desc.capabilities.interactive_question,
+            ),
+            ("subagentStop", desc.capabilities.subagent_stop),
+            ("historyHide", desc.capabilities.history_hide),
+            ("hooks", desc.capabilities.hooks),
+            ("skillSwitches", desc.capabilities.skill_switches),
+        ] {
+            assert_eq!(
+                dto["capabilities"][field],
+                declared,
+                "{} {field}",
+                provider.id()
+            );
+        }
+        assert_eq!(
+            dto["capabilities"]["visualDecision"],
+            json!(desc.models.visual_decision)
+        );
         assert_eq!(dto["setupLabel"], desc.setup.label);
         assert_eq!(dto["setupSubtitle"], desc.setup.subtitle);
         assert_eq!(
             dto["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );
@@ -1556,7 +1619,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         assert_eq!(
             check["loginDeferredToSession"],
             match desc.setup.login_verification {
-                LoginVerification::CliStatusCommand => false,
+                LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
                 LoginVerification::DeferredToSession => true,
             }
         );
@@ -1928,9 +1991,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         .position(|a| a == "--disable")
         .expect("--disable present");
     assert!(i_pos < disable_pos);
+    assert_eq!(codex_fresh_args.last().map(String::as_str), Some("-"));
     assert!(
-        codex_fresh_args
-            .last()
+        codex_fresh
+            .spawn_spec()
+            .input
+            .as_deref()
             .expect("prompt")
             .contains(&png_path.display().to_string())
     );
@@ -2027,11 +2093,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         }),
         "claude NoTools with attachments must not grant bare unscoped Read: {claude_args:?}"
     );
-    let claude_prompt = claude_args
-        .windows(2)
-        .find(|w| w[0] == "-p")
-        .map(|w| w[1].as_str())
-        .expect("-p prompt");
+    assert!(claude_args.iter().any(|arg| arg == "-p"));
+    let claude_prompt = claude_no_tools
+        .spawn_spec()
+        .input
+        .as_deref()
+        .expect("prompt");
     assert!(claude_prompt.contains("[Attached files]"));
     assert!(claude_prompt.contains(&png_path.display().to_string()));
 
@@ -2777,5 +2844,53 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
     let _ = fs::remove_dir_all(&alias_root);
 }
 
+#[test]
+fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
+    assert!(!cfg!(feature = "synthetic-provider"));
+    assert!(SupportedProvider::from_id("synthetic").is_err());
+    assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+    assert!(
+        all_provider_dtos(None, &[])
+            .iter()
+            .all(|dto| dto.id != "synthetic")
+    );
+    let server_rs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("server-rs root");
+    for rel in [
+        "crates/af-policy/Cargo.toml",
+        "crates/af-protocol/Cargo.toml",
+        "crates/af-desk-db/Cargo.toml",
+        "crates/af-desk-server/Cargo.toml",
+    ] {
+        let raw = fs::read_to_string(server_rs_root.join(rel)).expect("read manifest");
+        let mut in_features = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_features = trimmed == "[features]";
+                continue;
+            }
+            if in_features && trimmed.starts_with("default") {
+                assert!(
+                    !trimmed.contains("synthetic-provider"),
+                    "{rel} enables synthetic-provider by default: {trimmed}"
+                );
+            }
+        }
+    }
+    let providers_src =
+        fs::read_to_string(server_rs_root.join("crates/af-policy/src/providers.rs"))
+            .expect("read providers.rs");
+    assert!(
+        providers_src.contains("all(feature = \"synthetic-provider\", not(debug_assertions))"),
+        "release builds must refuse synthetic-provider at compile time"
+    );
+}
+
 #[path = "property/routes.rs"]
 mod property_routes;
+
+#[path = "support/limit_resume.rs"]
+mod limit_resume;

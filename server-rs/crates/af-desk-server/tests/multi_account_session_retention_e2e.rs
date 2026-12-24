@@ -317,7 +317,7 @@ async fn relogin_loop_false_positive_matrix_and_real_expiry_control_group() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '%s\\n' \"$id\" >> \"{}\"\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '%s\\n' \"$id\" >> \"{}\"\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
             calls_log.display(),
             calls_log.display(),
             mode_file.display(),
@@ -688,7 +688,7 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
+            "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
             started_flag.display(),
             release_flag.display()
         ),
@@ -1122,6 +1122,13 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 
+def required(sent):
+    if not sent:
+        sys.stderr.write("fake cli: empty input\n")
+        sys.exit(97)
+    return sent
+
+
 def answer(mid, result):
     emit({"jsonrpc": "2.0", "id": mid, "result": result})
 
@@ -1145,7 +1152,9 @@ elif NAME == "claude" and ARGS[:1] == ["--print"]:
     emit({"type": "control_response", "response": {"subtype": "success", "request_id": "req_1", "response": {
         "models": [{"value": "default", "displayName": "Default"}]}}})
 elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
-    number = record(" ".join(ARGS) + sys.stdin.read())
+    after = ARGS[ARGS.index("-p") + 1:] if "-p" in ARGS else []
+    typed = bool(after) and not after[0].startswith("--")
+    number = record(" ".join(ARGS) + ("" if typed else required(sys.stdin.read())))
     while os.path.exists(os.path.join(ROOT, "hold")):
         time.sleep(0.02)
     if LOGGED_OUT:
@@ -1178,7 +1187,7 @@ elif NAME == "codex" and ARGS[:1] == ["app-server"]:
             answer(mid, {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {
                 "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
 elif NAME == "codex" and "exec" in ARGS:
-    number = record(" ".join(ARGS) + (sys.stdin.read() if ARGS[-1] == "-" else ""))
+    number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
     emit({"type": "thread.started", "thread_id": f"codex-{number}"})
     emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "answer"}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})
@@ -1195,6 +1204,7 @@ elif NAME == "agy" and "acp" in ARGS:
             session = message["params"].get("sessionId") or f"agy-{os.getpid()}"
             answer(mid, {"sessionId": session})
         elif method == "session/prompt":
+            required("".join(part.get("text", "") for part in message["params"]["prompt"]))
             record(json.dumps(message["params"]["prompt"], ensure_ascii=False))
             emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})

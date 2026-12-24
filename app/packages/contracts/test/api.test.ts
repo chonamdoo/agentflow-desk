@@ -24,7 +24,6 @@ import {
   isSideChatSession,
   ListSessionsQuery,
   LoginCommandResponse,
-  LoginToolId,
   ProviderInfo,
   REVIEW_FOCUS_MAX,
   RefreshModelsResponse,
@@ -42,7 +41,7 @@ import {
   SessionSnapshotQuery,
   SessionTranscriptExport,
   SetupCheck,
-  SetupToolId,
+  SetupStatus,
   SIDE_CHAT_QUESTION_MAX,
   StartSessionRequest,
   StartSessionResponse,
@@ -96,12 +95,12 @@ describe("api schemas", () => {
     expect(res.item.attempts).toBe(1);
     expect(roundTrip(DismissInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
     expect(DismissInboxRequest.safeParse({ ids: [] }).success).toBe(false);
-    // An older server's answer still reads: no ids, nothing kept.
-    expect(roundTrip(DismissInboxResponse, { dismissed: 2 })).toEqual({
-      dismissed: 2,
-      ids: [],
-      kept: 0,
+    expect(roundTrip(DismissInboxResponse, { ok: true, updated: 2 })).toEqual({
+      ok: true,
+      updated: 2,
+      skippedAfIds: [],
     });
+    expect(DismissInboxResponse.safeParse({ dismissed: 2 }).success).toBe(false);
   });
 
   it("takes ids or a filter for a bulk dismiss, and ids for its undo (#407)", () => {
@@ -121,16 +120,14 @@ describe("api schemas", () => {
     expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX) }).success).toBe(true);
     expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
 
-    const res = roundTrip(DismissInboxResponse, { dismissed: 2, ids: ["a", "b"], kept: 3 });
-    expect(res).toEqual({ dismissed: 2, ids: ["a", "b"], kept: 3 });
+    const res = { ok: true, updated: 2, skippedAfIds: ["af:p1:card-a:attach_stalled"] };
+    expect(roundTrip(DismissInboxResponse, res)).toEqual(res);
 
     expect(roundTrip(RestoreInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
     expect(RestoreInboxRequest.safeParse({ ids: [] }).success).toBe(false);
     expect(RestoreInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
-    expect(roundTrip(RestoreInboxResponse, { restored: 1, ids: ["a"] })).toEqual({
-      restored: 1,
-      ids: ["a"],
-    });
+    expect(roundTrip(RestoreInboxResponse, res)).toEqual(res);
+    expect(RestoreInboxResponse.safeParse({ restored: 1, ids: ["a"] }).success).toBe(false);
   });
 
   it("holds back from a bulk dismiss only the items that wait on the user (#407)", () => {
@@ -286,8 +283,38 @@ describe("api schemas", () => {
     expect(SetupCheck.parse(base).broken).toBeUndefined();
   });
 
+  it.each(["claude", "codex", "agy", "local-llm", "brand-new-cli"])(
+    "keeps the setup check, warning and sign-in command of %s",
+    (id) => {
+      const status = roundTrip(SetupStatus, {
+        checkedAt: "2026-12-23T00:00:00.000Z",
+        setupCompleted: true,
+        ready: true,
+        checks: ["gh", id].map((tool) => ({
+          id: tool,
+          label: tool,
+          state: "ok" as const,
+          installed: true,
+          version: "1.0.0",
+          executablePath: `/usr/local/bin/${tool}`,
+          loggedIn: true,
+          authMethod: null,
+          account: null,
+          loginExpiresAt: null,
+          message: "Signed in",
+          fix: null,
+          durationMs: 1,
+        })),
+        warnings: [{ id, message: "sign-in expires soon" }],
+      });
+      expect(status.checks.map((c) => c.id)).toEqual(["gh", id]);
+      expect(roundTrip(LoginCommandResponse, { tool: id, command: id, args: ["login"] }).tool).toBe(
+        id,
+      );
+    },
+  );
+
   it("round-trips Cursor's setup check and sign-in command", () => {
-    expect(SetupToolId.options).toContain("cursor");
     const check = roundTrip(SetupCheck, {
       id: "cursor",
       label: "Cursor",
@@ -309,9 +336,7 @@ describe("api schemas", () => {
     ).toBe("cursor");
   });
 
-  it("round-trips Antigravity (agy) setup check and sign-in command and omits retired gemini", () => {
-    expect(SetupToolId.options).toContain("agy");
-    expect(SetupToolId.options).not.toContain("gemini");
+  it("round-trips Antigravity (agy) setup check and sign-in command", () => {
     const check = roundTrip(SetupCheck, {
       id: "agy",
       label: "Antigravity (agy)",
@@ -338,9 +363,6 @@ describe("api schemas", () => {
   });
 
   it("round-trips OpenCode's setup check, sign-in command and provider info", () => {
-    expect(SetupToolId.options).toContain("opencode");
-    expect(SetupToolId.options).toContain("agy");
-    expect(LoginToolId.options).toEqual(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
     expect(
       roundTrip(LoginCommandResponse, {
         tool: "agy",
@@ -375,7 +397,7 @@ describe("api schemas", () => {
         args: ["auth", "login"],
       }).tool,
     ).toBe("opencode");
-    expect(LoginCommandResponse.safeParse({ tool: "rm", command: "rm", args: [] }).success).toBe(
+    expect(LoginCommandResponse.safeParse({ tool: "", command: "rm", args: [] }).success).toBe(
       false,
     );
     const info = roundTrip(ProviderInfo, {
@@ -760,13 +782,10 @@ describe("af attach retry and computed inbox guards", () => {
   it("names the read-only refusal code and carries skippedAfIds on dismiss and restore", () => {
     expect(AF_INBOX_READ_ONLY_CODE).toBe("af_inbox_read_only");
     const skippedAfIds = ["af:p1:card-a:attach_stalled"];
-    expect(
-      roundTrip(DismissInboxResponse, { dismissed: 1, ids: ["i1"], kept: 0, skippedAfIds })
-        .skippedAfIds,
-    ).toEqual(skippedAfIds);
-    expect(
-      roundTrip(RestoreInboxResponse, { restored: 0, ids: [], skippedAfIds }).skippedAfIds,
-    ).toEqual(skippedAfIds);
-    expect(DismissInboxResponse.parse({ dismissed: 0 }).skippedAfIds).toBeUndefined();
+    for (const Response of [DismissInboxResponse, RestoreInboxResponse]) {
+      const res = { ok: true, updated: 1, skippedAfIds };
+      expect(roundTrip(Response, res).skippedAfIds).toEqual(skippedAfIds);
+      expect(Response.parse({ ok: true, updated: 0 }).skippedAfIds).toEqual([]);
+    }
   });
 });

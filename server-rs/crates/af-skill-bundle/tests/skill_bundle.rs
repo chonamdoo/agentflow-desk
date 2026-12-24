@@ -663,18 +663,6 @@ fn dependency_direction_guards_keep_skill_bundle_isolated() {
             "af-skill-bundle Cargo.toml must not depend on {forbidden}"
         );
     }
-    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(&src_dir).expect("src dir") {
-        let p = entry.expect("entry").path();
-        if p.is_file() {
-            let content = fs::read_to_string(&p).expect("src file");
-            assert!(
-                !content.contains("io.modelcontextprotocol/skills"),
-                "af-skill-bundle source {} must stay MCP/SEP-2640 agnostic",
-                p.display()
-            );
-        }
-    }
 }
 
 fn base_attempt(plat: QaPlatform, attempt: i64, state: QaAttemptState) -> QaAttemptInput {

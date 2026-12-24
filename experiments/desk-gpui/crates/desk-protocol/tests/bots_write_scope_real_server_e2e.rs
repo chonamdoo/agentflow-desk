@@ -432,3 +432,91 @@ async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
         assert!(!root.join(format!("escape-{name}")).exists());
     }
 }
+
+#[tokio::test]
+async fn real_server_mac_approval_lets_the_bot_tool_run_once() {
+    const UDID: &str = "8010C576-41B5-4C64-BA6C-8D3CE304109B";
+    let root_guard = temp_dir("tool-approval");
+    let root = &root_guard.0;
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("user-home");
+    for dir in [&data_dir, &lock_dir, &home_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
+    let boot_log = root.join("xcrun.log");
+    let xcrun = root.join("trap-bin/xcrun");
+    fs::write(
+        &xcrun,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            boot_log.display()
+        ),
+    )
+    .expect("write fake xcrun");
+    fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).expect("chmod fake xcrun");
+
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let bot = client
+        .create_bot(&create_request("device-bot", "claude", "read_only"))
+        .await
+        .expect("create bot");
+    let boot = async |approval_id: Option<&str>| -> Value {
+        let mut arguments =
+            serde_json::json!({ "platform": "ios", "id": UDID, "botId": bot.bot_id });
+        if let Some(id) = approval_id {
+            arguments["approvalId"] = Value::from(id);
+        }
+        let reply: Value = reqwest::Client::new()
+            .post(format!("{}/mcp", srv.base_url))
+            .bearer_auth(TEST_TOKEN)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "qa_mobile_boot", "arguments": arguments }
+            }))
+            .send()
+            .await
+            .expect("send mcp call")
+            .json()
+            .await
+            .expect("decode mcp reply");
+        reply["result"]["structuredContent"].clone()
+    };
+
+    let asked = boot(None).await;
+    assert_eq!(asked["status"], "approval_required", "{asked}");
+    let approval_id = asked["approvalId"].as_str().expect("approvalId");
+    let cards = client.list_bot_approvals().await.expect("list approvals");
+    let card = cards
+        .iter()
+        .find(|card| card.approval_id == approval_id)
+        .expect("approval card");
+    client
+        .execute_bot_approval(
+            &card.bot_id,
+            &card.approval_id,
+            Some(&card.payload_sha256),
+            Some(card.policy_epoch),
+        )
+        .await
+        .expect("approve from mac client");
+    let remaining = client.list_bot_approvals().await.expect("list approvals");
+    assert!(remaining.iter().all(|c| c.approval_id != approval_id));
+
+    let retry = boot(Some(approval_id)).await;
+    assert_eq!(retry["status"], "executed", "{retry}");
+    let second = boot(Some(approval_id)).await;
+    assert_eq!(second["status"], "denied", "{second}");
+    let boots = fs::read_to_string(&boot_log).expect("boot log");
+    assert_eq!(
+        boots
+            .lines()
+            .filter(|line| *line == format!("simctl boot {UDID}"))
+            .count(),
+        1,
+        "{boots}"
+    );
+}
