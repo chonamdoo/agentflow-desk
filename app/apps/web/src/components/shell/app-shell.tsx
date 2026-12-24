@@ -128,7 +128,12 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
-  const tab = useRouterState({ select: (s) => (s.location.search as { tab?: string }).tab });
+  const tab = useRouterState({
+    select: (s) => {
+      const search = s.location.search as { tab?: string; archived?: boolean };
+      return search.tab ?? (search.archived ? "work" : undefined);
+    },
+  });
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
   useEffect(() => {

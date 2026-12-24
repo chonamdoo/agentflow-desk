@@ -665,7 +665,7 @@ test("wide coarse-pointer new-conversation role starts (/ and /pm) suppress moun
     await page.evaluate(() => {
       window.sessionStorage.setItem(
         "agentflow.composer-focus",
-        JSON.stringify({ key: "role:orchestrator", path: "/" }),
+        JSON.stringify({ key: "role:orchestrator", path: "/home" }),
       );
     });
 

@@ -61,6 +61,14 @@ describe("opening the app", () => {
     );
   });
 
+  it("keeps the open conversation while the archive list is browsed", async () => {
+    const last = { projectId: "p-billing", sessionId: "s-webhooks" };
+    useLayoutStore.setState({ lastConversation: last });
+    await open("/projects/p-billing?archived=true");
+    expect(await screen.findByTestId("project-work-view")).toBeTruthy();
+    expect(useLayoutStore.getState().lastConversation).toEqual(last);
+  });
+
   it("asks for the first project when there is none", async () => {
     const { router } = await open("/", { withoutProjects: true });
     expect(await screen.findByTestId("first-project")).toBeTruthy();
