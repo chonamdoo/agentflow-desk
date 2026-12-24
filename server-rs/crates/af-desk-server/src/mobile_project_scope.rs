@@ -1,12 +1,17 @@
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
-use af_desk_db::{DbError, DeskDb, EventRecord};
-use serde_json::Value;
+use af_desk_db::{
+    AutomationRecord, BotOwned, DbError, DeskDb, EventRecord, InboxItemRecord, RunnerRecord,
+};
+use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::event_hub::EphemeralEvent;
 use crate::features::af_cli::attach_inbox::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 use crate::features::read_api::registry::Registry;
+use crate::routes_batch1::run_db;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileReadScopePolicy {
@@ -35,7 +40,11 @@ pub enum RealtimeEventScopePolicy {
     AutomationBound,
     QaBound,
     BotOrRoomBound,
-    DropWhenProjectScoped,
+    FilterAutomationIdList,
+    FilterSettings(&'static str),
+    ChannelTicketBound,
+    ConflictBound,
+    RunnerBound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,22 +89,42 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/qa/browser",
         "/api/qa/browser",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/qa/browser/**",
         "/api/qa/browser/sessions",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/qa/mobile",
         "/api/qa/mobile",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/qa/mobile/devices/*/*/screenshot",
+        "/api/qa/mobile/devices/android/emulator-5554/screenshot",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/qa/mobile/devices/*/*/hierarchy",
+        "/api/qa/mobile/devices/android/emulator-5554/hierarchy",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/qa/mobile/devices/*/*/element-action",
+        "/api/qa/mobile/devices/android/emulator-5554/element-action",
+        MobileReadScopePolicy::DeniedWhenProjectScoped,
+    ),
+    route_policy(
+        "/api/qa/mobile/devices/*/*/compare",
+        "/api/qa/mobile/devices/android/emulator-5554/compare",
         MobileReadScopePolicy::DeniedWhenProjectScoped,
     ),
     route_policy(
         "/api/qa/mobile/**",
         "/api/qa/mobile/devices",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
         "/api/qa-node/**",
@@ -215,12 +244,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/providers/*/history",
         "/api/providers/codex/history",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/providers/*/history/**",
         "/api/providers/codex/history/hide",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/provider-accounts/active-env",
@@ -310,7 +339,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/images/engines",
         "/api/images/engines",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/projects/config-schema",
@@ -351,6 +380,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         "/api/updates",
         "/api/updates",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/updates/deployment",
+        "/api/updates/deployment",
+        MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
         "/api/updates/notes",
@@ -455,12 +489,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/af/diagnostics",
         "/api/af/diagnostics",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/computer/status",
         "/api/computer/status",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/browser/dev-servers",
@@ -470,7 +504,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/decision-metrics/summary",
         "/api/decision-metrics/summary",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
         "/api/usage/limits",
@@ -500,17 +534,17 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/channels/ingress",
         "/api/channels/ingress",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/channels/status",
         "/api/channels/status",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/channels/connectors",
         "/api/channels/connectors",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/remote-image/*",
@@ -520,7 +554,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/skills/sync/**",
         "/api/skills/sync/status",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/search/transcripts",
@@ -630,12 +664,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/orchestration/orchestrator",
         "/api/orchestration/orchestrator",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/orchestration/orchestrator/**",
         "/api/orchestration/orchestrator/start-fresh",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/orchestration/overview",
@@ -710,12 +744,12 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/studios",
         "/api/studios",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
         "/api/studios/**",
         "/api/studios/studio-1",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
         "/api/af/compositions",
@@ -725,17 +759,17 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/af/incidents",
         "/api/af/incidents",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/af/incidents/**",
         "/api/af/incidents/drafts/inc-1",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/af/retro/**",
         "/api/af/retro/incidents",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/usage/report",
@@ -765,7 +799,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/oncall/repro-runs",
         "/api/oncall/repro-runs",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/channels/pairings",
@@ -885,7 +919,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/bots/tool-output/*",
         "/api/bots/tool-output/blob-1",
-        MobileReadScopePolicy::DeniedWhenProjectScoped,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/api/bots/*",
@@ -937,6 +971,10 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
 pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy("bots.estop.updated", RealtimeEventScopePolicy::GlobalSafe),
     event_policy("providers.updated", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy(
+        "settings.updated",
+        RealtimeEventScopePolicy::FilterSettings("/settings"),
+    ),
     event_policy(
         "personal_assist.capability_changed",
         RealtimeEventScopePolicy::GlobalSafe,
@@ -1040,6 +1078,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
+        "session.queue.deleted",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
         "session.queue.updated",
         RealtimeEventScopePolicy::SessionBound,
     ),
@@ -1100,7 +1142,7 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy("message.edited", RealtimeEventScopePolicy::SessionBound),
     event_policy("message.queued", RealtimeEventScopePolicy::SessionBound),
     event_policy("checkpoint.created", RealtimeEventScopePolicy::SessionBound),
-    event_policy("conflict.resolved", RealtimeEventScopePolicy::SessionBound),
+    event_policy("conflict.resolved", RealtimeEventScopePolicy::ConflictBound),
     event_policy(
         "triage.already_running",
         RealtimeEventScopePolicy::SessionBound,
@@ -1297,6 +1339,7 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy("bot.run.created", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.failed", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("bot.run.estopped", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.started", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.updated", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy(
@@ -1403,6 +1446,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
+        "workflow.model_handoff.failed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
         "workflow.model_handoff.needs_you",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
@@ -1448,98 +1495,97 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "af.compositions.updated",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
     ),
     event_policy(
         "automation.imported",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::FilterAutomationIdList,
     ),
     event_policy(
         "channel_ticket.consumed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
     event_policy(
         "channel_ticket.created",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
     event_policy(
         "channel_ticket.delivery_claimed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
     event_policy(
         "channel_ticket.delivery_completed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
+    ),
+    event_policy(
+        "channel_ticket.delivered",
+        RealtimeEventScopePolicy::ChannelTicketBound,
+    ),
+    event_policy(
+        "channel_ticket.delivery_indeterminate",
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
     event_policy(
         "channel_ticket.delivery_failed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
     event_policy(
         "channel_ticket.revoked",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::ChannelTicketBound,
     ),
-    event_policy(
-        "connector.created",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
-    event_policy(
-        "connector.deleted",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
-    event_policy(
-        "connector.disabled",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
-    event_policy(
-        "connector.enabled",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
+    event_policy("connector.created", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("connector.deleted", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("connector.disabled", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("connector.enabled", RealtimeEventScopePolicy::GlobalSafe),
     event_policy(
         "connector.send_executed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
         "connector.send_failed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
         "connector.send_requested",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
-        "connector.updated",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        "connector.sync_failed",
+        RealtimeEventScopePolicy::GlobalSafe,
     ),
+    event_policy("connector.synced", RealtimeEventScopePolicy::GlobalSafe),
     event_policy(
-        "connector.upserted",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        "connector.test_failed",
+        RealtimeEventScopePolicy::GlobalSafe,
     ),
+    event_policy("connector.tested", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("connector.updated", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy("connector.upserted", RealtimeEventScopePolicy::GlobalSafe),
+    event_policy(
+        "policy.shadow_mismatch",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy("qa.mobile.activity", RealtimeEventScopePolicy::GlobalSafe),
     event_policy(
         "policy.shadow.mismatch",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::SessionBound,
     ),
-    event_policy(
-        "runner.connected",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
+    event_policy("runner.connected", RealtimeEventScopePolicy::RunnerBound),
     event_policy(
         "webhook.bot_wake.enqueued",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
         "webhook.bot_wake.failed",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
+        RealtimeEventScopePolicy::BotOrRoomBound,
     ),
-    event_policy(
-        "webhook.verified",
-        RealtimeEventScopePolicy::DropWhenProjectScoped,
-    ),
+    event_policy("webhook.verified", RealtimeEventScopePolicy::GlobalSafe),
 ];
 
-pub const REALTIME_EVENT_PREFIX_POLICIES: &[RealtimeEventPolicyEntry] = &[event_policy(
-    "personal_action.",
-    RealtimeEventScopePolicy::DropWhenProjectScoped,
-)];
+pub const REALTIME_EVENT_PREFIX_POLICIES: &[RealtimeEventPolicyEntry] = &[
+    event_policy("personal_action.", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy("runner.", RealtimeEventScopePolicy::BotOrRoomBound),
+];
 
 pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
     RealtimeFramePolicyEntry {
@@ -1548,6 +1594,10 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
     },
     RealtimeFramePolicyEntry {
         frame_type: "swarm_batch",
+        policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
+    },
+    RealtimeFramePolicyEntry {
+        frame_type: "work_tasks",
         policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
     },
     RealtimeFramePolicyEntry {
@@ -1597,24 +1647,53 @@ impl Binding {
         scope: &RecallProjectScope,
     ) -> Self {
         match project_id.map(str::trim).filter(|id| !id.is_empty()) {
-            None => Self::Projectless,
+            None if scope.allows_projectless() => Self::Projectless,
+            None => Self::Missing,
             Some(id) if scope.allows(Some(id), aliases) => Self::Visible,
             Some(_) => Self::Foreign,
         }
     }
 
-    fn combine(all: impl IntoIterator<Item = Self>) -> Self {
-        all.into_iter()
-            .reduce(|left, right| match (left, right) {
+    pub(crate) fn permits(self) -> bool {
+        matches!(self, Self::Visible | Self::Projectless)
+    }
+
+    pub(crate) fn of_item(in_scope: Option<bool>) -> Self {
+        match in_scope {
+            Some(true) => Self::Visible,
+            Some(false) => Self::Foreign,
+            None => Self::Missing,
+        }
+    }
+
+    pub(crate) fn or(self, other: Self) -> Self {
+        [Self::Foreign, Self::Visible, Self::Projectless]
+            .into_iter()
+            .find(|kind| [self, other].contains(kind))
+            .unwrap_or(Self::Missing)
+    }
+
+    fn of_owners(
+        owners: impl IntoIterator<Item = Self>,
+        aliases: &Registry,
+        scope: &RecallProjectScope,
+    ) -> Self {
+        owners.into_iter().fold(
+            Self::of_project(None, aliases, scope),
+            |left, right| match (left, right) {
                 (Self::Foreign, _) | (_, Self::Foreign) => Self::Foreign,
-                (Self::Visible, Self::Visible) => Self::Visible,
-                _ => Self::Projectless,
-            })
-            .unwrap_or(Self::Projectless)
+                (Self::Visible, _) | (_, Self::Visible) => Self::Visible,
+                _ => left,
+            },
+        )
+    }
+
+    fn all_permit(owners: &[Self]) -> bool {
+        !owners.contains(&Self::Foreign) && owners.iter().any(|owner| owner.permits())
     }
 }
 
-fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
+pub(crate) fn found<T>(res: Result<T, DbError>) -> Result<Option<T>, DbError> {
     match res {
         Ok(value) => Ok(Some(value)),
         Err(DbError::NotFound { .. }) => Ok(None),
@@ -1689,24 +1768,57 @@ pub(crate) fn room_binding(
         })
         .map(|bot_id| bot_binding(db, aliases, scope, bot_id))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Binding::combine(bindings))
+    Ok(Binding::of_owners(bindings, aliases, scope))
 }
 
-fn automation_binding(
+pub(crate) fn automation_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
     automation_id: &str,
 ) -> Result<Binding, DbError> {
-    Ok(match found(db.get_automation(automation_id))? {
-        Some(automation) => {
-            Binding::of_project(automation.target["projectId"].as_str(), aliases, scope)
-        }
-        None => Binding::Missing,
-    })
+    match found(db.get_automation(automation_id))? {
+        Some(automation) => automation_record_binding(db, aliases, scope, &automation),
+        None => Ok(Binding::Missing),
+    }
 }
 
-fn automation_run_binding(
+fn automation_record_binding(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    automation: &AutomationRecord,
+) -> Result<Binding, DbError> {
+    let own = Binding::of_project(automation.target["projectId"].as_str(), aliases, scope);
+    if own != Binding::Projectless {
+        return Ok(own);
+    }
+    let owners = ForeignOwners::new(db, aliases, scope);
+    let names_foreign =
+        owners.named_in(&automation.target)? || owners.named_in(&automation.action)?;
+    Ok(if names_foreign { Binding::Foreign } else { own })
+}
+
+pub(crate) fn retain_automations(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    automations: &mut Vec<AutomationRecord>,
+) -> Result<(), DbError> {
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let mut kept = Vec::with_capacity(automations.len());
+    for automation in automations.drain(..) {
+        if automation_record_binding(db, aliases, scope, &automation)?.permits() {
+            kept.push(automation);
+        }
+    }
+    *automations = kept;
+    Ok(())
+}
+
+pub(crate) fn automation_run_binding(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -1715,9 +1827,10 @@ fn automation_run_binding(
     let Some(owners) = db.automation_run_project_ids(run_id)? else {
         return Ok(Binding::Missing);
     };
-    Ok(Binding::combine(owners.iter().map(|project_id| {
-        Binding::of_project(Some(project_id), aliases, scope)
-    })))
+    let owners = owners
+        .iter()
+        .map(|project_id| Binding::of_project(Some(project_id), aliases, scope));
+    Ok(Binding::of_owners(owners, aliases, scope))
 }
 
 pub(crate) fn automation_run_in_scope(
@@ -1726,19 +1839,80 @@ pub(crate) fn automation_run_in_scope(
     scope: &RecallProjectScope,
     run_id: &str,
 ) -> Result<bool, DbError> {
-    Ok(!scope.is_restricted()
-        || automation_run_binding(db, aliases, scope, run_id)? == Binding::Visible)
+    Ok(!scope.is_restricted() || automation_run_binding(db, aliases, scope, run_id)?.permits())
+}
+
+pub(crate) fn default_project_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+) -> Result<String, DbError> {
+    db.list_projects(false)?
+        .into_iter()
+        .map(|project| project.id)
+        .find(|id| scope.allows(Some(id), aliases))
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: "No project is available to this session".to_string(),
+        })
+}
+
+pub(crate) fn keep_automation_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    automation: &mut Value,
+) -> Result<(), DbError> {
+    if !scope.is_restricted()
+        || !crate::automation_engine::runs_in_every_project(&automation["target"])
+    {
+        return Ok(());
+    }
+    let project_id = default_project_in_scope(db, aliases, scope)?;
+    if let Some(fields) = automation.as_object_mut() {
+        fields.insert(
+            "target".to_string(),
+            json!({ "type": "project", "projectId": project_id }),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_settings_projects(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    settings: &Value,
+) -> Result<(), DbError> {
+    let Value::Object(fields) = settings else {
+        return Ok(());
+    };
+    for (key, child) in fields {
+        if key == "projects"
+            && let Value::Object(by_project) = child
+            && let Some(id) = by_project
+                .keys()
+                .find(|id| !scope.allows(Some(id), aliases))
+        {
+            return Err(DbError::NotFound {
+                code: "project_not_found",
+                message: format!("No project {id}"),
+            });
+        }
+        check_settings_projects(aliases, scope, child)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn owner_bot_in_scope(
     db: &DeskDb,
     scope: &RecallProjectScope,
-    owner: impl FnOnce(&DeskDb) -> Result<Option<String>, DbError>,
+    kind: BotOwned,
+    id: &str,
 ) -> Result<bool, DbError> {
     if !scope.is_restricted() {
         return Ok(true);
     }
-    let Some(bot_id) = owner(db)? else {
+    let Some(bot_id) = db.owning_bot_id(kind, id)? else {
         return Ok(false);
     };
     bot_in_scope(db, &Registry::aliases(db)?, scope, &bot_id)
@@ -1750,8 +1924,7 @@ pub(crate) fn session_in_scope(
     scope: &RecallProjectScope,
     session_id: &str,
 ) -> Result<bool, DbError> {
-    Ok(!scope.is_restricted()
-        || session_binding(db, aliases, scope, session_id)? == Binding::Visible)
+    Ok(!scope.is_restricted() || session_binding(db, aliases, scope, session_id)?.permits())
 }
 
 pub(crate) fn bot_in_scope(
@@ -1760,7 +1933,7 @@ pub(crate) fn bot_in_scope(
     scope: &RecallProjectScope,
     bot_id: &str,
 ) -> Result<bool, DbError> {
-    Ok(!scope.is_restricted() || bot_binding(db, aliases, scope, bot_id)? == Binding::Visible)
+    Ok(!scope.is_restricted() || bot_binding(db, aliases, scope, bot_id)?.permits())
 }
 
 pub(crate) fn room_in_scope(
@@ -1769,7 +1942,7 @@ pub(crate) fn room_in_scope(
     scope: &RecallProjectScope,
     room_id: &str,
 ) -> Result<bool, DbError> {
-    Ok(!scope.is_restricted() || room_binding(db, aliases, scope, room_id)? == Binding::Visible)
+    Ok(!scope.is_restricted() || room_binding(db, aliases, scope, room_id)?.permits())
 }
 
 pub(crate) fn row_project_id(row: &Value) -> Option<&str> {
@@ -1792,7 +1965,7 @@ fn row_in_scope(
     }
     match non_empty_pointer(row, "/sessionId") {
         Some(session_id) => session_in_scope(db, aliases, scope, session_id),
-        None => Ok(false),
+        None => Ok(scope.allows_projectless()),
     }
 }
 
@@ -1845,6 +2018,37 @@ pub(crate) fn filter_settings_value(
         }
         _ => {}
     }
+}
+
+pub(crate) fn keep_hidden_budgets(
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    stored: &Value,
+    change: &mut Value,
+) {
+    if !scope.is_restricted() {
+        return;
+    }
+    let Some(budgets) = change.get_mut("budgets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let sent: BTreeSet<&str> = budgets
+        .iter()
+        .filter_map(|budget| non_empty_pointer(budget, "/id"))
+        .collect();
+    let mut hidden: Vec<Value> = stored["budgets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|budget| row_project_id(budget).is_some_and(|id| !scope.allows(Some(id), aliases)))
+        .cloned()
+        .collect();
+    for budget in &mut hidden {
+        if non_empty_pointer(budget, "/id").is_some_and(|id| sent.contains(id)) {
+            budget["id"] = json!(format!("budget-{}", uuid::Uuid::new_v4().simple()));
+        }
+    }
+    budgets.extend(hidden);
 }
 
 fn non_empty_pointer<'a>(payload: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -1903,7 +2107,39 @@ fn check_session_bound(
     let Some(sid) = sid else {
         return false;
     };
-    session_in_scope(db, aliases, scope, sid).unwrap_or(false)
+    match session_binding(db, aliases, scope, sid) {
+        Ok(Binding::Visible) => true,
+        Ok(Binding::Projectless) => ForeignOwners::new(db, aliases, scope)
+            .named_in(payload)
+            .is_ok_and(|foreign| !foreign),
+        _ => false,
+    }
+}
+
+pub(crate) fn inbox_item_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    item: &InboxItemRecord,
+) -> Result<bool, DbError> {
+    let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
+    record_in_scope(db, aliases, scope, project_id, session_id)
+}
+
+pub(crate) fn record_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<bool, DbError> {
+    let own_project = project_id.map(str::trim).filter(|id| !id.is_empty());
+    match (own_project, session_id) {
+        (Some(project_id), _) => Ok(scope.allows(Some(project_id), aliases)),
+        (None, Some(session_id)) => Ok(scope.allows_projectless()
+            && session_binding(db, aliases, scope, session_id)? != Binding::Foreign),
+        (None, None) => Ok(scope.allows_projectless()),
+    }
 }
 
 fn check_inbox_bound(
@@ -1929,7 +2165,7 @@ fn check_inbox_bound(
         .or_else(|| non_empty_pointer(payload, "/id"))
         && let Ok(item) = db.get_inbox_item(item_id)
     {
-        return scope.allows(item.project_id.as_deref(), aliases);
+        return inbox_item_in_scope(db, aliases, scope, &item).unwrap_or(false);
     }
     false
 }
@@ -1963,7 +2199,7 @@ fn check_automation_bound(
     for session_id in named_ids(session_id, payload, &["/sessionId"]) {
         owners.push(session_binding(db, aliases, scope, session_id)?);
     }
-    Ok(!owners.contains(&Binding::Foreign) && owners.contains(&Binding::Visible))
+    Ok(Binding::all_permit(&owners))
 }
 
 fn check_qa_bound(
@@ -1978,12 +2214,12 @@ fn check_qa_bound(
     if let Some(req_id) = non_empty_pointer(payload, "/requestId")
         && let Ok(req) = db.get_qa_request(req_id)
     {
-        return scope.allows(req.get("projectId").and_then(Value::as_str), aliases);
+        return scope.allows_or_projectless(req.get("projectId").and_then(Value::as_str), aliases);
     }
     if let Some(ev_id) = non_empty_pointer(payload, "/evidenceId")
         && let Ok(Some(rec)) = db.get_qa_evidence(ev_id)
     {
-        return scope.allows(rec.get("projectId").and_then(Value::as_str), aliases);
+        return scope.allows_or_projectless(rec.get("projectId").and_then(Value::as_str), aliases);
     }
     false
 }
@@ -1996,34 +2232,294 @@ fn check_bot_or_room_bound(
     session_id: Option<&str>,
     payload: &Value,
 ) -> Result<bool, DbError> {
-    let named_project = payload_first_project_id(payload, &["/projectId", "/bot/projectId"]);
-    let mut bots = Vec::new();
+    let mut owners = Vec::new();
     for bot_id in named_ids(bot_id, payload, &["/botId", "/bot/botId", "/bot/id"]) {
-        bots.push(bot_binding(db, aliases, scope, bot_id)?);
+        owners.push(bot_binding(db, aliases, scope, bot_id)?);
     }
     if let Some(run_id) = non_empty_pointer(payload, "/workflowRunId")
-        && let Some(bot_id) = db.get_workflow_run_bot_id(run_id)?
+        && let Some(bot_id) = db.owning_bot_id(BotOwned::WorkflowRun, run_id)?
     {
-        bots.push(bot_binding(db, aliases, scope, &bot_id)?);
+        owners.push(bot_binding(db, aliases, scope, &bot_id)?);
     }
-    let mut rooms = Vec::new();
     for room_id in named_ids(None, payload, &["/roomId", "/room/roomId"]) {
-        rooms.push(room_binding(db, aliases, scope, room_id)?);
+        owners.push(room_binding(db, aliases, scope, room_id)?);
     }
-    if rooms.contains(&Binding::Projectless)
-        || (named_project.is_none() && bots.contains(&Binding::Projectless))
-    {
-        return Ok(false);
-    }
-    let mut owners = bots;
-    owners.append(&mut rooms);
-    if let Some(project_id) = named_project {
+    if let Some(project_id) = payload_first_project_id(payload, &["/projectId", "/bot/projectId"]) {
         owners.push(Binding::of_project(Some(project_id), aliases, scope));
     }
     for session_id in named_ids(session_id, payload, &["/sessionId"]) {
-        owners.push(session_binding(db, aliases, scope, session_id)?);
+        owners.push(match session_binding(db, aliases, scope, session_id)? {
+            Binding::Missing => project_binding(db, aliases, scope, session_id)?,
+            owner => owner,
+        });
     }
-    Ok(!owners.contains(&Binding::Foreign) && owners.contains(&Binding::Visible))
+    if owners.is_empty() {
+        for (pointer, kind) in [
+            ("/approvalId", BotOwned::Approval),
+            ("/actionId", BotOwned::PersonalAction),
+            ("/deliveryKey", BotOwned::WebhookWake),
+            ("/workflowId", BotOwned::Workflow),
+        ] {
+            if let Some(id) = non_empty_pointer(payload, pointer)
+                && let Some(bot_id) = db.owning_bot_id(kind, id)?
+            {
+                owners.push(bot_binding(db, aliases, scope, &bot_id)?);
+            }
+        }
+    }
+    Ok(Binding::all_permit(&owners)
+        && (owners.contains(&Binding::Visible)
+            || !ForeignOwners::new(db, aliases, scope).named_in(payload)?))
+}
+
+fn check_channel_ticket_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    payload: &Value,
+) -> Result<bool, DbError> {
+    if let Some(project_id) = non_empty_pointer(payload, "/project") {
+        return Ok(scope.allows(Some(project_id), aliases));
+    }
+    let Some(action_id) = non_empty_pointer(payload, "/actionId") else {
+        return Ok(false);
+    };
+    Ok(db
+        .get_channel_ticket_with_status(action_id)?
+        .is_some_and(|(ticket, _)| scope.allows_or_projectless(Some(&ticket.project), aliases)))
+}
+
+fn check_conflict_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    payload: &Value,
+) -> Result<bool, DbError> {
+    let Some(conflict_id) = non_empty_pointer(payload, "/conflictId") else {
+        return Ok(false);
+    };
+    match db.conflict_with_project(conflict_id)? {
+        Some(conflict) => Ok(scope.allows_projectless()
+            && !ForeignOwners::new(db, aliases, scope).named_in(&conflict)?),
+        None => Ok(false),
+    }
+}
+
+fn check_runner_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    payload: &Value,
+) -> Result<bool, DbError> {
+    let Some(runner_id) = non_empty_pointer(payload, "/id") else {
+        return Ok(false);
+    };
+    let runners = db.list_runners()?;
+    match runners.iter().find(|runner| runner.id == runner_id) {
+        Some(runner) => runner_in_scope(db, aliases, scope, runner),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn runner_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    runner: &RunnerRecord,
+) -> Result<bool, DbError> {
+    let project = Binding::of_project(runner.project_id.as_deref(), aliases, scope);
+    let Some(session_id) = runner.session_id.as_deref() else {
+        return Ok(project.permits());
+    };
+    let session = session_binding(db, aliases, scope, session_id)?;
+    Ok(match (project, session) {
+        (_, Binding::Foreign) | (Binding::Projectless, Binding::Missing) => false,
+        _ => project.permits(),
+    })
+}
+
+fn retain_automations_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    payload: &mut Value,
+) -> Result<bool, DbError> {
+    let mut kept = Vec::new();
+    for id in payload["ids"].as_array().into_iter().flatten() {
+        if let Some(automation_id) = id.as_str()
+            && automation_binding(db, aliases, scope, automation_id)?.permits()
+        {
+            kept.push(id.clone());
+        }
+    }
+    let visible = !kept.is_empty();
+    payload["count"] = kept.len().into();
+    payload["ids"] = Value::Array(kept);
+    Ok(visible)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OwnerKind {
+    Project,
+    NamedProject,
+    Session,
+    Bot,
+    Room,
+}
+
+impl OwnerKind {
+    pub(crate) fn of_key(key: &str) -> Option<Self> {
+        let key = key.replace('_', "").to_ascii_lowercase();
+        let key = key.strip_suffix('s').unwrap_or(&key);
+        if key == "project" {
+            return Some(Self::NamedProject);
+        }
+        [
+            ("projectid", Self::Project),
+            ("sessionid", Self::Session),
+            ("botid", Self::Bot),
+            ("roomid", Self::Room),
+        ]
+        .into_iter()
+        .find_map(|(suffix, kind)| key.ends_with(suffix).then_some(kind))
+    }
+}
+
+pub(crate) struct ForeignOwners<'a> {
+    db: &'a DeskDb,
+    aliases: &'a Registry,
+    scope: &'a RecallProjectScope,
+    seen: RefCell<HashMap<(OwnerKind, String), bool>>,
+}
+
+impl<'a> ForeignOwners<'a> {
+    pub(crate) fn new(
+        db: &'a DeskDb,
+        aliases: &'a Registry,
+        scope: &'a RecallProjectScope,
+    ) -> Self {
+        Self {
+            db,
+            aliases,
+            scope,
+            seen: RefCell::default(),
+        }
+    }
+
+    fn is_foreign(&self, kind: OwnerKind, id: &str) -> Result<bool, DbError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let key = (kind, id.to_string());
+        if let Some(known) = self.seen.borrow().get(&key) {
+            return Ok(*known);
+        }
+        let (db, aliases, scope) = (self.db, self.aliases, self.scope);
+        let foreign = match kind {
+            OwnerKind::Project => !scope.allows(Some(id), aliases),
+            OwnerKind::NamedProject => project_binding(db, aliases, scope, id)? == Binding::Foreign,
+            OwnerKind::Session => session_binding(db, aliases, scope, id)? == Binding::Foreign,
+            OwnerKind::Bot => bot_binding(db, aliases, scope, id)? == Binding::Foreign,
+            OwnerKind::Room => room_binding(db, aliases, scope, id)? == Binding::Foreign,
+        };
+        self.seen.borrow_mut().insert(key, foreign);
+        Ok(foreign)
+    }
+
+    fn field_names_foreign(&self, key: &str, value: &Value) -> Result<bool, DbError> {
+        let Some(kind) = OwnerKind::of_key(key) else {
+            return Ok(false);
+        };
+        let ids = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        for id in ids.iter().filter_map(Value::as_str) {
+            if self.is_foreign(kind, id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn named_in(&self, value: &Value) -> Result<bool, DbError> {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    if self.field_names_foreign(key, child)? || self.named_in(child)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if self.named_in(item)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn retain(&self, rows: &mut Vec<Value>) -> Result<(), DbError> {
+        if !self.scope.is_restricted() {
+            return Ok(());
+        }
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows.drain(..) {
+            if !self.named_in(&row)? {
+                kept.push(row);
+            }
+        }
+        *rows = kept;
+        Ok(())
+    }
+
+    fn strip_items(&self, value: &mut Value) -> Result<bool, DbError> {
+        match value {
+            Value::Object(fields) => {
+                let mut foreign = false;
+                for (key, child) in fields.iter_mut() {
+                    foreign |= self.field_names_foreign(key, child)? || self.strip_items(child)?;
+                }
+                Ok(foreign)
+            }
+            Value::Array(items) => {
+                let mut kept = Vec::with_capacity(items.len());
+                for mut item in items.drain(..) {
+                    if !self.strip_items(&mut item)? {
+                        kept.push(item);
+                    }
+                }
+                *items = kept;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn strip_response(&self, body: &mut Value) -> Result<(), DbError> {
+        let Value::Object(fields) = body else {
+            self.strip_items(body)?;
+            return Ok(());
+        };
+        for (key, child) in fields.iter_mut() {
+            let is_resource = matches!(key.as_str(), "session" | "bot" | "room");
+            if is_resource && let Value::Object(resource) = child {
+                for (name, field) in resource.iter_mut() {
+                    if self.field_names_foreign(name, field)? || self.strip_items(field)? {
+                        *field = Value::Null;
+                    }
+                }
+            } else if self.field_names_foreign(key, child)? || self.strip_items(child)? {
+                *child = Value::Null;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn filter_persisted_ws_event(
@@ -2040,7 +2536,15 @@ pub(crate) fn filter_persisted_ws_event(
     };
     match policy {
         RealtimeEventScopePolicy::GlobalSafe => true,
-        RealtimeEventScopePolicy::DropWhenProjectScoped => false,
+        RealtimeEventScopePolicy::ChannelTicketBound => {
+            check_channel_ticket_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
+        RealtimeEventScopePolicy::ConflictBound => {
+            check_conflict_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
+        RealtimeEventScopePolicy::RunnerBound => {
+            check_runner_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
         RealtimeEventScopePolicy::PayloadProjectId(pointers) => {
             payload_first_project_id(&event.payload, pointers)
                 .is_some_and(|pid| scope.allows(Some(pid), aliases))
@@ -2058,6 +2562,16 @@ pub(crate) fn filter_persisted_ws_event(
                     .is_some_and(|pid| scope.allows(Some(pid), aliases))
             });
             !arr.is_empty()
+        }
+        RealtimeEventScopePolicy::FilterAutomationIdList => {
+            retain_automations_in_scope(db, aliases, scope, &mut event.payload).unwrap_or(false)
+        }
+        RealtimeEventScopePolicy::FilterSettings(pointer) => {
+            let Some(settings) = event.payload.pointer_mut(pointer) else {
+                return false;
+            };
+            filter_settings_value(aliases, scope, settings);
+            true
         }
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
@@ -2094,7 +2608,24 @@ pub(crate) fn filter_persisted_ws_event(
     }
 }
 
-pub(crate) fn filter_ephemeral_ws_event(
+pub(crate) async fn ephemeral_event_in_scope(
+    db: &Arc<DeskDb>,
+    scope: &RecallProjectScope,
+    event: &EphemeralEvent,
+) -> bool {
+    if !scope.is_restricted() {
+        return true;
+    }
+    let (scope, event) = (scope.clone(), event.clone());
+    run_db(db, move |db| {
+        let aliases = Registry::aliases(db)?;
+        Ok(filter_ephemeral_ws_event(db, &aliases, &scope, &event))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn filter_ephemeral_ws_event(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
@@ -2108,12 +2639,22 @@ pub(crate) fn filter_ephemeral_ws_event(
     };
     match policy {
         RealtimeEventScopePolicy::GlobalSafe => true,
-        RealtimeEventScopePolicy::DropWhenProjectScoped => false,
+        RealtimeEventScopePolicy::ChannelTicketBound => {
+            check_channel_ticket_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
+        RealtimeEventScopePolicy::ConflictBound => {
+            check_conflict_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
+        RealtimeEventScopePolicy::RunnerBound => {
+            check_runner_bound(db, aliases, scope, &event.payload).unwrap_or(false)
+        }
         RealtimeEventScopePolicy::PayloadProjectId(pointers) => {
             payload_first_project_id(&event.payload, pointers)
                 .is_some_and(|pid| scope.allows(Some(pid), aliases))
         }
-        RealtimeEventScopePolicy::FilterProjectIdList(_) => false,
+        RealtimeEventScopePolicy::FilterProjectIdList(_)
+        | RealtimeEventScopePolicy::FilterAutomationIdList
+        | RealtimeEventScopePolicy::FilterSettings(_) => false,
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,

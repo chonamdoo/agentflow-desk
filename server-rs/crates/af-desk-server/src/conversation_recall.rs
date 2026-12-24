@@ -215,7 +215,12 @@ pub async fn handle_owner_transcript_search(
             req.cursor,
             |project_id| {
                 !scope.is_restricted()
-                    || scope.allows_requested(requested_project.as_deref(), project_id, &aliases)
+                    || (scope.allows(project_id, &aliases)
+                        && scope.allows_requested(
+                            requested_project.as_deref(),
+                            project_id,
+                            &aliases,
+                        ))
             },
         )?;
         for hit in &mut resp.hits {
@@ -284,7 +289,7 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
     };
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
-        db.list_recall_audit_in_projects(scope.allowed_in(db)?.as_deref(), limit)
+        db.list_recall_audit_in_projects(scope.owned_in(db)?.as_deref(), limit)
             .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
     })
     .await;

@@ -14,8 +14,6 @@ import {
   CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
-  DeviceDiscoveryRequestSchema,
-  DeviceDiscoveryResponseSchema,
   DiffResult,
   DisconnectGithubResponse,
   DismissInboxResponse,
@@ -197,6 +195,11 @@ function readStartReceipt(result: AfOperationResult) {
  * Real client: fetch + WebSocket against the CodeDen server's `/api`, `/ws` and `/ws/pty`.
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
+function withoutSkipped(ids: readonly string[], skipped: readonly string[]): string[] {
+  const left = new Set(skipped);
+  return ids.filter((id) => !left.has(id));
+}
+
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
   const http = createFetcher(origin, {
@@ -453,8 +456,20 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/inbox/${enc(id)}/resolve`, resolution, (v) => InboxItem.parse(v)),
     retryInbox: (id) =>
       post(`/inbox/${enc(id)}/retry`, undefined, (v) => RetryInboxResponse.parse(v).item),
-    dismissInbox: (ids) => post("/inbox/dismiss", { ids }, (v) => DismissInboxResponse.parse(v)),
-    restoreInbox: (ids) => post("/inbox/restore", { ids }, (v) => RestoreInboxResponse.parse(v)),
+    dismissInbox: (ids) =>
+      post("/inbox/dismiss", { ids }, (v) => {
+        const { updated, skippedAfIds } = DismissInboxResponse.parse(v);
+        return {
+          dismissed: updated,
+          ids: updated > 0 ? withoutSkipped(ids, skippedAfIds) : [],
+          kept: skippedAfIds.length,
+        };
+      }),
+    restoreInbox: (ids) =>
+      post("/inbox/restore", { ids }, (v) => {
+        const { updated, skippedAfIds } = RestoreInboxResponse.parse(v);
+        return { restored: updated, ids: updated > 0 ? withoutSkipped(ids, skippedAfIds) : [] };
+      }),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
@@ -483,18 +498,20 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     updateSettings: (patch) => call("PATCH", "/settings", patch, (v) => Settings.parse(v)),
     getFeatureStatus: () =>
       get("/settings/feature-status", (v) => FeatureStatusResponseSchema.parse(v)),
-    discoverDeviceQueries: (input) =>
-      post(
-        "/personal-connections/device/discovery",
-        DeviceDiscoveryRequestSchema.parse(input),
-        (v) => DeviceDiscoveryResponseSchema.parse(v),
-      ),
     secrets: httpSecretsApi(http),
     network: httpNetworkApi(http),
     auth: httpAuthApi(origin),
 
     getSetupStatus: (o) => get(`/setup/status${o?.refresh ? "?refresh=1" : ""}`, parseSetupStatus),
-    loginCommand: (tool) => post(`/setup/login/${tool}`, {}, parseLoginCommandResponse),
+    loginCommand: (tool) =>
+      post(`/setup/login/${encodeURIComponent(tool)}`, {}, (raw) => {
+        const login = parseLoginCommandResponse(raw);
+        if (login.tool !== tool) {
+          throw new Error(`Sign-in command is for "${login.tool}", not "${tool}"`);
+        }
+        if (!login.command.trim()) throw new Error(`"${tool}" has no sign-in command`);
+        return login;
+      }),
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
@@ -598,6 +615,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "hold-global",
         "reconcile",
         "close",
+        "merge",
       ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();

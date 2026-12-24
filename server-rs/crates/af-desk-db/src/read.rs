@@ -1122,7 +1122,7 @@ impl DeskDb {
             push_allowed_projects_clause(
                 &mut clauses,
                 &mut args,
-                "project_id",
+                |_| row_or_session_project("inbox_items"),
                 allowed_project_ids,
             );
             let where_sql = if clauses.is_empty() {
@@ -1164,7 +1164,7 @@ impl DeskDb {
                         COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
                         COUNT(*)
                      FROM inbox_items WHERE {}",
-                    in_allowed_projects("project_id", 1)
+                    row_or_session_in_allowed_projects("inbox_items", 1)
                 ),
                 [allowed_projects_param(allowed_project_ids)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1395,21 +1395,25 @@ impl DeskDb {
     pub fn list_recorded_provider_sessions(
         &self,
         provider_id: &str,
+        allowed_project_ids: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<RecordedProviderSession>, DbError> {
         let normalized = normalize_provider_id(provider_id);
         let max_rows = i64::try_from(limit.max(1)).unwrap_or(500);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, title, resume_token, status
                  FROM sessions
                  WHERE LOWER(provider) = LOWER(?1)
                    AND resume_token IS NOT NULL
                    AND TRIM(resume_token) != ''
+                   AND {}
                  ORDER BY created_at DESC
                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![normalized, max_rows], |row| {
+                in_allowed_projects("project_id", 3)
+            ))?;
+            let allowed = allowed_projects_param(allowed_project_ids);
+            let rows = stmt.query_map(params![normalized, max_rows, allowed], |row| {
                 Ok(RecordedProviderSession {
                     session_id: row.get(0)?,
                     title: row.get(1)?,
@@ -1488,8 +1492,10 @@ impl DeskDb {
                 }
             }
             let mut inbox = 0i64;
-            let mut inbox_stmt =
-                conn.prepare("SELECT project_id FROM inbox_items WHERE status = 'open'")?;
+            let mut inbox_stmt = conn.prepare(&format!(
+                "SELECT {} FROM inbox_items WHERE status = 'open'",
+                row_or_session_project("inbox_items")
+            ))?;
             let inbox_rows = inbox_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
             for row in inbox_rows {
                 let project_id = row?;
@@ -5559,15 +5565,23 @@ pub(crate) fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> 
     allowed_project_ids.map(|ids| json!(ids).to_string())
 }
 
-pub(crate) fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+fn listed_in_param(project_expr: &str, param: usize) -> String {
     format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
 }
 
-pub(crate) fn projectless_or_in_allowed_projects(project_expr: &str, param: usize) -> String {
+pub(crate) fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+    listed_in_param(&format!("COALESCE(TRIM({project_expr}), '')"), param)
+}
+
+fn row_or_session_project(table: &str) -> String {
     format!(
-        "({} OR COALESCE(TRIM({project_expr}), '') = '')",
-        in_allowed_projects(project_expr, param)
+        "COALESCE(NULLIF(TRIM({table}.project_id), ''), \
+         (SELECT project_id FROM sessions WHERE sessions.id = {table}.session_id))"
     )
+}
+
+pub(crate) fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
+    in_allowed_projects(&row_or_session_project(table), param)
 }
 
 pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
@@ -5578,15 +5592,37 @@ pub(crate) fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
 }
 
 pub(crate) fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
-    in_allowed_projects(
-        &format!("(SELECT project_id FROM sessions WHERE id = {session_expr})"),
+    listed_in_param(
+        &format!(
+            "(SELECT COALESCE(TRIM(project_id), '') FROM sessions WHERE sessions.id = {session_expr})"
+        ),
         param,
+    )
+}
+
+fn usage_owner_project(ledger: &str, allowed_param: usize) -> String {
+    format!(
+        "COALESCE(\
+           NULLIF(NULLIF(TRIM({ledger}.project_id), ''), 'unassigned'), \
+           (SELECT NULLIF(TRIM(owner.project_id), '') FROM sessions owner \
+            WHERE owner.id = {ledger}.session_id), \
+           (SELECT flag.value FROM p4_room_members member \
+            JOIN desk_flags flag ON flag.key = 'bot_project_id:' || member.bot_id \
+            WHERE {ledger}.session_id = 'room:' || member.room_id \
+              AND flag.value NOT IN (SELECT value FROM json_each(?{allowed_param})) LIMIT 1), \
+           (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || CASE \
+              WHEN {ledger}.role LIKE 'bot:%' \
+                THEN substr({ledger}.role, 5, instr(substr({ledger}.role, 5) || ':', ':') - 1) \
+              WHEN {ledger}.session_id LIKE 'bot:%' \
+                THEN substr({ledger}.session_id, 5, instr(substr({ledger}.session_id, 5) || ':', ':') - 1) \
+              END))"
     )
 }
 
 fn automation_run_in_allowed_projects(param: usize) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+        "(EXISTS (SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL}))
+           OR '' IN (SELECT value FROM json_each(?{param})))
          AND NOT EXISTS (
            SELECT 1 FROM ({AUTOMATION_RUN_PROJECTS_SQL})
            WHERE id NOT IN (SELECT value FROM json_each(?{param}))
@@ -5597,15 +5633,12 @@ fn automation_run_in_allowed_projects(param: usize) -> String {
 fn push_allowed_projects_clause(
     clauses: &mut Vec<String>,
     args: &mut Vec<SqlValue>,
-    project_expr: &str,
+    project_expr: impl FnOnce(usize) -> String,
     allowed_project_ids: Option<&[String]>,
 ) {
-    if let Some(allowed) = allowed_project_ids {
-        args.push(SqlValue::Text(json!(allowed).to_string()));
-        clauses.push(format!(
-            "{project_expr} IN (SELECT value FROM json_each(?{}))",
-            args.len()
-        ));
+    if let Some(allowed) = allowed_projects_param(allowed_project_ids) {
+        args.push(SqlValue::Text(allowed));
+        clauses.push(in_allowed_projects(&project_expr(args.len()), args.len()));
     }
 }
 
@@ -5637,7 +5670,12 @@ fn build_usage_where(
             clauses.push(format!("project_id = ?{}", args.len()));
         }
     }
-    push_allowed_projects_clause(&mut clauses, &mut args, "project_id", allowed_project_ids);
+    push_allowed_projects_clause(
+        &mut clauses,
+        &mut args,
+        |param| usage_owner_project("usage_ledger", param),
+        allowed_project_ids,
+    );
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
@@ -5733,7 +5771,7 @@ fn build_af_run_usage_where(
     push_allowed_projects_clause(
         &mut clauses,
         &mut args,
-        "COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), ''))",
+        |param| usage_owner_project("u", param),
         allowed_project_ids,
     );
     (format!("WHERE {}", clauses.join(" AND ")), args)

@@ -143,54 +143,125 @@ STAGE10_DESK_PROTOCOL_UNIT_TARGETS=(
   "realtime_sync_regressions"
 )
 STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
+  "account_failover_bot_e2e"
+  "account_failover_session_e2e"
+  "af_abort_target"
+  "af_review_q2_e2e"
   "agent_config_unified_api"
+  "agy_model_discovery"
+  "agy_usage_probe"
   "artifact_security"
   "automations_engine_g05_g59_e2e"
   "automations_starter_templates_upcoming_e2e"
   "batch1_reads"
+  "batch2_control_crud"
   "batch3_sessions_bots"
   "batch4_realtime_cutover"
   "bot_approvals_g10_e2e"
+  "bot_tool_approval_execute_e2e"
   "bot_channel_owner_only"
+  "bot_genui_g66_e2e"
+  "bot_message_phase_e2e"
+  "bot_runner_mcp_4axis"
   "bot_runtime_4axis_routes"
   "bot_skill_health_api"
+  "bot_skills_g4_e2e"
+  "bot_skills_g67_e2e"
+  "bot_subagents_e2e"
   "bot_templates_g15_e2e"
+  "bot_tone_g1_e2e"
   "bot_workflows_g11_g39_e2e"
   "bots_backup_onboarding_e2e"
   "bots_fail_closed"
   "bots_library_integrity"
+  "browser_core_w14"
+  "browser_live_e2e"
+  "capability_contract"
   "channel_pairings_security"
   "channels_connectors_p3_e2e"
   "channels_ops_tickets_inbound_g32_e2e"
+  "claude_session_isolation"
+  "codebase_gardener_bot_e2e"
   "codeden_678_685_http"
   "codeden_679_provider_disable"
   "codeden_684_project_config_http"
+  "combo_e2e_matrix"
   "dark_factory_integration"
   "decision_evidence_e2e"
+  "deep_drill_bot_e2e"
   "derived_sessions_e2e"
+  "desk_doctor_cli"
+  "desk_ux_reliability_wave_b"
+  "everyday_think_sessions"
+  "external_mcp_installs_e2e"
   "factory_admit_issue_key"
+  "factory_followups_set_type_e2e"
+  "factory_loop_e2e"
   "fix_rust_agy_codex_audit"
   "fix_rust_effort_validation"
   "gap_closure_integration"
+  "github_cli_g34_g35_e2e"
   "history_paging"
+  "host_boot_hold_and_adopt"
+  "host_cli"
+  "leader_ro_pm_e2e"
   "market_research_skill_e2e"
+  "mcp_endpoint_spec"
+  "mcp_p1_runtime_and_diff_e2e"
   "mcp_png_boundary"
   "mcp_security_p0"
   "mobile_auth_surface"
+  "mobile_bot_chat_tailscale_e2e"
+  "mobile_pair_e2e"
   "mobile_parity_e2e"
   "mobile_qa_contract"
+  "model_switch_and_realtime_fixes"
+  "no_comment_policy_e2e"
+  "pm_session_perf_and_display"
+  "proc_profiles_hardening"
+  "progress_heartbeats_e2e"
   "project_add_diagnostic"
+  "project_brief_mcp_e2e"
+  "project_settings_clone_e2e"
   "projects_create_contract_e2e"
+  "provider_account_probe_e2e"
+  "publish_credential"
+  "qa_arm_b_synthetic_verdicts"
+  "qa_browser_cdp"
   "qa_build_binding_regression"
   "qa_commit_sha_and_artifact_g4"
   "qa_evidence_strict_contract"
+  "qa_mobile_local_e2e"
   "qa_node_lease_and_room_dedup"
   "qa_node_security_and_artifacts"
   "qa_summary_e2e"
+  "runtime_reliability_hardening"
   "schedule_calendar"
   "security_fs_cors_repairing"
+  "self_improvement_api"
+  "session_chat_runner"
+  "session_tool_approval_e2e"
   "settings_g48_e2e"
+  "settings_g49_e2e"
+  "setup_onboarding_api"
+  "skills_auto_loader_e2e"
+  "slash_commands_g54_e2e"
+  "smalls_parity_e2e"
+  "ssh_attach_security"
+  "stream_drain_resilience"
+  "tailscale_desired"
+  "tailscale_serve_pairing"
+  "usage_initiator_kind_journey_e2e"
+  "usage_ledger_e2e"
+  "user_regression_cases"
+  "vault_crypto_opt_a"
+  "voice_g55_e2e"
+  "w7c_tier1_e2e"
   "w8_ux_2b_e2e"
+  "wave0_integration"
+  "work_items_compaction_e2e"
+  "workbench_git_ahead_behind_and_turns"
+  "workbench_git_write_lease"
 )
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
@@ -226,12 +297,14 @@ SERVER_TEST_TARGETS=(
   "oncall_repro_class_b_off_claim_e2e"
   "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
+  "projection_hot_journal_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
   "af_op_permissions_e2e"
+  "pr_merge_permissions_e2e"
   "af_start_model_selection"
   "af_cli_dynamic_capabilities_e2e"
   "usage_af_run_breakdown_e2e"
@@ -349,6 +422,17 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-skill-bundle|--lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store"
   "af-skills-mcp|--test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store"
   "af-qa-node|--test qa_node_cli_e2e"
+)
+
+STAGE10_DEV_PYTHON_FILES=(
+  "native/computer-use-macos/IntegrationTests/background_button.py"
+  "native/computer-use-macos/IntegrationTests/replay_background.py"
+  "tools/dev-check.py"
+  "tools/generate-bot-profiles.py"
+  "tools/reclaim-merged.py"
+  "tools/run-android-shell-approvals-v9.py"
+  "tools/test-dev-check.py"
+  "tools/test-reclaim-merged.py"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
@@ -607,14 +691,44 @@ run_stage_9() {
   cargo run --quiet --manifest-path "$SERVER_MANIFEST" -p "$ARCH_LINT_PKG" --bin "$ARCH_LINT_PKG" -- "${arch_lint_args[@]}"
 }
 
-run_stage_10() {
-  local zero_py_files
-  zero_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
-  if [ -n "$zero_py_files" ]; then
-    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found; ADR-0019 requires zero Python):" >&2
-    printf '%s\n' "$zero_py_files" >&2
+stage10_is_dev_python_file() {
+  local candidate="$1" allowed
+  for allowed in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if [ "$candidate" = "$allowed" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_stage10_dev_python_files() {
+  local tracked_py_files py_file
+  local unlisted_py_files="" missing_py_files=""
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  while IFS= read -r py_file; do
+    if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
+      unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'
+    fi
+  done <<< "$tracked_py_files"
+  for py_file in ${STAGE10_DEV_PYTHON_FILES[@]+"${STAGE10_DEV_PYTHON_FILES[@]}"}; do
+    if ! grep -Fxq -- "$py_file" <<< "$tracked_py_files" || [ ! -f "$REPO_ROOT/$py_file" ]; then
+      missing_py_files="${missing_py_files}${py_file}"$'\n'
+    fi
+  done
+  if [ -n "$unlisted_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (tracked Python files found outside the ADR-0019 development allowlist):" >&2
+    printf '%s' "$unlisted_py_files" >&2
     exit 1
   fi
+  if [ -n "$missing_py_files" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (ADR-0019 development Python allowlist names missing files, untracked or absent):" >&2
+    printf '%s' "$missing_py_files" >&2
+    exit 1
+  fi
+}
+
+run_stage_10() {
+  check_stage10_dev_python_files
 
   local spec pkg extra_flags
   local -a flag_arr

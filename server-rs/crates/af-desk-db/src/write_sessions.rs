@@ -628,6 +628,27 @@ pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
+impl DeskDb {
+    pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
+        let folders = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, path FROM projects \
+                 UNION SELECT project_id, worktree_path FROM sessions \
+                 WHERE project_id IS NOT NULL AND worktree_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(folders
+            .into_iter()
+            .filter(|(_, folder)| project_path_covers_cwd(folder, candidate))
+            .max_by_key(|(_, folder)| Path::new(folder).components().count())
+            .map(|(project_id, _)| project_id))
+    }
+}
+
 pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
@@ -1499,7 +1520,7 @@ fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn derive_first_line_title(text: &str) -> Option<String> {
+pub fn derive_first_line_title(text: &str) -> Option<String> {
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let truncated = crate::validation::truncate_utf8_chars(first_line, 72).trim_end();
     (!truncated.is_empty()).then(|| truncated.to_string())
@@ -1629,7 +1650,7 @@ pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
     }
 }
 
-pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
+pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
     match raw {
         Value::Null => None,
         Value::String(s) => {
@@ -2885,7 +2906,7 @@ impl DeskDb {
                 }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5, \
+                     status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
                      worktree_retire_state = CASE WHEN ?6 = 0 AND worktree_retire_state = 'pending' THEN 'idle' ELSE worktree_retire_state END \
                      WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
@@ -3454,11 +3475,10 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
-                    record_dropped_turns(tx, &sid, &now)?;
                     let last_open_turn: Option<(String, String)> = tx
                         .query_row(
                             "SELECT id, thread_id FROM turns \
-                             WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                             WHERE session_id = ?1 AND status IN ('running', 'starting') \
                              ORDER BY started_at DESC, rowid DESC LIMIT 1",
                             [&sid],
                             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3466,12 +3486,17 @@ impl DeskDb {
                         .optional()?;
                     tx.execute(
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
-                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                         WHERE session_id = ?1 AND status IN ('running', 'starting')",
                         params![sid, now],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     tx.execute(
-                        "UPDATE sessions SET status = 'idle', resume_token = NULL, updated_at = ?2 WHERE id = ?1",
+                        "UPDATE sessions SET \
+                         status = CASE \
+                         WHEN status != 'idle' \
+                         AND EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'queued') THEN 'queued' \
+                         ELSE 'idle' END, \
+                         resume_token = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
                     let anchor_key = format!("session_resume_anchor:{sid}");
@@ -3525,7 +3550,7 @@ impl DeskDb {
                         "threadId": eff_thread_id,
                         "turnId": turn_id_val,
                         "itemId": Value::Null,
-                        "status": "idle"
+                        "status": updated.status
                     }));
                 }
 
@@ -5307,8 +5332,36 @@ impl DeskDb {
         resolution: Option<&Value>,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, None, status, resolution, allowed_project_ids)
+    }
+
+    pub fn dismiss_open_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("open"), "dismissed", None, allowed_project_ids)
+    }
+
+    pub fn reopen_dismissed_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("dismissed"), "open", None, allowed_project_ids)
+    }
+
+    fn update_inbox_items(
+        &self,
+        ids: &[String],
+        current: Option<&str>,
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
+        let current_status = current.map(str::to_string);
         let res_str = json_text(resolution);
         let now = now_iso();
         let resolved_at = if matches!(target_status.as_str(), "resolved" | "dismissed") {
@@ -5319,8 +5372,8 @@ impl DeskDb {
         let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
-             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND {}",
-            crate::read::projectless_or_in_allowed_projects("project_id", 6)
+             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
+            crate::read::row_or_session_in_allowed_projects("inbox_items", 7)
         );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -5328,7 +5381,15 @@ impl DeskDb {
                 for item_id in &owned_ids {
                     let changed = tx.execute(
                         &update_sql,
-                        params![item_id, target_status, res_str, resolved_at, now, allowed],
+                        params![
+                            item_id,
+                            target_status,
+                            res_str,
+                            resolved_at,
+                            now,
+                            current_status,
+                            allowed
+                        ],
                     )?;
                     if changed > 0 {
                         count += changed;
@@ -5360,7 +5421,7 @@ impl DeskDb {
                     &format!(
                         "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
                          resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
-                        crate::read::projectless_or_in_allowed_projects("project_id", 3)
+                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
                     ),
                     params![iid, now, allowed],
                 )?;
@@ -5499,7 +5560,7 @@ impl DeskDb {
                 "SELECT id, type, target, project_id, session_id, notice, created_at, delivered_at, not_before \
                  FROM notices WHERE (?1 IS NULL OR project_id = ?1) AND {} \
                  ORDER BY created_at DESC LIMIT 200",
-                crate::read::in_allowed_projects("project_id", 2)
+                crate::read::row_or_session_in_allowed_projects("notices", 2)
             ))?;
             let rows = stmt
                 .query_map(params![project_id, allowed], |r| {
@@ -6164,7 +6225,7 @@ mod tests {
 
     #[test]
     fn queued_owner_turn_drops_cancel_only_undelivered_inputs() {
-        for action in ["interrupt", "stop", "compact", "messages"] {
+        for action in ["interrupt", "stop", "messages"] {
             let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
             let (session, _) = db
                 .create_session(
@@ -7427,11 +7488,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_marks_open_turns_interrupted_and_preserves_completed_turns() {
+    fn compact_interrupts_the_running_turn_and_keeps_completed_and_queued_turns() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
             .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                &json!({ "provider": "first-seen-provider", "cwd": "/tmp/ws" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
@@ -7472,8 +7533,12 @@ mod tests {
         let compact = db
             .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
             .expect("compact session");
-        assert_eq!(compact["status"], "idle");
-        assert_eq!(db.get_session(&session.id).expect("session").status, "idle");
+        assert_eq!(compact["status"], "queued");
+        assert_eq!(compact["turnId"], running["turnId"]);
+        assert_eq!(
+            db.get_session(&session.id).expect("session").status,
+            "queued"
+        );
 
         let turns = db.list_turns(&session.id).expect("list turns");
         let status_for = |id: &str| {
@@ -7484,7 +7549,17 @@ mod tests {
         };
         assert_eq!(status_for(finished_id), Some(("completed", true)));
         assert_eq!(status_for(running_id), Some(("interrupted", true)));
-        assert_eq!(status_for(queued_id), Some(("interrupted", true)));
+        assert_eq!(status_for(queued_id), Some(("queued", false)));
+
+        let again = db
+            .append_session_turn_message(&session.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("compact a resting session");
+        assert!(again["turnId"].is_null(), "{again}");
+        let next = db
+            .next_queued_session_turn(&session.id)
+            .expect("next queued")
+            .expect("still queued");
+        assert_eq!(next.1, queued_id);
     }
 
     #[test]
@@ -8927,5 +9002,56 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bulk_dismiss_and_restore_leave_finished_notices_alone() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        db.with_conn(|conn| {
+            for (id, status) in [("open", "open"), ("done", "resolved"), ("gone", "dismissed")] {
+                conn.execute(
+                    "INSERT INTO inbox_items (id, kind, status, title, created_at, updated_at) VALUES (?1, 'message', ?2, ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                    [id, status],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = ["open", "done", "gone"].map(str::to_string);
+        let states = || ids.clone().map(|id| db.get_inbox_item(&id).unwrap().status);
+        let changed_ids = |after: i64| {
+            db.list_events_after(after, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "inbox.updated")
+                .map(|event| (event.seq, event.payload["id"].as_str().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(db.dismiss_open_inbox_items(&ids, None).unwrap(), 1);
+        assert_eq!(states(), ["dismissed", "resolved", "dismissed"]);
+        let dismissed = changed_ids(0);
+        assert_eq!(
+            dismissed
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
+
+        let after = dismissed.last().unwrap().0;
+        assert_eq!(
+            db.reopen_dismissed_inbox_items(&["open".into(), "done".into()], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(states(), ["open", "resolved", "dismissed"]);
+        assert_eq!(
+            changed_ids(after)
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
     }
 }

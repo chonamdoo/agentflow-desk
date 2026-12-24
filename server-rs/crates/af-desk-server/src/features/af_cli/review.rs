@@ -279,20 +279,25 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                 ctx,
             );
         }
-        let launch =
-            match super::cli::resolve_af_launch_for_probe(ctx.data_dir, &project_root, None, false)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(_) => {
-                    return crate::capability::unavailable_response(
-                        crate::capability::Capability::AfParallelReview,
-                        crate::capability::Reason::MissingDependency,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    );
-                }
-            };
+        let publish_isolation = super::cli::ctx_publish_credential(ctx).is_some();
+        let launch = match super::cli::resolve_af_launch_for_probe(
+            ctx.data_dir,
+            &project_root,
+            None,
+            publish_isolation,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return crate::capability::unavailable_response(
+                    crate::capability::Capability::AfParallelReview,
+                    crate::capability::Reason::MissingDependency,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        };
         let parallel_support = match ctx.server_state.as_deref() {
             Some(state) => {
                 let caps = state
@@ -302,7 +307,7 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
                         &project_root,
                         &launch.0,
                         launch.1.as_deref(),
-                        false,
+                        publish_isolation,
                     )
                     .await;
                 if caps.executable_path != launch.0 {

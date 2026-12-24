@@ -839,7 +839,9 @@ async fn dispatch_session_turn_action_locked(
 
     if is_control {
         env.state.bump_session_limit_retry_epoch(&sid);
-        cancel_active_turn(env.state, &sid);
+    }
+    let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
+    if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
     }
     let act = action.clone();
@@ -858,7 +860,7 @@ async fn dispatch_session_turn_action_locked(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
-        if is_control {
+        if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
         let (role_guard, turn_grant) = if is_control {
@@ -1292,6 +1294,16 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        if action == "compact" && stopped_a_turn {
+            crate::session_runner::drain_next_queued_turn(
+                env.db,
+                env.state,
+                env.realtime,
+                env.data_dir,
+                &sid,
+            )
+            .await;
+        }
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -1316,7 +1328,7 @@ async fn dispatch_session_turn_action_locked(
 
 fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
     match action {
-        "interrupt" | "stop" | "compact" | "message" | "send" | "respond" => true,
+        "interrupt" | "stop" | "message" | "send" | "respond" => true,
         "messages" => body
             .get("whenBusy")
             .and_then(Value::as_str)
@@ -1696,6 +1708,7 @@ async fn handle_home_project_request(
     let home_message_id = body_str(&body, "homeMessageId").map_or_else(new_uuid, str::to_string);
     let request_id = body_str(&body, "requestId").map_or_else(new_uuid, str::to_string);
     let sha = raw_sha256.clone();
+    let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
     let planned = run_db(ctx.db, move |db| {
         let registry = Registry::aliases(db)?;
         let resolution = match target_project_id {
@@ -1708,7 +1721,9 @@ async fn handle_home_project_request(
                     target_epoch: epoch,
                 })
             }
-            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default())?,
+            None => resolve_named_target(db, project_name.as_deref().unwrap_or_default(), |id| {
+                scope.allows(Some(id), &registry)
+            })?,
         };
         match resolution {
             TargetResolution::Exact(target) => {
@@ -3800,19 +3815,15 @@ pub async fn handle(
                     }
                 }
             }
-            let target = if rest == "dismiss" {
-                "dismissed"
-            } else {
-                "open"
-            };
+            let dismiss = rest == "dismiss";
             let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
             let res = run_db(ctx.db, move |db| {
-                db.mutate_inbox_items_in_projects(
-                    &ids,
-                    target,
-                    None,
-                    scope.allowed_in(db)?.as_deref(),
-                )
+                let allowed = scope.allowed_in(db)?;
+                if dismiss {
+                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())
+                } else {
+                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())
+                }
             })
             .await;
             return Some(match res {
@@ -3942,6 +3953,32 @@ async fn handle_session_switch_account(
     sid: String,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let verify_mobile = || {
+        if ctx.actor != "mobile:standard" {
+            return Ok(None);
+        }
+        ctx.bearer_token
+            .and_then(|token| ctx.b2.verify_cds_token(token))
+            .filter(|v| v.scope == "mobile:standard")
+            .map(Some)
+            .ok_or_else(|| {
+                Box::new(ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Missing or invalid mobile session token",
+                ))
+            })
+    };
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile sessions cannot switch accounts",
+        );
+    }
+    if let Err(response) = verify_mobile() {
+        return *response;
+    }
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -4055,29 +4092,6 @@ async fn handle_session_switch_account(
         );
     }
 
-    let mobile_verified = if ctx.actor == "mobile:readonly" {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Read-only mobile sessions cannot switch accounts",
-        );
-    } else if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        None
-    };
-
     let switch_lock = ctx.state.session_switch_lock(&sid);
     let Ok(_switch_guard) = switch_lock.try_lock() else {
         return account_switch_blocked_response(
@@ -4106,21 +4120,9 @@ async fn handle_session_switch_account(
     {
         return account_switch_blocked_response(ctx, "turn_running", "A turn is already active");
     }
-    let mobile_verified = if ctx.actor == "mobile:standard" {
-        let Some(verified) = ctx
-            .bearer_token
-            .and_then(|token| ctx.b2.verify_cds_token(token))
-            .filter(|v| v.scope == "mobile:standard")
-        else {
-            return ctx.err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid mobile session token",
-            );
-        };
-        Some(verified)
-    } else {
-        mobile_verified
+    let mobile_verified = match verify_mobile() {
+        Ok(verified) => verified,
+        Err(response) => return *response,
     };
 
     let effort = if body.get("effort").is_some() || body.get("model").is_some() {
@@ -5258,7 +5260,7 @@ async fn handle_orchestration(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
-            let (mut orch, mut pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             let mut notices =
@@ -5273,7 +5275,6 @@ async fn handle_orchestration(
                 conflicts::public_record(&registry, row);
             }
             if scope.is_restricted() {
-                orch = None;
                 pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({
@@ -5292,11 +5293,10 @@ async fn handle_orchestration(
     if sub == "/roles" && *method == Method::GET {
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            let (mut orch, mut pms) = db.role_session_refs()?;
+            let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
             registry.public_keys(&mut pms);
             if scope.is_restricted() {
-                orch = None;
                 pms.retain(|pid, _| scope.allows(Some(pid), &registry));
             }
             Ok(json!({ "orchestrator": orch, "pms": pms }))
@@ -5738,6 +5738,14 @@ mod tests {
         );
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
+        let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
+        *b3.test_provider_exec_env.lock().expect("exec env") =
+            Some(crate::providers::drivers::TestProviderExecEnv {
+                bin_dir: no_cli.clone(),
+                home_dir: no_cli,
+                child_env: std::collections::BTreeMap::new(),
+                stripped_env_prefixes: Vec::new(),
+            });
         let empty_body = b"{}";
         let compact_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -5768,10 +5776,11 @@ mod tests {
         assert_eq!(compact_resp.status(), StatusCode::OK);
         let turns_after_compact = db.list_turns(&session.id).expect("turns after compact");
         assert!(
-            turns_after_compact
-                .iter()
-                .all(|t| t.status == "interrupted" && t.completed_at.is_some()),
-            "compact must mark interrupted open turns as 'interrupted', got: {turns_after_compact:?}"
+            turns_after_compact.iter().all(|t| {
+                (t.id == running_id && t.status == "interrupted" && t.completed_at.is_some())
+                    || (t.id == queued_id && t.status != "interrupted")
+            }),
+            "compact must interrupt only the running turn, got: {turns_after_compact:?}"
         );
 
         let (mut idle_session, _) = db
@@ -6329,7 +6338,60 @@ mod tests {
 
         let existing_msg_path = format!("/sessions/{}/messages", session.id);
         let switch_path = format!("/sessions/{}/switch-account", session.id);
-        for bearer in [None, Some("cds_revoked_r6_token")] {
+        let post = async |path: &str, payload: &[u8], bearer: Option<&str>| {
+            let ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &dir,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: "mobile:standard",
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: bearer,
+                raw_query: None,
+                body: payload,
+            };
+            let resp = super::handle(&Method::POST, path, &ctx)
+                .await
+                .expect("handled");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+            (status, parsed)
+        };
+        let issued =
+            b2.issue_pair_code("localhost".into(), "test".into(), "mobile:standard".into());
+        let phone = b2
+            .exchange_pair_code(crate::routes_batch2::PairExchangeInput {
+                code: issued.code,
+                device_name: "phone".into(),
+                platform: Some("ios".into()),
+                requested_scope: None,
+                env: Some(issued.environment_id),
+                host: Some(issued.bound_host),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("pair");
+        let (status, parsed) = post(&switch_path, &[], Some(&phone.session_token)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{parsed}");
+        assert_eq!(parsed["error"]["code"], "account_auto_switch_forbidden");
+        assert!(b2.revoke_device(&phone.session_id));
+
+        for bearer in [
+            None,
+            Some("cds_revoked_r6_token"),
+            Some(phone.session_token.as_str()),
+        ] {
             let routes: [(&str, &[u8]); 5] = [
                 ("/sessions", &create_body),
                 ("/sessions/nonexistent-session-id/messages", &msg_body),
@@ -6341,35 +6403,12 @@ mod tests {
                 (switch_path.as_str(), &[]),
             ];
             for (path, payload) in routes {
-                let ctx = Batch3Context {
-                    model_discovery: &model_discovery,
-                    db: &db,
-                    b2: &b2,
-                    state: &b3,
-                    realtime: &b4,
-                    data_dir: &dir,
-                    host_state: &host_state,
-                    ingress_mode: &ingress,
-                    actor: "mobile:standard",
-                    install_token: "tok",
-                    version: "0.1.0",
-                    port: 0,
-                    csp_host: None,
-                    skip_csp: true,
-                    bearer_token: bearer,
-                    raw_query: None,
-                    body: payload,
-                };
-                let resp = super::handle(&Method::POST, path, &ctx)
-                    .await
-                    .expect("handled");
+                let (status, parsed) = post(path, payload, bearer).await;
                 assert_eq!(
-                    resp.status(),
+                    status,
                     StatusCode::UNAUTHORIZED,
-                    "path={path} bearer={bearer:?}"
+                    "path={path} bearer={bearer:?} body={parsed}"
                 );
-                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-                let parsed: Value = serde_json::from_slice(&bytes).expect("json");
                 assert_eq!(
                     parsed["error"]["code"], "unauthorized",
                     "path={path} body={parsed}"

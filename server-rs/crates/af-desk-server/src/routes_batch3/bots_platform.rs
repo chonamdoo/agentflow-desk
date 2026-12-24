@@ -5204,9 +5204,12 @@ pub async fn handle(
             let rid = run_id.to_string();
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                    db.get_workflow_run_bot_id(&rid)
-                })? {
+                if !crate::mobile_project_scope::owner_bot_in_scope(
+                    db,
+                    &scope,
+                    af_desk_db::BotOwned::WorkflowRun,
+                    &rid,
+                )? {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "workflow_run_not_found",
                         message: format!("Workflow run '{rid}' not found"),
@@ -5270,7 +5273,26 @@ pub async fn handle(
         && *method == Method::GET
     {
         let bid = blob_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_tool_output_blob(&bid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let blob = db.get_tool_output_blob(&bid)?;
+            if scope.is_restricted() {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                let owners = crate::mobile_project_scope::ForeignOwners::new(db, &aliases, &scope);
+                let visible = match db.tool_output_owner(&bid)? {
+                    Some(owner) => !owners.named_in(&owner)?,
+                    None => false,
+                };
+                if !visible {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "blob_not_found",
+                        message: format!("No tool output blob {}", bid.trim()),
+                    });
+                }
+            }
+            Ok(blob)
+        })
+        .await;
         return Some(match res {
             Ok(blob) => json_response_opts(StatusCode::OK, &blob, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -5523,21 +5545,32 @@ async fn handle_bot_subroute(
         && *method == Method::POST
     {
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
             ctx.actor.to_string()
         };
         let res = run_db(ctx.db, move |db| {
-            db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            if approver_is_owner {
+                db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
+            } else {
+                db.approve_bot_approval_only_unsigned(&bot_id, &approval_id, &actor)
+            }
         })
         .await;
         return Some(match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -5584,6 +5617,7 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let approver_is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let actor = if ctx.actor.trim().is_empty() {
             "local-human".to_string()
         } else {
@@ -5593,7 +5627,7 @@ async fn handle_bot_subroute(
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();
         let res = run_db(ctx.db, move |db| {
-            db.consume_bot_approval_cas(ConsumeBotApprovalInput {
+            let input = ConsumeBotApprovalInput {
                 bot_id: &bot_id,
                 approval_id: &approval_id,
                 decision: &decision,
@@ -5603,7 +5637,12 @@ async fn handle_bot_subroute(
                 expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
                 actor: &actor,
-            })
+            };
+            if approver_is_owner {
+                db.consume_bot_approval_cas(input)
+            } else {
+                db.consume_bot_approval_cas_unsigned(input)
+            }
         })
         .await;
         return Some(match res {
@@ -5622,10 +5661,16 @@ async fn handle_bot_subroute(
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
-            Err(af_desk_db::DbError::Conflict {
-                code: "approval_bot_mismatch",
-                ..
-            }) => ctx.err(
+            Err(
+                af_desk_db::DbError::Conflict {
+                    code: "approval_bot_mismatch",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "approval_not_found",
+                    ..
+                },
+            ) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
                 "Approval not found",
@@ -7184,9 +7229,12 @@ async fn handle_bot_subroute(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
-            if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                db.get_bot_tool_call_bot_id(&cid)
-            })? {
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::ToolCall,
+                &cid,
+            )? {
                 return Err(af_desk_db::DbError::NotFound {
                     code: "tool_receipt_not_found",
                     message: format!("Tool receipt not found for callId {cid}"),
@@ -7212,9 +7260,12 @@ async fn handle_bot_subroute(
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let _ = db.get_bot(&bid)?;
-            if !crate::mobile_project_scope::owner_bot_in_scope(db, &scope, |db| {
-                db.get_bot_run_bot_id(&rid)
-            })? {
+            if !crate::mobile_project_scope::owner_bot_in_scope(
+                db,
+                &scope,
+                af_desk_db::BotOwned::Run,
+                &rid,
+            )? {
                 return Err(af_desk_db::DbError::NotFound {
                     code: "bot_run_not_found",
                     message: format!("Bot run {rid} not found"),
@@ -8533,11 +8584,16 @@ mod tests {
             .expect("payloadSha256")
             .to_string();
         let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
+        let action_class = gate["actionClass"]
+            .as_str()
+            .expect("actionClass")
+            .to_string();
 
         assert!(
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8561,7 +8617,7 @@ mod tests {
             data_dir: &data_dir,
             host_state: &host_state,
             ingress_mode: &ingress,
-            actor: "owner-human",
+            actor: "desktop_owner:local-human",
             install_token: "tok",
             version: "0.1.0",
             port: 0,
@@ -8579,12 +8635,13 @@ mod tests {
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         let body: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(body["status"], "approved");
-        assert_eq!(body["approvedBy"], "owner-human");
+        assert_eq!(body["approvedBy"], "desktop_owner:local-human");
 
         let consumed = db
             .consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",
@@ -8596,6 +8653,7 @@ mod tests {
             db.consume_approved_bot_approval_once(
                 "bot-apr",
                 &approval_id,
+                &action_class,
                 &payload_sha,
                 policy_epoch,
                 "bot-runtime",

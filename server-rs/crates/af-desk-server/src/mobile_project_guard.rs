@@ -1,12 +1,15 @@
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 
 use af_desk_db::conversation_recall::ERR_CROSS_SCOPE_RECALL_FORBIDDEN;
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::request::Parts;
 use http::{Method, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
+use serde_json::{Value, json};
 
 use crate::approved_recall::{
     RecallProjectScope, RecallScope, recall_scope_for_bearer, recall_scope_for_request,
@@ -14,11 +17,15 @@ use crate::approved_recall::{
 };
 use crate::auth::try_decode_uri_component;
 use crate::features::read_api::registry::Registry;
+use crate::http1::{BoxBody, boxed_response};
 use crate::mobile_project_scope::{
-    Binding, MobileReadScopePolicy, bot_binding, classify_mobile_read_route, project_binding,
-    room_binding, session_binding,
+    Binding, ForeignOwners, MobileReadScopePolicy, bot_binding, classify_mobile_read_route,
+    project_binding, room_binding, session_binding,
 };
-use crate::routes_batch1::run_db;
+use crate::mobile_project_writes::{
+    Refusal, WriteCheck, foreign_write_refusal, is_fixed_path_word,
+};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_error_opts;
@@ -54,20 +61,83 @@ pub(crate) fn mobile_session_scope(
     recall_scope_for_bearer(actor, bearer, verify)
 }
 
+pub(crate) fn actor_read_scope(actor: &str) -> RecallProjectScope {
+    read_scope(&mobile_session_scope(actor, None, |_| None))
+}
+
 pub(crate) struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
+    pub body: &'a Bytes,
     pub actor: &'a str,
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
     pub b2: &'a Batch2State,
+    pub data_dir: Option<&'a Path>,
+    pub starts_held: bool,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
 }
 
+impl GuardedRequest<'_> {
+    fn deny(&self, refusal: &Refusal) -> Box<Response<Full<Bytes>>> {
+        Box::new(json_error_opts(
+            refusal.status,
+            refusal.code,
+            &refusal.message,
+            self.csp_host,
+            self.skip_csp,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Authorized {
+    pub scope: RecallProjectScope,
+    pub strip_foreign_items: bool,
+    missing: Option<Refusal>,
+}
+
+impl Authorized {
+    pub(crate) fn missing_answer(
+        &self,
+        csp_host: Option<&str>,
+        skip_csp: bool,
+    ) -> Option<Response<Full<Bytes>>> {
+        self.missing.as_ref().map(|refusal| {
+            json_error_opts(
+                refusal.status,
+                refusal.code,
+                &refusal.message,
+                csp_host,
+                skip_csp,
+            )
+        })
+    }
+}
+
+fn pass(
+    scope: RecallProjectScope,
+    strip_foreign_items: bool,
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+    Ok(Authorized {
+        scope,
+        strip_foreign_items,
+        missing: None,
+    })
+}
+
+pub(crate) fn is_project_scoped(parts: &Parts, actor: &str, b2: &Batch2State) -> bool {
+    let presented = crate::auth::presented_bearer(parts);
+    mobile_session_scope(actor, presented.as_deref(), |token| {
+        b2.verify_cds_token(token)
+    })
+    .is_ok_and(|scope| scope.is_restricted())
+}
+
 pub(crate) async fn authorize(
     req: GuardedRequest<'_>,
-) -> Result<RecallProjectScope, Box<Response<Full<Bytes>>>> {
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let presented = crate::auth::presented_bearer(req.parts);
     let scope = mobile_session_scope(req.actor, presented.as_deref(), |token| {
         req.b2.verify_cds_token(token)
@@ -81,17 +151,8 @@ pub(crate) async fn authorize(
     })
     .map_err(|err| Box::new(err.into_response(req.csp_host, req.skip_csp)))?;
     if !scope.is_restricted() || !req.path.starts_with("/api/") {
-        return Ok(scope);
+        return pass(scope, false);
     }
-    let deny = |status, code, message: &str| {
-        Box::new(json_error_opts(
-            status,
-            code,
-            message,
-            req.csp_host,
-            req.skip_csp,
-        ))
-    };
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     let policy = classify_mobile_read_route(req.path).map(|entry| entry.policy);
     let denied = match policy {
@@ -102,32 +163,125 @@ pub(crate) async fn authorize(
         Some(_) => false,
     };
     if denied {
-        return Err(deny(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "This endpoint is not permitted for a project-scoped mobile session.",
-        ));
+        return Err(req.deny(&Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
+            message: "This endpoint is not permitted for a project-scoped mobile session."
+                .to_string(),
+        }));
     }
+    let mut authorized = authorize_resource(&req, scope, policy, is_read).await?;
+    if !is_read
+        && !handler_refuses_every_restricted_phone(&req)
+        && let Some(missing) = refuse_foreign_write(&req, &authorized.scope).await?
+    {
+        authorized.missing = Some(missing);
+    }
+    Ok(authorized)
+}
+
+fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
+    req.parts.method == Method::POST && matches!(req.path, "/api/projects" | "/api/projects/clone")
+}
+
+async fn refuse_foreign_write(
+    req: &GuardedRequest<'_>,
+    scope: &RecallProjectScope,
+) -> Result<Option<Refusal>, Box<Response<Full<Bytes>>>> {
+    let Some(db) = req.db else {
+        return Ok(None);
+    };
+    let starts_held = req.starts_held;
+    let quote_scope = scope.clone();
+    let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
+    let query = json!(parse_query_map(req.parts.uri.query()));
+    let check = run_db(db, move |db| {
+        foreign_write_refusal(db, &scope, &path, query, &body, starts_held)
+    })
+    .await;
+    match check {
+        Ok(WriteCheck::Allowed) => Ok(None),
+        Ok(WriteCheck::Missing(refusal)) => Ok(Some(refusal)),
+        Ok(WriteCheck::Refused(refusal)) => Err(req.deny(&refusal)),
+        Ok(WriteCheck::QuotedCreate {
+            project_id,
+            refusal,
+        }) => Err(quote_gate_answer(req, db, quote_scope, project_id)
+            .await
+            .unwrap_or_else(|| req.deny(&refusal))),
+        Err(_) => Err(req.deny(&scope_unknown())),
+    }
+}
+
+async fn quote_gate_answer(
+    req: &GuardedRequest<'_>,
+    db: &Arc<DeskDb>,
+    scope: RecallProjectScope,
+    project_id: String,
+) -> Option<Box<Response<Full<Bytes>>>> {
+    let data_dir = req.data_dir?.to_path_buf();
+    let actor = req.actor.to_string();
+    let mut body = serde_json::from_slice::<Value>(req.body).ok()?;
+    let answer = run_db(db, move |db| {
+        Ok(
+            crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
+                db,
+                &data_dir,
+                &actor,
+                &scope,
+                Some(&project_id),
+                true,
+                &mut body,
+            )
+            .err(),
+        )
+    })
+    .await
+    .ok()??;
+    Some(Box::new(answer.into_response(req.csp_host, req.skip_csp)))
+}
+
+fn scope_unknown() -> Refusal {
+    Refusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "internal_error",
+        message: "The project scope of this request could not be checked.".to_string(),
+    }
+}
+
+async fn authorize_resource(
+    req: &GuardedRequest<'_>,
+    scope: RecallProjectScope,
+    policy: Option<MobileReadScopePolicy>,
+    is_read: bool,
+) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
     let must_be_visible = policy == Some(MobileReadScopePolicy::ProjectScopedResource);
     if (is_read && !must_be_visible) || (!is_read && handler_checks_write_scope(req.path)) {
-        return Ok(scope);
+        return pass(scope, is_orchestrator_path(req.path));
     }
     let Some(resource) = BoundResource::from_path(req.path) else {
-        return Ok(scope);
+        return pass(scope, is_orchestrator_path(req.path));
     };
+    let is_shared = matches!(resource, BoundResource::Bot(_) | BoundResource::Room(_));
     let quote_gated = is_quote_gated_path(req.path, is_read);
-    let (status, code, message) = if quote_gated {
-        (
-            StatusCode::FORBIDDEN,
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-            "This session is not permitted to access this conversation.".to_string(),
-        )
+    let answers_missing = !is_fixed_path_word(resource.id()) && !is_session_git_path(req.path);
+    let refusal = if quote_gated {
+        Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+            message: "This session is not permitted to access this conversation.".to_string(),
+        }
+    } else if !is_read && is_session_git_path(req.path) {
+        Refusal {
+            status: StatusCode::FORBIDDEN,
+            code: "project_forbidden",
+            message: "This session is not permitted to access this project.".to_string(),
+        }
     } else {
-        let (code, message) = resource.not_found();
-        (StatusCode::NOT_FOUND, code, message)
+        resource.not_found()
     };
     let Some(db) = req.db else {
-        return Err(deny(status, code, &message));
+        return Err(req.deny(&refusal));
     };
     let check_scope = scope.clone();
     let binding = run_db(db, move |db| {
@@ -135,15 +289,24 @@ pub(crate) async fn authorize(
     })
     .await;
     match binding {
-        Ok(Binding::Visible) => Ok(scope),
-        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(scope),
-        Ok(_) => Err(deny(status, code, &message)),
-        Err(_) => Err(deny(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The project scope of this request could not be checked.",
-        )),
+        Ok(Binding::Visible) => pass(scope, is_shared),
+        Ok(Binding::Projectless) => pass(scope, true),
+        Ok(Binding::Missing) if !is_read && !quote_gated => Ok(Authorized {
+            scope,
+            strip_foreign_items: false,
+            missing: answers_missing.then_some(refusal),
+        }),
+        Ok(_) => Err(req.deny(&refusal)),
+        Err(_) => Err(req.deny(&scope_unknown())),
     }
+}
+
+fn is_session_git_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "sessions", _, "git", "commit" | "push"]
+    )
 }
 
 fn handler_checks_write_scope(path: &str) -> bool {
@@ -153,6 +316,47 @@ fn handler_checks_write_scope(path: &str) -> bool {
         ["", "api", "sessions", _, "switch-account"]
             | ["", "api", "bots", _, "result-checklists", ..]
     )
+}
+
+fn is_orchestrator_path(path: &str) -> bool {
+    path.strip_prefix("/api/orchestration/orchestrator")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+pub(crate) async fn strip_foreign_items(
+    db: Option<&Arc<DeskDb>>,
+    scope: RecallProjectScope,
+    response: Response<BoxBody>,
+) -> Result<Response<BoxBody>, std::io::Error> {
+    let is_json = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let (true, true, Some(db)) = (is_json, response.status().is_success(), db) else {
+        return Ok(response);
+    };
+    let (mut parts, body) = response.into_parts();
+    let raw = body
+        .collect()
+        .await
+        .map_err(std::io::Error::other)?
+        .to_bytes();
+    let filtered = run_db(db, move |db| {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&raw) else {
+            return Ok(raw);
+        };
+        let aliases = Registry::aliases(db)?;
+        ForeignOwners::new(db, &aliases, &scope).strip_response(&mut body)?;
+        Ok(Bytes::from(body.to_string()))
+    })
+    .await
+    .map_err(|_| std::io::Error::other("The project scope of this response is unknown"))?;
+    parts.headers.remove(CONTENT_LENGTH);
+    Ok(boxed_response(Response::from_parts(
+        parts,
+        Full::new(filtered),
+    )))
 }
 
 fn is_quote_gated_path(path: &str, is_read: bool) -> bool {
@@ -165,7 +369,7 @@ fn is_quote_gated_path(path: &str, is_read: bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BoundResource {
+pub(crate) enum BoundResource {
     Project(String),
     Session(String),
     Bot(String),
@@ -203,34 +407,34 @@ impl BoundResource {
         }
     }
 
-    fn not_found(&self) -> (&'static str, String) {
-        match self {
+    fn id(&self) -> &str {
+        let (Self::Project(id) | Self::Session(id) | Self::Bot(id) | Self::Room(id)) = self;
+        id
+    }
+
+    pub(crate) fn not_found(&self) -> Refusal {
+        let (code, message) = match self {
             Self::Project(id) => ("project_not_found", format!("No project {id}")),
             Self::Session(id) => ("session_not_found", format!("No such session {id}")),
             Self::Bot(id) => ("bot_not_found", format!("Bot {id} not found")),
             Self::Room(id) => ("room_not_found", format!("No room {id}")),
-        }
+        };
+        Refusal::missing(code, message)
     }
 
-    fn binding(
+    pub(crate) fn binding(
         &self,
         db: &DeskDb,
         aliases: &Registry,
         scope: &RecallProjectScope,
     ) -> Result<Binding, DbError> {
-        let (Self::Project(raw) | Self::Session(raw) | Self::Bot(raw) | Self::Room(raw)) = self;
+        let raw = self.id();
         let decoded = try_decode_uri_component(raw);
         let first = self.binding_of(db, aliases, scope, raw)?;
         if decoded == *raw {
             return Ok(first);
         }
-        let second = self.binding_of(db, aliases, scope, &decoded)?;
-        Ok(match (first, second) {
-            (Binding::Foreign, _) | (_, Binding::Foreign) => Binding::Foreign,
-            (Binding::Visible, _) | (_, Binding::Visible) => Binding::Visible,
-            (Binding::Projectless, _) | (_, Binding::Projectless) => Binding::Projectless,
-            _ => Binding::Missing,
-        })
+        Ok(first.or(self.binding_of(db, aliases, scope, &decoded)?))
     }
 
     fn binding_of(
@@ -297,6 +501,18 @@ mod tests {
             ("/api/sessions/s1/items/i1/output", true, false),
         ] {
             assert_eq!(is_quote_gated_path(path, is_read), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_session_commits_and_pushes_answer_project_forbidden() {
+        for (path, expected) in [
+            ("/api/sessions/s1/git/commit", true),
+            ("/api/sessions/s1/git/push", true),
+            ("/api/sessions/s1/git/status", false),
+            ("/api/sessions/s1", false),
+        ] {
+            assert_eq!(is_session_git_path(path), expected, "{path}");
         }
     }
 

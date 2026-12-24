@@ -616,7 +616,11 @@ async fn handle_channels(
     match (method, sub) {
         (&Method::GET, "/connectors") => {
             let vault = resolve_vault(ctx);
-            let res = run_db(ctx.db, |db| db.list_connectors_rich()).await;
+            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let res = run_db(ctx.db, move |db| {
+                channels_ops::visible_connectors(db, &scope)
+            })
+            .await;
             return Some(match res {
                 Ok(list) => {
                     let adapters = build_channel_connectors_list(&list, &vault);
@@ -633,18 +637,7 @@ async fn handle_channels(
         (&Method::GET, "/pairings") => {
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                let mut list = db.list_channel_pairings()?;
-                if scope.is_restricted() {
-                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-                    let visible = |projects: &Option<Vec<String>>| {
-                        projects.as_ref().is_some_and(|ids| {
-                            !ids.is_empty() && ids.iter().all(|id| scope.allows(Some(id), &aliases))
-                        })
-                    };
-                    list.pairings.retain(|row| visible(&row.allowed_projects));
-                    list.pending.retain(|row| visible(&row.allowed_projects));
-                }
-                Ok(list)
+                channels_ops::visible_channel_pairings(db, &scope)
             })
             .await;
             return Some(match res {
@@ -1284,29 +1277,9 @@ async fn handle_connectors(
             };
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                let mut connectors = db.list_connectors_rich()?;
+                let connectors = channels_ops::visible_connectors(db, &scope)?;
                 let mut mcp_connectors = db.list_mcp_connector_summaries()?;
-                if scope.is_restricted() {
-                    crate::mobile_project_scope::retain_rows_in_scope(
-                        db,
-                        &scope,
-                        &mut mcp_connectors,
-                    )?;
-                    let mut bots = db.list_bots()?;
-                    crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
-                    let mut bound = std::collections::HashMap::<String, u64>::new();
-                    for bot_id in bots.iter().filter_map(|bot| bot["botId"].as_str()) {
-                        for binding in db.list_bot_channel_bindings(bot_id)? {
-                            if let Some(id) = binding["connectorId"].as_str() {
-                                *bound.entry(id.to_string()).or_default() += 1;
-                            }
-                        }
-                    }
-                    for connector in &mut connectors {
-                        connector.bound_bot_count =
-                            bound.get(&connector.id).copied().unwrap_or_default();
-                    }
-                }
+                crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut mcp_connectors)?;
                 Ok((connectors, mcp_connectors))
             })
             .await;
