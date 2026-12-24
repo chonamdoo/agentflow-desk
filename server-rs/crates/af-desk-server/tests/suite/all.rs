@@ -217,6 +217,8 @@ mod mobile_bot_chat_tailscale_e2e;
 mod mobile_pair_e2e;
 #[path = "../mobile_parity_e2e.rs"]
 mod mobile_parity_e2e;
+#[path = "../mobile_project_scope_e2e.rs"]
+mod mobile_project_scope_e2e;
 #[path = "../mobile_qa_contract.rs"]
 mod mobile_qa_contract;
 #[path = "../model_switch_and_realtime_fixes.rs"]
@@ -287,6 +289,8 @@ mod policy_reject_and_protected_path_e2e;
 mod policy_shadow_e2e;
 #[path = "../policy_stop_enforce_e2e.rs"]
 mod policy_stop_enforce_e2e;
+#[path = "../pr_merge_permissions_e2e.rs"]
+mod pr_merge_permissions_e2e;
 #[path = "../proc_profiles_hardening.rs"]
 mod proc_profiles_hardening;
 #[path = "../progress_heartbeats_e2e.rs"]
