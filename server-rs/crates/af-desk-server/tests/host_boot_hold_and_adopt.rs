@@ -9,9 +9,7 @@ use std::process::{Command, Stdio};
 #[cfg(feature = "skills-sync")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-#[cfg(feature = "skills-sync")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, OpenFlags, params};
@@ -110,11 +108,19 @@ fn sha256_hex(text: &str) -> String {
 
 const FAKE_AF: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
+printf 'ARGV %s\n' "$*" >> "$dir/calls.log"
 if [ "$1" = "state-root" ]; then
   printf '{"resolved":"%s/state-root"}\n' "$dir"
   exit 0
 fi
-printf 'ARGV %s\n' "$*" >> "$dir/calls.log"
+if [ -f "$dir/empty-caps" ]; then
+  case "$*" in
+    "capabilities --json") printf '{}\n'; exit 0 ;;
+    "--help") printf 'usage: af [COMMAND]\n'; exit 0 ;;
+    "review set --help") printf 'usage: af review set\n'; exit 0 ;;
+    "start --help") printf 'usage: af start\n'; exit 0 ;;
+  esac
+fi
 case "$3" in
   put)
     mkdir -p "$dir/applied"
@@ -605,6 +611,39 @@ fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
     )
 }
 
+fn unexpected_boot_hold_af_calls(calls_log: &str) -> Vec<&str> {
+    calls_log
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            !matches!(
+                *line,
+                "ARGV state-root"
+                    | "ARGV --version"
+                    | "ARGV capabilities --json"
+                    | "ARGV --help"
+                    | "ARGV review set --help"
+                    | "ARGV start --help"
+            )
+        })
+        .collect()
+}
+
+async fn wait_for_logged_af_calls(env: &TestEnv, required: &[&str], timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = env.calls_log();
+        if required
+            .iter()
+            .all(|needle| log.lines().any(|line| line == *needle))
+            || Instant::now() >= deadline
+        {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_normal_resumes_sync() {
     let env = TestEnv::new("boot-hold-allowlist");
@@ -640,12 +679,22 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
         "server.json must be written in boot-hold"
     );
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
+    let boot_hold_calls = wait_for_logged_af_calls(
+        &env,
+        &["ARGV --version", "ARGV capabilities --json"],
+        Duration::from_secs(5),
+    )
+    .await;
+    let unexpected_boot_hold_calls = unexpected_boot_hold_af_calls(&boot_hold_calls);
     assert!(
-        env.calls_log().is_empty(),
-        "skills_sync::spawn_loop must NOT run during boot-hold; calls={}",
-        env.calls_log()
+        unexpected_boot_hold_calls.is_empty(),
+        "boot-hold must only allow read-only af capability probes (state-root, --version, capabilities --json, --help fallbacks); unexpected={unexpected_boot_hold_calls:?} all={boot_hold_calls}"
+    );
+    assert_eq!(
+        unexpected_boot_hold_af_calls(
+            "ARGV state-root\nARGV --version\nARGV capabilities --json\nARGV --help\nARGV review set --help\nARGV start --help\nARGV skill user put alpha\nARGV start --provider claude\n"
+        ),
+        vec!["ARGV skill user put alpha", "ARGV start --provider claude"]
     );
     assert_eq!(
         server.active_turn_count(),
@@ -710,7 +759,39 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
     assert_eq!(host_body["canResume"], true);
     assert_eq!(host_body["headlessHost"], true);
 
+    let (snap_code, snap_body) =
+        send_json_request(server.port(), Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_code, StatusCode::OK);
+    assert!(snap_body.get("capabilities").is_some(), "{snap_body}");
+    let after_snap_calls = wait_for_logged_af_calls(
+        &env,
+        &["ARGV --version", "ARGV capabilities --json"],
+        Duration::from_secs(5),
+    )
+    .await;
+    let unexpected_after_snap = unexpected_boot_hold_af_calls(&after_snap_calls);
+    assert!(
+        unexpected_after_snap.is_empty(),
+        "GET /api/snapshot in boot-hold must only invoke read-only probes; unexpected={unexpected_after_snap:?} all={after_snap_calls}"
+    );
+    assert!(
+        after_snap_calls
+            .lines()
+            .any(|line| line == "ARGV --version")
+            && after_snap_calls
+                .lines()
+                .any(|line| line == "ARGV capabilities --json"),
+        "fake af must log read-only probes without suppressing them; all={after_snap_calls}"
+    );
+
     server.shutdown().await;
+
+    let after_shutdown_calls = env.calls_log();
+    let unexpected_after_shutdown = unexpected_boot_hold_af_calls(&after_shutdown_calls);
+    assert!(
+        unexpected_after_shutdown.is_empty(),
+        "boot-hold must not invoke any other af command before shutdown completes; unexpected={unexpected_after_shutdown:?} all={after_shutdown_calls}"
+    );
 
     let db_check = Connection::open_with_flags(
         env.home.join("agentflow.db"),
@@ -769,8 +850,59 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
         );
     }
     #[cfg(not(feature = "skills-sync"))]
-    assert!(env.calls_log().is_empty());
+    assert!(
+        unexpected_boot_hold_af_calls(&env.calls_log()).is_empty(),
+        "unexpected af calls without skills-sync feature: {}",
+        env.calls_log()
+    );
     normal_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn boot_hold_capability_help_fallback_runs_only_readonly_probes() {
+    let env = TestEnv::new("boot-hold-help-fallback");
+    fs::write(
+        env.fake_af.parent().expect("fake dir").join("empty-caps"),
+        "1",
+    )
+    .expect("enable empty-caps");
+    let server = env.spawn(true, HostMode::BootHold).await;
+
+    let logged = wait_for_logged_af_calls(
+        &env,
+        &[
+            "ARGV --version",
+            "ARGV capabilities --json",
+            "ARGV --help",
+            "ARGV review set --help",
+            "ARGV start --help",
+        ],
+        Duration::from_secs(5),
+    )
+    .await;
+    for required in [
+        "ARGV --version",
+        "ARGV capabilities --json",
+        "ARGV --help",
+        "ARGV review set --help",
+        "ARGV start --help",
+    ] {
+        assert!(
+            logged.lines().any(|line| line == required),
+            "expected read-only fallback probe {required:?}; all={logged}"
+        );
+    }
+    let unexpected = unexpected_boot_hold_af_calls(&logged);
+    assert!(
+        unexpected.is_empty(),
+        "boot-hold fallback must only invoke read-only probes; unexpected={unexpected:?} all={logged}"
+    );
+
+    let (snap_code, snap_body) =
+        send_json_request(server.port(), Method::GET, "/api/snapshot", None).await;
+    assert_eq!(snap_code, StatusCode::OK);
+    assert!(snap_body.get("capabilities").is_some(), "{snap_body}");
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -1449,6 +1581,23 @@ fn seed_d2_recovery_rows(db_path: &Path, bot_id: &str, old_ts: i64) {
     .expect("insert bot_mcp_task");
 }
 
+type RestoredRoomRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    String,
+);
+
 #[test]
 fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
     let old_ts = 1_700_000_000_000i64;
@@ -1487,22 +1636,7 @@ fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
         pending_pipeline_targets_json,
         pending_pipeline_index,
         ingress_queue_json,
-    ): (
-        String,
-        i64,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        i64,
-        String,
-    ) = verify
+    ): RestoredRoomRow = verify
         .query_row(
             "SELECT state, policy_epoch, turn_owner, turn_deadline, active_chain_id,
                     active_turn_body, active_turn_envelope_xml, pending_bot_id,

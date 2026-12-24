@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +15,8 @@ import type { BotCardItem } from "@/components/bots/bot-cards";
 import { BotCreateModal } from "@/components/bots/bot-create-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { toPackInstallPreview } from "@/components/bots/bots-api";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -299,7 +302,7 @@ describe("BB-5 Web Bot Browser UI", () => {
     expect(screen.queryByTestId("bot-browser-screenshot-lightbox")).toBeNull();
   });
 
-  it("renders CAPTCHA wall banner with zero bypass affordance and dispatches finish/later cleanly", () => {
+  it("renders CAPTCHA wall banner with zero bypass affordance and sends a request only for finish and stop", () => {
     const onResolveWall = vi.fn();
     let state = createEmptyBotBrowserState();
     state = applyBotBrowserWall(state, {
@@ -318,18 +321,67 @@ describe("BB-5 Web Bot Browser UI", () => {
     render(<BotBrowserCard botId="bot-wall-1" state={state} onResolveWall={onResolveWall} />);
 
     const wallCard = screen.getByTestId("bot-browser-wall-card");
-    expect(wallCard.textContent).toContain("보안 확인이 필요해 브라우저 작업을 멈췄습니다");
+    expect(wallCard.textContent).toContain("보안 확인이 필요해서 멈췄어요");
     expect(wallCard.textContent).toContain("https://auth.example.com/challenge");
 
+    expect(wallCard.textContent).toContain("이 일을 이어서 하는 기능은 없어요");
     const buttons = within(wallCard).getAllByRole("button");
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual(["작업 끝내기", "나중에"]);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual([
+      "작업 끝내기",
+      "그만두기",
+      "나중에",
+    ]);
     expect(wallCard.textContent).not.toMatch(/bypass|solve|자동\s*통과|캡차\s*해결/i);
 
-    fireEvent.click(screen.getByTestId("bot-browser-wall-finish-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("finish", "run-wall-9");
-
     fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
-    expect(onResolveWall).toHaveBeenCalledWith("abort", "run-wall-9");
+    expect(onResolveWall).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("bot-browser-wall-card")).toBeNull();
+    expect(screen.getByTestId("bot-browser-status-pill").textContent).toContain("확인 필요");
+
+    const folded = screen.getByTestId("bot-browser-wall-later-note");
+    expect(folded.textContent).toContain("확인 필요");
+    fireEvent.click(folded);
+    expect(screen.getByTestId("bot-browser-wall-card")).toBeTruthy();
+    expect(onResolveWall).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("bot-browser-wall-abort-btn"));
+    fireEvent.click(screen.getByTestId("bot-browser-wall-finish-btn"));
+    expect(onResolveWall.mock.calls).toEqual([
+      ["abort", "run-wall-9"],
+      ["finish", "run-wall-9"],
+    ]);
+  });
+
+  it("keeps the wall card for a run that still waits after a reload", () => {
+    const onResolveWall = vi.fn();
+    const { rerender } = render(
+      <BotBrowserCard
+        botId="bot-wall-1"
+        state={createEmptyBotBrowserState()}
+        waitingWallRunId="run-wall-9"
+        wallError={{ runId: "run-wall-9", message: "Network down" }}
+        onResolveWall={onResolveWall}
+      />,
+    );
+    expect(screen.queryByTestId("bot-browser-card")).toBeNull();
+    expect(screen.getByTestId("bot-browser-wall-error").textContent).toBe(
+      "처리하지 못했어요. Network down",
+    );
+    fireEvent.click(screen.getByTestId("bot-browser-wall-later-btn"));
+    expect(screen.getByTestId("bot-browser-wall-later-note")).toBeTruthy();
+
+    rerender(
+      <BotBrowserCard
+        botId="bot-wall-1"
+        state={createEmptyBotBrowserState()}
+        waitingWallRunId="run-wall-10"
+        wallError={{ runId: "run-wall-9", message: "Network down" }}
+        onResolveWall={onResolveWall}
+      />,
+    );
+    expect(screen.queryByTestId("bot-browser-wall-error")).toBeNull();
+    fireEvent.click(screen.getByTestId("bot-browser-wall-abort-btn"));
+    expect(onResolveWall.mock.calls).toEqual([["abort", "run-wall-10"]]);
   });
 
   it("dispatches mutating browser step 승인 and 거절 cleanly", () => {
@@ -479,7 +531,7 @@ describe("BB-5 Web Bot Browser UI", () => {
     const browserCard = await screen.findByTestId("bot-browser-card");
     expect(browserCard.textContent).toContain("Example Docs");
     expect(screen.getByTestId("bot-browser-wall-card").textContent).toContain(
-      "보안 확인이 필요해 브라우저 작업을 멈췄습니다",
+      "보안 확인이 필요해서 멈췄어요",
     );
 
     fireEvent.click(screen.getByTestId("bot-browser-approve-btn"));
@@ -520,6 +572,35 @@ describe("BB-5 Web Bot Browser UI", () => {
     act(() => {
       useConnectionStore.getState().setHostMode("normal");
     });
+    expect(screen.getByTestId("bot-browser-wall-card")).toBeTruthy();
+    view.rerender(
+      <ClientProvider client={view.client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <BotWorkspace
+              bots={[makeBotRosterItem({ botId: "bot-ws-1" })]}
+              rooms={[]}
+              needsYouCards={[approvalCard]}
+              studios={[]}
+              afProjects={[]}
+              botRuns={[
+                {
+                  runId: "run-ws-1",
+                  botId: "bot-ws-1",
+                  state: "ESTOPPED",
+                  prompt: "",
+                  summary: null,
+                  createdAt: 1,
+                  updatedAt: 2,
+                },
+              ]}
+              onDispatchTicket={onDispatchTicket}
+            />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    expect(screen.queryByTestId("bot-browser-wall-card")).toBeNull();
     view.unmount();
     renderWithClient(
       <BotWorkspace
@@ -543,6 +624,10 @@ describe("BB-5 Web Bot Browser UI", () => {
       resolve(import.meta.dirname, "../src/components/bots/bot-browser-card.tsx"),
       "utf8",
     );
+    const wallCardSource = readFileSync(
+      resolve(import.meta.dirname, "../src/components/bots/bot-browser-wall-card.tsx"),
+      "utf8",
+    );
     const modalSource = readFileSync(
       resolve(import.meta.dirname, "../src/components/bots/bot-create-modal.tsx"),
       "utf8",
@@ -554,6 +639,7 @@ describe("BB-5 Web Bot Browser UI", () => {
 
     const forbiddenTimerRe = /\b(?:setInterval|setTimeout|setImmediate)\s*\(/;
     expect(forbiddenTimerRe.test(cardSource)).toBe(false);
+    expect(forbiddenTimerRe.test(wallCardSource)).toBe(false);
     expect(forbiddenTimerRe.test(modalSource)).toBe(false);
     expect(forbiddenTimerRe.test(workspaceSource)).toBe(false);
 
@@ -570,6 +656,7 @@ describe("BB-5 Web Bot Browser UI", () => {
     ];
     for (const pattern of forbiddenUiTokens) {
       expect(pattern.test(cardSource)).toBe(false);
+      expect(pattern.test(wallCardSource)).toBe(false);
     }
   });
 

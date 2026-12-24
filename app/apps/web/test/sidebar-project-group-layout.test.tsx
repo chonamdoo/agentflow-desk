@@ -1,4 +1,4 @@
-import type { Project, Session, Snapshot } from "@codeden/contracts";
+import type { ArchiveSessionResponse, Project, Session, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -8,13 +8,15 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ApiRequestError, ClientProvider, type CodeDenClient } from "@/lib/api";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useLayoutStore } from "@/stores/layout";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 const FORBIDDEN_ADR0005_RE = /\b(?:CodeDen|E-Stop|L0|L1|L2|L3)\b|비상정지/i;
@@ -58,6 +60,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   useLayoutStore.setState({ expandedProjects: {} });
+  useLocaleStore.getState().setLanguage("en");
 });
 
 describe("ProjectGroup sidebar narrow layout", () => {
@@ -367,7 +370,8 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
 
-  it("deletes an individual child task via centered AlertDialog confirm, calls archive API, and navigates away when active", async () => {
+  it("archives a chat after a confirm that says so, and leaves it when it was open", async () => {
+    useLocaleStore.getState().setLanguage("ko");
     const baseClient = createMockClient();
     const baseSnap = await baseClient.getSnapshot();
     const projectTemplate = baseSnap.projects[0] as Project;
@@ -435,10 +439,11 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(deleteBtn);
 
     const dialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
-    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
+    expect(within(dialog).getByText("대화 보관")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "이 작업은 정산 API 점검 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.",
+      "정산 API 점검이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
     );
+    expect(dialog.textContent).not.toContain("삭제");
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
     expect(archiveSession).not.toHaveBeenCalled();
 
@@ -451,7 +456,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
     const confirmDialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
     const confirmBtn = within(confirmDialog).getByTestId("confirm-task-delete-btn");
-    expect(confirmBtn.textContent).toBe("삭제");
+    expect(confirmBtn.textContent).toBe("보관하기");
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {
@@ -464,6 +469,112 @@ describe("ProjectGroup sidebar narrow layout", () => {
       expect(screen.queryByTestId("delete-task-dialog-sess-del-active")).toBeNull();
     });
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+  });
+
+  it.each([
+    [
+      "adds the server's sentence when its own cannot name the cause",
+      { message: "The worktree contains submodules, so it was kept" },
+      "안전상 워크트리 폴더를 보존했습니다. The worktree contains submodules, so it was kept",
+    ],
+    [
+      "does the same when unpushed work is listed",
+      {
+        message: "The worktree has commits that were not pushed, so it was kept",
+        unpushed: { current: "feat/x", uncommitted: 0, branches: [], stashes: 0 },
+      },
+      "안전상 워크트리 폴더를 보존했습니다. The worktree has commits that were not pushed, so it was kept",
+    ],
+    [
+      "adds the server's sentence for a repository that is not approved",
+      {
+        status: "skipped_external",
+        reason: "unapproved_repository",
+        message: "af-bound session worktrees are managed by af gc and were kept.",
+      },
+      "안전상 워크트리 폴더를 보존했습니다. af-bound session worktrees are managed by af gc and were kept.",
+    ],
+    [
+      "keeps the translated sentence for a cause it can name",
+      {
+        reason: "dirty_files",
+        message: "The worktree has uncommitted or untracked changes, so it was kept",
+      },
+      "커밋되지 않은 변경이나 추적되지 않은 파일이 있어 삭제할 수 없습니다.",
+    ],
+    [
+      "keeps the translated sentence for a folder registered elsewhere",
+      {
+        status: "skipped_external",
+        reason: "external_origin",
+        message: "This worktree was registered externally and was kept.",
+      },
+      "외부에서 등록한 폴더를 보존했습니다.",
+    ],
+    [
+      "shows the server's sentence when there is no cause code",
+      { reason: null, message: "The worktree was moved back to its original path" },
+      "The worktree was moved back to its original path",
+    ],
+    [
+      "keeps its own sentence when the server gives a blank one",
+      { message: "  " },
+      "안전상 워크트리 폴더를 보존했습니다.",
+    ],
+    [
+      "keeps its own sentence when the server gives none",
+      { message: null },
+      "안전상 워크트리 폴더를 보존했습니다.",
+    ],
+  ])("after archiving %s", async (_name, answer, shown) => {
+    useLocaleStore.getState().setLanguage("ko");
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const project: Project = {
+      ...(baseSnap.projects[0] as Project),
+      id: "proj-kept",
+      name: "Payments",
+      slug: "payments",
+      archivedAt: null,
+      pinned: false,
+    };
+    const session = makeAgentSession(baseSnap.sessions[0] as Session, {
+      id: "sess-kept",
+      projectId: project.id,
+      title: "정산 API 점검",
+      status: "idle",
+    });
+    const archiveSession = vi.fn(async () => ({
+      session: { ...session, archivedAt: "2026-11-27T07:00:00Z" },
+      worktree: {
+        status: "kept_changes",
+        reason: "unsafe_worktree",
+        ...answer,
+      } as ArchiveSessionResponse["worktree"],
+    }));
+    const success = vi.spyOn(toast, "success");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        sessions: [session],
+        inbox: [],
+        af: undefined,
+      }),
+      archiveSession,
+    };
+
+    renderAtPath(
+      <ProjectGroup project={project} sessions={[session]} position={{ index: 0, count: 1 }} />,
+      client,
+      `/projects/${project.id}`,
+    );
+    fireEvent.click(await screen.findByTestId("sidebar-project-task-delete-sess-kept"));
+    fireEvent.click(await screen.findByTestId("confirm-task-delete-btn"));
+
+    await waitFor(() => expect(success).toHaveBeenCalled());
+    expect(success.mock.calls[0]?.[1]).toMatchObject({ description: shown });
   });
 
   it("deletes an af-registered project via project-remove confirmation dialog and navigates to /", async () => {
@@ -605,146 +716,6 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(afOp).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
-    });
-  });
-
-  it("deletes a PM child row via orchestration.startFresh instead of archiveSession and surfaces turn_running feedback", async () => {
-    const baseClient = createMockClient();
-    const baseSnap = await baseClient.getSnapshot();
-    const projectTemplate = baseSnap.projects[0] as Project;
-    const sessionTemplate = baseSnap.sessions[0] as Session;
-
-    const project: Project = {
-      ...projectTemplate,
-      id: "proj-pm-del",
-      name: "Control Plane",
-      slug: "control-plane",
-      archivedAt: null,
-      pinned: false,
-    };
-
-    const pmSession: Session = {
-      ...sessionTemplate,
-      id: "sess-pm-del-1",
-      projectId: project.id,
-      role: "pm",
-      title: "Control Plane 대화",
-      status: "idle",
-      archivedAt: null,
-      updatedAt: "2026-11-27T06:00:00Z",
-    };
-
-    const nextPmSession: Session = {
-      ...pmSession,
-      id: "sess-pm-del-2",
-      updatedAt: "2026-11-27T06:05:00Z",
-    };
-
-    const archiveSession = vi.fn(baseClient.archiveSession);
-    const startFresh = vi.fn(async () => ({
-      session: nextPmSession,
-      archivedSessionId: pmSession.id,
-    }));
-
-    const client: CodeDenClient = {
-      ...baseClient,
-      getSnapshot: async () => ({
-        ...baseSnap,
-        projects: [project],
-        sessions: [pmSession],
-        roleSessions: { orchestrator: null, pms: { [project.id]: pmSession.id } },
-        inbox: [],
-        af: undefined,
-      }),
-      archiveSession,
-      orchestration: {
-        ...baseClient.orchestration,
-        startFresh,
-      },
-    };
-
-    const { router } = renderAtPath(
-      <ChildTaskRow
-        task={{
-          kind: "session",
-          id: pmSession.id,
-          sessionId: pmSession.id,
-          projectId: project.id,
-          role: "pm",
-          title: "Control Plane 대화",
-          tooltip: "Control Plane 대화",
-          tone: "idle",
-          priority: 4,
-          updatedAtMs: Date.parse(pmSession.updatedAt),
-          href: `/sessions/${pmSession.id}`,
-        }}
-      />,
-      client,
-      `/sessions/${pmSession.id}`,
-    );
-
-    const deleteBtn = await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`);
-    fireEvent.click(deleteBtn);
-
-    const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
-    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
-    expect(dialog.textContent).toContain(
-      "이 작업은 Control Plane 대화 대화 기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다.",
-    );
-    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
-
-    fireEvent.click(within(dialog).getByTestId("confirm-task-delete-btn"));
-
-    await waitFor(() => {
-      expect(startFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
-    });
-    expect(archiveSession).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(router.state.location.pathname).toBe(`/projects/${project.id}`);
-    });
-
-    const busyStartFresh = vi.fn(async () => {
-      throw new ApiRequestError(409, "turn_running", "The PM is in the middle of a turn.");
-    });
-    const busyClient: CodeDenClient = {
-      ...client,
-      orchestration: {
-        ...client.orchestration,
-        startFresh: busyStartFresh,
-      },
-    };
-
-    cleanup();
-    renderAtPath(
-      <ChildTaskRow
-        task={{
-          kind: "session",
-          id: pmSession.id,
-          sessionId: pmSession.id,
-          projectId: project.id,
-          role: "pm",
-          title: "Control Plane 대화",
-          tooltip: "Control Plane 대화",
-          tone: "running",
-          priority: 1,
-          updatedAtMs: Date.parse(pmSession.updatedAt),
-          href: `/sessions/${pmSession.id}`,
-        }}
-      />,
-      busyClient,
-      `/projects/${project.id}`,
-    );
-
-    fireEvent.click(await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`));
-    const busyDialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
-    fireEvent.click(within(busyDialog).getByTestId("confirm-task-delete-btn"));
-
-    await waitFor(() => {
-      expect(busyStartFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
-    });
-    expect(archiveSession).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(screen.queryByTestId(`delete-task-dialog-${pmSession.id}`)).toBeNull();
     });
   });
 

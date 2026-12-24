@@ -60,11 +60,12 @@ class AndroidParityRepositoriesTest {
                     .setResponseCode(403)
                     .setBody("""{"error":{"code":"owner_approval_required","message":"desktop only"}}"""),
             )
-            val res = h.botRepo.updateTone(h.host, "b1", "tone.md", "hi")
+            val res = h.botRepo.updateTone(h.host, "bot 1", "tone.md", "hi")
             assertTrue(res.isFailure)
             val err = res.exceptionOrNull() as ParityFailureException
             assertEquals("owner_approval_required", err.code)
             assertEquals(403, err.httpStatus)
+            assertEquals("/api/bots/bot%201/tone", server.takeRequest().path)
 
             server.enqueue(
                 MockResponse()
@@ -104,6 +105,25 @@ class AndroidParityRepositoriesTest {
             val goneErr = gone.exceptionOrNull() as ParityFailureException
             assertTrue(goneErr.isGone)
             assertEquals("page_revoked", goneErr.code)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun aBotPageLifetimeIsMeasuredOnTheServersClock() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            val body = """{"page":{"pageId":"p1","botId":"b1","title":"보고","sourceKind":"page_blocks_v1","currentVersion":1,""" +
+                """"visibility":"private","expiresAt":1893456060000,"createdAt":1,"updatedAt":1},"bundle":{"blocks":[]}}"""
+            server.enqueue(MockResponse().setHeader("Date", "Tue, 01 Jan 2030 00:00:00 GMT").setBody(body))
+            val dated = h.botRepo.loadPageBundle(h.host, "b1", "p1").getOrThrow()
+            assertEquals(59_000L, dated.serverLifetimeMs)
+
+            server.enqueue(MockResponse().setBody(body))
+            assertNull(h.botRepo.loadPageBundle(h.host, "b1", "p1").getOrThrow().serverLifetimeMs)
         } finally {
             server.shutdown()
         }

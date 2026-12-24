@@ -61,7 +61,7 @@ diff --git a/gpui-0.2.2/src/gpui.rs b/gpui-0.2.2/src/gpui.rs
 diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 --- /dev/null
 +++ b/gpui-0.2.2/src/observe.rs
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,260 @@
 +use crate::color::BackgroundTag;
 +use crate::{AbsoluteLength, Bounds, ElementId, Hsla, Pixels, Rgba, Style, Window, px};
 +use std::cell::RefCell;
@@ -316,6 +316,10 @@ diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 +
 +    pub fn observe_take(&mut self) -> Vec<ObservedNode> {
 +        RECORDER.with(|r| r.borrow_mut().take().map(|rec| rec.nodes).unwrap_or_default())
++    }
++
++    pub fn observe_dispatch_event(&mut self, event: crate::PlatformInput, cx: &mut crate::App) {
++        self.dispatch_event(event, cx);
 +    }
 +}
 diff --git a/gpui-0.2.2/src/platform/mac/metal_renderer.rs b/gpui-0.2.2/src/platform/mac/metal_renderer.rs

@@ -163,6 +163,7 @@ async fn stale_codex_model_pin_is_kept_and_unsupported_model_fails_without_fallb
         &fake_cli,
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "{log}"
 case "$*" in
   *"-m gpt-6.2-astra"*)
@@ -408,6 +409,7 @@ async fn mention_honors_model_selection_and_preserves_failed_turn_history_and_at
         &fake_cli,
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "{log}"
 idx=$(wc -l < "{log}" | tr -d ' ')
 {{
@@ -726,20 +728,31 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
         .to_string();
 
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
-    let sid = db
-        .create_session(
-            &json!({
-                "projectId": pid,
-                "provider": "claude",
-                "role": "agent",
-                "cwd": wt_dir.display().to_string(),
-                "worktreePath": wt_dir.display().to_string()
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create worktree session")
-        .0
-        .id;
+    let wt_dir = fs::canonicalize(&wt_dir).expect("canonical worktree");
+    let wt_meta = fs::symlink_metadata(&wt_dir).expect("worktree metadata");
+    let sid = af_desk_db::write::new_uuid();
+    let created = af_desk_db::worktree_claims::CreatedWorktree {
+        session_id: sid.clone(),
+        project_id: pid.clone(),
+        path: wt_dir.display().to_string(),
+        fingerprint: af_desk_db::worktree_claims::worktree_fingerprint(&wt_dir, &wt_meta)
+            .expect("worktree fingerprint"),
+    };
+    db.create_derived_session_with_worktree(
+        &json!({
+            "id": sid,
+            "projectId": pid,
+            "provider": "claude",
+            "role": "agent",
+            "cwd": wt_dir.display().to_string(),
+            "worktreePath": wt_dir.display().to_string()
+        }),
+        None,
+        None,
+        af_desk_db::UsageInitiatorKind::Unknown,
+        &created,
+    )
+    .expect("create desk-created worktree session");
     let (status, snap_check) = http_req(
         port,
         Method::GET,
@@ -1164,6 +1177,7 @@ async fn image_attachments_ingested_across_create_message_steer_and_bot_handoff(
         &fake_cli,
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 flat=$(printf '%s ' "$@" | tr '\n' ' ')
 if [ "$1" = "exec" ] || [ "$2" = "exec" ]; then
   printf '%s\n' "$flat" >> "{codex}"
@@ -1619,6 +1633,7 @@ async fn codex_default_model_unsupported_error_fails_without_fallback_retry() {
         &fake_cli,
         &format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 flat=$(printf '%s ' "$@" | tr '\n' ' ')
 printf '%s\n' "$flat" >> "{log}"
 case "$flat" in

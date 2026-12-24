@@ -1024,8 +1024,19 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{ans_cont}");
-    assert_eq!(ans_cont["status"], "RUNNING");
+    assert_eq!(st, StatusCode::CONFLICT, "{ans_cont}");
+    assert_eq!(ans_cont["error"]["code"], "action_unavailable");
+    let st_after_continue: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT state FROM bot_runs WHERE run_id = 'run-ny-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("query run-ny-1 state after continue");
+    assert_eq!(st_after_continue, "NEEDS_YOU");
 
     let (st, _, ans_cancel) = req_json(
         p,
@@ -1049,7 +1060,7 @@ async fn g32_bot_action_tickets_approve_deny_send_execute_and_needs_you_answer()
         Some(json!({
             "kind": "answer",
             "botId": bot_id,
-            "runId": "run-ny-1",
+            "runId": "run-ny-2",
             "selectedOption": "continue",
             "approvalId": resume_appr_id,
             "payloadSha256": resume_sha,
@@ -2141,7 +2152,7 @@ async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
     })
     .expect("disable estop");
 
-    let (st, _, ok_resp) = req_json(
+    let (st, _, refused_resp) = req_json(
         p,
         "POST",
         "/api/bots/tickets/dispatch",
@@ -2156,10 +2167,9 @@ async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{ok_resp}");
-    assert_eq!(ok_resp["status"], "RUNNING");
-    assert_eq!(ok_resp["approvalId"], appr_id);
-    assert_eq!(run_state(), "RUNNING");
+    assert_eq!(st, StatusCode::CONFLICT, "{refused_resp}");
+    assert_eq!(refused_resp["error"]["code"], "action_unavailable");
+    assert_eq!(run_state(), "NEEDS_YOU");
 
     let (appr_status, consumed_at): (String, Option<i64>) = db
         .with_conn(|conn| {
@@ -2170,18 +2180,18 @@ async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
             )
             .map_err(Into::into)
         })
-        .expect("query consumed resume approval");
-    assert_eq!(appr_status, "consumed");
-    assert!(consumed_at.is_some());
+        .expect("query unused resume approval");
+    assert_eq!(appr_status, "pending");
+    assert!(consumed_at.is_none());
 
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE bot_runs SET state = 'NEEDS_YOU', updated_at = ?2 WHERE run_id = ?1",
-            af_desk_db::rusqlite::params![run_id, now + 1],
+            "UPDATE bot_approvals SET status = 'consumed', consumed_at = ?2 WHERE approval_id = ?1",
+            af_desk_db::rusqlite::params![&appr_id, now + 1],
         )?;
         Ok(())
     })
-    .expect("re-pause run to NEEDS_YOU");
+    .expect("mark resume approval consumed");
     let (st, _, replay_resp) = req_json(
         p,
         "POST",
@@ -5017,8 +5027,10 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     h2.shutdown().await;
 }
 
+type WebhookWakeEntry = (String, i64, i64, String);
+
 struct RecordingWebhookRunner {
-    woken: Arc<std::sync::Mutex<Vec<(String, i64, i64, String)>>>,
+    woken: Arc<std::sync::Mutex<Vec<WebhookWakeEntry>>>,
 }
 
 impl af_desk_server::workflow_runtime::WebhookWakeRunner for RecordingWebhookRunner {

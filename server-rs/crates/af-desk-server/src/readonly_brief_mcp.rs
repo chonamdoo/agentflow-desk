@@ -30,7 +30,9 @@ use uuid::Uuid;
 
 use crate::auth::tokens_equal;
 use crate::orchestration::pm_mcp::SharedReadBudget;
-use crate::providers::{ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink};
+use crate::providers::{
+    ReadOnlyMcpAttachment, SkillTransport, SupportedProvider, TurnExecutionEvidenceSink,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
@@ -1172,15 +1174,15 @@ async fn start_active_readonly_session(
         ReadOnlyBriefMcpServer::start_with_budget(scope_id, backend, config, shared_budget.clone())
             .await
             .ok()?;
-    let claude_config_guard = match provider {
-        SupportedProvider::Claude => {
+    let claude_config_guard = match provider.skill_transport() {
+        SkillTransport::StdioConfig => {
             let mcp_tmp = match mcp_tmp_override {
                 Some(dir) => dir.to_path_buf(),
                 None => crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?,
             };
             Some(server.write_claude_mcp_config(&mcp_tmp).ok()?)
         }
-        SupportedProvider::Codex | SupportedProvider::Agy => None,
+        SkillTransport::Host | SkillTransport::Stdio | SkillTransport::SandboxedStdio => None,
     };
     let config_path = claude_config_guard
         .as_ref()

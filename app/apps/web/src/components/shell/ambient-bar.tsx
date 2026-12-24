@@ -7,46 +7,36 @@ import {
   type UsageCostStatus,
   type UsageTotals,
 } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
   Activity,
-  AlertCircle,
   AlertTriangle,
   ArrowUpDown,
   ChevronDown,
   Ellipsis,
-  Lock,
   Monitor,
   Search,
   Shield,
+  ShieldCheck,
   Square,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { toast } from "sonner";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
-import { type BotsStatusPayload, postToggleEstop } from "@/components/bots/bots-api";
 import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
+  localTzOffsetMinutes,
   money,
   PROVIDER_NAMES,
   quotaPeriod,
   remainingLimit,
 } from "@/components/usage/format";
-import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -58,60 +48,39 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "./bots-status";
+import { ProjectTitleMenu } from "./project-title-menu";
 import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
+import { useConfirmCount } from "./sidebar/sidebar-bots";
 
-const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
 const REMAINING_WARN_THRESHOLD = 20;
-
-async function fetchShellBotsStatus(): Promise<BotsStatusPayload | null> {
-  try {
-    const res = await fetch(`${serverOrigin}/api/bots/status`, { credentials: "include" });
-    if (!res.ok) return null;
-    return (await res.json()) as BotsStatusPayload;
-  } catch {
-    return null;
-  }
-}
 
 function useDisplayedSocket() {
   const socket = useConnectionStore((s) => s.socket);
   return useClientDisconnected() ? "closed" : socket;
 }
 
-export function AmbientTopBar({
-  enableLiveEstopStatus = !isMockMode && import.meta.env.MODE !== "test",
-}: {
-  enableLiveEstopStatus?: boolean;
-}) {
+export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus?: boolean }) {
   const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
-  const project = useProject(params.projectId);
   const routeSession = useSession(params.sessionId);
+  const project = useProject(params.projectId ?? routeSession?.projectId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
   const socket = useDisplayedSocket();
   const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
-  const queryClient = useQueryClient();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
+  const openStopAll = useUiStore((s) => s.setStopAllOpen);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
-  const [estopDialogOpen, setEstopDialogOpen] = useState(false);
-  const [releaseConfirmed, setReleaseConfirmed] = useState(false);
-  const [estopBusy, setEstopBusy] = useState(false);
-  const [localEstopOverride, setLocalEstopOverride] = useState<boolean | null>(null);
 
   const routeTitle = resolveShellRouteTitle(shellRoute, t);
+  const showRouteTitle = !project || Boolean(routeSession);
 
-  const botsStatus = useQuery({
-    queryKey: BOTS_STATUS_KEY,
-    queryFn: fetchShellBotsStatus,
-    enabled: enableLiveEstopStatus,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const botsStatus = useBotsStatus(enableLiveEstopStatus, 15_000);
 
-  const estopActive = localEstopOverride ?? botsStatus.data?.estop ?? false;
-  const openInbox = snapshot?.inbox.filter((i) => i.status === "open") ?? [];
+  const estopActive = botsStatus.data?.estop ?? false;
+  const confirmCount = useConfirmCount();
   const runningCount =
     snapshot?.sessions.filter(
       (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
@@ -125,292 +94,191 @@ export function AmbientTopBar({
 
   const openEstopDialog = () => {
     setActionsOpen(false);
-    setReleaseConfirmed(false);
-    setEstopDialogOpen(true);
-  };
-
-  const handleToggleEstop = async (nextActive: boolean) => {
-    setEstopBusy(true);
-    try {
-      const result = await postToggleEstop(
-        nextActive,
-        nextActive ? "shell_ambient_estop_engage" : "shell_ambient_estop_release",
-      );
-      if (!result.ok) {
-        toast.error(nextActive ? t("ambient.estopEngageError") : t("ambient.estopReleaseError"), {
-          description: result.error,
-        });
-        return;
-      }
-      setLocalEstopOverride(result.estop);
-      void queryClient.invalidateQueries({ queryKey: BOTS_STATUS_KEY });
-      setEstopDialogOpen(false);
-      setReleaseConfirmed(false);
-      toast[result.estop ? "warning" : "success"](
-        result.estop ? t("ambient.estopEngagedToast") : t("ambient.estopReleasedToast"),
-      );
-    } finally {
-      setEstopBusy(false);
-    }
+    openStopAll(true);
   };
 
   return (
-    <>
-      <div
-        data-testid="ambient-bar"
-        style={{ height: shellMetrics.headerHeight }}
-        data-estop={estopActive ? "active" : "idle"}
-        className={cn(
-          "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
-          estopActive
-            ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
-            : "border-[var(--line)] bg-[var(--bg)]",
-        )}
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
+    <div
+      data-testid="ambient-bar"
+      style={{ height: shellMetrics.headerHeight }}
+      data-estop={estopActive ? "active" : "idle"}
+      className={cn(
+        "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
+        estopActive
+          ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
+          : "border-[var(--line)] bg-[var(--bg)]",
+      )}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
+        {project ? <ProjectTitleMenu project={project} /> : null}
+        {showRouteTitle ? (
           <span
             data-testid="ambient-route-title"
-            className="min-w-0 truncate text-[length:var(--t-title)] font-bold tracking-[-0.02em] text-[var(--fg)]"
-            title={project && !routeSession ? project.name : routeTitle}
-          >
-            {project && !routeSession ? (
-              <Link
-                to="/projects/$projectId"
-                params={{ projectId: project.id }}
-                title={project.name}
-                className="hover:underline"
-              >
-                {project.name}
-              </Link>
-            ) : (
-              routeTitle
+            className={cn(
+              "min-w-0 truncate text-[length:var(--t-title)] tracking-[-0.02em]",
+              project ? "font-medium text-[var(--fg2)]" : "font-bold text-[var(--fg)]",
             )}
-          </span>
-          {estopActive ? (
-            <span
-              data-testid="ambient-estop-latched"
-              className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)]"
-            >
-              <AlertTriangle className="size-3.5 shrink-0" />
-              <span>{t("ambient.estopLatched")}</span>
-            </span>
-          ) : (
-            <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
-              <PopoverTrigger asChild>
-                <button
-                  type="button"
-                  data-testid="ambient-connection-menu"
-                  aria-label={t("ambient.connectionMenu")}
-                  className="inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--fg3)] tabular-nums transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
-                >
-                  <span
-                    className="size-[calc(var(--s2u)-var(--shell-stroke))] rounded-[var(--r-pill)]"
-                    style={{
-                      background:
-                        socket === "closed"
-                          ? "var(--failed)"
-                          : socket === "connecting"
-                            ? "var(--needs)"
-                            : runningCount > 0
-                              ? "var(--running)"
-                              : "var(--done)",
-                    }}
-                  />
-                  <span>
-                    {socket === "closed"
-                      ? t("ambient.offline")
-                      : socket === "connecting"
-                        ? t("ambient.connecting")
-                        : runningCount > 0
-                          ? t("ambient.workingCount", { count: runningCount })
-                          : t("ambient.ready")}
-                  </span>
-                  <ChevronDown className="size-3.5 opacity-70" />
-                </button>
-              </PopoverTrigger>
-              <PopoverContent
-                align="start"
-                data-testid="ambient-connection-popover"
-                className="w-72 space-y-[var(--s3u)] p-[var(--s3_5u)] text-[length:var(--t-2xs)]"
-              >
-                <div className="flex items-center justify-between gap-[var(--s2u)]">
-                  <div className="flex items-center gap-[var(--s2u)] font-semibold text-foreground">
-                    <Monitor className="size-4 text-muted-foreground" />
-                    <span>{t("ambient.connectionMenu")}</span>
-                  </div>
-                  <span className="rounded-[var(--r-pill)] bg-[var(--wash)] px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-[var(--on-wash)]">
-                    {runnerStatusText(socket, runner).label}
-                  </span>
-                </div>
-                <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
-                <TodayUsageLink
-                  enabled
-                  data-testid="connection-today"
-                  onSelect={() => setConnectionOpen(false)}
-                />
-                <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
-                  <Link
-                    to="/settings/$section"
-                    params={{ section: "network" }}
-                    onClick={() => setConnectionOpen(false)}
-                    className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
-                  >
-                    {t("ambient.deviceSettings")}
-                  </Link>
-                  <Link
-                    to="/channels"
-                    onClick={() => setConnectionOpen(false)}
-                    className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
-                  >
-                    {t("ambient.channelSettings")}
-                  </Link>
-                </div>
-              </PopoverContent>
-            </Popover>
-          )}
-
-          {openInbox.length > 0 && (
-            <Link
-              to="/inbox"
-              data-testid="ambient-needs-you"
-              className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
-            >
-              <AlertCircle className="size-3 shrink-0" />
-              <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
-            </Link>
-          )}
-
-          {afHold && (
-            <span
-              data-testid="ambient-hold-chip"
-              className="inline-flex shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] font-medium text-[var(--warn)]"
-            >
-              {t("ambient.hold", { mode: afHold.mode })}
-            </span>
-          )}
-
-          {limitedGrade && (
-            <span
-              data-testid="ambient-scope-grade"
-              title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
-              className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
-            >
-              <Shield className="size-3 shrink-0" />
-              <span>{t("ambient.grade", { grade: limitedGrade })}</span>
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            data-testid="ambient-palette-trigger"
-            onClick={(event) => openPalette(true, event.currentTarget)}
-            className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+            title={routeTitle}
           >
-            <Search className="size-3.5 text-[var(--fg3)]" />
-            <span>{t("nav.search")}</span>
-            <Hotkey keys={formatCombo(shortcut("palette").combo)} />
-          </button>
-
-          <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+            {routeTitle}
+          </span>
+        ) : null}
+        {estopActive ? (
+          <span
+            data-testid="ambient-estop-latched"
+            className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)]"
+          >
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>{t("ambient.estopLatched")}</span>
+          </span>
+        ) : (
+          <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
             <PopoverTrigger asChild>
-              <Button
+              <button
                 type="button"
-                data-testid="ambient-actions"
-                aria-label={t("ambient.actions")}
-                className="pointer-coarse:size-11"
-                variant="ghost"
-                size="icon"
+                data-testid="ambient-connection-menu"
+                aria-label={t("ambient.connectionMenu")}
+                className="inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--fg3)] tabular-nums transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               >
-                <Ellipsis />
-              </Button>
+                <span
+                  className="size-[calc(var(--s2u)-var(--shell-stroke))] rounded-[var(--r-pill)]"
+                  style={{
+                    background:
+                      socket === "closed"
+                        ? "var(--failed)"
+                        : socket === "connecting"
+                          ? "var(--needs)"
+                          : runningCount > 0
+                            ? "var(--running)"
+                            : "var(--done)",
+                  }}
+                />
+                <span>
+                  {socket === "closed"
+                    ? t("ambient.offline")
+                    : socket === "connecting"
+                      ? t("ambient.connecting")
+                      : runningCount > 0
+                        ? t("ambient.workingCount", { count: runningCount })
+                        : t("ambient.ready")}
+                </span>
+                <ChevronDown className="size-3.5 opacity-70" />
+              </button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="w-fit">
-              <Button
-                type="button"
-                variant="ghost"
-                data-testid="ambient-estop-btn"
-                onClick={openEstopDialog}
-                disabled={estopBusy}
-                className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
-              >
-                <Square className="size-3 fill-current" />
-                {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
-              </Button>
+            <PopoverContent
+              align="start"
+              data-testid="ambient-connection-popover"
+              className="w-72 space-y-[var(--s3u)] p-[var(--s3_5u)] text-[length:var(--t-2xs)]"
+            >
+              <div className="flex items-center justify-between gap-[var(--s2u)]">
+                <div className="flex items-center gap-[var(--s2u)] font-semibold text-foreground">
+                  <Monitor className="size-4 text-muted-foreground" />
+                  <span>{t("ambient.connectionMenu")}</span>
+                </div>
+                <span className="rounded-[var(--r-pill)] bg-[var(--wash)] px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-[var(--on-wash)]">
+                  {runnerStatusText(socket, runner).label}
+                </span>
+              </div>
+              <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
+              <TodayUsageLink
+                enabled
+                data-testid="connection-today"
+                onSelect={() => setConnectionOpen(false)}
+              />
+              <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
+                <Link
+                  to="/settings/$section"
+                  params={{ section: "network" }}
+                  onClick={() => setConnectionOpen(false)}
+                  className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                >
+                  {t("ambient.deviceSettings")}
+                </Link>
+                <Link
+                  to="/channels"
+                  onClick={() => setConnectionOpen(false)}
+                  className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                >
+                  {t("ambient.channelSettings")}
+                </Link>
+              </div>
             </PopoverContent>
           </Popover>
-        </div>
+        )}
+
+        {confirmCount > 0 && (
+          <Link
+            to="/inbox"
+            data-testid="ambient-needs-you"
+            className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
+          >
+            <ShieldCheck className="size-3 shrink-0" />
+            <span>{t("ambient.needsYou", { count: confirmCount })}</span>
+          </Link>
+        )}
+
+        {afHold && (
+          <span
+            data-testid="ambient-hold-chip"
+            className="inline-flex shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] font-medium text-[var(--warn)]"
+          >
+            {t("ambient.hold", { mode: afHold.mode })}
+          </span>
+        )}
+
+        {limitedGrade && (
+          <span
+            data-testid="ambient-scope-grade"
+            title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
+            className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
+          >
+            <Shield className="size-3 shrink-0" />
+            <span>{t("ambient.grade", { grade: limitedGrade })}</span>
+          </span>
+        )}
       </div>
 
-      <Dialog open={estopDialogOpen} onOpenChange={setEstopDialogOpen}>
-        <DialogContent data-testid="ambient-estop-dialog" className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[var(--failed,var(--status-failed))]">
-              <AlertTriangle className="size-4 shrink-0" />
-              {estopActive ? t("ambient.estopActiveTitle") : t("ambient.estopEngageTitle")}
-            </DialogTitle>
-            <DialogDescription>
-              {estopActive ? t("ambient.estopActiveDesc") : t("ambient.estopEngageDesc")}
-            </DialogDescription>
-          </DialogHeader>
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          data-testid="ambient-palette-trigger"
+          onClick={(event) => openPalette(true, event.currentTarget)}
+          className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+        >
+          <Search className="size-3.5 text-[var(--fg3)]" />
+          <span>{t("nav.search")}</span>
+          <Hotkey keys={formatCombo(shortcut("palette").combo)} />
+        </button>
 
-          <div className="rounded-lg border border-border bg-[var(--sunk,var(--muted))] p-3 text-xs text-muted-foreground">
-            <div className="font-medium text-foreground">{t("ambient.safetyBoundary")}</div>
-            <p className="mt-1 leading-relaxed">
-              {t("ambient.safetyBoundaryBeforeAf")} {t("ambient.safetyBoundaryMid")}{" "}
-              {t("ambient.safetyBoundaryAfter")}
-            </p>
-          </div>
-
-          {estopActive ? (
-            <div className="space-y-2.5">
-              <Button
-                type="button"
-                variant={releaseConfirmed ? "secondary" : "outline"}
-                className="w-full justify-start"
-                data-testid="ambient-estop-step1"
-                onClick={() => setReleaseConfirmed((v) => !v)}
-              >
-                {releaseConfirmed ? t("ambient.estopStep1Confirmed") : t("ambient.estopStep1")}
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                className="w-full"
-                data-testid="ambient-estop-step2"
-                disabled={!releaseConfirmed || estopBusy}
-                onClick={() => void handleToggleEstop(false)}
-              >
-                <Lock className="size-3.5" />
-                {t("ambient.estopStep2")}
-              </Button>
-            </div>
-          ) : (
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={estopBusy}
-                onClick={() => setEstopDialogOpen(false)}
-              >
-                {t("ambient.cancel")}
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                data-testid="ambient-estop-confirm"
-                disabled={estopBusy}
-                onClick={() => void handleToggleEstop(true)}
-              >
-                <Square className="size-3 fill-current" />
-                {t("ambient.engageEstop")}
-              </Button>
-            </DialogFooter>
-          )}
-        </DialogContent>
-      </Dialog>
-    </>
+        <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              data-testid="ambient-actions"
+              data-opens-stop-all=""
+              aria-label={t("ambient.actions")}
+              className="pointer-coarse:size-11"
+              variant="ghost"
+              size="icon"
+            >
+              <Ellipsis />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-fit">
+            <Button
+              type="button"
+              variant="ghost"
+              data-testid="ambient-estop-btn"
+              onClick={openEstopDialog}
+              className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
+            >
+              <Square className="size-3 fill-current" />
+              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
+            </Button>
+          </PopoverContent>
+        </Popover>
+      </div>
+    </div>
   );
 }
 
@@ -523,12 +391,6 @@ function localIsoDate(now = new Date()): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-}
-
-export function localTzOffsetMinutes(now = new Date()): number {
-  const offset = -now.getTimezoneOffset();
-  if (!Number.isFinite(offset)) return 0;
-  return Math.max(-840, Math.min(840, Math.trunc(offset)));
 }
 
 export function resolveTodayCostStatus(totals: UsageTotals): UsageCostStatus {
@@ -735,7 +597,7 @@ export function AmbientStatusFooter({
     [rateLimits.data, rateLimits.isError, lang, nowMs],
   );
 
-  const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
+  const openInboxCount = useConfirmCount();
   const activeAgentSessions =
     snapshot?.sessions.filter(
       (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
@@ -815,7 +677,7 @@ export function AmbientStatusFooter({
                     quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
               const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
               const resetNote = quota.resetsAt
-                ? t("ambient.resets", { time: until(quota.resetsAt) })
+                ? t("ambient.resets", { time: until(quota.resetsAt, lang) })
                 : "";
               const titleText =
                 quota.remainingPercent !== null
@@ -911,7 +773,7 @@ export function AmbientStatusFooter({
         )}
         style={openInboxCount > 0 ? { color: "var(--needs)" } : undefined}
       >
-        {openInboxCount > 0 && <AlertCircle className="size-3 shrink-0" />}
+        {openInboxCount > 0 && <ShieldCheck className="size-3 shrink-0" />}
         <span className="tabular-nums">
           {t("ambient.confirmCompact", { count: openInboxCount })}
         </span>

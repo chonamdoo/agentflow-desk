@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
@@ -9,12 +10,14 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::{DeskDb, KNOWN_PROVIDER_IDS};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::mobile_crypto::{
     base64_decode, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
 };
 use af_desk_server::routes_batch3::mobile_parity::{ApnsConfig, FcmConfig, PushConfig};
 use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::vault::{InMemoryKeyStore, MapEnvLookup, ServerVault};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Request, Response, StatusCode};
@@ -25,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const UNSEEN_PROVIDER: &str = "unseen-provider";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TestHarness {
@@ -224,12 +228,21 @@ fn base64_std(data: &[u8]) -> String {
 }
 
 async fn pair_mobile(port: u16, device_id: &str, spki_b64: Option<&str>) -> (String, String) {
+    pair_mobile_with_scope(port, device_id, spki_b64, "mobile:standard").await
+}
+
+async fn pair_mobile_with_scope(
+    port: u16,
+    device_id: &str,
+    spki_b64: Option<&str>,
+    scope: &str,
+) -> (String, String) {
     let (st, issued) = send_http(
         port,
         "POST",
         "/api/network/mobile-pair",
         Some(TEST_TOKEN),
-        Some(&json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        Some(&json!({ "allowLoopback": true, "scope": scope })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "mobile-pair: {issued}");
@@ -751,11 +764,10 @@ fn openssl_cross_checks_p256_verify_es256_sign_and_rs256_sign() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
-    let h = TestHarness::start("push-live").await;
+type CapturedPushes = Arc<Mutex<Vec<(String, Value)>>>;
 
-    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+async fn capture_pushes(h: &TestHarness) -> (CapturedPushes, tokio::task::JoinHandle<()>) {
+    let captured: CapturedPushes = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind mock push");
@@ -882,6 +894,15 @@ async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
             send_url_override: Some(format!("http://127.0.0.1:{push_port}/fcm/send")),
         }),
     }));
+
+    (captured, mock_task)
+}
+
+#[tokio::test]
+async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
+    let h = TestHarness::start("push-live").await;
+
+    let (captured, mock_task) = capture_pushes(&h).await;
 
     let (sid_ios, tok_ios) = pair_mobile(h.port(), "dev-ios", None).await;
     let (_sid_and, tok_and) = pair_mobile(h.port(), "dev-android", None).await;
@@ -1183,4 +1204,537 @@ async fn mobile_push_token_lifecycle_and_live_apns_fcm_dispatch() {
 
     mock_task.abort();
     h.stop().await;
+}
+
+#[tokio::test]
+async fn outbound_send_approval_pushes_once_per_phone_without_the_message() {
+    let h = TestHarness::start("push-send").await;
+    h.srv
+        .replace_test_vault(Arc::new(ServerVault::with_backends(
+            Some(h.root().join("data")),
+            Arc::new(InMemoryKeyStore::new()),
+            Arc::new(MapEnvLookup::empty()),
+        )));
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.expect("upstream");
+    h.srv.set_connector_egress_override(
+        "connector.test.example:80",
+        upstream.local_addr().expect("upstream addr"),
+    );
+    let (captured, mock_task) = capture_pushes(&h).await;
+    for (device, platform) in [("dev-ios", "apns"), ("dev-android", "fcm")] {
+        let (_, bearer) = pair_mobile(h.port(), device, None).await;
+        let (st, registered) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(&bearer),
+            Some(&json!({ "platform": platform, "token": format!("{platform}-send") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{registered}");
+    }
+    let (st, connector) = send_http(
+        h.port(),
+        "POST",
+        "/api/connectors",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "id": "slack-push",
+            "kind": "slack",
+            "label": "Slack Push",
+            "accountLabel": "AcmeOps",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{connector}");
+
+    let mut bots = Vec::new();
+    for provider in KNOWN_PROVIDER_IDS.iter().chain(&[UNSEEN_PROVIDER]) {
+        let unseen = *provider == UNSEEN_PROVIDER;
+        let name = format!("Send {provider}");
+        let (st, created) = send_http(
+            h.port(),
+            "POST",
+            "/api/bots",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "displayName": name,
+                "role": "engineer",
+                "agentHarness": if unseen { "claude" } else { *provider },
+                "model": "offline-model"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {created}");
+        let bot = created["bot"]["botId"].as_str().expect("botId").to_string();
+        if unseen {
+            let renamed = DeskDb::open(&h.root().join("data").join("agentflow.db"), None)
+                .expect("open db")
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE desk_flags SET value = replace(value, '\"claude\"', ?1) \
+                         WHERE key = ?2 AND instr(value, '\"claude\"') > 0",
+                        [
+                            format!("\"{UNSEEN_PROVIDER}\""),
+                            format!("bot_provider_pref:{bot}"),
+                        ],
+                    )
+                    .map_err(af_desk_db::DbError::from)
+                })
+                .expect("rename the provider");
+            assert_eq!(renamed, 1);
+        }
+        let (st, bound) = send_http(
+            h.port(),
+            "PUT",
+            &format!("/api/connectors/bots/{bot}/bindings/slack-push"),
+            Some(TEST_TOKEN),
+            Some(&json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {bound}");
+        bots.push((name, bot));
+    }
+
+    let mut expected = Vec::new();
+    for (name, bot) in &bots {
+        let (st, asked) = send_http(
+            h.port(),
+            "POST",
+            "/api/connectors/slack-push/send-request",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "botId": bot,
+                "runId": format!("run-{bot}"),
+                "preview": {
+                    "connectorId": "slack-push",
+                    "kind": "slack",
+                    "accountLabel": "AcmeOps",
+                    "recipientsOrTarget": ["C_PRIVATE_TARGET"],
+                    "subject": "Private subject line",
+                    "bodyPreview": "Private body text",
+                    "attachmentCount": 0,
+                    "attachmentSha256s": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {asked}");
+        let card = format!("apr:{}", asked["approvalId"].as_str().expect("approvalId"));
+        for path in ["/3/device/apns-send", "/fcm/send"] {
+            expected.push((
+                path.to_string(),
+                card.clone(),
+                format!("{name}: 보내기 승인 필요"),
+            ));
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while captured.lock().expect("cap").len() < expected.len() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: {:?}",
+                captured.lock().expect("cap")
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let pushes = captured.lock().expect("cap").clone();
+    let mut delivered = Vec::new();
+    for (path, push) in &pushes {
+        let (card, text) = if path == "/fcm/send" {
+            (
+                &push["message"]["data"]["cardId"],
+                &push["message"]["notification"]["body"],
+            )
+        } else {
+            (&push["cardId"], &push["aps"]["alert"]["body"])
+        };
+        delivered.push((
+            path.clone(),
+            card.as_str().expect("cardId").to_string(),
+            text.as_str().expect("text").to_string(),
+        ));
+    }
+    delivered.sort();
+    expected.sort();
+    assert_eq!(delivered, expected);
+    let raw = json!(pushes).to_string();
+    for private in [
+        "C_PRIVATE_TARGET",
+        "Private subject line",
+        "Private body text",
+        "AcmeOps",
+    ] {
+        assert!(!raw.contains(private), "{private} leaked: {raw}");
+    }
+
+    mock_task.abort();
+    h.stop().await;
+}
+
+const FAKE_COMPUTER_HELPER: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+args = sys.argv[1:]
+if "--agent" not in args or "--token-file" not in args:
+    print(json.dumps({"accessibility": True, "screenRecording": True, "sessionLocked": False, "platform": "macos"}))
+    sys.exit(0)
+sock_path = args[args.index("--agent") + 1]
+with open(args[args.index("--token-file") + 1], encoding="utf-8") as f:
+    token = f.read().strip()
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        rfile = conn.makefile("r", encoding="utf-8")
+        wfile = conn.makefile("w", encoding="utf-8")
+        auth = rfile.readline()
+        if not auth or json.loads(auth).get("auth") != token:
+            continue
+        wfile.write(json.dumps({"ok": True, "ready": True}) + "\n")
+        wfile.flush()
+        for line in rfile:
+            req = json.loads(line)
+            with open("@LOG@", "a", encoding="utf-8") as f:
+                f.write(req["method"] + "\n")
+            result = {"performed": True, "verified": True, "summary": "ok"}
+            wfile.write(json.dumps({"id": req["id"], "ok": True, "result": result}) + "\n")
+            wfile.flush()
+"#;
+
+struct ApprovalRig {
+    h: TestHarness,
+    bot: String,
+    other_bot: String,
+}
+
+impl ApprovalRig {
+    async fn start(label: &str) -> Self {
+        let h = TestHarness::start(label).await;
+        let helper = h.root().join("fake-helper.py");
+        let log = h.root().join("helper.log").display().to_string();
+        fs::write(&helper, FAKE_COMPUTER_HELPER.replace("@LOG@", &log)).expect("write helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("chmod helper");
+        h.srv.computer_use().set_test_helper(Some(helper));
+        let mut rig = Self {
+            h,
+            bot: String::new(),
+            other_bot: String::new(),
+        };
+        rig.bot = rig.create_bot("Risk Bot").await;
+        rig.other_bot = rig.create_bot("Other Bot").await;
+        rig
+    }
+
+    async fn create_bot(&self, name: &str) -> String {
+        let body = json!({ "displayName": name, "role": "engineer" });
+        let (st, created) = self.owner_post("/api/bots", &body).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        created["bot"]["botId"].as_str().expect("botId").to_string()
+    }
+
+    async fn post(&self, bearer: &str, path: &str, body: &Value) -> (StatusCode, Value) {
+        send_http(self.h.port(), "POST", path, Some(bearer), Some(body)).await
+    }
+
+    async fn owner_post(&self, path: &str, body: &Value) -> (StatusCode, Value) {
+        self.post(TEST_TOKEN, path, body).await
+    }
+
+    async fn press_shortcut(&self, bearer: &str, approval_id: Option<&str>) -> Value {
+        let mut body = json!({
+            "method": "press_key",
+            "params": {
+                "bundleId": "com.example.notes",
+                "key": "k",
+                "modifiers": ["cmd"],
+                "allowSystemShortcut": true
+            }
+        });
+        if let Some(aid) = approval_id {
+            body["approvalId"] = json!(aid);
+        }
+        let path = format!("/api/bots/{}/computer/action", self.bot);
+        let (st, resp) = self.post(bearer, &path, &body).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        resp
+    }
+
+    async fn ask(&self, class: &str) -> String {
+        let created = if class == "destructive" {
+            self.press_shortcut(TEST_TOKEN, None).await
+        } else {
+            self.create_approval(TEST_TOKEN, class, None).await
+        };
+        let aid = created["approvalId"].as_str().expect("approvalId");
+        assert_eq!(self.row(aid)["actionClass"], class);
+        aid.to_string()
+    }
+
+    async fn create_approval(&self, bearer: &str, class: &str, sha: Option<&str>) -> Value {
+        let mut body = json!({
+            "runId": "run-risk",
+            "stepId": format!("step-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
+            "actionClass": class
+        });
+        if let Some(sha) = sha {
+            body["payloadSha256"] = json!(sha);
+        }
+        let path = format!("/api/bots/{}/approvals", self.bot);
+        let (st, created) = self.post(bearer, &path, &body).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        created
+    }
+
+    async fn decide(
+        &self,
+        bearer: &str,
+        bot: &str,
+        approval_id: &str,
+        route: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let path = format!("/api/bots/{bot}/approvals/{approval_id}/{route}");
+        self.post(bearer, &path, &body).await
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.h.root().join("data/agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+    }
+
+    fn row(&self, approval_id: &str) -> Value {
+        self.db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT status, action_class, payload_sha256, policy_epoch, approved_at, \
+                            approved_by, consumed_at, \
+                            (SELECT COUNT(*) FROM events WHERE instr(payload, ?1) > 0) \
+                     FROM bot_approvals WHERE approval_id = ?1",
+                    [approval_id],
+                    |r| {
+                        Ok(json!({
+                            "status": r.get::<_, String>(0)?,
+                            "actionClass": r.get::<_, String>(1)?,
+                            "payloadSha256": r.get::<_, String>(2)?,
+                            "policyEpoch": r.get::<_, i64>(3)?,
+                            "approvedAt": r.get::<_, Option<i64>>(4)?,
+                            "approvedBy": r.get::<_, Option<String>>(5)?,
+                            "consumedAt": r.get::<_, Option<i64>>(6)?,
+                            "events": r.get::<_, i64>(7)?,
+                        }))
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .expect("approval row")
+    }
+
+    async fn issue_ticket(&self, bearer: &str, approval_id: &str) -> Value {
+        let row = self.row(approval_id);
+        let body = json!({
+            "approvalId": approval_id,
+            "action": "approve",
+            "payloadSha256": row["payloadSha256"],
+            "policyEpoch": row["policyEpoch"],
+            "channel": "mobile"
+        });
+        let (st, issued) = self.post(bearer, "/api/bots/tickets/issue", &body).await;
+        assert_eq!(st, StatusCode::CREATED, "{issued}");
+        issued["ticket"].clone()
+    }
+
+    fn presses(&self) -> usize {
+        fs::read_to_string(self.h.root().join("helper.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "press_key")
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn phone_without_biometrics_cannot_approve_high_risk_bot_actions() {
+    let rig = ApprovalRig::start("risk-routes").await;
+    let port = rig.h.port();
+    let key = P256Keypair::generate(rig.h.root(), "phone-risk");
+    let (_, no_key) = pair_mobile(port, "dev-risk-nokey", None).await;
+    let (_, phone) = pair_mobile(port, "dev-risk-key", Some(&key.spki_b64)).await;
+    let (_, readonly) = pair_mobile_with_scope(port, "dev-risk-ro", None, "mobile:readonly").await;
+
+    for class in ["destructive", "financial"] {
+        let aid = rig.ask(class).await;
+        let before = rig.row(&aid);
+        for route in ["approve", "execute"] {
+            for (who, bearer, code) in [
+                ("no key", &no_key, "biometric_required"),
+                ("key", &phone, "biometric_required"),
+                ("readonly", &readonly, "forbidden"),
+            ] {
+                for bot in [rig.bot.as_str(), ""] {
+                    let (st, body) = rig.decide(bearer, bot, &aid, route, json!({})).await;
+                    let label = format!("{class} {route} {who} '{bot}': {body}");
+                    assert_eq!(st, StatusCode::FORBIDDEN, "{label}");
+                    assert_eq!(body["error"]["code"], code, "{label}");
+                    assert_eq!(rig.row(&aid), before, "{label}");
+                }
+            }
+        }
+        if class == "destructive" {
+            let retry = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+            assert_eq!(retry["reason"], "approval_not_approved", "{retry}");
+            assert_eq!(rig.presses(), 0);
+        }
+
+        let (st, denied) = rig
+            .decide(
+                &no_key,
+                &rig.bot,
+                &aid,
+                "execute",
+                json!({ "decision": "deny" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{class}: {denied}");
+        assert_eq!(rig.row(&aid)["status"], "denied");
+
+        let executed = if class == "destructive" {
+            "approved"
+        } else {
+            "consumed"
+        };
+        for (route, status) in [("approve", "approved"), ("execute", executed)] {
+            let aid = rig.ask(class).await;
+            let (st, body) = rig
+                .decide(TEST_TOKEN, &rig.bot, &aid, route, json!({}))
+                .await;
+            assert_eq!(st, StatusCode::OK, "owner {class} {route}: {body}");
+            assert_eq!(body["status"], status, "owner {class} {route}");
+            if class == "destructive" {
+                let before = rig.presses();
+                let first = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+                assert_eq!(first["status"], "executed", "owner {route}: {first}");
+                let second = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+                assert_eq!(second["status"], "denied", "owner {route}: {second}");
+                assert_eq!(rig.presses(), before + 1, "owner {route}");
+            }
+        }
+    }
+
+    for class in ["send", "write_external"] {
+        for (route, status) in [("approve", "approved"), ("execute", "consumed")] {
+            let aid = rig.ask(class).await;
+            let (st, body) = rig.decide(&no_key, &rig.bot, &aid, route, json!({})).await;
+            assert_eq!(st, StatusCode::OK, "phone {class} {route}: {body}");
+            assert_eq!(body["status"], status, "phone {class} {route}");
+        }
+    }
+
+    let aid = rig.ask("destructive").await;
+    let ticket = rig.issue_ticket(&phone, &aid).await;
+    let (st, challenge) = rig
+        .post(
+            &phone,
+            "/api/bots/tickets/biometric-challenge",
+            &json!({ "ticketId": ticket["ticketId"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{challenge}");
+    let signature = key.sign(challenge["signingPayload"].as_str().expect("payload"));
+    let (st, dispatched) = rig
+        .post(
+            &phone,
+            "/api/bots/tickets/dispatch",
+            &json!({
+                "kind": "ticket",
+                "ticket": ticket,
+                "biometricChallengeId": challenge["biometricChallengeId"],
+                "biometricSignature": signature
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dispatched}");
+    let before = rig.presses();
+    let retry = rig.press_shortcut(TEST_TOKEN, Some(&aid)).await;
+    assert_eq!(retry["status"], "executed", "{retry}");
+    assert_eq!(rig.presses(), before + 1);
+
+    rig.h.stop().await;
+}
+
+#[tokio::test]
+async fn approval_of_another_bot_is_answered_like_a_missing_one() {
+    let rig = ApprovalRig::start("risk-foreign").await;
+    let (_, phone) = pair_mobile(rig.h.port(), "dev-foreign", None).await;
+    let missing = "00000000-0000-4000-8000-000000000000";
+    for class in ["destructive", "financial", "write_external"] {
+        let aid = rig.ask(class).await;
+        let before = rig.row(&aid);
+        for bearer in [phone.as_str(), TEST_TOKEN] {
+            for route in ["approve", "execute"] {
+                let foreign = rig
+                    .decide(bearer, &rig.other_bot, &aid, route, json!({}))
+                    .await;
+                let absent = rig
+                    .decide(bearer, &rig.other_bot, missing, route, json!({}))
+                    .await;
+                assert_eq!(
+                    foreign.0,
+                    StatusCode::NOT_FOUND,
+                    "{class} {route}: {foreign:?}"
+                );
+                assert_eq!(foreign.1["error"]["code"], "approval_not_found");
+                assert_eq!(foreign, absent, "{class} {route}");
+                assert_eq!(rig.row(&aid), before, "{class} {route}");
+            }
+        }
+    }
+    rig.h.stop().await;
+}
+
+#[tokio::test]
+async fn low_risk_approval_cannot_run_a_destructive_action() {
+    let rig = ApprovalRig::start("risk-downgrade").await;
+    let (_, phone) = pair_mobile(rig.h.port(), "dev-downgrade", None).await;
+    let asked = rig.ask("destructive").await;
+    let sha = rig.row(&asked)["payloadSha256"]
+        .as_str()
+        .expect("payloadSha256")
+        .to_string();
+    for by_ticket in [false, true] {
+        let created = rig
+            .create_approval(&phone, "write_external", Some(&sha))
+            .await;
+        let aid = created["approvalId"].as_str().expect("approvalId");
+        let (st, approved) = if by_ticket {
+            let ticket = rig.issue_ticket(&phone, aid).await;
+            let body = json!({ "kind": "ticket", "ticket": ticket });
+            rig.post(&phone, "/api/bots/tickets/dispatch", &body).await
+        } else {
+            rig.decide(&phone, &rig.bot, aid, "approve", json!({}))
+                .await
+        };
+        assert_eq!(st, StatusCode::OK, "{approved}");
+        for bearer in [phone.as_str(), TEST_TOKEN] {
+            let run = rig.press_shortcut(bearer, Some(aid)).await;
+            assert_eq!(run["status"], "denied", "{run}");
+            assert_eq!(run["reason"], "approval_action_class_mismatch", "{run}");
+        }
+        assert_eq!(rig.row(aid)["status"], "approved");
+        assert_eq!(rig.presses(), 0);
+    }
+    assert_eq!(rig.row(&asked)["status"], "pending");
+    rig.h.stop().await;
 }

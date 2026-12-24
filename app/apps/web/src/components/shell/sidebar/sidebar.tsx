@@ -1,5 +1,4 @@
-import { isBotEnvelope } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   ChevronDown,
@@ -18,6 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
+import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
@@ -25,11 +25,10 @@ import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
-import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -37,115 +36,46 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
+import {
+  LIVE_BOTS,
+  SIDEBAR_BOTS_QUERY_KEY,
+  sidebarBotStatus,
+  useBotApprovals,
+  useConfirmCount,
+  useSidebarBots,
+} from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
 
-const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
-const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
-
-interface SidebarBotRoom {
-  readonly roomId: string;
-  readonly name: string;
-  readonly memberCount: number;
-  readonly activeChainStatus:
-    | "idle"
-    | "running"
-    | "completed"
-    | "halted"
-    | "archived"
-    | "halted_loop";
-}
-
-interface SidebarBotsData {
-  readonly bots: readonly BotApiSummaryRow[];
-  readonly rooms: readonly SidebarBotRoom[];
-  readonly pendingApprovals: number;
-}
-
-async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
-  try {
-    const [botsRes, roomsRes, approvalsRes] = await Promise.all([
-      fetch(`${serverOrigin}/api/bots`, { credentials: "include" }),
-      fetch(`${serverOrigin}/api/bots/rooms`, { credentials: "include" }),
-      fetch(`${serverOrigin}/api/bots/approvals`, { credentials: "include" }),
-    ]);
-    const botsJson = botsRes.ok
-      ? ((await botsRes.json().catch(() => null)) as { bots?: BotApiSummaryRow[] } | null)
-      : null;
-    const roomsJson = roomsRes.ok
-      ? ((await roomsRes.json().catch(() => null)) as { rooms?: SidebarBotRoom[] } | null)
-      : null;
-    const approvalsJson = approvalsRes.ok
-      ? ((await approvalsRes.json().catch(() => null)) as { cards?: unknown[] } | null)
-      : null;
-    return {
-      bots: Array.isArray(botsJson?.bots) ? botsJson.bots : [],
-      rooms: Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [],
-      pendingApprovals: Array.isArray(approvalsJson?.cards) ? approvalsJson.cards.length : 0,
-    };
-  } catch {
-    return { bots: [], rooms: [], pendingApprovals: 0 };
-  }
-}
-
-function sidebarBotCharacterState(state: string): BotCharacterState {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
-    return "WORKING";
-  }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
-    return "NEEDS_YOU";
-  }
-  if (normalized === "estopped") return "ESTOPPED";
-  if (normalized === "blocked") return "BLOCKED";
-  if (normalized === "paused") return "PAUSED";
-  return "IDLE";
-}
+const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterState> = {
+  working: "WORKING",
+  needs: "NEEDS_YOU",
+  paused: "PAUSED",
+  stopped: "ESTOPPED",
+  idle: "IDLE",
+};
 
 function botRowStatusPill(
-  state: string,
+  status: ReturnType<typeof sidebarBotStatus>,
   t: ReturnType<typeof useI18n>["t"],
 ): { text: string; className: string } | null {
-  const normalized = state.toLowerCase();
-  if (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "thinking" ||
-    normalized === "browsing" ||
-    normalized === "delegating"
-  ) {
+  if (status === "working") {
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
         "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
     };
   }
-  if (
-    normalized === "needs_you" ||
-    normalized === "waiting_approval" ||
-    normalized === "waiting_human_wall" ||
-    normalized === "waiting"
-  ) {
+  if (status === "needs") {
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
         "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
     };
   }
-  if (normalized === "paused" || normalized === "estopped") {
+  if (status === "paused" || status === "stopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
@@ -202,7 +132,7 @@ function SectionCollapseButton({
 export function Sidebar({
   width,
   onClose,
-  enableLiveBots = !isMockMode && import.meta.env.MODE !== "test",
+  enableLiveBots = LIVE_BOTS,
 }: {
   width: number | string;
   onClose?: () => void;
@@ -265,32 +195,9 @@ export function Sidebar({
     }
   };
 
-  const botsQuery = useQuery({
-    queryKey: SIDEBAR_BOTS_QUERY_KEY,
-    queryFn: fetchSidebarBotsData,
-    enabled: enableLiveBots,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const botsQuery = useSidebarBots(enableLiveBots);
+  const totalConfirmCount = useConfirmCount(enableLiveBots);
 
-  useEffect(() => {
-    if (!enableLiveBots) return;
-    const refresh = () => {
-      void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
-    };
-    const offBot = onBotEvent(refresh);
-    const offLive = onLiveEvent((env) => {
-      if (isBotEnvelope(env)) refresh();
-    });
-    return () => {
-      offBot();
-      offLive();
-    };
-  }, [enableLiveBots, queryClient]);
-
-  const actionableInbox =
-    data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind)) ?? [];
-  const totalConfirmCount = actionableInbox.length + (botsQuery.data?.pendingApprovals ?? 0);
   const fixedOrder = Boolean(data?.af?.projects.length);
   const term = filter.trim().toLowerCase();
   const allProjects = data?.projects ?? [];
@@ -304,6 +211,8 @@ export function Sidebar({
     (id) => void patchSidebarBot(id, { state: "paused" }),
   );
   const rooms = botsQuery.data?.rooms ?? [];
+  const waitingBotIds = (useBotApprovals(enableLiveBots).data ?? []).map((card) => card.botId);
+  const answering = useAnsweringBotIds();
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
   const selectedSession = sessionId
@@ -472,7 +381,8 @@ export function Sidebar({
             {!botsCollapsed &&
               (bots.length > 0 ? (
                 bots.map((bot) => {
-                  const pill = botRowStatusPill(bot.state, t);
+                  const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
+                  const pill = botRowStatusPill(status, t);
                   const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                   return (
                     <NavRow
@@ -487,7 +397,7 @@ export function Sidebar({
                     >
                       <BotCharacter
                         seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                        state={sidebarBotCharacterState(bot.state)}
+                        state={BOT_CHARACTER[status]}
                         size={18}
                         ground="var(--sunk, var(--sidebar))"
                       />
@@ -542,7 +452,7 @@ export function Sidebar({
               (rooms.length > 0 ? (
                 rooms.map((room) => {
                   const roomPill =
-                    room.activeChainStatus === "running" ? botRowStatusPill("running", t) : null;
+                    room.activeChainStatus === "running" ? botRowStatusPill("working", t) : null;
                   return (
                     <NavRow
                       key={room.roomId}
