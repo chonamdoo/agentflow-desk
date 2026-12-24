@@ -3328,3 +3328,70 @@ async fn personal_approval_pushes_only_reach_phones_that_may_decide() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn project_limited_phones_read_only_their_own_bots_personal_actions() {
+    let h = TestHarness::start("read-project-scope").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+
+    let any = pair_mobile_device(h.port(), "mobile:standard", "dev-any").await;
+    let mut phones = vec![(any, true)];
+    for (name, holds_bot) in [("inside", true), ("outside", false)] {
+        let repo = h.root.join(name);
+        fs::create_dir_all(repo.join(".git")).expect("create repo");
+        let (st, created) = owner_req(
+            h.port(),
+            "POST",
+            "/api/projects",
+            Some(json!({ "path": repo.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {created}");
+        let project = created["project"]["id"].as_str().expect("project id");
+        if holds_bot {
+            h.db()
+                .set_policy_flag(&format!("bot_project_id:{}", scope.bot_id), project)
+                .expect("bot project");
+        }
+        let request =
+            json!({ "allowLoopback": true, "scope": "mobile:standard", "projectIds": [project] });
+        let bearer = pair_phone(h.port(), request, &format!("dev-{name}")).await;
+        phones.push((bearer, holds_bot));
+    }
+
+    grant_mail(&h, &scope, true).await;
+    let action_id = propose_mail(&h, &scope, "scoped read").await;
+    let root = "/api/personal-connections/actions";
+    for (bearer, visible) in phones {
+        let (st, listed) = send_http(h.port(), "GET", root, Some(&bearer), None).await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let ids: Vec<&str> = listed["actions"]
+            .as_array()
+            .expect("actions")
+            .iter()
+            .filter_map(|action| action["actionId"].as_str())
+            .collect();
+        let expected = if visible {
+            vec![action_id.as_str()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(ids, expected);
+
+        for path in [
+            format!("{root}/{action_id}"),
+            format!("{root}/{action_id}/audit"),
+        ] {
+            let (st, body) = send_http(h.port(), "GET", &path, Some(&bearer), None).await;
+            if visible {
+                assert_eq!(st, StatusCode::OK, "{path}: {body}");
+            } else {
+                assert_eq!(st, StatusCode::NOT_FOUND, "{path}: {body}");
+                assert_eq!(body["error"]["code"], "personal_action_not_found");
+            }
+        }
+    }
+
+    h.shutdown().await;
+}

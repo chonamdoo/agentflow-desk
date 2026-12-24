@@ -8,7 +8,7 @@ use af_desk_db::personal_connections::actions::{
     PersonalActionActorKind, PersonalActionKind, PersonalActionOutcome, ProposePersonalActionInput,
     ReconcileTarget, RejectPersonalActionInput, device_scope_allows,
 };
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{BotOwned, DbError, DeskDb};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -17,7 +17,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{calendar, identifier};
+use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::features::read_api::registry::Registry;
+use crate::mobile_project_guard::request_read_scope;
+use crate::mobile_project_scope::bot_in_scope;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::connectors_runtime::{self as rt, with_no_store};
 use crate::routes_batch3::{Batch3Context, personal_oauth};
@@ -379,6 +383,28 @@ pub(crate) async fn handle_actions_route(
     with_no_store(resp)
 }
 
+fn require_action_in_scope(
+    db: &DeskDb,
+    scope: &RecallProjectScope,
+    action_id: &str,
+) -> Result<(), DbError> {
+    if !scope.is_restricted() {
+        return Ok(());
+    }
+    let visible = match db.owning_bot_id(BotOwned::PersonalAction, action_id)? {
+        Some(bot_id) => bot_in_scope(db, &Registry::aliases(db)?, scope, &bot_id)?,
+        None => false,
+    };
+    if visible {
+        Ok(())
+    } else {
+        Err(DbError::NotFound {
+            code: "personal_action_not_found",
+            message: "Personal action not found".into(),
+        })
+    }
+}
+
 async fn handle_list(ctx: &Batch3Context<'_>, actor: PersonalActionActor) -> Response<Full<Bytes>> {
     if !ctx.body.is_empty() {
         return ctx.err(
@@ -392,13 +418,25 @@ async fn handle_list(ctx: &Batch3Context<'_>, actor: PersonalActionActor) -> Res
         Err(r) => return *r,
     };
     let leases = Arc::clone(&ctx.state.personal_action_leases);
+    let scope = request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let actions = db
-            .list_personal_actions(&owner, &boot, active_lease_checker(leases))?
-            .into_iter()
-            .filter(|a| device_scope_allows(&a.device_scope, &actor))
-            .collect::<Vec<_>>();
+        let allowed = scope.allowed_in(db)?;
+        let listed = db.list_personal_actions(
+            &owner,
+            &boot,
+            allowed.as_deref(),
+            active_lease_checker(leases),
+        )?;
+        let aliases = scope.aliases_in(db)?;
+        let mut actions = Vec::with_capacity(listed.len());
+        for action in listed {
+            if device_scope_allows(&action.device_scope, &actor)
+                && bot_in_scope(db, &aliases, &scope, &action.bot_id)?
+            {
+                actions.push(action);
+            }
+        }
         Ok(actions)
     })
     .await;
@@ -430,8 +468,10 @@ async fn handle_get(
         Err(r) => return *r,
     };
     let leases = Arc::clone(&ctx.state.personal_action_leases);
+    let scope = request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
+        require_action_in_scope(db, &scope, &action_id)?;
         let action =
             db.get_personal_action(&owner, &boot, &action_id, active_lease_checker(leases))?;
         if !device_scope_allows(&action.device_scope, &actor) {
@@ -471,8 +511,10 @@ async fn handle_audit(
         Err(r) => return *r,
     };
     let leases = Arc::clone(&ctx.state.personal_action_leases);
+    let scope = request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
+        require_action_in_scope(db, &scope, &action_id)?;
         let action =
             db.get_personal_action(&owner, &boot, &action_id, active_lease_checker(leases))?;
         if !device_scope_allows(&action.device_scope, &actor) {

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::{chat, denied, missing, owner_binding};
 use crate::bot_workflows::personal::{WorkflowServer, current};
 use crate::channel_pairings::ct_eq_hex_64;
+use crate::read::{allowed_projects_param, bot_in_allowed_projects};
 use crate::write::{append_event_on_conn, new_uuid, now_millis};
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
@@ -3362,19 +3363,22 @@ impl DeskDb {
         &self,
         owner: &str,
         boot_id: &str,
+        allowed_project_ids: Option<&[String]>,
         is_lease_active: impl Fn(&str) -> bool,
     ) -> Result<Vec<PersonalActionSummary>, DbError> {
+        let allowed = allowed_projects_param(allowed_project_ids);
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
             recover_stale_claimed_actions_on_tx(tx, boot_id, &is_lease_active)?;
             let binding = owner_binding(tx, owner)?;
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT action_id FROM personal_action_approvals \
-                 WHERE owner = ?1 AND binding = ?2 \
+                 WHERE owner = ?1 AND binding = ?2 AND {} \
                  ORDER BY created_at DESC, action_id DESC LIMIT 100",
-            )?;
+                bot_in_allowed_projects("personal_action_approvals.bot_id", 3)
+            ))?;
             let ids: Vec<String> = stmt
-                .query_map(params![owner, binding], |r| r.get(0))?
+                .query_map(params![owner, binding, allowed], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
