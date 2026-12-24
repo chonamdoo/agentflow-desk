@@ -29,21 +29,27 @@ async fn send(port: u16, chat: &str, message: Value) -> Value {
 
 #[tokio::test]
 async fn a_bot_call_keeps_the_chosen_account_of_a_provider_known_only_to_the_registry() {
-    for (provider, auth_mode, isolation) in [
+    for (provider, model, auth_mode, isolation) in [
         (
             SupportedProvider::Synthetic,
+            "synthetic-1",
             "subscription_cli",
             "isolated_dir",
         ),
         (
             SupportedProvider::SyntheticLocal,
+            "synthetic-local-1",
             "local_none",
             "host_default",
         ),
     ] {
         let install =
             Install::existing_before_the_provider_was_registered(provider, "chat-account");
-        fs::write(install.root.join("data/settings.json"), "{}").expect("no allowlist");
+        fs::write(
+            install.root.join("data/settings.json"),
+            json!({"models": {"custom": {(provider.id()): [model]}}}).to_string(),
+        )
+        .expect("no allowlist");
         let homes = install.root.join("homes");
         fs::write(
             install.cli(),
