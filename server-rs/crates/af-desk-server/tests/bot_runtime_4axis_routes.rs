@@ -718,6 +718,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
             "displayName": "Phase2 Bot",
             "kind": "specialist",
             "role": "ops",
+            "agentHarness": "codex",
             "bindingId": "bind-a"
         })),
     )

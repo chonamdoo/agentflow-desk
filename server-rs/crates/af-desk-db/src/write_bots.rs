@@ -10,6 +10,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::bot_answer_source::{
+    AnswersBeforeWrite, BindingWriteMode, BotAnswerChange, BotBindingSwitch,
+    ensure_attached_binding_can_answer_on_conn,
+};
 use crate::bot_capability_switches::{apply_capability_list_on_tx, parse_capability_list};
 use crate::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
@@ -1820,7 +1824,7 @@ fn normalize_channel_binding_allowlist(
     Ok(Value::Object(obj))
 }
 
-fn ensure_bot_channel_bindings_allow_auth_on_conn(
+pub(crate) fn ensure_bot_channel_bindings_allow_auth_on_conn(
     conn: &Connection,
     data_dir: Option<&Path>,
     bot_id: &str,
@@ -1842,6 +1846,22 @@ pub(crate) struct ProviderBindingWrite<'a> {
     pub(crate) account_id: Option<&'a str>,
     pub(crate) account_key_present: bool,
     pub(crate) write_mode_actor: Option<&'a str>,
+}
+
+fn provider_binding_users_on_conn(
+    conn: &Connection,
+    binding_id: &str,
+) -> Result<BTreeMap<String, bool>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
+         UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
+         INNER JOIN bots b ON b.bot_id = brs.bot_id \
+         WHERE brs.binding_id = ?1",
+    )?;
+    let rows = stmt.query_map([binding_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 pub(crate) fn persist_provider_binding_on_tx(
@@ -1914,22 +1934,7 @@ pub(crate) fn persist_provider_binding_on_tx(
     )?;
     let mut bumped_bots = Vec::new();
     if prev_row.is_some() {
-        let mut linked: BTreeMap<String, bool> = BTreeMap::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
-                 UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
-                 INNER JOIN bots b ON b.bot_id = brs.bot_id \
-                 WHERE brs.binding_id = ?1",
-            )?;
-            let rows = stmt.query_map([input.binding_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-            })?;
-            for r in rows {
-                let (linked_bot_id, archived) = r?;
-                linked.insert(linked_bot_id, archived);
-            }
-        }
+        let linked = provider_binding_users_on_conn(tx, input.binding_id)?;
         let linked_ids: Vec<String> = linked.keys().cloned().collect();
         ensure_bots_channel_bindings_allow_auth_on_conn(tx, data_dir, &linked_ids)?;
         let sorted_ids: Vec<String> = linked
@@ -1938,6 +1943,7 @@ pub(crate) fn persist_provider_binding_on_tx(
             .map(|(linked_bot_id, _)| linked_bot_id)
             .collect();
         for affected_bot_id in sorted_ids {
+            ensure_attached_binding_can_answer_on_conn(tx, &affected_bot_id)?;
             tx.execute(
                 "UPDATE bots SET binding_generation = binding_generation + 1, \
                  policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
@@ -2370,6 +2376,7 @@ pub(crate) fn create_bot_on_tx(
         params![bot_id, initial_mem_gen, now],
     )?;
     settings.persist(tx, &bot_id, now)?;
+    ensure_attached_binding_can_answer_on_conn(tx, &bot_id)?;
     crate::write::set_policy_flag_on_tx(
         tx,
         &format!("bot_write_mode_actor:{bot_id}"),
@@ -3262,6 +3269,15 @@ impl DeskDb {
                     )?;
                 }
                 settings.persist(tx, &bid, now)?;
+                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
+                if binding_switch.is_some()
+                    || (reactivating && state != "archived")
+                    || settings.harness.is_some()
+                    || settings.model.is_some()
+                    || settings.account_id.is_some()
+                {
+                    ensure_attached_binding_can_answer_on_conn(tx, &bid)?;
+                }
                 let touches_write_mode =
                     patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
                 let touches_exec_scope = touches_write_mode
@@ -3282,7 +3298,6 @@ impl DeskDb {
                         now,
                     )?;
                 }
-                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
                 if binding_switch.is_some()
                     || (state != "archived"
                         && (reactivating
@@ -6245,6 +6260,14 @@ impl DeskDb {
         })
     }
 
+    pub fn provider_binding_bot_ids(&self, binding_id: &str) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(provider_binding_users_on_conn(conn, binding_id)?
+                .into_keys()
+                .collect())
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_provider_binding(
         &self,
@@ -6260,6 +6283,17 @@ impl DeskDb {
         body: &Value,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
+        self.write_provider_binding(binding_id, body, write_mode_actor, BindingWriteMode::Save)
+            .map(|(binding, _)| binding)
+    }
+
+    pub fn write_provider_binding(
+        &self,
+        binding_id: &str,
+        body: &Value,
+        write_mode_actor: Option<&str>,
+        mode: BindingWriteMode,
+    ) -> Result<(Value, Vec<BotAnswerChange>), DbError> {
         let bid = binding_id.trim();
         if bid.is_empty() {
             return Err(DbError::InvalidInput {
@@ -6420,7 +6454,8 @@ impl DeskDb {
 
         let now = now_millis();
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+            mode.run(conn, |tx| {
+                let answers = AnswersBeforeWrite::of_bots_on_binding(tx, bid)?;
                 if let Some(ref aid) = account_id {
                     let exists: Option<i64> = tx
                         .query_row(
@@ -6461,7 +6496,7 @@ impl DeskDb {
                     )
                     .optional()?
                     .flatten();
-                Ok(json!({
+                let binding = json!({
                     "bindingId": bid,
                     "harness": harness,
                     "model": model,
@@ -6471,7 +6506,8 @@ impl DeskDb {
                     "adapter": adapter,
                     "accountId": final_account_id,
                     "affectedBots": bumped_bots
-                }))
+                });
+                Ok((binding, answers.changes(tx)?))
             })
         })
     }
@@ -6493,37 +6529,17 @@ impl DeskDb {
         expected_binding_generation: i64,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
-        let target_binding =
-            validate_binding_switch_input(new_binding_id, expected_binding_generation)?;
-        let bot = self.get_bot(bot_id)?;
-        let bid = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
-        let now = now_millis();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                switch_bot_binding_on_tx(
-                    tx,
-                    &bid,
-                    target_binding,
-                    expected_binding_generation,
-                    now,
-                )?;
-                ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
-                if let Some(actor) = write_mode_actor {
-                    crate::write::set_policy_flag_on_tx(
-                        tx,
-                        &format!("bot_write_mode_actor:{bid}"),
-                        actor,
-                        now,
-                    )?;
-                }
-                Ok(())
-            })
-        })?;
-        self.get_bot(&bid)
+        self.write_bot_binding_switch(
+            &BotBindingSwitch {
+                bot_id,
+                binding_id: new_binding_id,
+                expected_binding_generation,
+                clear_bot_model: false,
+                write_mode_actor,
+            },
+            BindingWriteMode::Save,
+        )?;
+        self.get_bot(bot_id)
     }
 
     pub fn upsert_exec_host(&self, body: &Value) -> Result<Value, DbError> {
@@ -10714,7 +10730,7 @@ fn promote_queued_run_on_conn(
     Ok(true)
 }
 
-fn validate_binding_switch_input(
+pub(crate) fn validate_binding_switch_input(
     new_binding_id: &str,
     expected_binding_generation: i64,
 ) -> Result<&str, DbError> {
@@ -10735,7 +10751,7 @@ fn validate_binding_switch_input(
     Ok(target_binding)
 }
 
-fn switch_bot_binding_on_tx(
+pub(crate) fn switch_bot_binding_on_tx(
     tx: &Connection,
     bid: &str,
     target_binding: &str,

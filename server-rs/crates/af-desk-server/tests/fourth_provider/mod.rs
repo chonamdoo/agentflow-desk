@@ -14,6 +14,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod bot_answer;
 mod bot_binding;
 mod chat_account;
 mod compaction;
