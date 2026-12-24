@@ -192,7 +192,9 @@ export const useLayoutStore = create<LayoutState>()(
           return {
             rightMode: mode,
             work: sameWork ? s.work : work,
-            ...(s.rightMode === "inline" && mode === "sheet" ? { rightSheetOpen: false } : {}),
+            ...(work && s.rightMode === "inline" && mode === "sheet"
+              ? { rightSheetOpen: false }
+              : {}),
           };
         });
       },

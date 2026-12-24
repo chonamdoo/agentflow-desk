@@ -1659,3 +1659,50 @@ async fn structured_memory_dedup_config_preservation_and_delegation_isolation_ac
     }
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn bot_reply_language_follows_the_app_language() {
+    for (language, expected, other) in [
+        (
+            "ko",
+            "Answer in Korean unless the user asks otherwise.",
+            "Answer in English unless",
+        ),
+        (
+            "en",
+            "Answer in English unless the user asks otherwise.",
+            "Answer in Korean unless",
+        ),
+    ] {
+        let fixture = Fixture::start().await;
+        fixture.create_bot().await;
+        if language == "en" {
+            let (status, body) = fixture
+                .request(
+                    Method::PATCH,
+                    "/api/settings",
+                    json!({"appearance": {"language": "en"}}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let mut ws = fixture.ws().await;
+        let (status, created) = fixture
+            .request(
+                Method::POST,
+                CHAT,
+                json!({"clientMessageId": "language-1", "content": "Audit the original delivery ledger"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        fixture.release_rewrite();
+        read_chat_phases(&mut ws, &created["assistantMessage"]["messageId"], "done").await;
+        for number in [1, 2] {
+            let sent = fixture.invocation(number, "argv");
+            assert!(sent.contains(expected), "{language} pass{number}: {sent}");
+            assert!(!sent.contains(other), "{language} pass{number}: {sent}");
+        }
+        drop(ws);
+        fixture.finish().await;
+    }
+}

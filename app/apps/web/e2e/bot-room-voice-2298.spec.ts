@@ -8,8 +8,8 @@ import {
   test,
 } from "@playwright/test";
 import {
+  addFakeSpeechRecognition,
   CANCEL_LABEL,
-  installFakeSpeechRecognition,
   setupVoiceWorkspace,
   trackMessagePosts,
 } from "./support/voice-2298";
@@ -365,19 +365,18 @@ async function pairScopedDevice(
     extraHTTPHeaders: { authorization: `Bearer ${device.sessionToken}` },
   });
   contexts.push(context);
-  await context.addInitScript(installFakeSpeechRecognition);
+  await addFakeSpeechRecognition(context);
   const page = await context.newPage();
   const hellos: Array<Record<string, unknown>> = [];
-  await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
-    const upstream = socket.connectToServer();
-    upstream.onMessage((message) => {
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname !== "/ws") return;
+    socket.on("framereceived", ({ payload }) => {
       try {
-        const parsed = JSON.parse(String(message)) as Record<string, unknown>;
+        const parsed = JSON.parse(String(payload)) as Record<string, unknown>;
         if (parsed.type === "hello") hellos.push(parsed);
       } catch {
         undefined;
       }
-      socket.send(message);
     });
   });
   const revoke = async () => {
@@ -405,7 +404,7 @@ test("bot and room share dictation common row with no banners across active, can
   test.setTimeout(90_000);
   const server = await setupVoiceWorkspace(request);
   try {
-    await page.addInitScript(installFakeSpeechRecognition);
+    await addFakeSpeechRecognition(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
     const messagePosts = trackMessagePosts(page);
@@ -556,7 +555,7 @@ test("route changes between bot and room abort dictation and block late events w
   test.setTimeout(90_000);
   const server = await setupVoiceWorkspace(request);
   try {
-    await page.addInitScript(installFakeSpeechRecognition);
+    await addFakeSpeechRecognition(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(server.launchUrl);
     const messagePosts = trackMessagePosts(page);

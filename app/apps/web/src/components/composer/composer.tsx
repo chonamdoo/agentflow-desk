@@ -26,6 +26,7 @@ import {
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
+import { useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { parseSplitDraft, splitRequest, workTasksAvailable } from "@/lib/work-tasks";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
@@ -35,7 +36,6 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
-import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   ComposerBox,
   canSendDraft,
@@ -46,7 +46,8 @@ import {
 import { ComposerSubmitButton } from "./composer-frame";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
-import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
+import { parseSideChatDraft } from "./side-chat-command";
+import { SideChatMenuItem } from "./side-chat-item";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -65,6 +66,7 @@ export function Composer({
   options,
   hasOverflowOptions = false,
   contextSession,
+  toolItems,
   pinnedBanner,
   footer,
   focusOnMount,
@@ -83,6 +85,7 @@ export function Composer({
   options: ReactNode;
   hasOverflowOptions?: boolean;
   contextSession?: Session;
+  toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
   focusOnMount?: boolean;
@@ -206,6 +209,7 @@ export function Composer({
       options={options}
       hasOverflow={hasOverflowOptions || Boolean(running && canSteer)}
       contextSession={contextSession}
+      toolItems={toolItems}
       actions={
         running &&
         canSteer && (
@@ -368,9 +372,7 @@ export function SessionComposer({
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
   const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const hasCompletedReply = useTranscriptsStore((s) =>
-    hasCompletedAssistantReply(s.byId[session.id]),
-  );
+  const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
     readonly token: number;
@@ -393,11 +395,7 @@ export function SessionComposer({
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
-      : !hasCompletedReply
-        ? t("composer.sideChatNeedsReply")
-        : !sideChatAvailable
-          ? t("composer.sideChatNested")
-          : null;
+      : (sideChatEntry.reason ?? (sideChatAvailable ? null : t("composer.sideChatNested")));
 
   const send = useMutation({
     networkMode: "always",
@@ -734,6 +732,15 @@ export function SessionComposer({
         hasOverflowOptions={!compact && session.role !== "orchestrator" && session.role !== "pm"}
         contextSession={
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
+        }
+        toolItems={
+          !compact &&
+          session.role !== "orchestrator" &&
+          session.role !== "pm" &&
+          allowSideChat !== false &&
+          sideChatEntry.available ? (
+            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+          ) : undefined
         }
         pinnedBanner={
           missingContext ? (
