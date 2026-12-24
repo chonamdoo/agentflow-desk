@@ -242,6 +242,8 @@ const SettingsObject = z.object({
   autonomy: z
     .object({
       default: AutonomyLevel.default("supervised"),
+      ownerCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
+      unattendedCap: AutonomyLevel.nullish().transform((level) => level ?? "full"),
     })
     .prefault({}),
   providers: z
@@ -521,6 +523,8 @@ const SettingsObject = z.object({
   compaction: z
     .object({
       autoCompactThresholdPercent: z.int().min(1).max(100).nullable().default(null),
+      idleCompactEnabled: z.boolean().nullable().optional(),
+      idleCompactMinUsedPercent: z.int().min(40).max(90).nullable().optional(),
     })
     .prefault({}),
   responseStyle: ResponseStyleSettings.prefault({}),
@@ -541,6 +545,12 @@ const SettingsObject = z.object({
       memoryRestoreReview: z.boolean().optional(),
     })
     .optional(),
+  skills: z
+    .object({
+      autoLoad: z.boolean().optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
 export type Settings = z.infer<typeof SettingsObject>;

@@ -2,6 +2,7 @@
 
 pub mod af_delegations;
 pub mod approved_recall;
+pub mod archived_turns;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
@@ -29,6 +30,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod memory_restore_review;
 pub mod memory_scope;
@@ -54,8 +56,10 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
+mod routine_failure_notice;
 pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod session_tool_approvals;
@@ -160,7 +164,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb};
+pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
@@ -189,7 +193,7 @@ pub use projection::{
 };
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
-pub use read_bots::WorkflowDelegationProgress;
+pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,

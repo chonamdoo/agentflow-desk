@@ -55,6 +55,7 @@ define_capability_ids!(
     ImagesRemoteFetch => "images.remote_fetch",
     ImagesConnectionTest => "images.connection_test",
     AppSelfUpdate => "app.self_update",
+    UpdatesServerDeployment => "updates.server_deployment",
     QaSummaryModel => "qa.summary_model",
     AutomationsImport => "automations.import",
     AutomationsStarter => "automations.starter",

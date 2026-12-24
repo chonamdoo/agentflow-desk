@@ -222,7 +222,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(created.status).toBe("started");
 
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/`, {
+  await page.goto(`${env("CODEDEN_E2E_URL")}/home`, {
     waitUntil: "networkidle",
   });
   await expect(page.locator(".request-example").first()).toBeVisible();
@@ -407,7 +407,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await assertToolbarRow(frame, add, model, voice, submit, "1024 session", inputTools);
   await expect(sessionInput).toHaveValue("/ 초안 @");
   await page.setViewportSize({ width: 360, height: 740 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/home`, { waitUntil: "networkidle" });
   const mobileTextarea = page.locator(".message-body").first();
   const mobileBox = await requireBox(mobileTextarea, "mobile home textarea");
   for (const control of [add, voice, submit]) {

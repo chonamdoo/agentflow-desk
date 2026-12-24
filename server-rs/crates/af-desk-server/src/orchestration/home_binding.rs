@@ -133,8 +133,13 @@ fn candidate(project: &ProjectRecord) -> TargetCandidate {
     }
 }
 
-pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution, DbError> {
-    let matches = db.find_active_projects_by_name(name)?;
+pub fn resolve_named_target(
+    db: &DeskDb,
+    name: &str,
+    visible: impl Fn(&str) -> bool,
+) -> Result<TargetResolution, DbError> {
+    let mut matches = db.find_active_projects_by_name(name)?;
+    matches.retain(|project| visible(&project.id));
     if let [only] = matches.as_slice() {
         return Ok(TargetResolution::Exact(candidate(only)));
     }
@@ -148,10 +153,11 @@ pub fn resolve_named_target(db: &DeskDb, name: &str) -> Result<TargetResolution,
     let released = db
         .list_projects(true)?
         .iter()
-        .any(|p| p.archived_at.is_some() && p.matches_normalized_target(&wanted));
+        .any(|p| p.archived_at.is_some() && p.matches_normalized_target(&wanted) && visible(&p.id));
     let candidates = db
         .list_projects(false)?
         .iter()
+        .filter(|p| visible(&p.id))
         .take(AMBIGUOUS_CANDIDATES_MAX)
         .map(candidate)
         .collect();
@@ -314,7 +320,7 @@ mod tests {
         let targets = ["  legacy 이름 ", alias];
         for target in targets {
             assert_eq!(
-                resolve_named_target(&db, target).expect("active"),
+                resolve_named_target(&db, target, |_| true).expect("active"),
                 TargetResolution::Exact(candidate(&old))
             );
         }
@@ -328,7 +334,7 @@ mod tests {
         .expect("archive project");
         for target in targets {
             assert_eq!(
-                resolve_named_target(&db, target).expect("archived"),
+                resolve_named_target(&db, target, |_| true).expect("archived"),
                 TargetResolution::Ambiguous {
                     reason: AmbiguityReason::ReleasedName,
                     candidates: Vec::new(),

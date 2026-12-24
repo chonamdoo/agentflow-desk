@@ -1822,6 +1822,13 @@ mod policy_v9_e2e {
         assert_eq!(status["supportsReviewConfig"], json!(true));
         assert_eq!(status["supportsPolicyConfig"], json!(false));
         assert_eq!(status["policy"], Value::Null);
+        let status_log = h.read_af_log();
+        assert!(
+            status_log
+                .iter()
+                .any(|line| line.starts_with("review show")),
+            "the fake af must record review calls: {status_log:?}"
+        );
 
         h.clear_af_log();
         let (st, resp) = http_req(
@@ -1843,9 +1850,16 @@ mod policy_v9_e2e {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(resp["error"]["code"], json!("kit_too_old"));
+        let af_log = h.read_af_log();
         assert!(
-            h.read_af_log().is_empty(),
-            "must not invoke af review set on old kit lacking afdesk/9"
+            af_log
+                .iter()
+                .all(|line| !line.starts_with("review set") && !line.starts_with("project set")),
+            "must not invoke af review set on old kit lacking afdesk/9: {af_log:?}"
+        );
+        assert!(
+            !h.af_set_stdin_path.exists(),
+            "must not hand a policy to af on old kit lacking afdesk/9: {af_log:?}"
         );
     }
 

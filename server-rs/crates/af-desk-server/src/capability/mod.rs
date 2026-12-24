@@ -9,8 +9,9 @@ mod sessions;
 mod studio;
 
 pub(crate) use sessions::{
-    approved_recall_state_for_data_dir, conversation_quote_state,
-    conversation_quote_state_for_data_dir, pm_work_tasks_enabled_for_data_dir,
+    APPROVED_RECALL_PREREQUISITES_VERIFIED, approved_recall_state_for_data_dir,
+    conversation_quote_state, conversation_quote_state_for_data_dir,
+    pm_work_tasks_enabled_for_data_dir,
 };
 
 pub use af_protocol::capabilities::{
@@ -499,7 +500,7 @@ pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
     serde_json::to_value(snapshot_capabilities(probe)).unwrap_or(Value::Null)
 }
 
-fn path_matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
     segments_match(segments(pattern), segments(path))
 }
 

@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use af_desk_db::DbError;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
 use http::StatusCode;
@@ -22,11 +22,21 @@ use super::registry::Registry;
 
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
 
+fn with_limit_resume(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let mut detail = serde_json::to_value(session)?;
+    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    Ok(detail)
+}
+
 async fn work_tasks_view(
     ctx: &Batch1Context<'_>,
     session_id: &str,
 ) -> Result<Option<Value>, DbError> {
-    let (Some(work_tasks), Ok(scope)) = (ctx.work_tasks.as_ref(), &ctx.recall_scope) else {
+    let Some(work_tasks) = ctx.work_tasks.as_ref() else {
         return Ok(None);
     };
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
@@ -45,12 +55,13 @@ async fn work_tasks_view(
         return Ok(None);
     };
     let project_id = snapshot.project_id.clone();
-    let scope = scope.clone();
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
     Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/sessions" {
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("projectId").cloned();
@@ -59,16 +70,29 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut project_id = project_id;
-            if let Some(id) = &mut project_id {
-                registry.storage_id(id);
-            }
+            let db_project_filter = if scope.is_restricted() {
+                None
+            } else {
+                project_id.clone().map(|mut id| {
+                    registry.storage_id(&mut id);
+                    id
+                })
+            };
             let mut sessions = db.list_visible_sessions(
-                project_id.as_deref(),
+                db_project_filter.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
                 include_archived,
             )?;
+            if scope.is_restricted() {
+                sessions.retain(|session| {
+                    scope.allows_requested(
+                        project_id.as_deref(),
+                        session.project_id.as_deref(),
+                        &registry,
+                    )
+                });
+            }
             for session in &mut sessions {
                 registry.session(session);
             }
@@ -82,9 +106,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/sessions/resumable" {
-        let res = run_db(ctx.db, |db| {
-            let mut sessions = db.list_resumable_sessions()?;
+        let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
+            let mut sessions =
+                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);
@@ -148,7 +173,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 aliases.session(&mut session);
                 Ok((
                     json!({
-                        "session": session,
+                        "session": with_limit_resume(db, &data_dir, &session)?,
                         "threads": threads,
                         "turns": turns,
                         "items": items,
@@ -259,7 +284,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }
                 }
                 aliases.session(&mut snapshot.session);
-                Ok((snapshot, attached_control))
+                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let mut detail = serde_json::to_value(&snapshot)?;
+                detail["session"] = session;
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {

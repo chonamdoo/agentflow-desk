@@ -12,6 +12,7 @@ interface SidebarBotRoom {
   readonly roomId: string;
   readonly name: string;
   readonly memberCount: number;
+  readonly turnOwner?: string | null;
   readonly activeChainStatus:
     | "idle"
     | "running"
@@ -25,6 +26,24 @@ interface SidebarBotsData {
   readonly bots: readonly BotApiSummaryRow[];
   readonly rooms: readonly SidebarBotRoom[];
   readonly pendingApprovals: number;
+  readonly waitingBotIds: readonly string[];
+}
+
+type SidebarBotStatus = "working" | "needs" | "paused" | "stopped" | "idle";
+
+export function sidebarBotStatus(
+  bot: Pick<BotApiSummaryRow, "botId" | "state">,
+  rooms: readonly SidebarBotRoom[],
+  waitingBotIds: readonly string[],
+  answering: string,
+): SidebarBotStatus {
+  if (bot.state === "paused") return "paused";
+  if (bot.state === "estopped") return "stopped";
+  if (waitingBotIds.includes(bot.botId)) return "needs";
+  const answers =
+    answering.split("\0").includes(bot.botId) ||
+    rooms.some((room) => room.activeChainStatus === "running" && room.turnOwner === bot.botId);
+  return answers ? "working" : "idle";
 }
 
 async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
@@ -41,15 +60,19 @@ async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
       ? ((await roomsRes.json().catch(() => null)) as { rooms?: SidebarBotRoom[] } | null)
       : null;
     const approvalsJson = approvalsRes.ok
-      ? ((await approvalsRes.json().catch(() => null)) as { cards?: unknown[] } | null)
+      ? ((await approvalsRes.json().catch(() => null)) as {
+          cards?: { botId?: unknown }[];
+        } | null)
       : null;
+    const cards = Array.isArray(approvalsJson?.cards) ? approvalsJson.cards : [];
     return {
       bots: Array.isArray(botsJson?.bots) ? botsJson.bots : [],
       rooms: Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [],
-      pendingApprovals: Array.isArray(approvalsJson?.cards) ? approvalsJson.cards.length : 0,
+      pendingApprovals: cards.length,
+      waitingBotIds: cards.flatMap((card) => (typeof card.botId === "string" ? [card.botId] : [])),
     };
   } catch {
-    return { bots: [], rooms: [], pendingApprovals: 0 };
+    return { bots: [], rooms: [], pendingApprovals: 0, waitingBotIds: [] };
   }
 }
 
