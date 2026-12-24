@@ -352,7 +352,7 @@ describe("M2 C20 UI components", () => {
 
     renderWithClient(<AfInboxCard item={conflictItem} />, createMockClient());
     const card = await screen.findByTestId(`af-inbox-entry-${conflictItem.id}`);
-    expect(card.textContent).toContain("파일 충돌");
+    expect(card.textContent).toContain("File conflict");
     const filesEl = within(card).getByTestId("af-inbox-conflict-files");
     expect(filesEl.textContent).toContain("src/auth/login.ts");
     expect(filesEl.textContent).toContain("src/routes/api.ts");
