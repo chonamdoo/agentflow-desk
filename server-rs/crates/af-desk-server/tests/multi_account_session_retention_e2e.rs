@@ -1522,7 +1522,8 @@ async fn a_bot_call_with_a_picked_default_login_does_not_change_the_chat_login()
         .post_and_wait(&chat, picks_host_login("@helper check this"))
         .await;
     assert_eq!(called["turns"][1]["status"], "completed", "{called}");
-    assert_eq!(fx.received()[1]["cli"], "codex", "{:?}", fx.received());
+    assert_eq!(fx.received()[1]["cli"], "claude", "{:?}", fx.received());
+    assert_eq!(fx.received()[1]["account"], "host", "{:?}", fx.received());
     let answered = fx.send_and_wait(&chat, "next question").await;
     assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
     let received = fx.received();
@@ -1799,6 +1800,148 @@ async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provide
             assert!(text.contains("next question"), "{text}");
             assert!(!text.contains(EARLIER_TEXT), "{text}");
         }
+    }
+}
+
+#[tokio::test]
+async fn patching_to_the_default_login_id_stays_refused_while_multi_account_is_on() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("patch-default", true).await;
+        let project = fx.create_project("Default", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        let path = format!("/api/sessions/{chat}");
+        let (_, before) = fx.api(Method::GET, &path, None).await;
+        let (st, refused) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": format!("default:{provider}") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "invalid_account_id", "{refused}");
+        let (_, after) = fx.api(Method::GET, &path, None).await;
+        assert_eq!(
+            after["session"]["accountId"], before["session"]["accountId"],
+            "{provider}: {after}"
+        );
+        assert_eq!(after["turns"], before["turns"]);
+    }
+}
+
+impl ServerFx {
+    async fn allow_only_the_default_login(&self, provider: &str, model: &str) {
+        let (st, out) = self
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "allowlist": [
+                    { "provider": provider, "model": model, "account": "default" }
+                ] } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_default_entry() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("stored-default-id", false).await;
+        let project = fx.create_project("Stored", "proj-a").await;
+        fx.allow_only_the_default_login(provider, "default").await;
+        let named = format!("default:{provider}");
+        let picked = json!({ "accountId": named });
+
+        let host_chat = fx.chat_with_earlier_text(&project, provider).await;
+        let host_path = format!("/api/sessions/{host_chat}");
+        let (st, out) = fx
+            .api(Method::PATCH, &host_path, Some(picked.clone()))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {out}");
+        let answered = fx.send_and_wait(&host_chat, "second question").await;
+        assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+        assert_eq!(fx.received()[1]["account"], "host", "{provider}");
+
+        let made = fx.create_session(&project, provider, None).await;
+        let waiting = made["sessionId"].as_str().expect("chat").to_string();
+        fx.create_account(&named, provider, "Named").await;
+        fx.allow_only_the_default_login(provider, "default").await;
+        let calls = fx.received().len();
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/messages"),
+                Some(json!({ "text": "third question" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let made = fx.create_session(&project, provider, None).await;
+        let chat = made["sessionId"].as_str().expect("chat").to_string();
+        let path = format!("/api/sessions/{chat}");
+        let (st, refused) = fx.api(Method::PATCH, &path, Some(picked)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                &format!("{path}/messages"),
+                Some(json!({ "text": "first message" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let stopped = fx.send_and_wait(&waiting, "picked by the server").await;
+        assert_ne!(stopped["turns"][0]["status"], "completed", "{stopped}");
+        assert!(
+            stopped.to_string().contains("model_not_allowed"),
+            "{provider}: {stopped}"
+        );
+        assert_eq!(fx.received().len(), calls, "{:?}", fx.received());
+    }
+}
+
+#[tokio::test]
+async fn an_unstored_default_login_id_is_refused_by_the_account_rules_while_multi_account_is_on() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("default-on", true).await;
+        let project = fx.create_project("Default", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        fx.allow_only_the_default_login(provider, "listed-model")
+            .await;
+        let named = format!("default:{provider}");
+
+        let (st, refused) = fx
+            .api(
+                Method::PATCH,
+                &format!("/api/sessions/{chat}"),
+                Some(json!({ "accountId": named, "model": "listed-model" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "invalid_account_id", "{refused}");
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project,
+                    "role": "agent",
+                    "provider": provider,
+                    "model": "listed-model",
+                    "accountId": named,
+                    "text": "first question"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "account_unavailable", "{refused}");
     }
 }
 

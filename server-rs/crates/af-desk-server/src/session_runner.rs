@@ -8851,7 +8851,11 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: policy_session.account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        d,
+                        &policy_provider,
+                        policy_session.account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -11372,7 +11376,11 @@ async fn maybe_schedule_usage_limit_auto_retry(
                         ),
                         requested_provider: &current.provider,
                         requested_model: current.model.as_deref(),
-                        requested_account: current.account_id.as_deref(),
+                        requested_account: crate::policy_shadow::precheck_account(
+                            d,
+                            &current.provider,
+                            current.account_id.as_deref(),
+                        ),
                         account_ready: true,
                         backup_accounts: Vec::new(),
                         write_targets,
@@ -11755,7 +11763,15 @@ async fn execute_session_failover_attempt(
             .unwrap_or_default();
         (None, false, backups)
     } else {
-        (attempt_session.account_id.as_deref(), true, Vec::new())
+        (
+            crate::policy_shadow::precheck_account(
+                ctx.db,
+                ctx.provider.id(),
+                attempt_session.account_id.as_deref(),
+            ),
+            true,
+            Vec::new(),
+        )
     };
     let failover_write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
         ctx.db,
@@ -12341,7 +12357,11 @@ async fn run_session_account_failover(
                     project_paused: false,
                     requested_provider: &precheck_provider,
                     requested_model: precheck_model.as_deref(),
-                    requested_account: precheck_from_acct.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        d,
+                        &precheck_provider,
+                        precheck_from_acct.as_deref(),
+                    ),
                     account_ready: false,
                     backup_accounts: vec![af_protocol::policy::AccountCandidate {
                         account: precheck_next_id,

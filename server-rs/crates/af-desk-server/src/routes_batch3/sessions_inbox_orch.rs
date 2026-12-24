@@ -911,7 +911,7 @@ async fn dispatch_session_turn_action_locked(
                     project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: req_account,
+                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -2629,7 +2629,7 @@ pub async fn handle(
                         project_paused: false,
                         requested_provider: req_provider,
                         requested_model: req_model,
-                        requested_account: req_account,
+                        requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
                         account_ready: !explicit_account_missing,
                         backup_accounts: Vec::new(),
                         write_targets,
@@ -3264,6 +3264,11 @@ pub async fn handle(
                 }
                 let target_settings =
                     touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let stored_default_logins: Vec<String> = crate::providers::SupportedProvider::ALL
+                    .iter()
+                    .map(|provider| format!("default:{}", provider.id()))
+                    .filter(|id| crate::policy_shadow::account_row_exists(db, id))
+                    .collect();
                 let (mut session, _) = db.update_session_with_target_check(
                     &sid,
                     &patch_body,
@@ -3274,7 +3279,11 @@ pub async fn handle(
                                 settings,
                                 target.provider,
                                 target.model,
-                                target.account_id,
+                                crate::policy_shadow::precheck_account_with(
+                                    |id| stored_default_logins.iter().any(|stored| stored == id),
+                                    target.provider,
+                                    target.account_id,
+                                ),
                             ) =>
                         {
                             Err(DbError::Conflict {
@@ -3372,7 +3381,11 @@ pub async fn handle(
                             project_paused: false,
                             requested_provider: &current.provider,
                             requested_model: current.model.as_deref(),
-                            requested_account: current.account_id.as_deref(),
+                            requested_account: crate::policy_shadow::precheck_account(
+                                db,
+                                &current.provider,
+                                current.account_id.as_deref(),
+                            ),
                             account_ready: true,
                             backup_accounts: Vec::new(),
                             write_targets,
@@ -4309,7 +4322,11 @@ async fn handle_session_switch_account(
                     project_paused: false,
                     requested_provider: &current.provider,
                     requested_model: Some(req_model),
-                    requested_account: account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        db,
+                        &current.provider,
+                        account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -4502,7 +4519,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     project_paused: false,
                     requested_provider: &norm_provider,
                     requested_model: source.model.as_deref(),
-                    requested_account: source.account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        db,
+                        &norm_provider,
+                        source.account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
@@ -4853,7 +4874,11 @@ async fn handle_queue(
                     project_paused: false,
                     requested_provider: &current.provider,
                     requested_model: current.model.as_deref(),
-                    requested_account: current.account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        db,
+                        &current.provider,
+                        current.account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
