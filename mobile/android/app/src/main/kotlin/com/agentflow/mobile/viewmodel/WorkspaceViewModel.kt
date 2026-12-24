@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.AnswerTone
 import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -72,8 +73,14 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun changeAnswerTone(host: HostProfile, tone: AnswerTone) = exclusively { repository.changeAnswerTone(host, tone) }
 
-    suspend fun apply(host: HostProfile, change: WorkspaceEdit): Result<String> =
-        exclusively { repository.edit(host, change) }
+    suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> =
+        exclusively {
+            if (change is WorkspaceEdit.Archive && !change.restore) {
+                repository.archiveSession(host, change.session).onSuccess(onArchived).map { it.session }
+            } else {
+                repository.edit(host, change)
+            }
+        }
 
     private suspend fun <T> exclusively(block: suspend () -> Result<T>): Result<T> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))
