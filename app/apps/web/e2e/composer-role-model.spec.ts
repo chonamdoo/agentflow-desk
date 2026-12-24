@@ -309,7 +309,7 @@ test("#2241 role composer persists home orchestrator and scoped project PM model
     await ensureClaudeReady(server, page);
 
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
 
     await test.step("fresh empty home uses unset orchestrator baseline with real model trigger", async () => {
       const model = await expectModelControl(page);
@@ -372,7 +372,7 @@ test("#2241 role composer persists home orchestrator and scoped project PM model
 
       await server.restart();
       await page.goto(server.launchUrl);
-      await page.goto(`${server.url}/`);
+      await page.goto(`${server.url}/home`);
 
       const restartedModel = await expectModelControl(page);
       await expect(restartedModel).toHaveAccessibleName(/Discovered Claude/);
@@ -516,7 +516,7 @@ test("#2241 role composer catches disconnected trigger, spurious writes, and cro
     });
 
     await page.goto(server.launchUrl);
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
 
     const homeModel = await expectModelControl(page);
     await expect(homeModel).toHaveAccessibleName(/기본 모델|Auto/);

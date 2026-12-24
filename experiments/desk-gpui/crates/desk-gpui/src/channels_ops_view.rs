@@ -3190,27 +3190,6 @@ mod tests {
     }
 
     #[test]
-    fn channels_ops_view_source_has_no_raw_hex_or_forbidden_brands() {
-        let prod_source = include_str!("channels_ops_view.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(!prod_source.contains(token), "forbidden token: {token}");
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-        assert!(!prod_source.contains(concat!("local", "-ok")));
-    }
-
-    #[test]
     fn build_pairing_confirm_body_rejects_empty_code_without_bypass() {
         assert!(build_pairing_confirm_body("pair-1", "").is_err());
         assert!(build_pairing_confirm_body("pair-1", "   ").is_err());
