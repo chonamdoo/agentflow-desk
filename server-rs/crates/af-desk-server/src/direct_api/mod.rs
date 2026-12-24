@@ -19,7 +19,7 @@ pub mod test_helpers {
 
     use af_desk_db::direct_api_binding::{direct_api_fixed_host, direct_api_vault_ref};
     use af_desk_db::write_usage::UsageInitiatorKind;
-    use af_desk_db::{DeskDb, DirectApiTokenRates};
+    use af_desk_db::{DeskDb, DirectApiBindingStore, DirectApiCallLedger, DirectApiTokenRates};
     use af_policy::HostMode;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
@@ -32,7 +32,7 @@ pub mod test_helpers {
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::executor::{
-        DirectApiCallExecutor, DirectApiCapabilityGate, DirectApiExecutorConfig,
+        DirectApiCallExecutor, DirectApiCapabilityGate, DirectApiExecutor, DirectApiExecutorConfig,
         DirectApiKeyFuture, DirectApiKeyProvider,
     };
     use super::pricing::StaticDirectApiPricingCatalog;

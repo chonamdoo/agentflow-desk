@@ -700,7 +700,7 @@ impl ComputerUseManager {
     }
 
     #[cfg(test)]
-    async fn active_helper_count(&self) -> usize {
+    pub(crate) async fn active_helper_count(&self) -> usize {
         self.sessions.lock().await.len()
     }
 
@@ -1744,6 +1744,8 @@ if __name__ == "__main__":
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command as StdCommand, Stdio};
     use std::sync::Arc;
@@ -1751,7 +1753,7 @@ mod tests {
 
     use af_desk_db::DeskDb;
     use af_desk_db::bot_policy::{ActionClass, BotCapability};
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::test_helpers::{unique_temp_dir, write_mock_helper_script};
     use crate::computer_use::helper_client::{

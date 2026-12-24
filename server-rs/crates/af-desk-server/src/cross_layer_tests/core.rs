@@ -6,8 +6,8 @@ use std::time::Duration;
 use af_desk_db::rusqlite::params;
 use af_desk_db::write::new_uuid;
 use af_desk_db::{
-    DeskDb, DirectApiCallId, DirectApiCallStatus, DirectApiReleaseReason, DirectApiReservation,
-    DirectApiReserveOutcome,
+    DeskDb, DirectApiCallId, DirectApiCallLedger, DirectApiCallStatus, DirectApiReleaseReason,
+    DirectApiReservation, DirectApiReserveOutcome,
 };
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -37,7 +37,8 @@ use crate::direct_api::transport::{
     validate_target,
 };
 use crate::direct_api::{
-    DirectApiCallOutcome, DirectApiExecutor, DirectApiRuntime, DirectApiSecret,
+    DirectApiCallOutcome, DirectApiErrorDetails, DirectApiExecutor, DirectApiRuntime,
+    DirectApiSecret,
 };
 use crate::mcp_schema_compat::is_class_b_disabled_values;
 use crate::server::spawn_server;
@@ -242,11 +243,9 @@ fn empty_or_missing_quote_is_rejected_even_with_a_matching_corpus() {
         verifier.verify(None, ""),
         RefVerdict::Rejected(CODE_QUOTE_NOT_FOUND)
     );
-    let mut grounder =
-        FileLineGrounder::new(None).with_conversation(ConversationRefVerifier::with_class_b(
-            Some(ConversationScope::session(db, "s1")),
-            false,
-        ));
+    let mut grounder = FileLineGrounder::new(None).with_conversation(
+        ConversationRefVerifier::with_class_b(Some(ConversationScope::session(db, "s1")), false),
+    );
     let mut block = json!({
         "kind": "choice_list",
         "options": [{

@@ -695,7 +695,7 @@ pub mod real_router_test_helpers {
 mod tests {
     use http_body_util::BodyExt;
 
-    use super::real_router_test_helpers::{REAL_TOKEN, TempRoot, every_route, real_request, total_rows};
+    use super::real_router_test_helpers::{every_route, total_rows};
     use super::*;
     use crate::capability::Reason;
 

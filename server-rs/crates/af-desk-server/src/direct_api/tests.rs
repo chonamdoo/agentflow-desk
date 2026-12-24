@@ -1,22 +1,20 @@
-use std::net::IpAddr;
-use std::path::Path;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::direct_api_binding::direct_api_fixed_host;
 use af_desk_db::{
     DeskDb, DirectApiCallId, DirectApiCallLedger, DirectApiCallStatus, DirectApiReleaseReason,
-    DirectApiReservation, DirectApiReserveOutcome,
+    DirectApiTokenRates,
 };
-use af_policy::HostMode;
 use af_vault::keychain_file::KeychainOnlyFile;
 use af_vault::keystore::{InMemoryKeyStore, MasterKeyStore};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Notify, watch};
 
 use super::executor::{
-    DirectApiCallExecutor, DirectApiExecutor, DirectApiExecutorConfig, DirectApiKeyFuture,
-    DirectApiKeyProvider, ProductionCapabilityGate, VaultDirectApiKeyProvider,
+    DirectApiCapabilityGate, DirectApiExecutor, DirectApiKeyFuture, DirectApiKeyProvider,
+    ProductionCapabilityGate, VaultDirectApiKeyProvider,
 };
 use super::pricing::{StaticDirectApiPricingCatalog, compute_max_reservation_micro_usd};
 use super::test_helpers::{
@@ -25,13 +23,13 @@ use super::test_helpers::{
     write_settings,
 };
 use super::transport::{
-    DirectApiHttpRequest, DirectApiHttpResponse, DirectApiTransportBuilder,
-    LoopbackDirectApiTransport, LoopbackTransportBuilder, MAX_RESPONSE_BODY_BYTES,
-    ReqwestDirectApiTransport, build_auth_header, is_disallowed_ip, validate_target,
+    DirectApiHttpResponse, DirectApiTransportBuilder, LoopbackDirectApiTransport,
+    LoopbackTransportBuilder, MAX_RESPONSE_BODY_BYTES, ReqwestDirectApiTransport, is_disallowed_ip,
+    validate_target,
 };
 use super::types::{
-    DirectApiCallOutcome, DirectApiError, DirectApiErrorDetails, DirectApiMessage,
-    DirectApiRequest, DirectApiRuntime, DirectApiSecret, DirectApiStopReason, DirectApiToolResult,
+    DirectApiCallOutcome, DirectApiErrorDetails, DirectApiMessage, DirectApiRequest,
+    DirectApiRuntime, DirectApiSecret, DirectApiStopReason, DirectApiToolResult,
 };
 
 impl Fixture {

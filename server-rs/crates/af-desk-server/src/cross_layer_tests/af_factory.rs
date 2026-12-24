@@ -102,7 +102,6 @@ impl Fixture {
                 }),
                 None,
                 None,
-                None,
                 af_desk_db::UsageInitiatorKind::Unknown,
                 &proof,
             )

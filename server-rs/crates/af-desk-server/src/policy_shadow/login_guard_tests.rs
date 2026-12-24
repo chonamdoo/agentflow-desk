@@ -2,8 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::json;
-
 use super::login_guard_consts::{ALLOWED_PATHS, CANARY, DENIED_LOGIN_PATHS};
 use super::{
     LoginGuard, WriteTargetsInput, build_protected_path_input_with_home,
