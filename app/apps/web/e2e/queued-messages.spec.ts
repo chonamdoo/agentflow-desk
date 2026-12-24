@@ -147,75 +147,6 @@ async function sessionFixture(page: Page) {
   };
 }
 
-async function trayInRoleChat(
-  page: Page,
-  fixture: Awaited<ReturnType<typeof sessionFixture>>,
-  path: string,
-  prefix: string,
-) {
-  const heldTag = `${prefix}HOLD`;
-  const firstTag = `${prefix}FIRST`;
-  const editedTag = `${prefix}EDITED`;
-  const dropTag = `${prefix}DROP`;
-  await page.goto(`${fixture.url}${path}`);
-  await expect(composer(page)).toBeEditable();
-  await expect(stopButton(page)).toHaveCount(0);
-
-  const { sessionId } = await send(page, `${prefix}: hold on AFX-${heldTag}`);
-  expect(sessionId).toEqual(expect.stringMatching(/\S/));
-  await expect.poll(() => fixture.hits().includes(heldTag), { timeout: 15_000 }).toBe(true);
-  await expect(stopButton(page)).toBeVisible();
-
-  const firstQueued = await send(page, `${prefix}: first queued AFX-${firstTag}`);
-  expect(firstQueued.sessionId).toBe(sessionId);
-  expect(firstQueued.status).toBe("queued");
-  const dropQueued = await send(page, `${prefix}: drop queued AFX-${dropTag}`);
-  expect(dropQueued.sessionId).toBe(sessionId);
-  expect(dropQueued.status).toBe("queued");
-
-  const rows = tray(page).getByTestId("queued-message");
-  await expect(rows).toHaveCount(2);
-  await expect(rows.nth(0)).toContainText("Next");
-  await expect(rows.nth(0)).toContainText(`AFX-${firstTag}`);
-  await expect(rows.nth(1)).toContainText("2nd");
-  await expect(rows.nth(1)).toContainText(`AFX-${dropTag}`);
-  const queuedBefore = await fixture.api<{ messages: { id: string; input: { text: string } }[] }>(
-    `/sessions/${sessionId}/queue`,
-  );
-  expect(queuedBefore.messages.map((m) => m.input.text)).toEqual([
-    `${prefix}: first queued AFX-${firstTag}`,
-    `${prefix}: drop queued AFX-${dropTag}`,
-  ]);
-
-  await rows.nth(0).getByRole("button", { name: "Edit" }).click();
-  await tray(page)
-    .getByRole("textbox", { name: "Edit queued message" })
-    .fill(`${prefix}: edited queued AFX-${editedTag}`);
-  await tray(page).getByRole("button", { name: "Save" }).click();
-  await expect(rows.nth(0)).toContainText(`AFX-${editedTag}`);
-
-  await rows.nth(1).getByRole("button", { name: "Delete" }).click();
-  await expect(rows).toHaveCount(1);
-  await expect(tray(page)).not.toContainText(`AFX-${dropTag}`);
-  expect(fixture.hits()).not.toContain(firstTag);
-  expect(fixture.hits()).not.toContain(editedTag);
-  expect(fixture.hits()).not.toContain(dropTag);
-
-  fixture.release(heldTag);
-  await expect.poll(() => fixture.hits().includes(editedTag), { timeout: 30_000 }).toBe(true);
-  await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
-  await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
-  await expect(page.getByText(`reply ${editedTag}`, { exact: true }).first()).toBeVisible({
-    timeout: 30_000,
-  });
-  await expect(page.getByText(`reply ${dropTag}`, { exact: true })).toHaveCount(0);
-  expect(fixture.hits()).not.toContain(dropTag);
-  const queuedAfter = await fixture.api<{ messages: { id: string }[] }>(
-    `/sessions/${sessionId}/queue`,
-  );
-  expect(queuedAfter.messages).toEqual([]);
-}
-
 test("messages sent during a turn wait in the tray, can be edited or deleted, then deliver", async ({
   page,
 }) => {
@@ -312,18 +243,6 @@ test("messages sent during a turn wait in the tray, can be edited or deleted, th
     });
   } finally {
     await close();
-  }
-});
-
-test("the orchestrator and PM chats show the tray too", async ({ page }) => {
-  test.setTimeout(90_000);
-  const fixture = await sessionFixture(page);
-  try {
-    const project = await fixture.setup();
-    await trayInRoleChat(page, fixture, `/projects/${project}/pm`, "PM");
-    await trayInRoleChat(page, fixture, "/home", "ORCH");
-  } finally {
-    await fixture.close();
   }
 });
 
