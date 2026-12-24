@@ -233,7 +233,7 @@ pub const SUBAGENT_MODE_MANUAL: &str = "manual";
 pub const SUBAGENT_DEFAULT_MAX_CONCURRENCY: u8 = 2;
 pub const SUBAGENT_MAX_SLOTS: usize = 3;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProviderPreference {
     pub harness: Option<String>,

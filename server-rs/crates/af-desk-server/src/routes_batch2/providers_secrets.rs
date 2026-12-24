@@ -5113,6 +5113,9 @@ async fn handle_provider_account_logout(
                 continue;
             }
             if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                if db.active_turns_carry_own_login(&s.id)? {
+                    continue;
+                }
                 return Ok(Some("turn_running"));
             }
             account_session_ids.push(s.id.clone());

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
+use af_desk_db::bot_answer_source::BindingWriteMode;
 use af_desk_db::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, DecisionEffect, TargetKind, ToolRoute,
 };
@@ -50,8 +51,10 @@ use crate::room_runner::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::bot_binding::{handle_binding_switch, handle_installed_binding_write};
 use crate::routes_batch3::bot_local_import;
 use crate::routes_batch3::qa_summary_turn::{gate_unbound_proposed_action, parse_proposed_action};
+use crate::routes_batch3::skill_script_approvals;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -4683,11 +4686,12 @@ pub async fn handle(
                 .get("includeArchived")
                 .or_else(|| q.get("include_archived"))
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots_with_archived(include_archived)?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
-                crate::bot_write_scope::with_effective_write_scopes(db, bots)
+                crate::bot_write_scope::with_effective_write_scopes(db, &direct_api, bots)
             })
             .await;
             return Some(match res {
@@ -4713,6 +4717,7 @@ pub async fn handle(
             }
             let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;
                 if let Some(bot_id) = bot.get("botId").and_then(Value::as_str) {
@@ -4728,7 +4733,7 @@ pub async fn handle(
                         eprintln!("Default skill auto-equip warning for bot {bot_id}: {err}");
                     }
                 }
-                crate::bot_write_scope::with_effective_write_scope(db, bot)
+                crate::bot_write_scope::with_effective_write_scope(db, &direct_api, bot)
             })
             .await;
             return Some(match res {
@@ -4899,13 +4904,18 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let scope = crate::mobile_project_guard::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
-                let bots = crate::bot_write_scope::with_effective_write_scopes(db, bots)?;
-                let approvals =
-                    db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?;
+                let bots =
+                    crate::bot_write_scope::with_effective_write_scopes(db, &direct_api, bots)?;
+                let approvals = skill_script_approvals::visible_approvals(
+                    db,
+                    &scope,
+                    db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?,
+                )?;
                 Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
             })
             .await;
@@ -5256,17 +5266,23 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        let bid = binding_id.to_string();
-        let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
-            .then(|| ctx.actor.trim().to_string());
-        let res = run_db(ctx.db, move |db| {
-            db.upsert_provider_binding_as(&bid, &body, binding_actor.as_deref())
-        })
-        .await;
-        return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            Err(err) => db_error_response(err, &b1),
-        });
+        return Some(
+            handle_installed_binding_write(ctx, binding_id, body, BindingWriteMode::Save).await,
+        );
+    }
+
+    if let Some(binding_id) = sub
+        .strip_prefix("/provider-bindings/")
+        .and_then(|rest| rest.strip_suffix("/preview"))
+        && *method == Method::POST
+    {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        return Some(
+            handle_installed_binding_write(ctx, binding_id, body, BindingWriteMode::Preview).await,
+        );
     }
 
     if let Some(wf_rest) = sub.strip_prefix("/workflows/") {
@@ -5383,12 +5399,14 @@ pub async fn handle(
         }
 
         if *method == Method::GET {
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let mut payload = db.get_bot_detail_payload(&bot_id)?;
                 if let Some(obj) = payload.as_object_mut()
                     && let Some(bot) = obj.remove("bot")
                 {
-                    let bot = crate::bot_write_scope::with_effective_write_scope(db, bot)?;
+                    let bot =
+                        crate::bot_write_scope::with_effective_write_scope(db, &direct_api, bot)?;
                     obj.insert(
                         "effectiveWriteScope".to_string(),
                         bot["effectiveWriteScope"].clone(),
@@ -5445,9 +5463,10 @@ pub async fn handle(
             }
             let patch_actor = ctx.actor.to_string();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
                 let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
-                crate::bot_write_scope::with_effective_write_scope(db, updated)
+                crate::bot_write_scope::with_effective_write_scope(db, &direct_api, updated)
             })
             .await;
             return Some(match res {
@@ -5464,8 +5483,13 @@ pub async fn handle(
             });
         }
         if *method == Method::DELETE {
+            let direct_api = Arc::clone(&ctx.state.direct_api);
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scope(db, db.archive_bot(&bot_id)?)
+                crate::bot_write_scope::with_effective_write_scope(
+                    db,
+                    &direct_api,
+                    db.archive_bot(&bot_id)?,
+                )
             })
             .await;
             return Some(match res {
@@ -6828,47 +6852,10 @@ async fn handle_bot_subroute(
     }
 
     if tail == "binding" && matches!(*method, Method::PUT | Method::POST) {
-        let body = match ctx.parse_json() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let binding_id = body
-            .get("bindingId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let expected_gen = body
-            .get("expectedBindingGeneration")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if binding_id.trim().is_empty() || expected_gen < 1 {
-            return Some(ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "bindingId and positive expectedBindingGeneration are required",
-            ));
-        }
-        let switch_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
-            .then(|| ctx.actor.trim().to_string());
-        let res = run_db(ctx.db, move |db| {
-            let bot = db.switch_bot_binding_as(
-                &bot_id,
-                &binding_id,
-                expected_gen,
-                switch_actor.as_deref(),
-            )?;
-            crate::bot_write_scope::with_effective_write_scope(db, bot)
-        })
-        .await;
-        return Some(match res {
-            Ok(bot) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "bot": bot }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+        return Some(handle_binding_switch(ctx, bot_id, BindingWriteMode::Save).await);
+    }
+    if tail == "binding/preview" && *method == Method::POST {
+        return Some(handle_binding_switch(ctx, bot_id, BindingWriteMode::Preview).await);
     }
 
     if tail == "memory" {
@@ -8160,12 +8147,14 @@ async fn handle_bot_subroute(
                 Value::String(resolved_skill_dir.to_string_lossy().into_owned()),
             );
         }
+        let scope = skill_script_approvals::list_scope(ctx);
         let res = run_db(ctx.db, move |db| {
-            db.activate_bot_skill_for_run(&bot_id, &body)
+            let in_scope = skill_script_approvals::scripts_in_scope(db, scope, &bot_id)?;
+            db.activate_bot_skill_for_session(&bot_id, &body, in_scope)
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(activation) => skill_script_approvals::activation_response(activation, ctx).await,
             Err(err) => db_error_response(err, &b1),
         });
     }

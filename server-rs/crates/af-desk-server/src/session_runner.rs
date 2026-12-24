@@ -3389,6 +3389,56 @@ fn is_default_host_account_alias(req_id: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with("default:")
 }
 
+fn names_host_login(provider: SupportedProvider, id: &str) -> bool {
+    is_default_host_account_alias(id)
+        || provider.descriptor().setup.matches_legacy_account_alias(id)
+}
+
+fn usable_account<'a>(
+    accounts: &'a [Value],
+    provider: SupportedProvider,
+    id: &str,
+) -> Option<&'a Value> {
+    accounts.iter().find(|account| {
+        account["id"].as_str() == Some(id)
+            && account["archivedAt"].is_null()
+            && account_matches_enabled_provider(account, provider.id())
+    })
+}
+
+pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
+    let text = af_desk_db::write_sessions::extract_message_text(message);
+    if !text.contains('@') {
+        return Ok(false);
+    }
+    let bots = db.list_bots()?;
+    Ok(resolve_mentioned_bot(&text, &bots).is_some() || mentions_estopped_bot(&text, &bots))
+}
+
+pub(crate) const CHAT_ACCOUNT_UNAVAILABLE: &str =
+    "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
+
+pub(crate) fn chat_account_is_unavailable(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<bool, DbError> {
+    let Ok(provider) = SupportedProvider::from_id(provider) else {
+        return Ok(false);
+    };
+    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_string()),
+        None => db
+            .session_login_in_use(session_id, provider.id())?
+            .flatten(),
+    };
+    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
+        return Ok(false);
+    };
+    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+}
+
 #[cfg(test)]
 pub(crate) async fn resolve_session_account_isolation(
     db: &Arc<DeskDb>,
@@ -3527,26 +3577,25 @@ fn match_session_account(
     } else if subscription_only {
         Ok(None)
     } else {
-        let desc = provider.descriptor();
-        let first_enabled = select_active_account_for_provider(accounts, provider.id(), account_id);
-        let host_chosen = account_id.is_some_and(|id| desc.setup.matches_legacy_account_alias(id));
+        let host_chosen = account_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| names_host_login(provider, id));
+        let first_enabled = (!host_chosen)
+            .then(|| select_active_account_for_provider(accounts, provider.id(), account_id))
+            .flatten();
         Ok(match login_in_use.filter(|_| !host_chosen) {
             None => first_enabled,
-            Some(login) => login
-                .filter(|id| {
-                    !is_default_host_account_alias(id)
-                        && !desc.setup.matches_legacy_account_alias(id)
-                })
-                .and_then(|used| {
-                    accounts
-                        .iter()
-                        .find(|a| {
-                            a.get("id").and_then(Value::as_str) == Some(used.as_str())
-                                && account_matches_enabled_provider(a, provider.id())
-                        })
+            Some(login) => match login.filter(|id| !names_host_login(provider, id)) {
+                None => None,
+                Some(used) => Some(
+                    usable_account(accounts, provider, &used)
                         .cloned()
-                        .or(first_enabled)
-                }),
+                        .ok_or_else(|| {
+                            CliTurnError::new("account_unavailable", CHAT_ACCOUNT_UNAVAILABLE)
+                        })?,
+                ),
+            },
         })
     }
 }
@@ -6560,7 +6609,8 @@ async fn run_session_bot_handoff(
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
-    let (payload, bot_turn) = run_db(&runtime.db, move |db| {
+    let (payload, bot_turn, bot_login) = run_db(&runtime.db, move |db| {
+        let (login_session_id, login_turn_id) = (session_id.clone(), turn_id.clone());
         let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -6586,6 +6636,7 @@ async fn run_session_bot_handoff(
                 parent_invocation_id,
             },
         )?;
+        let mut bot_login = None;
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
@@ -6637,11 +6688,33 @@ async fn run_session_bot_handoff(
                     turn.effort_override = Some(effort);
                 }
             }
+            bot_login = match &turn.model_selection {
+                Some(selected) => Some((selected.provider.clone(), selected.account_id.clone())),
+                None => crate::bot_chat_runner::resolve_bot_provider(db, &bot_id)
+                    .ok()
+                    .map(|(provider, _, account_id)| (provider, account_id)),
+            };
+            if let Some((provider, account_id)) = &bot_login {
+                let _ = db.set_bot_turn_login(
+                    &login_session_id,
+                    &login_turn_id,
+                    provider,
+                    account_id.as_deref(),
+                );
+            }
         }
-        Ok((response, bot_turn))
+        Ok((response, bot_turn, bot_login))
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
+    if let Some((provider, account_id)) = &bot_login {
+        runtime.state.rebind_active_account_turn(
+            provider,
+            &turn.session.id,
+            turn.turn_id,
+            account_id.as_deref(),
+        );
+    }
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
@@ -8841,6 +8914,32 @@ fn keep_turn_rights_until_start(
     }
 }
 
+fn keep_running_bot_login(params: &SpawnTurnParams, running_turn_id: &str) {
+    let recorded = |turn_id: &str| {
+        params
+            .db
+            .bot_turn_login(&params.session.id, turn_id)
+            .ok()
+            .flatten()
+    };
+    let running = recorded(running_turn_id);
+    if running.is_none() && recorded(&params.turn_id).is_none() {
+        return;
+    }
+    let (provider, account_id) = running.unwrap_or_else(|| {
+        (
+            params.session.provider.clone(),
+            params.session.account_id.clone(),
+        )
+    });
+    params.state.rebind_active_account_turn(
+        &provider,
+        &params.session.id,
+        running_turn_id,
+        account_id.as_deref(),
+    );
+}
+
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
@@ -8928,6 +9027,9 @@ pub fn spawn_session_turn_with_provenance(
                         );
                     }
                 }
+                let running_turn_id = active.turn_id.clone();
+                drop(active_guard);
+                keep_running_bot_login(&params, &running_turn_id);
                 return;
             }
         }
@@ -9007,12 +9109,21 @@ pub fn spawn_session_turn_with_provenance(
             },
         );
     }
-    if let Some(ref aid) = params.session.account_id {
-        params.state.register_active_account_turn(
-            &params.session.provider,
-            &params.session.id,
-            aid,
-        );
+    let (login_provider, login_account) = params
+        .db
+        .bot_turn_login(&params.session.id, &params.turn_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (
+                params.session.provider.clone(),
+                params.session.account_id.clone(),
+            )
+        });
+    if let Some(ref aid) = login_account {
+        params
+            .state
+            .register_active_account_turn(&login_provider, &params.session.id, aid);
     }
 
     let post_register_estop_blocked = match params.db.get_estop_state() {
@@ -9112,8 +9223,13 @@ pub fn spawn_session_turn_with_provenance(
                 let sid = session.id.clone();
                 let tid = thread_id.clone();
                 let trid = turn_id.clone();
+                let message = json!({ "text": &prompt });
                 let started = run_db(&db, move |d| {
-                    let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                    let started = if calls_a_bot(d, &message)? {
+                        d.start_queued_bot_call(&sid, &tid, &trid)?
+                    } else {
+                        d.start_queued_session_turn(&sid, &tid, &trid)?
+                    };
                     crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
                     Ok(started)
                 })
@@ -9252,7 +9368,11 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: policy_session.account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        d,
+                        &policy_provider,
+                        policy_session.account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -10031,9 +10151,15 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let (login_sid, login_used) = (session.id.clone(), resolved_account_id.clone());
+        let (login_sid, login_turn) = (session.id.clone(), turn_id.clone());
+        let login_used = resolved_account_id.clone();
         let _ = run_db(&db, move |d| {
-            d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+            let selected = d.turn_subscription_model(&login_sid, &login_turn)?;
+            if selected.is_some_and(|s| s.picks_host_login()) {
+                d.use_picked_host_login(&login_sid, provider.id())
+            } else {
+                d.set_session_login_in_use(&login_sid, provider.id(), login_used.as_deref())
+            }
         })
         .await;
         let launch_session_turn = |launch_prompt: &str| {
@@ -11959,7 +12085,15 @@ async fn execute_session_failover_attempt(
             .unwrap_or_default();
         (None, false, backups)
     } else {
-        (attempt_session.account_id.as_deref(), true, Vec::new())
+        (
+            crate::policy_shadow::precheck_account(
+                ctx.db,
+                ctx.provider.id(),
+                attempt_session.account_id.as_deref(),
+            ),
+            true,
+            Vec::new(),
+        )
     };
     let failover_write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
         ctx.db,
@@ -12575,7 +12709,11 @@ async fn run_session_account_failover(
                     project_paused: false,
                     requested_provider: &precheck_provider,
                     requested_model: precheck_model.as_deref(),
-                    requested_account: precheck_from_acct.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        d,
+                        &precheck_provider,
+                        precheck_from_acct.as_deref(),
+                    ),
                     account_ready: false,
                     backup_accounts: vec![af_protocol::policy::AccountCandidate {
                         account: precheck_next_id,
@@ -16339,6 +16477,61 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .await
             .expect("resolve");
             assert_eq!(resolved.as_deref(), expected);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_turn_stops_when_the_used_account_is_gone() {
+        let dir = std::env::temp_dir().join(format!("af-used-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
+        );
+        for id in ["acc-other", "acc-used"] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "agy",
+                "label": id,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            }))
+            .expect("account");
+        }
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&session.id, "agy", Some("acc-used"))
+            .expect("used login");
+        db.update_provider_account("acc-used", &json!({ "enabled": false }))
+            .expect("disable");
+        for (chosen, expected) in [
+            (None, Err("account_unavailable")),
+            (Some("default:agy"), Ok(None)),
+            (Some("acc-other"), Ok(Some("acc-other"))),
+        ] {
+            let resolved = super::resolve_session_account_isolation_with_agy_home(
+                &db,
+                &dir,
+                "agy",
+                chosen,
+                Some((session.id.as_str(), "turn")),
+                Some(dir.as_path()),
+            )
+            .await;
+            assert_eq!(
+                resolved
+                    .as_ref()
+                    .map(|(_, _, account, _)| account.as_deref())
+                    .map_err(|error| error.code),
+                expected
+            );
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
