@@ -20,6 +20,8 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::providers::agy::process_agy_auth_records;
+use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
@@ -532,6 +534,28 @@ pub(crate) async fn run_turn_with_live_progress_and_control<F>(
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     exec_control: TurnExecutionControl,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_auth_records(
+        cli,
+        transport,
+        handles,
+        exec_control,
+        process_agy_auth_records(),
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_auth_records<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
+    auth_records: &AgyProvenanceUsageCache,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -638,8 +662,10 @@ where
                     cancel_rx: handles.cancel_rx,
                     launch_gate: handles.launch_gate,
                     tool_approval,
+                    live_progress,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
+                    auth_records,
                 },
                 on_progress,
             )
@@ -735,17 +761,28 @@ where
             .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::path::absolute(path).ok());
     }
+    let spawn_failed = |err: std::io::Error| {
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start {}: {err}", cli.binary.display()),
+        )
+    };
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    let mut input_writer = tokio::task::JoinSet::new();
+    if let Some(input) = spawn.input.clone() {
+        let (mut sender, receiver) = tokio::net::unix::pipe::pipe().map_err(spawn_failed)?;
+        cmd.stdin(receiver.into_blocking_fd().map_err(spawn_failed)?);
+        input_writer.spawn(async move { sender.write_all(input.as_bytes()).await });
+    }
     let mut child = match handles.launch_gate {
         Some(launch) => launch(cmd).await?,
-        None => cmd.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start {}: {err}", cli.binary.display()),
-            )
-        })?,
+        None => {
+            let spawned = cmd.spawn();
+            drop(cmd);
+            spawned.map_err(spawn_failed)?
+        }
     };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
@@ -3583,6 +3620,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -3817,6 +3855,7 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -4156,6 +4195,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
         let spec = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
@@ -4360,6 +4400,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     #[cfg(unix)]
     fn empty_process_spec() -> ProcessSpec {
         ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),

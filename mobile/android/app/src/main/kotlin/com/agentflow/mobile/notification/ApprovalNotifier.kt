@@ -14,6 +14,7 @@ import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.push.approvalAlertWording
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Collections
 import javax.inject.Inject
@@ -104,17 +105,20 @@ class ApprovalNotifier @Inject constructor(
         deferredApprovalIds.clear()
     }
 
+    fun refreshChannelWording() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
-                        description = "승인이 필요할 때만 보냅니다."
-                        lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
-                    },
-                )
-            }
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "승인 알림", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "${approvalAlertWording()}."
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
+            )
         }
     }
 

@@ -59,10 +59,6 @@ experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs 15
 experiments/desk-gpui/crates/desk-protocol/src/mcp_marketplace.rs 9
 experiments/desk-gpui/crates/desk-protocol/src/settings_ext.rs 1
 experiments/desk-gpui/crates/desk-protocol/src/types.rs 4
-mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/ChatModelPicker.kt 8
-mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/AccountFailoverModels.kt 8
-mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/ReviewConfigModels.kt 4
-mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/UpdateModels.kt 11
 mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/journey/AndroidStateJourneyContract.kt 6
 mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/AccountFailoverModels.swift 11
 mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/ProviderCliUpdateModels.swift 5
@@ -82,7 +78,7 @@ server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
 server-rs/crates/af-desk-db/src/write_usage.rs 8
 server-rs/crates/af-desk-server/src/account_failover.rs 2
-server-rs/crates/af-desk-server/src/agent_instructions.rs 27
+server-rs/crates/af-desk-server/src/agent_instructions.rs 26
 server-rs/crates/af-desk-server/src/bin/desk-doctor.rs 3
 server-rs/crates/af-desk-server/src/bot_chat_runner.rs 4
 server-rs/crates/af-desk-server/src/bot_chat_runner/visual_decision.rs 4

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
+use crate::post_merge_watch::{LimitsWriter, limits_to_store};
 use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
@@ -443,7 +444,17 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        self.update_project_as(id, patch, LimitsWriter::OWNER)
+    }
+
+    pub fn update_project_as(
+        &self,
+        id: &str,
+        patch: &Value,
+        writer: LimitsWriter,
+    ) -> Result<ProjectRecord, DbError> {
         let no_comment_policy =
             parse_optional_bool_field(patch, "noCommentPolicy", "invalid_no_comment_policy")?;
         let agent_ci_env = parse_optional_bool_field(patch, "agentCiEnv", "invalid_agent_ci_env")?;
@@ -550,11 +561,11 @@ impl DeskDb {
                     });
                 }
                 if let Some(val) = patch_clone.get("factoryLimits") {
-                    let s = if val.is_null() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(val)?)
-                    };
+                    let stored = get_project_on_conn(tx, &pid)?.factory_limits;
+                    let s = limits_to_store(stored.as_ref(), val, writer)?
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
                     tx.execute(
                         "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
                         params![s, now, pid],
@@ -931,23 +942,7 @@ impl DeskDb {
     }
 
     pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at,
-                        default_display_number, display_alias, auth_generation
-                 FROM provider_accounts
-                 WHERE archived_at IS NULL
-                 ORDER BY priority ASC, created_at ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_provider_account_json)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(list_provider_accounts_on_conn)
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
@@ -2961,6 +2956,17 @@ impl DeskDb {
     }
 
     pub fn find_github_pr(&self, pr_ref: &str, project_id: Option<&str>) -> Result<Value, DbError> {
+        self.find_github_pr_scoped(pr_ref, project_id, |row_pid, eff_pid| {
+            eff_pid.is_none_or(|pid| row_pid == pid)
+        })
+    }
+
+    pub fn find_github_pr_scoped(
+        &self,
+        pr_ref: &str,
+        project_id: Option<&str>,
+        mut project_matches: impl FnMut(&str, Option<&str>) -> bool,
+    ) -> Result<Value, DbError> {
         let trimmed = pr_ref.trim().trim_matches('/');
         if trimmed.is_empty() {
             return Err(DbError::InvalidInput {
@@ -3018,7 +3024,9 @@ impl DeskDb {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .filter(|pr| {
-                    eff_pid.is_none_or(|pid| pr["projectId"].as_str() == Some(pid))
+                    pr["projectId"]
+                        .as_str()
+                        .is_some_and(|row_pid| project_matches(row_pid, eff_pid))
                         && suffix.as_deref().is_none_or(|sfx| {
                             pr["url"]
                                 .as_str()
@@ -3744,6 +3752,24 @@ impl DeskDb {
             })
         })
     }
+}
+
+pub(crate) fn list_provider_accounts_on_conn(conn: &Connection) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                default_effort, created_at, updated_at, archived_at,
+                default_display_number, display_alias, auth_generation
+         FROM provider_accounts
+         WHERE archived_at IS NULL
+         ORDER BY priority ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_provider_account_json)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -5058,6 +5084,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
@@ -5185,7 +5216,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]
