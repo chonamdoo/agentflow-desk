@@ -192,9 +192,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
           ? "An agent makes the documentation change in its own worktree and opens a pull request. The pull request moves it on to the checks."
           : "The same agent builds the feature to the spec in its own worktree and opens a pull request with test results, and screenshots for UI changes. The pull request moves it on to review.";
     case "review":
-      return type === "docs"
-        ? "The merge checks run on the pull request; a change that touches only documentation skips the agent review. With every check green it moves on to Merge."
-        : "A separate reviewer agent checks the pull request while the merge checks run. Approved with every check green, it moves on to Merge; otherwise it goes back to the builder to revise.";
+      return "The merge checks run on the pull request, then CI. When both pass it moves on to Merge; if either fails, the item stops and waits for you.";
     case "merge":
       return autoMerge
         ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
@@ -210,7 +208,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
 
 /** The revise loop under each review node. */
 export const REVISE_HELP =
-  "When the reviewer asks for changes or a merge check fails, the work goes back to the same builder to revise it, a few times at most. The number is how many are being revised now.";
+  "The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you.";
 
 /** The dark factory's scout. */
 export const SCOUT_HELP =
