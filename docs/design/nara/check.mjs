@@ -45,6 +45,9 @@ const screens = async ([device, light]) => {
     const check = eval(`(${source})`);
     const bad = [];
     let count = 0;
+    const dead = where => {
+      for (const e of document.querySelectorAll(".stage button:not([data-a]):not([disabled])")) bad.push(`${where} 반응 없는 단추 ${e.textContent.trim() || e.getAttribute("aria-label")}`);
+    };
     const inspect = where => {
       count += 1;
       const found = check();
@@ -56,7 +59,9 @@ const screens = async ([device, light]) => {
         const target = action.match(/^(?:go|view):(\w+)$/) || action.match(/^sheet:n_(\w+)$/);
         if (target && target[1] !== "chat" && !X[target[1]]) bad.push(`${where} 없는 화면 ${action}`);
       }
+      if (frame.querySelector('path[d="undefined"]')) bad.push(`${where} 없는 아이콘`);
       if (frame.querySelectorAll("[role=dialog],[role=alertdialog]").length > 1) bad.push(`${where} 창 겹침`);
+      dead(where);
     };
     S.x0 = 1;
     const start = () => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; };
@@ -65,6 +70,12 @@ const screens = async ([device, light]) => {
     }
     SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
     for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
+    start(); S.tab = "gal"; draw();
+    const parts = document.querySelectorAll(".pc").length;
+    for (let state = 0; state < 9; state += 1) {
+      for (let part = 0; part < parts; part += 1) document.querySelectorAll(".pc")[part].querySelectorAll(".chips button")[state]?.click();
+      dead(`부품 상태 ${state + 1}`);
+    }
     return { count, bad: [...new Set(bad)] };
   }, [device, light, measure.toString()]);
   await page.close();
@@ -91,6 +102,15 @@ const suggestions = async () => {
   assert.equal(await page.evaluate(() => S.said[S.job]?.length || 0), 0);
   await page.keyboard.press("Tab");
   assert.notEqual(await page.evaluate(() => document.activeElement.id), "msg");
+  await page.evaluate(() => { reset(); S.dev = "Mac"; S.tab = "job"; S.cd = "off"; draw(); });
+  await page.fill("#msg", "나중에 보낼 말");
+  await page.keyboard.press("Enter");
+  assert.equal(await value(), "나중에 보낼 말");
+  for (const job of ["J05", "J06", "J16"]) {
+    await page.evaluate(j => { reset(); S.dev = "Mac"; S.tab = "job"; S.job = j; S.mo = 0; S.cd = ""; draw(); }, job);
+    assert.equal(await page.locator(".gh").count(), 0);
+    assert.equal(await page.locator('.comp [aria-label="멈추기"]').count(), 1);
+  }
   await page.reload();
   await show("Mac");
   await page.focus("#msg");
