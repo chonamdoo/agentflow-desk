@@ -168,7 +168,7 @@ impl DirectApiSendPermit {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DirectApiReserveOutcome {
     Fresh(DirectApiSendPermit),
-    Existing(DirectApiCallRecord),
+    Existing(Box<DirectApiCallRecord>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,7 +659,7 @@ impl DirectApiCallLedger for DeskDb {
                 let bot_id = resolve_canonical_bot_id(tx, &req.id.bot_id)?;
                 if let Some(existing) = load_call_on_conn(tx, &bot_id, &req.id.turn_id, call_index_i64)? {
                     if matches_immutable_reservation(&existing, &req) {
-                        return Ok(DirectApiReserveOutcome::Existing(existing));
+                        return Ok(DirectApiReserveOutcome::Existing(Box::new(existing)));
                     }
                     return Err(DbError::Conflict {
                         code: DIRECT_API_CALL_CONFLICT,

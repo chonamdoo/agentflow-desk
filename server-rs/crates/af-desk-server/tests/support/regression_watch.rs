@@ -5,7 +5,7 @@ use af_factory_core::{HumanReason, PostMergeRecord, SignalSource, WatchResult};
 const START: Timestamp = 1_764_892_800;
 const DEFAULT_WATCH_SECONDS: i64 = 7_200;
 
-fn run(id: u64, conclusion: &str) -> WorkflowRun {
+pub(super) fn run(id: u64, conclusion: &str) -> WorkflowRun {
     WorkflowRun {
         id,
         attempt: 1,
@@ -14,15 +14,15 @@ fn run(id: u64, conclusion: &str) -> WorkflowRun {
     }
 }
 
-fn merge_sha(num: u64) -> String {
+pub(super) fn merge_sha(num: u64) -> String {
     format!("{num:040}")
 }
 
-fn watch_on() -> Value {
+pub(super) fn watch_on() -> Value {
     json!({ "dailyBudgetUsd": 20.0, "postMergeWatch": { "enabled": true } })
 }
 
-async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
+pub(super) async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode, Value) {
     http_req(
         env.srv.port(),
         token,
@@ -33,7 +33,7 @@ async fn save_limits(env: &BuildEnv, token: &str, limits: Value) -> (StatusCode,
     .await
 }
 
-fn open_watch(env: &BuildEnv, open: bool) {
+pub(super) fn open_watch(env: &BuildEnv, open: bool) {
     env.srv
         .factory_supervisor()
         .expect("supervisor")
@@ -50,7 +50,7 @@ async fn turn_on(env: &BuildEnv, limits: Value) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-async fn watching_env(label: &str, limits: Value) -> BuildEnv {
+pub(super) async fn watching_env(label: &str, limits: Value) -> BuildEnv {
     let env = plain_env(label).await;
     turn_on(&env, limits).await;
     env
@@ -70,14 +70,14 @@ fn set_runs(env: &BuildEnv, num: u64, runs: Vec<WorkflowRun>) {
     env.gh.set_commit_runs(&env.repo, merge_sha(num), runs);
 }
 
-async fn merge_and_fail(env: &BuildEnv, num: u64) {
+pub(super) async fn merge_and_fail(env: &BuildEnv, num: u64) {
     merge(env, num).await;
     set_runs(env, num, vec![run(num, "failure")]);
     env.pass().await;
     assert_eq!(result(env, num), WatchResult::Failed);
 }
 
-async fn resume(env: &BuildEnv) {
+pub(super) async fn resume(env: &BuildEnv) {
     env.post_ok(
         &format!("/api/projects/{}/factory/resume", env.pid),
         json!({}),
@@ -85,7 +85,7 @@ async fn resume(env: &BuildEnv) {
     .await;
 }
 
-fn record(env: &BuildEnv, num: u64) -> PostMergeRecord {
+pub(super) fn record(env: &BuildEnv, num: u64) -> PostMergeRecord {
     env.item(num).state.post_merge.expect("watch record")
 }
 
@@ -93,11 +93,11 @@ fn result(env: &BuildEnv, num: u64) -> WatchResult {
     record(env, num).outcome.result
 }
 
-fn stage(env: &BuildEnv, num: u64) -> ItemStage {
+pub(super) fn stage(env: &BuildEnv, num: u64) -> ItemStage {
     env.item(num).state.stage()
 }
 
-fn loop_field(env: &BuildEnv, field: &str) -> Value {
+pub(super) fn loop_field(env: &BuildEnv, field: &str) -> Value {
     env.db()
         .get_factory_project_state(&env.pid)
         .expect("project state")["loop"]["loop"][field]
@@ -122,7 +122,7 @@ fn decisions(env: &BuildEnv, num: u64) -> usize {
         .count()
 }
 
-async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
+pub(super) async fn notices(env: &BuildEnv, num: u64) -> Vec<Value> {
     let item = json!(format!("item-{num}"));
     get_inbox(env, "open")
         .await
@@ -137,7 +137,7 @@ async fn get(env: &BuildEnv, path: &str) -> Value {
     body
 }
 
-async fn listed_post_merge(env: &BuildEnv, num: u64) -> Value {
+pub(super) async fn listed_post_merge(env: &BuildEnv, num: u64) -> Value {
     let state = get(env, &format!("/api/projects/{}/factory", env.pid)).await;
     let id = json!(format!("item-{num}"));
     let listed = state["items"]
