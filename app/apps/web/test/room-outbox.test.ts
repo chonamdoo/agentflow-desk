@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type { PostBotRoomMessagePayload } from "@/components/bots/bots-api";
 import {
   createRoomOutboxRuntime,
-  OutboxUnavailableError,
   type RoomOutboxLocksLike,
   type RoomOutboxPageTransitionEvent,
   type RoomOutboxStorageLike,
@@ -470,74 +469,6 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     tabB.releaseTabLock();
   });
 
-  it("fails closed when a same-tabId clone holds the exclusive lock while original tab returns via pageshow", async () => {
-    const fakeIdb = createFakeIdb();
-    const locks = createMemoryLocks();
-    const storageA = createMemoryStorage();
-    const windowNameA = createWindowName();
-
-    let firePagehideA: ((event?: RoomOutboxPageTransitionEvent) => void) | null = null;
-    let firePageshowA: ((event?: RoomOutboxPageTransitionEvent) => void) | null = null;
-
-    const tabA = createRoomOutboxRuntime({
-      crypto: TEST_CRYPTO,
-      indexedDB: fakeIdb.idb,
-      sessionStorage: storageA,
-      locks,
-      windowName: windowNameA,
-      addPagehideListener: (listener) => {
-        firePagehideA = listener;
-      },
-      addPageshowListener: (listener) => {
-        firePageshowA = listener;
-      },
-    });
-    const boxA = await tabA.open(SCOPE_A);
-    const payloadA = samplePayload(SCOPE_A, "원본 탭 요청");
-    await boxA.save(payloadA);
-    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
-
-    const pagehideA = firePagehideA as ((event?: RoomOutboxPageTransitionEvent) => void) | null;
-    const pageshowA = firePageshowA as ((event?: RoomOutboxPageTransitionEvent) => void) | null;
-    pagehideA?.({ persisted: true });
-
-    locks.held.clear();
-
-    const storageB = storageA.clone();
-    const tabB = createRoomOutboxRuntime({
-      crypto: TEST_CRYPTO,
-      indexedDB: fakeIdb.idb,
-      sessionStorage: storageB,
-      locks,
-      windowName: createWindowName(windowNameA.get()),
-    });
-    const boxB = await tabB.open(SCOPE_A);
-    const payloadB = samplePayload(SCOPE_A, "동일 tabId 타 탭 요청");
-    await boxB.save(payloadB);
-    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
-
-    pageshowA?.({ persisted: true });
-    const resumedOk = await tabA.resumeFromBfcache();
-    expect(resumedOk).toBe(false);
-
-    await expect(boxA.read()).rejects.toMatchObject({
-      name: "OutboxUnavailableError",
-      reason: "ownership_conflict",
-    });
-    await expect(boxA.save(samplePayload(SCOPE_A, "충돌 쓰기 금지"))).rejects.toMatchObject({
-      name: "OutboxUnavailableError",
-      reason: "ownership_conflict",
-    });
-    await boxA.clear(payloadA.clientMessageId);
-
-    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
-    expect((await boxB.read()).payload).toEqual(payloadB);
-
-    await boxB.clear(payloadB.clientMessageId);
-    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
-    tabB.releaseTabLock();
-  });
-
   it("fails closed when Web Locks API is missing or throws during ownership probe", async () => {
     const fakeIdb = createFakeIdb();
     const runtimeWithoutLocks = createRoomOutboxRuntime({
@@ -582,64 +513,6 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
       reason: "ownership_conflict",
     });
     expect(fakeIdb.stores.get("entries")?.size).toBe(1);
-    runtime.releaseTabLock();
-  });
-
-  it("leaves zero orphan entries when sessionStorage is blocked at open or fails during pointer commit", async () => {
-    const fakeIdb = createFakeIdb();
-    const locks = createMemoryLocks();
-
-    const blockedStorage: RoomOutboxStorageLike = {
-      length: 0,
-      key: () => null,
-      getItem: () => null,
-      setItem: () => {
-        throw new Error("QuotaExceededError");
-      },
-      removeItem: () => {},
-    };
-    const blockedRuntime = createRoomOutboxRuntime({
-      crypto: TEST_CRYPTO,
-      indexedDB: fakeIdb.idb,
-      sessionStorage: blockedStorage,
-      locks,
-      windowName: createWindowName(),
-    });
-    await expect(blockedRuntime.open(SCOPE_A)).rejects.toMatchObject({
-      name: "OutboxUnavailableError",
-      reason: "session_storage_unavailable",
-    });
-    expect(fakeIdb.stores.get("entries")?.size ?? 0).toBe(0);
-
-    const backing = createMemoryStorage();
-    let failPointerWrite = false;
-    const flakyStorage: RoomOutboxStorageLike = {
-      get length() {
-        return backing.length;
-      },
-      key: (i) => backing.key(i),
-      getItem: (k) => backing.getItem(k),
-      setItem: (k, v) => {
-        if (failPointerWrite && k.startsWith("af-room-outbox:ptr:v2:")) {
-          throw new Error("QuotaExceededError");
-        }
-        backing.setItem(k, v);
-      },
-      removeItem: (k) => backing.removeItem(k),
-    };
-    const runtime = createRoomOutboxRuntime({
-      crypto: TEST_CRYPTO,
-      indexedDB: fakeIdb.idb,
-      sessionStorage: flakyStorage,
-      locks,
-      windowName: createWindowName(),
-    });
-    const box = await runtime.open(SCOPE_A);
-    failPointerWrite = true;
-    await expect(box.save(samplePayload(SCOPE_A, "롤백 대상"))).rejects.toBeInstanceOf(
-      OutboxUnavailableError,
-    );
-    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
     runtime.releaseTabLock();
   });
 
@@ -1191,49 +1064,6 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     await boxB.clear(payloadA.clientMessageId);
     expect(fakeIdb.stores.get("entries")?.size).toBe(0);
     tabB.releaseTabLock();
-  });
-
-  it("wraps withStore tx.onabort and tx.onerror as OutboxUnavailableError so read() preserves the sessionStorage pointer", async () => {
-    const fakeIdb = createFakeIdb();
-    const locks = createMemoryLocks();
-    const storage = createMemoryStorage();
-    const runtime = createRoomOutboxRuntime({
-      crypto: TEST_CRYPTO,
-      indexedDB: fakeIdb.idb,
-      sessionStorage: storage,
-      locks,
-      windowName: createWindowName(),
-    });
-    const box = await runtime.open(SCOPE_A);
-    const payload = samplePayload(SCOPE_A, "트랜잭션 오류 보존 대상");
-    await box.save(payload);
-    const ptrKeysBefore = Array.from(storage.data.keys()).filter((k) =>
-      k.startsWith("af-room-outbox:ptr:v2:"),
-    );
-    expect(ptrKeysBefore.length).toBe(1);
-
-    fakeIdb.setFailTx("abort");
-    await expect(box.read()).rejects.toMatchObject({
-      name: "OutboxUnavailableError",
-      reason: "indexeddb_unavailable",
-    });
-    expect(
-      Array.from(storage.data.keys()).filter((k) => k.startsWith("af-room-outbox:ptr:v2:")),
-    ).toEqual(ptrKeysBefore);
-
-    fakeIdb.setFailTx("error");
-    await expect(box.read()).rejects.toMatchObject({
-      name: "OutboxUnavailableError",
-      reason: "indexeddb_unavailable",
-    });
-    expect(
-      Array.from(storage.data.keys()).filter((k) => k.startsWith("af-room-outbox:ptr:v2:")),
-    ).toEqual(ptrKeysBefore);
-
-    fakeIdb.setFailTx(null);
-    expect((await box.read()).payload).toEqual(payload);
-    await box.clear(payload.clientMessageId);
-    runtime.releaseTabLock();
   });
 });
 

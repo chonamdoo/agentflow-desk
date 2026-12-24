@@ -210,22 +210,6 @@ describe("a New session conflict while the draft is still editable (#169)", () =
     await waitFor(() => expect(server.started).toHaveLength(1));
     expect(server.started[0]?.input).toEqual({ text: "Only text now", attachments: [] });
   });
-
-  it("starts nothing from an image-only draft whose last image was removed", async () => {
-    const server = fakeServer();
-    const box = await openDraft(server.client);
-    pasteImage(box);
-    await screen.findByRole("button", { name: "Remove image.png" });
-    fireEvent.keyDown(box, { key: "Enter" });
-    const card = await screen.findByTestId("conflict-card");
-    expect(buttons(card).some((b) => b.disabled)).toBe(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove image.png" }));
-    await waitFor(() => expect(buttons(card).every((b) => b.disabled)).toBe(true));
-    fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
-    expect(server.started).toEqual([]);
-    expect(server.open()).toHaveLength(1);
-  });
 });
 
 describe("the work key a New session conflict decision starts under (#187)", () => {

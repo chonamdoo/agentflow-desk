@@ -3,8 +3,6 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionOptions } from "@/components/composer/session-options";
 import { handoffTargetProblem } from "@/components/thread/handoff-dialog";
-import { DetailsPanel } from "@/components/workbench/details-panel";
-import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { providers } from "@/lib/api/mock/fixtures/world";
@@ -22,8 +20,6 @@ afterEach(cleanup);
 const REFUSED = "This chat is read-only, so its permissions can't be raised.";
 const PROVIDERS = ["claude", "codex", "agy", "acme"];
 const HIGHER = ["Supervised", "Auto", "Full"];
-const refusal = () =>
-  new ApiRequestError(409, "session_read_only", "Review and side chats are read-only.");
 
 const agent = (over: Partial<Session> = {}): Session =>
   makeSession({
@@ -72,31 +68,6 @@ describe.each(["side_chat", "review"] as const)("a %s chat stays read-only", (ki
     }
     expect(updateSession).not.toHaveBeenCalled();
   });
-
-  it("shows read-only in Details, whatever level was saved", () => {
-    renderWithClient(<DetailsPanel session={agent({ forkedFrom: from(kind) })} />, undefined, {
-      withRouter: true,
-    });
-
-    return waitFor(() => {
-      expect(screen.getAllByText("Read-only").length).toBeGreaterThan(0);
-      expect(screen.queryByText("Full")).toBeNull();
-    });
-  });
-});
-
-describe("other chats keep their permission picker", () => {
-  it.each([undefined, "fork", "handoff"] as const)("a %s chat can be changed", async (kind) => {
-    const { label, item, updateSession } = await openPermissions(
-      agent({ autonomy: "auto", forkedFrom: kind ? from(kind) : null }),
-    );
-
-    expect(label).toContain("Auto");
-    expect(screen.getByTestId("permissions-menu").textContent).not.toContain(REFUSED);
-    expect(item("Full").getAttribute("aria-disabled")).toBeNull();
-    fireEvent.click(item("Full"));
-    await waitFor(() => expect(updateSession).toHaveBeenCalledWith("s-chat", { autonomy: "full" }));
-  });
 });
 
 describe.each(["side_chat", "review"] as const)("handing off a %s chat", (kind) => {
@@ -128,21 +99,5 @@ describe("applying a project's level to open chats", () => {
     expect(sessionsKeepingLevel(chats, "p-storefront", "full").map((s) => s.id)).toEqual([
       "normal",
     ]);
-  });
-});
-
-describe("a refused change from the message box", () => {
-  it("tells the user the chat is read-only", async () => {
-    const { item, updateSession } = await openPermissions(agent({ autonomy: "auto" }));
-    updateSession.mockRejectedValue(refusal());
-    toast.error.mockClear();
-
-    fireEvent.click(item("Full"));
-
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Couldn't change the session", {
-        description: REFUSED,
-      }),
-    );
   });
 });

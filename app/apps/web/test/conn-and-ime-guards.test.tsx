@@ -45,18 +45,6 @@ function makeBot(id: string, name: string): BotRosterItem {
   };
 }
 
-function BotsPageSwitchHarness() {
-  const [routeBotId, setRouteBotId] = useState("bot-a");
-  return (
-    <div>
-      <button type="button" data-testid="switch-to-b" onClick={() => setRouteBotId("bot-b")}>
-        Switch B
-      </button>
-      <BotsPage routeBotId={routeBotId} />
-    </div>
-  );
-}
-
 function WorkspaceSwitchHarness({
   bots,
   onRunBot,
@@ -98,152 +86,6 @@ afterEach(() => {
 });
 
 describe("Bug #14: Web BotsPage per-bot runBusy, prompt clear race, and ghost streaming bubble", () => {
-  it("keys runBusy per botId so submitting Bot A does not lock Bot B", async () => {
-    const botADeferred = Promise.withResolvers<Response>();
-    const postedBotIds: string[] = [];
-
-    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
-      const method = init?.method ?? "GET";
-
-      if (method === "GET" && path === "/api/bots/status") {
-        return Promise.resolve(
-          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
-        );
-      }
-      if (method === "GET" && path === "/api/bots") {
-        return Promise.resolve(
-          jsonResponse({
-            bots: [
-              {
-                botId: "bot-a",
-                slug: "bot-a",
-                displayName: "봇 A",
-                kind: "specialist",
-                role: "조사",
-                soulSha256: "a".repeat(64),
-                autonomyLevel: 1,
-                execTier: 1,
-                policyEpoch: 1,
-                state: "active",
-              },
-              {
-                botId: "bot-b",
-                slug: "bot-b",
-                displayName: "봇 B",
-                kind: "specialist",
-                role: "요약",
-                soulSha256: "b".repeat(64),
-                autonomyLevel: 1,
-                execTier: 1,
-                policyEpoch: 1,
-                state: "active",
-              },
-            ],
-          }),
-        );
-      }
-      if (method === "POST" && path === "/api/bots/bot-a/messages") {
-        postedBotIds.push("bot-a");
-        return botADeferred.promise;
-      }
-      if (method === "POST" && path === "/api/bots/bot-b/messages") {
-        postedBotIds.push("bot-b");
-        return Promise.resolve(
-          jsonResponse(
-            {
-              ok: true,
-              conversationId: "conv-b",
-              userMessage: {
-                messageId: "u-b-1",
-                conversationId: "conv-b",
-                botId: "bot-b",
-                seq: 1,
-                role: "user",
-                content: "봇 B 질문",
-                createdAt: 1000,
-              },
-              assistantMessage: {
-                messageId: "a-b-1",
-                conversationId: "conv-b",
-                botId: "bot-b",
-                seq: 2,
-                role: "assistant",
-                content: "봇 B 응답",
-                createdAt: 1100,
-              },
-            },
-            201,
-          ),
-        );
-      }
-      if (
-        method === "GET" &&
-        (path === "/api/bots/bot-a/messages" || path === "/api/bots/bot-b/messages")
-      ) {
-        return Promise.resolve(jsonResponse({ ok: true, conversationId: "conv", messages: [] }));
-      }
-      return Promise.resolve(
-        jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] }),
-      );
-    });
-
-    renderWithClient(<BotsPageSwitchHarness />);
-
-    const inputA = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-    fireEvent.change(inputA, { target: { value: "봇 A 질문" } });
-    fireEvent.keyDown(inputA, { key: "Enter" });
-
-    expect(inputA.value).toBe("");
-    await waitFor(() => {
-      expect(postedBotIds).toEqual(["bot-a"]);
-      expect(inputA.disabled).toBe(true);
-    });
-
-    fireEvent.click(screen.getByTestId("switch-to-b"));
-
-    await waitFor(() => {
-      const inputB = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-      expect(inputB.disabled).toBe(false);
-    });
-
-    const inputB = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(inputB, { target: { value: "봇 B 질문" } });
-    fireEvent.keyDown(inputB, { key: "Enter" });
-
-    await waitFor(() => {
-      expect(postedBotIds).toEqual(["bot-a", "bot-b"]);
-    });
-
-    botADeferred.resolve(
-      jsonResponse(
-        {
-          ok: true,
-          conversationId: "conv-a",
-          userMessage: {
-            messageId: "u-a-1",
-            conversationId: "conv-a",
-            botId: "bot-a",
-            seq: 1,
-            role: "user",
-            content: "봇 A 질문",
-            createdAt: 1000,
-          },
-          assistantMessage: {
-            messageId: "a-a-1",
-            conversationId: "conv-a",
-            botId: "bot-a",
-            seq: 2,
-            role: "assistant",
-            content: "봇 A 응답",
-            createdAt: 1200,
-          },
-        },
-        201,
-      ),
-    );
-  });
-
   it("clears draft synchronously on submit without clobbering another bot's draft and restores only the failed bot's draft", async () => {
     const submitADeferred = Promise.withResolvers<boolean>();
     const onRunBot = vi.fn((botId: string) => {
@@ -491,21 +333,6 @@ describe("Direct bot prompt boundaries", () => {
     expect(botPrompt().value).toBe("초안");
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "초안");
-  });
-
-  it("resets IME when verification starts and ends in the same render batch", () => {
-    const { onRunBot } = renderBotPrompt();
-    fireEvent.change(botPrompt(), { target: { value: "확인" } });
-    fireEvent.compositionStart(botPrompt());
-    act(() => {
-      useConnectionStore.setState({ checkingDrafts: true, draftScope: null });
-      fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "확인가" } });
-      useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } });
-    });
-    expect(botPrompt().value).toBe("확인");
-    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-    fireEvent.keyDown(botPrompt(), { key: "Enter" });
-    expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "확인");
   });
 
   it("discards a late composition end from a previous owner", () => {

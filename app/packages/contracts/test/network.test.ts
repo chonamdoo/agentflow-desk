@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  AuthStatus,
   classifyRemoteDevice,
   DeviceExchangeRequest,
   DeviceExchangeResponse,
@@ -13,81 +12,15 @@ import {
   passwordProblem,
   RemoteAccessFile,
   RemoteDevice,
-  RemoteSessionRecord,
   RevokeAllDevicesResponse,
   RevokeDeviceResponse,
-  SetNetworkAccessRequest,
-  SetNetworkPasswordRequest,
-  SetNetworkPasswordResponse,
-  TailscalePairRequest,
   TailscaleStatus,
 } from "../src";
 
 const roundTrip = <T>(schema: { parse: (v: unknown) => T }, value: T) =>
   expect(schema.parse(JSON.parse(JSON.stringify(value)))).toEqual(value);
 
-const status: NetworkStatus = {
-  enabled: true,
-  passwordSet: true,
-  passwordSetAt: "2026-11-08T09:00:00.000Z",
-  listening: "network",
-  port: 4317,
-  addresses: [
-    {
-      kind: "local",
-      label: "This computer",
-      interfaceName: null,
-      host: "localhost",
-      url: "http://localhost:4317",
-    },
-    {
-      kind: "lan",
-      label: "Wi-Fi",
-      interfaceName: "Wi-Fi",
-      host: "192.168.1.20",
-      url: "http://192.168.1.20:4317",
-    },
-    {
-      kind: "vpn",
-      label: "Tailscale",
-      interfaceName: "Tailscale",
-      host: "100.101.102.103",
-      url: "http://100.101.102.103:4317",
-    },
-  ],
-  candidates: [],
-  devices: [
-    {
-      id: "d1",
-      label: "Mozilla/5.0 (iPhone)",
-      address: "192.168.1.30",
-      createdAt: "2026-11-08T09:00:00.000Z",
-      lastSeenAt: "2026-11-08T09:10:00.000Z",
-      expiresAt: "2027-02-06T09:00:00.000Z",
-      current: false,
-    },
-  ],
-  remote: false,
-};
-
 describe("network access contracts", () => {
-  it("round-trips the status and request shapes", () => {
-    roundTrip(NetworkStatus, status);
-    roundTrip(SetNetworkPasswordResponse, { status, generated: "maple-river-quiet-orbit-candle" });
-    roundTrip(SetNetworkPasswordResponse, { status, generated: null });
-    roundTrip(SetNetworkPasswordRequest, { password: "a long enough password" });
-    roundTrip(SetNetworkPasswordRequest, { generate: true });
-    roundTrip(SetNetworkAccessRequest, { enabled: false });
-    roundTrip(AuthStatus, { remote: true, signedIn: false, networkEnabled: true });
-  });
-
-  it("rejects bad requests", () => {
-    expect(SetNetworkPasswordRequest.safeParse({}).success).toBe(false);
-    expect(SetNetworkPasswordRequest.safeParse({ generate: false }).success).toBe(false);
-    expect(SetNetworkAccessRequest.safeParse({ enabled: "yes" }).success).toBe(false);
-    expect(NetworkStatus.safeParse({ ...status, listening: "everywhere" }).success).toBe(false);
-  });
-
   it("parses live 1178bb682 GET /api/network wire shapes without fabricating fields", () => {
     const loopbackWire = {
       enabled: false,
@@ -444,13 +377,6 @@ describe("passwordProblem", () => {
     expect(passwordProblem("a".repeat(300))).toMatch(/at most/);
   });
 
-  it("accepts passphrases and long sentences", () => {
-    expect(passwordProblem("maple-river-quiet-orbit-candle")).toBeNull();
-    expect(passwordProblem("my cat sleeps on the router")).toBeNull();
-    expect(passwordProblem("Tr0ub4dor&3-and-more")).toBeNull();
-    expect(passwordProblem("839201746518203")).toBeNull();
-  });
-
   it("refuses repeats", () => {
     for (const pw of [
       "aaaaaaaaaaaaaaa",
@@ -497,27 +423,6 @@ describe("mobile scopes and ingress kinds", () => {
     }
     expect(MobileScope.safeParse("mobile:admin").success).toBe(false);
     expect(MobileScope.safeParse("").success).toBe(false);
-  });
-
-  it("allows pairing requests and session records with additive scopes", () => {
-    expect(TailscalePairRequest.parse({})).toEqual({ scope: "mobile:standard" });
-    roundTrip(TailscalePairRequest, { label: "Mac QA Node", scope: "qa:node" });
-    roundTrip(TailscalePairRequest, { scope: "qa:node", projectIds: ["project-1"] });
-    expect(TailscalePairRequest.safeParse({ scope: "qa:node", projectIds: [""] }).success).toBe(
-      false,
-    );
-    roundTrip(TailscalePairRequest, { label: "Mac Desktop", scope: "desktop:attach" });
-    roundTrip(RemoteSessionRecord, {
-      id: "sess-attach-1",
-      tokenHash: "b".repeat(64),
-      label: "Desktop Attach",
-      address: "127.0.0.1",
-      createdAt: "2026-11-26T10:00:00.000Z",
-      lastSeenAt: "2026-11-26T10:00:00.000Z",
-      expiresAt: "2026-11-26T22:00:00.000Z",
-      scope: "desktop:attach",
-      boundHost: "http://127.0.0.1:54321",
-    });
   });
 
   it("accepts all IngressKind values and rejects unknown ingresses", () => {

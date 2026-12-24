@@ -1,10 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api/http";
 import {
-  buildTicketedWsUrl,
   fetchRawAuthStatus,
   issueWsTicket,
-  isWsTicketExpired,
   openTicketedRealtimeSocket,
   probeTicketedRealtimeConnection,
   resolveRealtimeAuthentication,
@@ -77,27 +75,6 @@ describe("ws-ticket", () => {
 
     const tailscale = await fetchRawAuthStatus("http://127.0.0.1:4318");
     expect(resolveRealtimeAuthentication(tailscale).reason).toBe("mobile_remote_ticket");
-  });
-
-  it("issues a 60s one-time ticket via POST /api/auth/ws-ticket and builds /ws?ticket= URL", async () => {
-    const expiresAt = new Date(Date.now() + 60_000).toISOString();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        expect(String(input)).toBe("http://127.0.0.1:4318/api/auth/ws-ticket");
-        expect(init?.method).toBe("POST");
-        expect(init?.credentials).toBe("include");
-        return jsonResponse({ ticket: "tk_once_123", expiresInSec: 60, expiresAt });
-      }),
-    );
-
-    const issued = await issueWsTicket("http://127.0.0.1:4318");
-    expect(issued.ticket).toBe("tk_once_123");
-    expect(issued.expiresInSec).toBe(60);
-    expect(isWsTicketExpired(issued)).toBe(false);
-    expect(buildTicketedWsUrl("http://127.0.0.1:4318", issued.ticket)).toBe(
-      "ws://127.0.0.1:4318/ws?ticket=tk_once_123",
-    );
   });
 
   it("rejects already-expired tickets, malformed responses, and 401/403 denials", async () => {

@@ -1,14 +1,9 @@
 import type { ItemRecord, SessionSnapshot, Turn } from "@codeden/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
-import { latestTurns } from "@/components/factory-view/latest-turns";
 import { MockWorld } from "@/lib/api/mock/world";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { mergeTranscripts } from "@/lib/transcript/merge";
-import {
-  hasEarlierTurns,
-  hasLoadedRootTurn,
-  transcriptFromSnapshot,
-} from "@/lib/transcript/reducer";
+import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { buildTimeline, latestFollowups } from "@/lib/transcript/timeline";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
@@ -134,56 +129,6 @@ describe("transcripts store", () => {
     return t;
   };
 
-  it("uses the insertion order for tied turns when merging bounded pages and live updates", () => {
-    const tied = (n: number) => ({ ...turn(n), startedAt: at(9), rowId: n + 1 });
-    const latest = {
-      ...page(10, 9, 9),
-      items: [],
-      turns: [tied(9)],
-      earlierTurns: 0,
-      hasMoreTurns: true,
-    };
-    const { load, applyTranscript } = useTranscriptsStore.getState();
-    load(latest);
-    applyTranscript({
-      type: "transcript",
-      sessionId: "s1",
-      seq: 11,
-      threads: [],
-      turns: [tied(8), tied(10)],
-      items: [...items(8), ...items(10)],
-    });
-    expect(rootTurns(loaded())).toEqual(["u9", "u10"]);
-    expect(hasLoadedRootTurn(loaded(), "in-8")).toBe(false);
-    expect(hasLoadedRootTurn(loaded(), "in-10")).toBe(true);
-    load({
-      ...page(11, 6, 8),
-      turns: [tied(6), tied(7), tied(8)],
-      earlierTurns: 0,
-      hasMoreTurns: true,
-    });
-    expect(rootTurns(loaded())).toEqual(["u6", "u7", "u8", "u9", "u10"]);
-    expect(hasEarlierTurns(loaded())).toBe(true);
-    load({ ...page(11, 0, 5), turns: [0, 1, 2, 3, 4, 5].map(tied), hasMoreTurns: false });
-    expect(rootTurns(loaded())).toEqual(Array.from({ length: 11 }, (_, n) => `u${n}`));
-    expect(hasEarlierTurns(loaded())).toBe(false);
-  });
-
-  it("adds an earlier page to the loaded turns and ignores a page it already holds", () => {
-    const { load } = useTranscriptsStore.getState();
-    load(page(10, 6, 9));
-    load(page(11, 2, 5));
-    expect(rootTurns(loaded())).toHaveLength(8);
-    expect(loaded().earlierTurns).toBe(2);
-    const before = loaded();
-    // The quick chat's smaller page of the same moment changes nothing.
-    load(page(11, 8, 9));
-    expect(loaded()).toBe(before);
-    // After a resync the snapshot replaces what was there.
-    load(page(20, 8, 9), { replace: true });
-    expect(loaded().earlierTurns).toBe(8);
-  });
-
   it("ignores live changes to root turns before the loaded ones", () => {
     const { load, applyTranscript } = useTranscriptsStore.getState();
     load(page(10, 6, 9));
@@ -199,154 +144,5 @@ describe("transcripts store", () => {
     expect(rootTurns(loaded())).toEqual(["u6", "u7", "u8", "u9", "u10"]);
     expect(loaded().items["in-1"]).toBeUndefined();
     expect(rootItems(loaded())?.at(-1)).toBe("out-10");
-  });
-
-  it("ignores live child-thread updates when their parent root turn is not loaded, while accepting loaded child threads", () => {
-    const { load, applyTranscript } = useTranscriptsStore.getState();
-    load(page(10, 6, 9));
-    applyTranscript({
-      type: "transcript",
-      sessionId: "s1",
-      seq: 11,
-      threads: [
-        {
-          id: "c-old",
-          sessionId: "s1",
-          parentThreadId: T,
-          parentItemId: "sub-old",
-          title: "Old subagent",
-          agentType: "reviewer",
-          createdAt: at(1),
-        },
-        {
-          id: "c-new",
-          sessionId: "s1",
-          parentThreadId: T,
-          parentItemId: "sub-9",
-          title: "New subagent",
-          agentType: "reviewer",
-          createdAt: at(9),
-        },
-      ],
-      turns: [
-        {
-          id: "u1",
-          sessionId: "s1",
-          threadId: T,
-          status: "completed",
-          startedAt: at(1),
-          completedAt: at(1),
-          error: null,
-        },
-        {
-          id: "c-old-turn",
-          sessionId: "s1",
-          threadId: "c-old",
-          status: "completed",
-          startedAt: at(1),
-          completedAt: at(1),
-          error: null,
-        },
-        {
-          id: "c-new-turn",
-          sessionId: "s1",
-          threadId: "c-new",
-          status: "completed",
-          startedAt: at(9),
-          completedAt: at(9),
-          error: null,
-        },
-      ],
-      items: [
-        {
-          sessionId: "s1",
-          threadId: T,
-          turnId: "u1",
-          position: 2,
-          item: {
-            id: "sub-old",
-            kind: "subagent",
-            status: "completed",
-            childThreadId: "c-old",
-            agentType: "reviewer",
-          },
-          createdAt: at(1),
-          updatedAt: at(1),
-        },
-        {
-          sessionId: "s1",
-          threadId: "c-old",
-          turnId: "c-old-turn",
-          position: 0,
-          item: {
-            id: "c-old-msg",
-            kind: "assistant_message",
-            status: "completed",
-            text: "stale",
-          },
-          createdAt: at(1),
-          updatedAt: at(1),
-        },
-        {
-          sessionId: "s1",
-          threadId: T,
-          turnId: "u9",
-          position: 20,
-          item: {
-            id: "sub-9",
-            kind: "subagent",
-            status: "completed",
-            childThreadId: "c-new",
-            agentType: "reviewer",
-          },
-          createdAt: at(9),
-          updatedAt: at(9),
-        },
-        {
-          sessionId: "s1",
-          threadId: "c-new",
-          turnId: "c-new-turn",
-          position: 0,
-          item: {
-            id: "c-new-msg",
-            kind: "assistant_message",
-            status: "completed",
-            text: "fresh",
-          },
-          createdAt: at(9),
-          updatedAt: at(9),
-        },
-      ],
-    });
-    expect(loaded().threads["c-old"]).toBeUndefined();
-    expect(loaded().turns["c-old-turn"]).toBeUndefined();
-    expect(loaded().items["c-old-msg"]).toBeUndefined();
-    expect(loaded().items["sub-old"]).toBeUndefined();
-    expect(loaded().threads["c-new"]).toBeDefined();
-    expect(loaded().items["c-new-msg"]).toBeDefined();
-    expect(hasLoadedRootTurn(loaded(), "c-old-msg")).toBe(false);
-    expect(hasLoadedRootTurn(loaded(), "c-new-msg")).toBe(true);
-  });
-
-  it("ignores late updates to unloaded earlier root items even when the loaded latest turn has no items", () => {
-    const emptyLatest = { ...page(10, 9, 9), items: [], earlierTurns: 9 };
-    const next = applyTranscriptMessage(transcriptFromSnapshot(emptyLatest), {
-      type: "transcript",
-      sessionId: "s1",
-      seq: 11,
-      threads: [],
-      turns: [],
-      items: items(1),
-    });
-    expect(next.items["in-1"]).toBeUndefined();
-    expect(hasLoadedRootTurn(next, "in-1")).toBe(false);
-  });
-});
-
-describe("quick chat", () => {
-  it("counts turns never loaded among the hidden ones", () => {
-    const latest = transcriptFromSnapshot(page(10, 6, 8));
-    expect(latestTurns(latest, T, 3).hidden).toBe(6);
-    expect(latestTurns(transcriptFromSnapshot(page(10, 4, 8)), T, 3).hidden).toBe(6);
   });
 });

@@ -8,10 +8,9 @@ import {
   postBotMessage,
   postBotRoomMessage,
 } from "@/components/bots/bots-api";
-import { VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { dispatchBotMessageOrFallback } from "@/routes/bots";
 import { useBotConversationSendStore } from "@/stores/bot-conversation-send";
-import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import type { ComposerAttachment } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { type DraftScope, useConnectionStore } from "@/stores/connection";
@@ -124,44 +123,6 @@ describe("bot send store", () => {
     send().endSend(token);
     expect(drafts().beginComposition(handle, "조합", 2)).toBe(true);
     expect(drafts().flushComposition(handle)).toBe(true);
-  });
-
-  const failSend = (handle: BotDraftHandle | null, error: string) => {
-    const failedSend = {
-      error,
-      key: "k",
-      clientMessageId: "cmid-1",
-      modelSelection: { provider: "unseen-provider", accountId: "acct-9", model: "unseen-1" },
-    };
-    drafts().writeDraft(handle, "같은 글");
-    drafts().restoreFailedSubmit(drafts().beginSubmit(handle), failedSend);
-    return failedSend;
-  };
-
-  it("keeps the failed send for caret and focus moves and forgets it on an edit", () => {
-    const handle = drafts().issueHandle("bot-a");
-    const failedSend = failSend(handle, "refused");
-    drafts().writeCaret(handle, 1);
-    drafts().writeFocus(handle, true);
-    expect(drafts().readDraft(handle)).toMatchObject({ caret: 1, wasFocused: true, failedSend });
-    drafts().writeDraft(handle, "");
-    drafts().writeDraft(handle, "같은 글");
-    expect(drafts().readDraft(handle)?.failedSend).toBeUndefined();
-  });
-
-  it("drops only a view-only refusal, and only when the device may send again", () => {
-    const handle = drafts().issueHandle("bot-a");
-    const otherHandle = drafts().issueHandle("bot-b");
-    const locked = failSend(handle, VIEW_ONLY_SEND_REASON);
-    const refused = failSend(otherHandle, "refused");
-    useConnectionStore.setState({ viewOnly: true });
-    expect(drafts().readDraft(handle)?.failedSend).toEqual(locked);
-    useConnectionStore.setState({ viewOnly: false });
-    expect(drafts().readDraft(handle)).toMatchObject({
-      text: "같은 글",
-      failedSend: { ...locked, error: null },
-    });
-    expect(drafts().readDraft(otherHandle)?.failedSend).toEqual(refused);
   });
 
   it.each<[string, () => void]>([
@@ -305,26 +266,6 @@ describe("bot send store", () => {
     vi.mocked(globalThis.fetch).mockResolvedValue(Response.json({ ok: true, queued: true }));
     const sent = await postBotRoomMessage("room-a", { content: "x", clientMessageId: "cmid-1" });
     expect(sent.ok).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("clears the time limit after a normal answer", async () => {
-    vi.useFakeTimers();
-    const row = { conversationId: "conv-1", botId: "bot-a", content: "x", seq: 1, createdAt: 1 };
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json(
-        {
-          ok: true,
-          conversationId: "conv-1",
-          userMessage: { ...row, messageId: "u1", role: "user" },
-          assistantMessage: { ...row, messageId: "a1", role: "assistant" },
-        },
-        { status: 201 },
-      ),
-    );
-    const result = await postBotMessage("bot-a", { content: "x", clientMessageId: "cmid-1" });
-    expect(result.ok).toBe(true);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

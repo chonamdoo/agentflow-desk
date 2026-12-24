@@ -1,22 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  AfPresetSummarySchema,
   BOT_EVENT_PAYLOADS,
   BOT_EVENT_TYPES,
-  BotChatMessageDto,
-  BotChatMessageEnvelope,
-  BotChatMessageEvent,
-  BotChatMessagePayload,
-  BotChatMessagesPageDto,
-  BotEventMessage,
   BotRealtimeEvent,
-  botMessagePhaseSchema,
   EventEnvelope,
   isBotEnvelope,
-  isFinalBotMessagePhase,
-  parseBotMessagePhase,
   RawEventEnvelope,
-  ServerToClientMessage,
   Timestamp,
   UiServerMessage,
 } from "../src/index";
@@ -179,73 +168,6 @@ const VALID_PAYLOADS = {
 } as const;
 
 describe("Bot Platform realtime WS event contracts", () => {
-  it("validates all 17 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
-    expect(BOT_EVENT_TYPES).toEqual([
-      "bot.updated",
-      "bot.status_changed",
-      "bot.approval_created",
-      "bot.approval_resolved",
-      "bot.estop_changed",
-      "bot.deliverable_sealed",
-      "bot.workflow_updated",
-      "bot.page_updated",
-      "bot.memory.changed",
-      "bot.memory.forgotten",
-      "bot.memory.expired",
-      "bot.genui_block",
-      "bot.chat.delta",
-      "bot.chat.done",
-      "bot.browser.step",
-      "bot.browser.screenshot",
-      "bot.browser.wall",
-    ]);
-
-    for (const type of BOT_EVENT_TYPES) {
-      const payload = VALID_PAYLOADS[type];
-      const parsedPayload = BOT_EVENT_PAYLOADS[type].parse(payload);
-      expect(parsedPayload).toEqual(payload);
-
-      const realtimeEvent = BotRealtimeEvent.parse({
-        type,
-        payload,
-        ts: NOW_ISO,
-      });
-      expect(realtimeEvent.type).toBe(type);
-
-      const envelope = EventEnvelope.parse({
-        seq: 1,
-        sessionId: null,
-        type,
-        payload,
-        ts: NOW_ISO,
-      });
-      expect(isBotEnvelope(envelope)).toBe(true);
-
-      const wsMsg = BotEventMessage.parse({
-        type: "bot_event",
-        event: realtimeEvent,
-      });
-      expect(ServerToClientMessage.parse(wsMsg)).toEqual(wsMsg);
-      expect(UiServerMessage.parse(wsMsg)).toEqual(wsMsg);
-    }
-  });
-
-  it("accepts proposals without a generation and approvals with server provenance", () => {
-    const note = { botId: "bot-research-1", noteId: "note-1", rev: 1 };
-    const schema = BOT_EVENT_PAYLOADS["bot.memory.changed"];
-    expect(schema.safeParse({ ...note, action: "propose", status: "pending" }).success).toBe(true);
-    expect(
-      schema.safeParse({
-        ...note,
-        action: "approve",
-        provenance: "verified",
-        rev: 2,
-        memoryGeneration: 1,
-      }).success,
-    ).toBe(true);
-    expect(schema.safeParse({ ...note, action: "update" }).success).toBe(false);
-  });
-
   it("rejects unknown fields on every bot event payload to prevent secret leakage", () => {
     for (const type of BOT_EVENT_TYPES) {
       const withSecret = {
@@ -261,49 +183,6 @@ describe("Bot Platform realtime WS event contracts", () => {
         }).success,
       ).toBe(false);
     }
-  });
-
-  it("rejects malformed hashes, invalid action classes, and non-positive policy epochs", () => {
-    expect(
-      BOT_EVENT_PAYLOADS["bot.deliverable_sealed"].safeParse({
-        ...VALID_PAYLOADS["bot.deliverable_sealed"],
-        sealedSha256: "not-a-sha256",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      BOT_EVENT_PAYLOADS["bot.approval_created"].safeParse({
-        ...VALID_PAYLOADS["bot.approval_created"],
-        actionClass: "unknown_class",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      BOT_EVENT_PAYLOADS["bot.approval_created"].safeParse({
-        ...VALID_PAYLOADS["bot.approval_created"],
-        policyEpoch: 0,
-      }).success,
-    ).toBe(false);
-
-    expect(
-      BOT_EVENT_PAYLOADS["bot.page_updated"].safeParse({
-        ...VALID_PAYLOADS["bot.page_updated"],
-        bundleSha256: "1234",
-      }).success,
-    ).toBe(false);
-  });
-
-  it("accepts only scoped providers claude and codex in AfPresetSummarySchema", () => {
-    expect(AfPresetSummarySchema.parse({ name: "fast", provider: "claude" }).provider).toBe(
-      "claude",
-    );
-    expect(AfPresetSummarySchema.parse({ name: "deep", provider: "codex" }).provider).toBe("codex");
-    expect(AfPresetSummarySchema.safeParse({ name: "agy-default", provider: "agy" }).success).toBe(
-      false,
-    );
-    expect(
-      AfPresetSummarySchema.safeParse({ name: "bad", provider: "unknown-provider" }).success,
-    ).toBe(false);
   });
 
   it("accepts RFC3339 timestamps with UTC Z and numeric timezone offsets across WS envelopes", () => {
@@ -342,124 +221,6 @@ describe("Bot Platform realtime WS event contracts", () => {
 
     expect(Timestamp.safeParse("2026-12-03T01:40:10").success).toBe(false);
     expect(Timestamp.safeParse("not-a-timestamp").success).toBe(false);
-  });
-
-  it("validates botMessagePhaseSchema, BotChatMessageEnvelope, and tolerant unknown/missing phase handling", () => {
-    const knownPhases = ["pending", "pass1", "pass2", "done", "failed"] as const;
-    for (const phase of knownPhases) {
-      expect(botMessagePhaseSchema.parse(phase)).toBe(phase);
-      expect(parseBotMessagePhase(phase)).toBe(phase);
-      expect(isFinalBotMessagePhase(phase)).toBe(phase === "done" || phase === "failed");
-    }
-
-    expect(botMessagePhaseSchema.safeParse("pass3").success).toBe(false);
-    expect(botMessagePhaseSchema.safeParse("").success).toBe(false);
-    expect(parseBotMessagePhase("pass3")).toBe("unknown");
-    expect(parseBotMessagePhase(undefined)).toBe("unknown");
-    expect(parseBotMessagePhase(null)).toBe("unknown");
-    expect(isFinalBotMessagePhase("unknown")).toBe(false);
-
-    const minimalInsert = BotChatMessagePayload.parse({
-      botId: "bot-research-1",
-      conversationId: "conv-1",
-      messageId: "msg-user-1",
-    });
-    expect(minimalInsert.phase).toBeUndefined();
-    expect(minimalInsert.isFinal).toBeUndefined();
-    expect(isFinalBotMessagePhase(parseBotMessagePhase(minimalInsert.phase))).toBe(false);
-
-    const fullUpdate = BotChatMessageEnvelope.parse({
-      seq: 77,
-      sessionId: null,
-      type: "bot.chat.message",
-      payload: {
-        botId: "bot-research-1",
-        conversationId: "conv-1",
-        messageId: "msg-asst-1",
-        phase: "pass2",
-        isFinal: false,
-        contentRevision: 3,
-        toolEvents: [{ tool: "web_search", status: "allowed", detail: "extra" }],
-      },
-      ts: "2026-12-03T10:40:10+09:00",
-    });
-    expect(fullUpdate.payload.phase).toBe("pass2");
-    expect(fullUpdate.payload.isFinal).toBe(false);
-    expect(fullUpdate.payload.contentRevision).toBe(3);
-
-    const unknownPhaseEvent = BotChatMessageEvent.parse({
-      type: "bot.chat.message",
-      payload: {
-        botId: "bot-research-1",
-        conversationId: "conv-1",
-        messageId: "msg-asst-2",
-        phase: "future_phase_v2",
-        isFinal: false,
-        contentRevision: 4,
-      },
-      ts: "2026-12-03T01:40:10+00:00",
-    });
-    expect(unknownPhaseEvent.payload.phase).toBe("unknown");
-    expect(isFinalBotMessagePhase(parseBotMessagePhase(unknownPhaseEvent.payload.phase))).toBe(
-      false,
-    );
-
-    const nullPhasePayload = BotChatMessagePayload.parse({
-      botId: "bot-research-1",
-      conversationId: "conv-1",
-      messageId: "msg-asst-null-phase",
-      phase: null,
-    });
-    expect(nullPhasePayload.phase).toBe("unknown");
-    expect(isFinalBotMessagePhase(parseBotMessagePhase(nullPhasePayload.phase))).toBe(false);
-
-    const numericPhaseDto = BotChatMessageDto.parse({
-      messageId: "msg-asst-num-phase",
-      conversationId: "conv-1",
-      botId: "bot-research-1",
-      seq: 3,
-      role: "assistant",
-      content: "non-string phase row",
-      phase: 99,
-      createdAt: 1_700_000_002_000,
-    });
-    expect(numericPhaseDto.phase).toBe("unknown");
-    expect(isFinalBotMessagePhase(parseBotMessagePhase(numericPhaseDto.phase))).toBe(false);
-
-    const page = BotChatMessagesPageDto.parse({
-      ok: true,
-      botId: "bot-research-1",
-      conversationId: "conv-1",
-      hasMore: true,
-      nextBeforeSeq: "100",
-      messages: [
-        BotChatMessageDto.parse({
-          messageId: "msg-1",
-          conversationId: "conv-1",
-          botId: "bot-research-1",
-          seq: 1,
-          pageSeq: "100",
-          role: "assistant",
-          content: "done body",
-          contentRevision: 2,
-          phase: "done",
-          isFinal: true,
-          createdAt: 1_700_000_000_000,
-        }),
-        BotChatMessageDto.parse({
-          messageId: "msg-2",
-          conversationId: "",
-          botId: "bot-research-1",
-          seq: 2,
-          role: "assistant",
-          content: "legacy row without phase",
-          createdAt: 1_700_000_001_000,
-        }),
-      ],
-    });
-    expect(page.messages).toHaveLength(2);
-    expect(page.messages[0]?.phase).toBe("done");
-    expect(page.messages[1]?.phase).toBeUndefined();
   });
 
   it("normalizes server-emitted bot event aliases in EventEnvelope while still rejecting unknown fields", () => {

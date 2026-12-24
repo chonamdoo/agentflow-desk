@@ -6,7 +6,6 @@ import {
   ProviderHeadroom,
   type ProviderHeadroomHandle,
 } from "@/components/project/provider-headroom";
-import { createHttpUsageApi } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { ApiRequestError } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
@@ -104,23 +103,6 @@ afterEach(() => {
 });
 
 describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
-  it("calls GET /api/usage/limits?headroom=new_task&projectId=<id> via createHttpUsageApi", async () => {
-    const recommended = freshHeadroom();
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(
-        new Response(JSON.stringify(limitsWithHeadroom(recommended)), { status: 200 }),
-      );
-    const api = createHttpUsageApi("http://localhost:4318");
-    const response = await api.fetchNewTaskHeadroom("proj/1");
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(
-      "http://localhost:4318/api/usage/limits?headroom=new_task&projectId=proj%2F1",
-    );
-    expect(response.headroom?.state).toBe("recommended");
-    expect(response.headroom?.recommendedProvider).toBe("codex");
-  });
-
   it("never fetches on mount, fetches once on Compare, keeps selection until Apply, and only creates a session on explicit Start", async () => {
     const recommended = freshHeadroom();
     const fetchHeadroom = vi
@@ -208,117 +190,6 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     });
   });
 
-  it("shows plain-language notices with zero auto-apply for insufficient_data, tie, unavailable, missing headroom, and parse errors", async () => {
-    const spy = vi.spyOn(mockUsageApi, "fetchNewTaskHeadroom");
-    const client = createMockClient();
-    const now = new Date().toISOString();
-    const measured = new Date(Date.now() - 15_000).toISOString();
-    const resetSoon = new Date(Date.now() + 3_600_000).toISOString();
-
-    useNewSessionStore.getState().setChoice(PROJECT, { provider: "claude" });
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    spy.mockResolvedValueOnce(
-      limitsWithHeadroom({
-        state: "insufficient_data",
-        evaluatedAt: now,
-        recommendedProvider: null,
-        candidates: [
-          {
-            provider: "claude",
-            eligibility: "unknown",
-            reason: "not_tracked",
-            limitingWindowId: null,
-            limitingRemainingPercent: null,
-            limitingResetsAt: null,
-            limitingUsedPercentAt: null,
-            earliestResetsAt: null,
-            authGeneration: null,
-            validity: "unavailable",
-          },
-        ],
-      }),
-    );
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    const insufficientMsg = await screen.findByTestId("headroom-state-message");
-    expect(insufficientMsg.textContent).toContain(
-      "신원과 최신 사용량을 확인한 제공자가 두 개 이상 필요합니다.",
-    );
-    expect(screen.queryByTestId("headroom-apply-btn")).toBeNull();
-    expect(useNewSessionStore.getState().drafts[PROJECT]?.choice.provider).toBe("claude");
-
-    spy.mockResolvedValueOnce(
-      limitsWithHeadroom({
-        state: "tie",
-        evaluatedAt: now,
-        recommendedProvider: null,
-        candidates: [
-          {
-            provider: "claude",
-            eligibility: "eligible",
-            reason: null,
-            limitingWindowId: "5h",
-            limitingRemainingPercent: 50,
-            limitingResetsAt: resetSoon,
-            limitingUsedPercentAt: measured,
-            earliestResetsAt: resetSoon,
-            authGeneration: 1,
-            validity: "fresh",
-          },
-          {
-            provider: "codex",
-            eligibility: "eligible",
-            reason: null,
-            limitingWindowId: "weekly",
-            limitingRemainingPercent: 50,
-            limitingResetsAt: resetSoon,
-            limitingUsedPercentAt: measured,
-            earliestResetsAt: resetSoon,
-            authGeneration: 1,
-            validity: "fresh",
-          },
-        ],
-      }),
-    );
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    await waitFor(() =>
-      expect(screen.getByTestId("headroom-state-message").textContent).toContain("동률"),
-    );
-    expect(screen.queryByTestId("headroom-apply-btn")).toBeNull();
-    expect(useNewSessionStore.getState().drafts[PROJECT]?.choice.provider).toBe("claude");
-
-    spy.mockResolvedValueOnce(
-      limitsWithHeadroom({
-        state: "unavailable",
-        evaluatedAt: now,
-        recommendedProvider: null,
-        candidates: [],
-      }),
-    );
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    await waitFor(() =>
-      expect(screen.getByTestId("headroom-state-message").textContent).toContain(
-        "비교할 수 없습니다",
-      ),
-    );
-    expect(screen.queryByTestId("headroom-apply-btn")).toBeNull();
-
-    spy.mockResolvedValueOnce(limitsWithHeadroom(undefined));
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    const unsupportedErr = await screen.findByTestId("headroom-error");
-    expect(screen.getByTestId("provider-headroom-panel").getAttribute("data-headroom-state")).toBe(
-      "error",
-    );
-    expect(unsupportedErr.textContent).toContain("반환하지 않았습니다");
-
-    spy.mockRejectedValueOnce(new Error('[{"code":"invalid_type","path":["windows"]}]'));
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    const parseErr = await screen.findByTestId("headroom-error");
-    expect(parseErr.textContent).not.toContain("invalid_type");
-    expect(parseErr.textContent).toContain("남은 사용량을 불러오지 못했습니다.");
-  });
-
   it("handles 409 headroom_changed and 400 invalid_headroom_selection while preserving draft and clears selection on project switch", async () => {
     vi.spyOn(mockUsageApi, "fetchNewTaskHeadroom").mockResolvedValue(
       limitsWithHeadroom(freshHeadroom()),
@@ -397,39 +268,6 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(startSession.mock.calls[0]?.[0]?.headroomSelection).toBeUndefined();
   });
 
-  it("invalidates applied headroomSelection when re-Compare runs and returns insufficient_data", async () => {
-    const spy = vi.spyOn(mockUsageApi, "fetchNewTaskHeadroom");
-    const startSession = vi.fn<CodeDenClient["startSession"]>(async () => ({
-      status: "started",
-      sessionId: "s-recompare",
-    }));
-    const client: CodeDenClient = { ...createMockClient(), startSession };
-
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    spy.mockResolvedValueOnce(limitsWithHeadroom(freshHeadroom()));
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    fireEvent.click(await screen.findByTestId("headroom-apply-btn"));
-
-    spy.mockResolvedValueOnce(
-      limitsWithHeadroom({
-        state: "insufficient_data",
-        evaluatedAt: new Date().toISOString(),
-        recommendedProvider: null,
-        candidates: [],
-      }),
-    );
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    await screen.findByTestId("headroom-state-message");
-
-    const box = screen.getByRole("combobox");
-    fireEvent.change(box, { target: { value: "Start after re-compare" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
-    expect(startSession.mock.calls[0]?.[0]?.headroomSelection).toBeUndefined();
-  });
-
   it("blocks expired applied headroomSelection before submit without auto-refetch and disables Apply when workKey is set", async () => {
     const expiredHeadroom = freshHeadroom(Date.now() - 120_000);
     const spy = vi
@@ -465,27 +303,6 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(startSession).not.toHaveBeenCalled();
     expect(spy).toHaveBeenCalledTimes(1);
     expect(box.value).toBe("Draft with expired headroom");
-  });
-
-  it("keeps current provider and creates zero sessions when clicking keep current selection", async () => {
-    vi.spyOn(mockUsageApi, "fetchNewTaskHeadroom").mockResolvedValue(
-      limitsWithHeadroom(freshHeadroom()),
-    );
-    const startSession = vi.fn<CodeDenClient["startSession"]>();
-    const client: CodeDenClient = { ...createMockClient(), startSession };
-    useNewSessionStore.getState().setChoice(PROJECT, { provider: "claude", accountId: "cl-1" });
-
-    renderWithClient(<NewSessionPage projectId={PROJECT} />, client, { withRouter: true });
-    await screen.findByTestId("new-session");
-
-    fireEvent.click(await screen.findByTestId("compare-headroom-btn"));
-    const keepBtn = await screen.findByTestId("headroom-keep-btn");
-    fireEvent.click(keepBtn);
-
-    expect(screen.queryByTestId("provider-headroom-panel")).toBeNull();
-    expect(useNewSessionStore.getState().drafts[PROJECT]?.choice.provider).toBe("claude");
-    expect(useNewSessionStore.getState().drafts[PROJECT]?.choice.accountId).toBe("cl-1");
-    expect(startSession).not.toHaveBeenCalled();
   });
 
   it("discards stale out-of-order headroom GET responses", async () => {

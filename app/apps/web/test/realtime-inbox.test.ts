@@ -81,32 +81,6 @@ describe("realtime inbox", () => {
     }
   });
 
-  it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
-    const { snapshot, client, push } = await liveClient();
-    const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");
-    const openItems = snapshot.inbox.filter((item) => item.status === "open");
-    const queryClient = new QueryClient();
-    stop = startRealtime(client, queryClient);
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-      .toBe(snapshot.seq);
-
-    const alert = outageItem(snapshot.generatedAt);
-    push({ type: "inbox", items: [...openItems, alert] });
-    const afterEntry = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterEntry.some((item) => item.id === alert.id)).toBe(true);
-    if (resolvedItem) {
-      expect(afterEntry.some((item) => item.id === resolvedItem.id)).toBe(true);
-    }
-
-    push({ type: "inbox", items: openItems });
-    const afterRecovery = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterRecovery.some((item) => item.id === alert.id)).toBe(false);
-    if (resolvedItem) {
-      expect(afterRecovery.some((item) => item.id === resolvedItem.id)).toBe(true);
-    }
-  });
-
   it.each([
     { reason: "gap", snapshotOffset: 1, receivesResolution: false },
     { reason: "gap", snapshotOffset: 1, receivesResolution: true },

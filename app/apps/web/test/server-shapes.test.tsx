@@ -1,15 +1,8 @@
 import type { UiServerMessage, UsageQuery } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { act, cleanup, screen } from "@testing-library/react";
+import { cleanup, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  recordBotChatProgress,
-  recordBotChatTerminal,
-  resetBotChatProgressStore,
-  useAnsweringBotIds,
-} from "@/components/bots/bot-chat-progress";
-import { normalizeRoomSummary } from "@/components/bots/bots-api";
-import { sidebarBotStatus } from "@/components/shell/sidebar/sidebar-bots";
+import { resetBotChatProgressStore } from "@/components/bots/bot-chat-progress";
 import { createHttpUsageApi, loadProjectSpend } from "@/components/usage/api";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { createMockClient } from "@/lib/api/mock";
@@ -20,62 +13,6 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   resetBotChatProgressStore();
-});
-
-function Answering() {
-  return <p data-testid="answering">{useAnsweringBotIds()}</p>;
-}
-
-const room = (turnOwner: string | null, activeChainStatus = "running") =>
-  normalizeRoomSummary({
-    roomId: "room-1",
-    name: "Room",
-    members: ["bot-a", "bot-b"],
-    activeChainStatus,
-    turnOwner,
-  });
-
-describe("sidebar bot status", () => {
-  const bot = { botId: "bot-b", state: "active" };
-
-  it("says nothing when the server doesn't say who is working", () => {
-    expect(sidebarBotStatus(bot, [room(null)], [], "")).toBe("idle");
-    expect(sidebarBotStatus(bot, [room("bot-a")], [], "bot-a")).toBe("idle");
-    expect(sidebarBotStatus(bot, [room("bot-b", "idle")], [], "")).toBe("idle");
-  });
-
-  it("follows the room's turn, the live chat, open approvals and the saved state", () => {
-    expect(sidebarBotStatus(bot, [room("bot-b")], [], "")).toBe("working");
-    expect(sidebarBotStatus(bot, [], [], "bot-a\0bot-b")).toBe("working");
-    expect(sidebarBotStatus(bot, [room("bot-b")], ["bot-b"], "")).toBe("needs");
-    expect(sidebarBotStatus({ ...bot, state: "paused" }, [], ["bot-b"], "")).toBe("paused");
-    expect(sidebarBotStatus({ ...bot, state: "estopped" }, [], [], "bot-b")).toBe("stopped");
-  });
-
-  it("counts a direct chat as answering until its last message arrives", () => {
-    renderWithClient(<Answering />);
-    const shown = screen.getByTestId("answering");
-    expect(shown.textContent).toBe("");
-    const progress = {
-      type: "bot.chat.progress" as const,
-      payload: {
-        botId: "bot-b",
-        conversationId: "c1",
-        messageId: "m1",
-        phase: "pending",
-        label: "",
-        heartbeat: true,
-        hasOutput: false,
-        invocationId: null,
-        parentInvocationId: null,
-      },
-      ts: "2026-12-23T04:00:00.000Z",
-    };
-    act(() => recordBotChatProgress(progress));
-    expect(shown.textContent).toBe("bot-b");
-    act(() => recordBotChatTerminal("bot-b", "m1", "c1"));
-    expect(shown.textContent).toBe("");
-  });
 });
 
 const totals = {

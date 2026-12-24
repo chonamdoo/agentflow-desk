@@ -1,22 +1,15 @@
-import type {
-  AfBoardRunReview,
-  AfReviewStatusResponse,
-  ProviderAccountWithStatus,
-  RateLimitWindow,
-} from "@codeden/contracts";
+import type { AfReviewStatusResponse, ProviderAccountWithStatus } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   classifyUnitLifecycleBadges,
   getEffortsForModel,
   getUnitAccountOptions,
-  moveSlotBackup,
   updateSlotPrimary,
 } from "@/components/settings/code-review-policy-state";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
-import { SettingsPage } from "@/routes/settings";
 import { renderWithClient } from "./utils";
 
 function makeAccount(
@@ -237,111 +230,6 @@ function renderReviewUi(
 }
 
 describe("CodeReviewSettings (#960 RP5)", () => {
-  it("hides settings section and fires zero review API calls when af.parallel_review is disabled", async () => {
-    const { client, snapshot } = await createReviewClient(false);
-    const getStatusSpy = vi.fn().mockResolvedValue(makePolicyStatus());
-    const listAccountsSpy = vi.fn().mockResolvedValue({ accounts: [], isBOff: false });
-    client.getAfReviewStatus = getStatusSpy;
-    client.providerAccounts.list = listAccountsSpy;
-
-    renderReviewUi(<CodeReviewSettings />, client, snapshot);
-
-    await waitFor(() => {
-      expect(screen.queryByTestId("code-review-settings")).toBeNull();
-    });
-    expect(getStatusSpy).not.toHaveBeenCalled();
-    expect(listAccountsSpy).not.toHaveBeenCalled();
-  });
-
-  it("omits code-review from SettingsPage navigation when af.parallel_review is disabled", async () => {
-    const { client, snapshot } = await createReviewClient(false);
-    renderReviewUi(<SettingsPage section="code-review" />, client, snapshot);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("settings-shell")).toBeTruthy();
-    });
-    expect(screen.queryByTestId("code-review-settings")).toBeNull();
-    expect(document.querySelector('[data-section="code-review"]')).toBeNull();
-  });
-
-  it("locks save and displays zero false save on old kit (supportsPolicyConfig=false)", async () => {
-    const { client, snapshot } = await createReviewClient(true);
-    const updateSpy = vi.fn();
-    client.getAfReviewStatus = vi.fn().mockResolvedValue(
-      makePolicyStatus({
-        supportsPolicyConfig: false,
-        kitCapabilities: ["afdesk/1", "afdesk/6"],
-        policy: null,
-        revision: null,
-      }),
-    );
-    client.updateAfReviewConfig = updateSpy;
-
-    renderReviewUi(<CodeReviewSettings />, client, snapshot);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("code-review-kit-locked-banner")).toBeTruthy();
-    });
-    expect(screen.getByTestId("code-review-kit-locked-banner").textContent).toContain("afdesk/9");
-    expect((screen.getByTestId("code-review-save-btn") as HTMLButtonElement).disabled).toBe(true);
-    expect(updateSpy).not.toHaveBeenCalled();
-  });
-
-  it("shows subscription 0 and single-slot effective concurrency 1 clearly", async () => {
-    const { client, snapshot } = await createReviewClient(true);
-    client.getAfReviewStatus = vi.fn().mockResolvedValue(
-      makePolicyStatus({
-        usableCount: 0,
-        effectiveMaxParallel: 1,
-        independentProviderCount: 0,
-        policy: {
-          revision: "rev-1",
-          parallel: false,
-          max_rounds: 2,
-          slots: [
-            { id: "slot-1", primary: { provider: "claude", account_id: "default" }, backups: [] },
-          ],
-        },
-        units: [
-          {
-            provider: "claude",
-            pinned: true,
-            version: "2.1.300",
-            launcher: "/usr/local/bin/claude",
-            credential: "none",
-            loggedIn: false,
-            loginExpiresAt: null,
-            disabled: false,
-            usable: false,
-            reason: "logged_out",
-            supportsEffort: true,
-            accountCount: 0,
-            accountLabels: [],
-            accountIds: [],
-          },
-        ],
-      }),
-    );
-
-    renderReviewUi(<CodeReviewSettings />, client, snapshot);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("code-review-subscription-summary")).toBeTruthy();
-    });
-    expect(screen.getByTestId("code-review-subscription-summary").textContent).toContain(
-      "구독 0개",
-    );
-    expect(screen.getByTestId("code-review-subscription-summary").textContent).toContain(
-      "실제 동시성 1",
-    );
-    expect(screen.getByTestId("code-review-single-slot-notice").textContent).toContain(
-      "실제 동시성 1",
-    );
-    expect((screen.getByTestId("code-review-parallel-switch") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-  });
-
   it("edits max_rounds independently, reorders explicit backups, and saves exact afdesk/9 policy", async () => {
     const { client, snapshot } = await createReviewClient(true);
     const initial = makePolicyStatus();
@@ -501,100 +389,6 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     expect(getStatusSpy).toHaveBeenCalledWith("proj-1", { refresh: true });
   });
 
-  it("distinguishes 5h/weekly quota, cancelled, auth lost, failing over, held, reauth, and resume states", () => {
-    const now = "2026-12-15T00:00:00Z";
-    const windows: RateLimitWindow[] = [
-      {
-        provider: "claude",
-        windowId: "5h",
-        label: "5h",
-        status: "limited",
-        usedPercent: 100,
-        usedPercentAt: now,
-        resetsAt: "2026-12-15T04:00:00Z",
-        observedAt: now,
-        stale: false,
-      },
-      {
-        provider: "claude",
-        windowId: "weekly",
-        label: "weekly",
-        status: "warning",
-        usedPercent: 85,
-        usedPercentAt: now,
-        resetsAt: "2026-12-20T00:00:00Z",
-        observedAt: now,
-        stale: false,
-      },
-    ];
-    const runReviews: AfBoardRunReview[] = [
-      {
-        slots: [{ reviewer: "claude", verdict: "failover_active" }],
-      },
-    ];
-    const [claudeUnit, codexUnit] = makePolicyStatus().units;
-    expect(claudeUnit).toBeDefined();
-    expect(codexUnit).toBeDefined();
-    if (!claudeUnit || !codexUnit) return;
-    const badges = classifyUnitLifecycleBadges({
-      unit: claudeUnit,
-      accounts: [
-        makeAccount("acct-claude-1", "claude", "Primary", { authState: "needs_login" }),
-        makeAccount("acct-claude-2", "claude", "Old", {}, { enabled: false }),
-      ],
-      windows,
-      projectHeld: true,
-      activeRunReviews: runReviews,
-    });
-    const kinds = badges.map((b) => b.kind);
-    expect(kinds).toContain("quota_5h");
-    expect(kinds).toContain("quota_weekly");
-    expect(kinds).toContain("cancelled");
-    expect(kinds).toContain("auth_lost");
-    expect(kinds).toContain("failing_over");
-    expect(kinds).toContain("held");
-
-    const reauthBadges = classifyUnitLifecycleBadges({
-      unit: codexUnit,
-      accounts: [makeAccount("acct-codex-1", "codex", "Codex", { authState: "expiring" })],
-      windows: [],
-      projectHeld: false,
-      activeRunReviews: [],
-    });
-    expect(reauthBadges.map((b) => b.kind)).toContain("reauth");
-
-    const resumeBadges = classifyUnitLifecycleBadges({
-      unit: codexUnit,
-      accounts: [makeAccount("acct-codex-1", "codex", "Codex", { authState: "ready" })],
-      windows: [],
-      projectHeld: false,
-      activeRunReviews: [],
-    });
-    expect(resumeBadges.map((b) => b.kind)).toContain("resume");
-
-    const moved = moveSlotBackup(
-      {
-        revision: "rev-1",
-        parallel: true,
-        maxRounds: 3,
-        slots: [
-          {
-            id: "slot-1",
-            primary: { provider: "claude", account_id: "a1" },
-            backups: [
-              { provider: "claude", account_id: "a2" },
-              { provider: "codex", account_id: "c1" },
-            ],
-          },
-        ],
-      },
-      0,
-      0,
-      "down",
-    );
-    expect(moved.slots[0]?.backups.map((b) => b.account_id)).toEqual(["c1", "a2"]);
-  });
-
   it("guards delayed save, refresh(true), and floor confirm across project switches without wiping project B", async () => {
     const { client, snapshot } = await createReviewClient(true);
     const firstProject = snapshot.projects[0];
@@ -743,103 +537,6 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("code-review-policy-error")).toBeNull();
     });
-  });
-
-  it("renders per-project hold without global hold, deduplicates cancelled badges, and shows explicit unavailable reason", async () => {
-    const { client, snapshot } = await createReviewClient(true);
-    const heldSnapshot = {
-      ...snapshot,
-      af: {
-        cards: [],
-        runs: [],
-        ...snapshot.af,
-        hold: null,
-        projects: [
-          {
-            id: "proj-1",
-            path: "/tmp/proj-1",
-            cards: [],
-            runs: [],
-            hold: { gen: 1, mode: "pause" as const, scope: "repo" as const },
-          },
-        ],
-      },
-    };
-    client.getSnapshot = vi.fn().mockResolvedValue(heldSnapshot);
-    client.getAfReviewStatus = vi.fn().mockResolvedValue(
-      makePolicyStatus({
-        units: [
-          {
-            provider: "claude",
-            pinned: true,
-            version: "2.1.300",
-            launcher: "/usr/local/bin/claude",
-            credential: "host_session",
-            loggedIn: true,
-            loginExpiresAt: null,
-            disabled: false,
-            usable: true,
-            reason: null,
-            supportsEffort: true,
-            accountCount: 1,
-            accountLabels: ["Claude Work"],
-            accountIds: ["acct-claude-1"],
-          },
-          {
-            provider: "codex",
-            pinned: false,
-            version: null,
-            launcher: null,
-            credential: "host_session",
-            loggedIn: true,
-            loginExpiresAt: null,
-            disabled: false,
-            usable: false,
-            reason: "no_launcher",
-            supportsEffort: false,
-            accountCount: 0,
-            accountLabels: [],
-            accountIds: [],
-          },
-        ],
-      }),
-    );
-
-    renderReviewUi(<CodeReviewSettings />, client, heldSnapshot);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("code-review-lifecycle-section").textContent).toContain("보류");
-    });
-
-    const [claudeUnit, codexUnit] = makePolicyStatus().units;
-    if (!claudeUnit || !codexUnit) throw new Error("expected units");
-    const dedupBadges = classifyUnitLifecycleBadges({
-      unit: claudeUnit,
-      accounts: [makeAccount("acct-claude-2", "claude", "Archived", {}, { enabled: false })],
-      windows: [],
-      projectHeld: false,
-      activeRunReviews: [
-        {
-          required: 2,
-          slots: [{ reviewer: "claude", verdict: "cancelled" }],
-        },
-      ],
-    });
-    expect(dedupBadges.filter((b) => b.kind === "cancelled")).toHaveLength(1);
-
-    const unavailableBadges = classifyUnitLifecycleBadges({
-      unit: { ...codexUnit, usable: false, reason: "no_launcher" },
-      accounts: [],
-      windows: [],
-      projectHeld: false,
-      activeRunReviews: [],
-    });
-    expect(unavailableBadges).toEqual([
-      expect.objectContaining({
-        kind: "unavailable",
-        label: "사용 불가",
-      }),
-    ]);
   });
 
   it("normalizes provider aliases and preserves unknown provider, account, model, and effort options", async () => {

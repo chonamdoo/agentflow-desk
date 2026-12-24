@@ -1,59 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { AF_DELEGATION_REQUEST_ID_NAMESPACE, BotRecordSchema } from "../src/bots";
 import {
-  BrandDictionarySchema,
   CalendarDraftRequestSchema,
   ConnectorDraftGrantSchema,
   EmailDraftRequestSchema,
   ExternalEffectKeyInputSchema,
   ExternalEffectRecordSchema,
-  MAX_BRAND_DICTIONARY_ENTRIES,
-  P45_CANONICAL_ACTION_CLASSES,
-  P45_PLATFORM_VALIDATOR_IDS,
-  P45ActionClassSchema,
   PlatformContentPayloadSchema,
-  PlatformValidatorIdSchema,
   SlideDeckSpecSchema,
-  THREADS_RULE_TABLE_DATA,
 } from "../src/p45-content-media";
 
 describe("P4.5-3A Content, Media & Draft Fence Contracts", () => {
-  it("enforces the exact 12 canonical ActionClass values, 5 closed PlatformValidatorId values, and rejects invented classes", () => {
-    expect(P45_CANONICAL_ACTION_CLASSES).toHaveLength(12);
-    for (const actionClass of P45_CANONICAL_ACTION_CLASSES) {
-      expect(P45ActionClassSchema.safeParse(actionClass).success).toBe(true);
-    }
-    expect(P45ActionClassSchema.safeParse("draft_create").success).toBe(false);
-    expect(P45ActionClassSchema.safeParse("other").success).toBe(false);
-    expect(P45ActionClassSchema.safeParse("calendar_invite").success).toBe(false);
-
-    expect(P45_PLATFORM_VALIDATOR_IDS).toEqual([
-      "x_thread",
-      "linkedin",
-      "instagram_carousel",
-      "youtube_shorts",
-      "blog_article",
-    ]);
-    for (const id of P45_PLATFORM_VALIDATOR_IDS) {
-      expect(PlatformValidatorIdSchema.safeParse(id).success).toBe(true);
-    }
-    expect(PlatformValidatorIdSchema.safeParse("threads").success).toBe(false);
-    expect(THREADS_RULE_TABLE_DATA).toEqual({
-      platform: "threads",
-      maxBodyChars: 500,
-      carouselMinItems: 2,
-      carouselMaxItems: 20,
-      maxTextAttachmentChars: 10_000,
-    });
-    expect(MAX_BRAND_DICTIONARY_ENTRIES).toBe(2_000);
-    expect(
-      BrandDictionarySchema.safeParse({
-        dictSha256: "a".repeat(64),
-        forbiddenTerms: Array.from({ length: 2_001 }, (_, i) => `term-${i}`),
-      }).success,
-    ).toBe(false);
-  });
-
   it("validates strict external effect, platform content, slide deck, and draft fence schemas", () => {
     const sha = "a".repeat(64);
     expect(

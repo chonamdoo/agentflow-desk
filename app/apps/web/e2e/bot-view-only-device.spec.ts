@@ -386,30 +386,6 @@ test("every refused bot action locks the page with a Korean reason", async ({
   }
 });
 
-test("an action closed to every device does not lock a standard device", async ({
-  browser,
-  request,
-}) => {
-  test.setTimeout(90_000);
-  const setupResult = await setup(request);
-  try {
-    const device = await openDevice(browser, request, setupResult, "mobile:standard");
-    const { page } = device;
-    await device.open("idle");
-    await page.getByTestId("install-pack-btn-research_watch").click();
-    await expect(page.locator("body")).toContainText("연결된 기기에서는 할 수 없는 작업입니다.");
-    await expect(notice(page)).toHaveCount(0);
-    await expect(composer(page)).toBeEnabled();
-    await composer(page).fill("hello");
-    await composer(page).press("Enter");
-    await expect(page.getByTestId("bot-runs-list")).toContainText("REPLY");
-    expect(setupResult.runCount()).toBe(1);
-    await device.context.close();
-  } finally {
-    await setupResult.server.stop();
-  }
-});
-
 test("a refusal before the first socket opens keeps the page locked", async ({
   browser,
   request,

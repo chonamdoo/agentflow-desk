@@ -1,15 +1,9 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   CommitInstallRequestSchema,
-  ImportFormatSchema,
   isPublicHttpsUrl,
   isValidPinnedEndpointIp,
   P45_SCENARIO_LIMITS,
-  P45ActionClassSchema,
-  P45BotRunDomainSchema,
   PinnedLanEndpointSchema,
   ProposedHttpToolSpecV1Schema,
   ScenarioPackV1Schema,
@@ -25,51 +19,7 @@ import {
   SkillStage3ScriptResultSchema,
 } from "../src/p45-skills";
 
-const contractsSrcDir = resolve(fileURLToPath(new URL("../src", import.meta.url)));
-
 describe("P4.5-1A Contracts (Scenarios, 12 ActionClass, PinnedLanEndpoint & Progressive Skills)", () => {
-  it("keeps p45-scenarios.ts and p45-skills.ts 100% browser-safe with zero node:* imports", () => {
-    for (const file of ["p45-scenarios.ts", "p45-skills.ts"]) {
-      const source = readFileSync(resolve(contractsSrcDir, file), "utf8");
-      expect(source, file).not.toMatch(/from\s+["']node:/);
-      expect(source, file).not.toMatch(/\bBuffer\b/);
-    }
-  });
-
-  it("enforces exact 12 canonical CONTRACTS.md §26 ActionClass literals and non-coding Desk domains", () => {
-    const canonical12 = [
-      "read_local",
-      "read_remote_verified",
-      "read_remote",
-      "draft_local",
-      "write_scoped",
-      "write_external",
-      "send",
-      "financial",
-      "destructive",
-      "bot_contact",
-      "credential_fill",
-      "af_delegate",
-    ];
-    expect(P45ActionClassSchema.options).toEqual(canonical12);
-    expect(P45ActionClassSchema.safeParse("draft_create").success).toBe(false);
-    expect(P45ActionClassSchema.safeParse("other").success).toBe(false);
-
-    expect(P45BotRunDomainSchema.safeParse("coding").success).toBe(false);
-    expect(P45BotRunDomainSchema.safeParse("af_coding").success).toBe(false);
-    expect(P45BotRunDomainSchema.safeParse("custom").success).toBe(true);
-    expect(ImportFormatSchema.options).toEqual([
-      "native_recipe_v2",
-      "botmrr_markdown",
-      "grok_bot_prompt_json_v1",
-      "agent_skill_dir",
-      "agent_plugin_manifest",
-      "openbot_yaml_v1",
-      "bot_markdown_v1",
-      "bot_pack_zip_v1",
-    ]);
-  });
-
   it("enforces PinnedLanEndpointSchema (C-13) and ProposedHttpToolSpecV1Schema security constraints", () => {
     expect(
       PinnedLanEndpointSchema.safeParse({

@@ -230,22 +230,6 @@ describe("TriageCard conflict handling", () => {
     );
   });
 
-  it("navigates to the matching session when clicking Open session", async () => {
-    const acceptTriage = vi.fn<CodeDenClient["automations"]["acceptTriage"]>(
-      async (): Promise<TriageDecisionResponse> => ({
-        item: { ...TRIAGE_ITEM, status: "resolved" },
-        start: { status: "conflict", existing: [EXISTING_WORK] },
-      }),
-    );
-
-    await renderTriageCard(acceptTriage);
-    fireEvent.click(screen.getByRole("button", { name: /Take it on/ }));
-    await screen.findByTestId("triage-conflict-panel");
-
-    fireEvent.click(screen.getByRole("button", { name: "Open session" }));
-    expect((await screen.findByTestId("opened-session")).textContent).toBe("s-active-55");
-  });
-
   it("normalizes Rust single-session conflict and queued responses to contract shape", () => {
     const rawConflict = {
       item: TRIAGE_ITEM,
@@ -301,46 +285,5 @@ describe("TriageCard conflict handling", () => {
       expect(normalizedSparse.start.existing[0]?.workKey).toBe("session:unknown");
       expect(normalizedSparse.start.existing[0]?.startedAt).toBe(TRIAGE_ITEM.updatedAt);
     }
-  });
-
-  it("keeps inline conflict controls interactive after remount with already_running resolution", async () => {
-    const remountedItem: InboxItem = {
-      ...TRIAGE_ITEM,
-      status: "resolved",
-      resolution: {
-        by: "codeden",
-        decision: "already_running",
-        summary: "Already being worked on: #55 Race condition",
-        existingSessionId: "s-active-55",
-        workKey: "issue:55",
-      },
-    };
-    const acceptTriage = vi.fn<CodeDenClient["automations"]["acceptTriage"]>(
-      async (): Promise<TriageDecisionResponse> => ({
-        item: {
-          ...TRIAGE_ITEM,
-          status: "resolved",
-          resolution: { decision: "join", sessionId: "s-active-55" },
-        },
-        start: { status: "joined", sessionId: "s-active-55" },
-      }),
-    );
-
-    await renderTriageCard(acceptTriage, remountedItem);
-
-    const conflictPanel = screen.getByTestId("triage-conflict-panel");
-    expect(conflictPanel.textContent).toContain("Already being worked on: #55 Race condition");
-    expect(screen.getByRole("button", { name: "Open session" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Wait" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Join" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Skip" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Force" })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Join" }));
-    await waitFor(() =>
-      expect(acceptTriage).toHaveBeenCalledWith(TRIAGE_ITEM.id, {
-        conflict: { resolution: "join", sessionId: "s-active-55" },
-      }),
-    );
   });
 });

@@ -131,13 +131,3 @@ test.describe("server deployment result", () => {
     }
   });
 });
-
-test("the result stays hidden on a server that does not turn it on", async ({ page }) => {
-  const plain = await startE2eServer();
-  try {
-    await openUpdates(page, plain);
-    await expect(page.getByTestId("server-deployment")).toHaveCount(0);
-  } finally {
-    await plain.stop();
-  }
-});

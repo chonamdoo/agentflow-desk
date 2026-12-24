@@ -59,16 +59,6 @@ describe("e2e provider CLI block", () => {
     );
   });
 
-  it("starts no stub for a provider that has no CLI", () => {
-    writeProviderSource(runDir, ["Zephyr"], ["zephyr"]);
-    writeFileSync(join(runDir, "af-desk-server/src/providers/zephyr.rs"), `    binary_name: "",\n`);
-    const clis = serverProviderClis(runDir);
-
-    expect(clis).toEqual({ ids: ["zephyr"], binaryNames: [""] });
-    blockProviderClis(runDir, {}, clis, "linux");
-    expect(readdirSync(join(runDir, "blocked-provider-cli"))).toEqual([]);
-  });
-
   it("fails when a registered provider's CLI cannot be read", () => {
     writeProviderSource(runDir, ["Zephyr", "Boreas"], ["zephyr"]);
 

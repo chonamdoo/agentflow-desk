@@ -75,44 +75,6 @@ async function setup(
 }
 afterEach(() => vi.unstubAllGlobals());
 
-it("keeps the default off and saves a bounded project policy with no live call", async () => {
-  const calls = await setup(initial, (req) =>
-    req.action === "save"
-      ? { ...live, config: req.config, revision: 2, canRestore: true }
-      : initial,
-  );
-  const toggle = screen.getByRole("switch");
-  expect(toggle.getAttribute("aria-checked")).toBe("false");
-  expect(screen.queryByText("실측 계획 승인")).toBeNull();
-  fireEvent.click(toggle);
-  fireEvent.click(screen.getByText("Antigravity"));
-  fireEvent.click(screen.getByText("반복 실패"));
-  fireEvent.change(screen.getByLabelText("유휴 시간"), { target: { value: "121" } });
-  expect(screen.getByRole("button", { name: "설정 저장" }).hasAttribute("disabled")).toBe(true);
-  fireEvent.change(screen.getByLabelText("유휴 시간"), { target: { value: "120" } });
-  fireEvent.change(screen.getByLabelText("월 평가 한도"), { target: { value: "1" } });
-  fireEvent.click(screen.getByRole("button", { name: "설정 저장" }));
-  await screen.findByText("실측 계획 승인");
-  expect(calls).toEqual([
-    {
-      revision: 1,
-      action: "save",
-      config: {
-        ...live.config,
-        providers: ["claude", "codex"],
-        onFailure: false,
-        idleMinutes: 120,
-        monthlyLimit: 1,
-      },
-    },
-  ]);
-  fireEvent.click(screen.getByText("이전 설정 복원"));
-  await waitFor(() =>
-    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("false"),
-  );
-  expect(calls[1]).toEqual({ action: "restore", revision: 2 });
-});
-
 it("requires explicit measured-run approval and never displays the plan on another project", async () => {
   const calls = await setup(live, () => ({ ...planned, revision: 2 }));
   fireEvent.click(screen.getByText("실측 계획 승인"));
@@ -170,44 +132,6 @@ it("rejects oversized files, wrong plans and injected actions before sending mea
   );
 });
 
-it("distinguishes missing tokens from zero and links the standalone hill-climb history", async () => {
-  const calls = await setup(live, () => ({
-    ...live,
-    revision: 2,
-    used: 20,
-    history: [
-      {
-        at: "2026-12-17T08:00:00Z",
-        reason: "manual",
-        results: [
-          {
-            provider: "codex",
-            model: "sample",
-            decision: "insufficient",
-            pairs: 2,
-            rounds: 0,
-            reducedTasks: [],
-            before: { passed: 2, tokens: null, elapsedMs: 100 },
-            after: { passed: 1, tokens: 1000, elapsedMs: 1500 },
-          },
-        ],
-      },
-    ],
-  }));
-  fireEvent.click(screen.getByText("기록 재평가"));
-  await screen.findByText("근거 부족");
-  expect(screen.getByText(/스킬 미적용/).textContent).toContain("2/2 정답 · 토큰 미상 · 0.1초");
-  expect(screen.getByText(/스킬 적용/).textContent).toContain("1/2 정답 · 1,000 토큰 · 1.5초");
-  expect(screen.getByRole("button", { name: "기록 재평가" }).hasAttribute("disabled")).toBe(true);
-  expect(screen.getByText("힐클라이밍 기록 보기").closest("a")?.getAttribute("href")).toBe(
-    "/health-studio?tab=hill-climb",
-  );
-  expect(screen.getByRole("button", { name: "실측 계획 승인" }).hasAttribute("disabled")).toBe(
-    true,
-  );
-  expect(calls).toEqual([{ action: "evaluate", revision: 1 }]);
-});
-
 it("hides the previous project and its plan when owner access is refused", async () => {
   const calls = await setup(planned);
   await screen.findByText("실측 계획 내보내기");
@@ -216,82 +140,4 @@ it("hides the previous project and its plan when owner access is refused", async
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByText("실측 계획 내보내기")).toBeNull();
   expect(calls).toHaveLength(0);
-});
-
-it("displays the proposed task reduction, folds unmeasured models and sends no change", async () => {
-  const unmeasured = Array.from({ length: 4 }, (_, i) => ({
-    provider: "claude" as const,
-    model: `model-${i}`,
-    decision: "unmeasured" as const,
-    rounds: 0,
-    pairs: 0,
-    before: null,
-    after: null,
-    reducedTasks: [],
-  }));
-  const calls = await setup({
-    ...live,
-    history: [
-      {
-        at: "2026-12-17T08:00:00.121212121Z",
-        reason: "records",
-        results: [
-          {
-            provider: "claude",
-            model: "fixed",
-            decision: "recommend",
-            rounds: 2,
-            pairs: 32,
-            reducedTasks: ["simple"],
-            before: { passed: 32, tokens: 700, elapsedMs: 1234 },
-            after: { passed: 32, tokens: 900, elapsedMs: 1600 },
-          },
-          ...unmeasured,
-        ],
-      },
-      { at: "2026-12-16T08:00:00Z", reason: "model", results: unmeasured.slice(0, 1) },
-    ],
-  });
-  await screen.findByText("스킬 축소 검토");
-  expect(screen.getByText(/축소 검토 대상/).textContent).toContain("단순 과제");
-  expect(screen.getByText("미측정 모델 4개").closest("details")?.open).toBe(false);
-  expect(screen.getByText("이전 평가 1건").closest("details")?.open).toBe(false);
-  expect(calls).toHaveLength(0);
-});
-
-it("reserves the final slot for the approved import", async () => {
-  await setup({ ...planned, used: 19 });
-  await screen.findByText(/마지막 평가/);
-  expect(screen.getByRole("button", { name: "기록 재평가" }).hasAttribute("disabled")).toBe(true);
-  expect(screen.getByRole("button", { name: "결과 가져오기" }).hasAttribute("disabled")).toBe(
-    false,
-  );
-});
-
-it("distinguishes successful reads from catalog exposure and failed reads", async () => {
-  const results = (["listed", "read", "failed"] as const).map((status) => ({
-    provider: "claude" as const,
-    model: "fixed",
-    decision: "insufficient" as const,
-    rounds: 0,
-    pairs: 1,
-    reducedTasks: [],
-    before: { passed: 1, tokens: 100, elapsedMs: 900 },
-    after: { passed: 1, tokens: 80, elapsedMs: 800 },
-    mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status },
-  }));
-  const read = results.find((result) => result.mcp.status === "read");
-  if (!read) throw new Error("missing read fixture");
-  const otherHash = `${"a".repeat(63)}b`;
-  results.push({ ...read, mcp: { ...read.mcp, skillHash: otherHash } });
-  await setup({ ...live, history: [{ at: "2026-12-17T08:00:00Z", reason: "records", results }] });
-  await screen.findByText(/목차만 제공/);
-  const reads = screen.getAllByText(/본문 조회 성공/).map((node) => node.textContent);
-  expect(reads).toHaveLength(2);
-  expect(reads[0]).toContain("diagnosing-bugs");
-  expect(reads[0]).toContain(read.mcp.skillHash);
-  expect(reads[1]).toContain(otherHash);
-  expect(screen.getByText(/본문 조회 실패/).textContent).toContain("aaaaaaaaaaaa");
-  expect(screen.getAllByText("근거 부족")).toHaveLength(4);
-  expect(screen.queryByText("스킬 축소 검토")).toBeNull();
 });

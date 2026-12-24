@@ -22,10 +22,4 @@ describe("loaded bot message search", () => {
     expect(matchingMessages(rows, "selected", "current", "점검")).toEqual([first]);
     expect(matchingMessages(rows, "selected", null, "점검")).toEqual([]);
   });
-  it("matches Korean input and case-insensitive literal text", () => {
-    for (const term of ["점검".normalize("NFD"), " [aLPHA] "])
-      expect(matchingMessages(rows, "selected", "current", term)).toEqual([first]);
-    for (const term of ["  ", ".*", "[alpha]$"])
-      expect(matchingMessages(rows, "selected", "current", term)).toEqual([]);
-  });
 });

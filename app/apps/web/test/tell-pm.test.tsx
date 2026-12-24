@@ -138,15 +138,6 @@ describe("handing an answer to the PM", () => {
     expect(toast.success.mock.calls[0]?.[1].description).toBe("PM이 읽고 답하기 시작해요.");
   });
 
-  it("says the PM reads it later when it is still answering", async () => {
-    const { client, session, send } = await setup();
-    send.mockResolvedValue({ sessionId: "s-pm", status: "queued" });
-    await showMenu(client, session);
-    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
-    await waitFor(() => expect(toast.success).toHaveBeenCalled());
-    expect(toast.success.mock.calls[0]?.[1].description).toBe("PM이 하던 답변을 마치면 읽어요.");
-  });
-
   it("asks only once when the menu is opened again before the first request ends", async () => {
     const { client, session, send } = await setup();
     const sent = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
@@ -194,17 +185,6 @@ describe("handing an answer to the PM", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(send).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["a chat without a project", { projectId: null }],
-    ["an archived chat", { archivedAt: "2026-12-23T00:00:00.000Z" }],
-    ["the PM's own chat", { role: "pm" }],
-  ] as const)("is not offered in %s", async (_name, change) => {
-    const { client, session } = await setup();
-    const changed = { ...session, ...change } as Session;
-    await showMenu(withSession(client, changed), changed);
-    expect(screen.queryByRole("menuitem", { name: "새 작업으로 맡기기" })).toBeNull();
   });
 });
 

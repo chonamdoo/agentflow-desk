@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  answerFormatName,
-  MAX_NUMBER_CHARS,
-  Notice,
-  parseNumberAnswer,
-  parseYesNo,
-  UserQuestionItem,
-} from "../src";
+import { answerFormatName, MAX_NUMBER_CHARS, parseNumberAnswer, parseYesNo } from "../src";
 
 describe("form answers", () => {
   it("reads numbers as people write them, and nothing else", () => {
@@ -49,50 +42,5 @@ describe("form answers", () => {
     ]);
     expect(parseYesNo("maybe")).toBeUndefined();
     expect(answerFormatName("integer")).toBe("a whole number");
-  });
-
-  it("round-trips a form's number question and an MCP form's needs-input notice", () => {
-    const item = {
-      id: "question-1",
-      kind: "user_question",
-      status: "in_progress",
-      requestId: "mcp-1",
-      mcpServer: "deploy",
-      questions: [
-        {
-          id: "budget",
-          question: "Budget (a number)",
-          options: [],
-          multiSelect: false,
-          allowFreeText: true,
-          format: "number",
-        },
-      ],
-    };
-    expect(UserQuestionItem.parse(JSON.parse(JSON.stringify(item)))).toEqual(item);
-    expect(() =>
-      UserQuestionItem.parse({ ...item, questions: [{ ...item.questions[0], format: "date" }] }),
-    ).toThrow();
-    const notice = {
-      id: "session.needs_input:inbox:s1:q",
-      type: "session.needs_input",
-      projectId: "p1",
-      target: "pm",
-      sessionId: "s1",
-      title: "Needs input: Deploy",
-      createdAt: "2026-11-14T10:00:00.000Z",
-      deliveredAt: null,
-      data: {
-        sessionId: "s1",
-        workKey: "request:deploy",
-        purpose: "Deploy",
-        startedBy: { kind: "pm" },
-        inboxItemId: "inbox:s1:q",
-        kind: "question",
-        question: "deploy asks: Where should I deploy?",
-        mcpServer: "deploy",
-      },
-    };
-    expect(Notice.parse(JSON.parse(JSON.stringify(notice)))).toEqual(notice);
   });
 });

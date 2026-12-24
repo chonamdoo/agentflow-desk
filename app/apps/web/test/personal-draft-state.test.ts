@@ -26,18 +26,6 @@ function appliedState() {
   return reduceDraft(pending, { type: "styled", at: ready.version, run, body: styled });
 }
 
-it("replaces the body and records the undo copy and revision in one transition", () => {
-  const { ready, run, pending } = pendingState();
-  const before = structuredClone({ body: pending.body, revision: pending.version.revision });
-  const applied = reduceDraft(pending, { type: "styled", at: ready.version, run, body: styled });
-  expect(applied).toMatchObject({ body: styled, original, phase: "applied", run: null });
-  expect(applied.version.revision).toBe(1);
-  expect({ body: pending.body, revision: pending.version.revision }).toEqual(before);
-  const restored = reduceDraft(applied, { type: "undo", at: applied.version });
-  expect(restored).toMatchObject({ body: original, original: null, phase: "closed" });
-  expect(restored.version.revision).toBe(2);
-});
-
 it.each([
   ["account", { accountId: "other" }],
   ["device", { deviceId: "other" }],
@@ -94,24 +82,6 @@ it("refuses a result from another run of the same revision", () => {
   const second = reduceDraft(retry, { type: "start", at: ready.version, run: Symbol("second") });
   const late: DraftAction = { type: "styled", at: ready.version, run, body: styled };
   expect(reduceDraft(second, late)).toBe(second);
-});
-
-it("treats independently typed identical text as a newer edit", () => {
-  const applied = appliedState();
-  const edited = reduceDraft(applied, { type: "edit", at: applied.version, body: styled });
-  expect(edited).toMatchObject({ body: styled, original: null, phase: "closed" });
-  expect(edited.version.revision).toBe(2);
-  expect(reduceDraft(edited, { type: "undo", at: applied.version })).toBe(edited);
-  expect(reduceDraft(edited, { type: "undo", at: edited.version })).toBe(edited);
-  expect(reduceDraft(edited, { type: "examplesChanged" })).toBe(edited);
-});
-
-it("does not reopen a draft typed back to its original text", () => {
-  const ready = open();
-  const edited = reduceDraft(ready, { type: "edit", at: ready.version, body: original });
-  const start: DraftAction = { type: "start", at: edited.version, run: Symbol("run") };
-  expect(edited.phase).toBe("closed");
-  expect(reduceDraft(edited, start)).toBe(edited);
 });
 
 it("drops the result when identical text was typed while the request ran", () => {

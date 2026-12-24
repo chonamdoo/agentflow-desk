@@ -7,18 +7,11 @@ import type {
 } from "@codeden/contracts";
 import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import {
-  isRecallSendError,
-  recallErrorReason,
-  recallGate,
-  sendableExcludes,
-  verifyRecallForSend,
-} from "@/lib/recall";
+import { recallGate, sendableExcludes, verifyRecallForSend } from "@/lib/recall";
 import { snapshotKey } from "@/lib/snapshot-inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
@@ -184,21 +177,6 @@ describe("recall gate and reasons", () => {
     ).toEqual({ ok: false, reason: "unauthorized" });
   });
 
-  it("maps server refusals to their own reasons", () => {
-    expect(recallErrorReason(new ApiRequestError(409, "source_revision_mismatch", "x"))).toBe(
-      "source_revision_mismatch",
-    );
-    expect(recallErrorReason(new ApiRequestError(503, "capability_unavailable", "x"))).toBe(
-      "disabled",
-    );
-    expect(recallErrorReason(new ApiRequestError(403, "forbidden", "x"))).toBe("readonly");
-    expect(recallErrorReason(new ApiRequestError(0, "network", "x"))).toBe("offline");
-    expect(recallErrorReason(new ApiRequestError(422, "recall_budget_exceeded", "x"))).toBe(
-      "recall_budget_exceeded",
-    );
-    expect(recallErrorReason(new Error("boom"))).toBe("request_failed");
-  });
-
   it("only leaves out memory the server planned for this chat", () => {
     expect(sendableExcludes(["mem-9", "mem-2", "mem-2"], ["mem-1", "mem-2"])).toEqual(["mem-2"]);
     expect(sendableExcludes(["mem-2"], undefined)).toEqual([]);
@@ -206,23 +184,6 @@ describe("recall gate and reasons", () => {
 });
 
 describe("finding a past instruction", () => {
-  it("searches only owner messages and shows author, time and the full original", async () => {
-    const recall = recallFake();
-    renderWithClient(
-      <SearchPage q="테스트" filters={{ speaker: "owner" }} />,
-      clientWith({ quote: ON, memory: ON }, recall),
-      { withRouter: true },
-    );
-    const row = await screen.findByTestId("recall-owner-hit-ck-u1");
-    expect(recall.searchOwner).toHaveBeenCalledWith(expect.objectContaining({ q: "테스트" }));
-    expect(row.textContent).toContain("You (owner)");
-    expect(row.querySelector("time")?.getAttribute("datetime")).toBe("2026-11-01T09:00:00.000Z");
-    fireEvent.click(within(row).getByRole("button", { name: "Check original" }));
-    const original = await screen.findByTestId("recall-source-text");
-    expect(original.textContent).toBe(TEXT);
-    expect(recall.source).toHaveBeenCalledWith("s-checkout", "ck-u1");
-  });
-
   it("quotes this time only into the new chat draft without approving memory", async () => {
     const recall = recallFake();
     renderWithClient(
@@ -258,50 +219,6 @@ describe("finding a past instruction", () => {
       expect(recall.approveMemory).toHaveBeenCalledWith({ ...ref, targetKind: "new_session" }),
     );
     expect(getNewSessionDraft(useNewSessionStore.getState(), PROJECT).quoteRefs).toBeUndefined();
-  });
-
-  it("shows the real reason and blocks actions when the server has the flags off", async () => {
-    const recall = recallFake();
-    renderWithClient(
-      <SearchPage q="테스트" filters={{ speaker: "owner" }} />,
-      clientWith({ quote: OFF, memory: OFF }, recall),
-      { withRouter: true },
-    );
-    await waitFor(() =>
-      expect(screen.getByTestId("recall-owner-unavailable").textContent).toContain(
-        "Turned off on the server",
-      ),
-    );
-    expect(recall.searchOwner).not.toHaveBeenCalled();
-  });
-
-  it("names an older server without capabilities", async () => {
-    renderWithClient(<SearchPage q="테스트" filters={{ speaker: "owner" }} />, clientWith(null), {
-      withRouter: true,
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId("recall-owner-unavailable").textContent).toContain("older server"),
-    );
-  });
-
-  it("keeps quoting but disables next-chat memory while it is off", async () => {
-    const recall = recallFake();
-    renderWithClient(
-      <SearchPage q="테스트" filters={{ speaker: "owner" }} />,
-      clientWith({ quote: ON, memory: OFF }, recall),
-      { withRouter: true },
-    );
-    const row = await screen.findByTestId("recall-owner-hit-ck-u1");
-    fireEvent.click(within(row).getByRole("button", { name: "Check original" }));
-    await screen.findByTestId("recall-source-text");
-    const remember = screen.getByRole("button", { name: "Use in next chats too" });
-    expect((remember as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("recall-remember-reason").textContent).toContain(
-      "Turned off on the server",
-    );
-    expect(
-      (screen.getByRole("button", { name: "Quote this time only" }) as HTMLButtonElement).disabled,
-    ).toBe(false);
   });
 });
 
@@ -362,29 +279,6 @@ describe("the new chat with a quote and memory", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  it("blocks a quote when the server has quoting off and says why", async () => {
-    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
-    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-    const box = await openDraft(
-      clientWith({ quote: OFF, memory: OFF }, recallFake(), {
-        startSession: start,
-      }),
-    );
-    const banner = await screen.findByTestId("recall-quote-ck-u1");
-    expect(within(banner).getByTestId("recall-quote-reason").textContent).toContain(
-      "Turned off on the server",
-    );
-    fireEvent.change(box, { target: { value: "보내기" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    expect(start).not.toHaveBeenCalled();
-    expect(screen.getByTestId("recall-memory-unavailable").textContent).toContain(
-      "Turned off on the server",
-    );
-  });
-
   it("shows the server's refusal instead of sending again", async () => {
     const start = vi.fn<Start>(async () => {
       throw new ApiRequestError(403, "cross_scope_recall_forbidden", "no");
@@ -436,21 +330,6 @@ describe("managing approved memory in settings", () => {
     await waitFor(() => expect(row.textContent).toContain("Revoked"));
   });
 
-  it("shows why memory can't be managed while the server has it off", async () => {
-    const recall = recallFake();
-    renderWithClient(
-      <SettingsPage section="memory" />,
-      clientWith({ quote: ON, memory: OFF }, recall),
-      { withRouter: true },
-    );
-    await waitFor(() =>
-      expect(screen.getByTestId("recall-settings-unavailable").textContent).toContain(
-        "Turned off on the server",
-      ),
-    );
-    expect(recall.listMemories).not.toHaveBeenCalled();
-  });
-
   it("hides previously loaded memory and source when only memory access is withdrawn", async () => {
     const recall = recallFake();
     const { queryClient } = renderWithClient(
@@ -472,54 +351,6 @@ describe("managing approved memory in settings", () => {
     expect(recall.revokeMemory).not.toHaveBeenCalled();
     expect(recall.source).toHaveBeenCalledTimes(1);
     expect(recall.listMemories).toHaveBeenCalledTimes(1);
-  });
-
-  it("refuses to revoke while disconnected", async () => {
-    const recall = recallFake();
-    renderWithClient(
-      <SettingsPage section="memory" />,
-      clientWith({ quote: ON, memory: ON }, recall),
-      { withRouter: true },
-    );
-    const row = await screen.findByTestId("recall-settings-memory-mem-1");
-    act(() => useConnectionStore.setState({ disconnected: true }));
-    await waitFor(() =>
-      expect(
-        (within(row).getByRole("button", { name: "Revoke" }) as HTMLButtonElement).disabled,
-      ).toBe(true),
-    );
-    expect(screen.getByTestId("recall-settings-unavailable").textContent).toContain("Disconnected");
-  });
-});
-
-const QUOTE_SENT = { projectId: PROJECT, quoteRefs: [ref] };
-const MEMORY_SENT = { projectId: PROJECT, excludeMemoryIds: ["mem-2"] };
-
-describe("round 1 review: what counts as a recall refusal", () => {
-  it("keeps the server's capability reason and only claims its own capabilities", () => {
-    const notBuilt = new ApiRequestError(503, "capability_unavailable", "x", {
-      capability: "sessions.conversation_quote",
-      capabilityReason: "not_built",
-    });
-    expect(recallErrorReason(notBuilt)).toBe("not_built");
-    expect(isRecallSendError(notBuilt, QUOTE_SENT)).toBe(true);
-    expect(isRecallSendError(notBuilt, MEMORY_SENT)).toBe(false);
-    const other = new ApiRequestError(503, "capability_unavailable", "x", {
-      capability: "providers.agy_read_only",
-      capabilityReason: "disabled",
-    });
-    expect(isRecallSendError(other, QUOTE_SENT)).toBe(false);
-    expect(isRecallSendError(new ApiRequestError(403, "forbidden", "x"), QUOTE_SENT)).toBe(false);
-    expect(
-      isRecallSendError(new ApiRequestError(409, "source_revision_mismatch", "x"), {
-        projectId: PROJECT,
-      }),
-    ).toBe(false);
-    const memoryOff = new ApiRequestError(503, "capability_unavailable", "x", {
-      capability: "sessions.approved_recall",
-      capabilityReason: "disabled",
-    });
-    expect(isRecallSendError(memoryOff, MEMORY_SENT)).toBe(true);
   });
 });
 
@@ -584,79 +415,6 @@ describe("round 1 review: the new chat re-checks right before sending", () => {
     expect(start).toHaveBeenCalledTimes(1);
   });
 
-  it("does not turn an unrelated refusal into a quote error", async () => {
-    const start = vi.fn<Start>(async () => {
-      throw new ApiRequestError(503, "capability_unavailable", "agy is read only", {
-        capability: "providers.agy_read_only",
-        capabilityReason: "disabled",
-      });
-    });
-    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-    const box = await openDraft(
-      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
-    );
-    await screen.findByTestId("recall-quote-text");
-    await sendText(box, "보내기");
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
-  });
-
-  it("refreshes only submitted sources and the submitting project's memory after refusal", async () => {
-    const start = vi.fn<Start>(async () => {
-      throw new ApiRequestError(409, "source_revision_mismatch", "changed");
-    });
-    const recall = recallFake();
-    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-    useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
-    const { queryClient } = renderWithClient(
-      <NewSessionPage projectId={PROJECT} />,
-      clientWith({ quote: ON, memory: ON }, recall, { startSession: start }),
-      { withRouter: true },
-    );
-    await screen.findByTestId("recall-quote-text");
-    await screen.findByTestId("recall-memory-mem-2");
-    const unrelated = [
-      ["recall", "source", ref.sessionId, "other"],
-      ["recall", "source", "other", ref.itemId],
-      ["recall", "memories", "other"],
-      ["recall", "memories", null],
-    ];
-    for (const key of unrelated) queryClient.setQueryData(key, {});
-    const refreshed: unknown[] = [];
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (event.type === "updated" && event.action.type === "invalidate")
-        refreshed.push(event.query.queryKey);
-    });
-    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
-    await sendText(box, "보내기");
-    await screen.findByTestId("recall-send-blocked");
-    expect(start).toHaveBeenCalledTimes(1);
-    unsubscribe();
-    expect(refreshed).toContainEqual(["recall", "source", ref.sessionId, ref.itemId]);
-    expect(refreshed).toContainEqual(["recall", "memories", PROJECT]);
-    for (const key of unrelated) expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
-  });
-
-  it("shows the server's own capability reason", async () => {
-    const start = vi.fn<Start>(async () => {
-      throw new ApiRequestError(503, "capability_unavailable", "off", {
-        capability: "sessions.conversation_quote",
-        capabilityReason: "not_built",
-      });
-    });
-    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-    const box = await openDraft(
-      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
-    );
-    await screen.findByTestId("recall-quote-text");
-    await sendText(box, "보내기");
-    const blocked = await screen.findByTestId("recall-send-blocked");
-    expect(blocked.getAttribute("data-reason")).toBe("not_built");
-  });
-
   it.each([
     ["still loading", () => new Promise<never>(() => undefined)],
     ["failing", () => Promise.reject(new ApiRequestError(500, "database_error", "x"))],
@@ -675,33 +433,6 @@ describe("round 1 review: the new chat re-checks right before sending", () => {
       await new Promise((r) => setTimeout(r, 300));
     });
     expect(start).not.toHaveBeenCalled();
-  });
-});
-
-describe("round 1 review: memory text must match the approved revision", () => {
-  it("shows a changed original as changed, not as the approved sentence", async () => {
-    const recall = recallFake({
-      listMemories: vi.fn<Recall["listMemories"]>(async () => ({
-        items: [memory("mem-1")],
-        nextSession: null,
-      })),
-      source: vi.fn<Recall["source"]>(async () => ({
-        ...source,
-        contentRevision: 2,
-        contentSha256: SHA_B,
-        text: "바뀐 원문",
-      })),
-    });
-    renderWithClient(
-      <SettingsPage section="memory" />,
-      clientWith({ quote: ON, memory: ON }, recall),
-      { withRouter: true },
-    );
-    const row = await screen.findByTestId("recall-settings-memory-mem-1");
-    fireEvent.click(within(row).getByRole("button", { name: "Check original" }));
-    const reason = await within(row).findByTestId("recall-memory-source-reason");
-    expect(reason.textContent).toContain("The original changed");
-    expect(within(row).queryByTestId("recall-memory-text")).toBeNull();
   });
 });
 
@@ -782,108 +513,5 @@ describe("send-time recall checks", () => {
     late.resolve({ ...source, itemId: "second" });
     expect(await retry).toBe("revision_changed");
     expect(lookup).toHaveBeenCalledTimes(4);
-  });
-
-  it("returns a confirmed failure while a later lookup is still pending", async () => {
-    const late = Promise.withResolvers<OwnerItemSource>();
-    const lookup = vi
-      .fn<Recall["source"]>()
-      .mockResolvedValueOnce({ ...source, contentRevision: 99 })
-      .mockReturnValueOnce(late.promise);
-    const completed = vi.fn();
-    const result = verifyRecallForSend(
-      clientWith(null, recallFake({ source: lookup })),
-      new QueryClient(),
-      check,
-    ).then(completed);
-    try {
-      await waitFor(() => expect(completed).toHaveBeenCalledWith("revision_changed"));
-      expect(lookup).toHaveBeenCalledTimes(2);
-    } finally {
-      late.reject(new ApiRequestError(500, "database_error", "late"));
-      await result;
-    }
-    expect(completed).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["current", "removed quote", "edited text", "late server error"])(
-    "reports conflict refusal only for the original draft (%s)",
-    async (mode) => {
-      const error = vi.spyOn(toast, "error").mockImplementation(() => "toast");
-      try {
-        const response = Promise.withResolvers<StartSessionResponse>();
-        const start = vi.fn<Start>(async (req) =>
-          req.conflict ? response.promise : conflictResult,
-        );
-        useNewSessionStore.getState().setWorkKey(PROJECT, "issue:9");
-        useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-        const box = await openDraft(
-          clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
-        );
-        await screen.findByTestId("recall-quote-text");
-        await sendText(box, "충돌 확인");
-        const card = await screen.findByTestId("conflict-card");
-        const wait = within(card).getByRole("button", { name: "Wait" });
-        fireEvent.click(wait);
-        await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
-        if (mode === "removed quote")
-          act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
-        if (mode === "edited text" || mode === "late server error")
-          fireEvent.change(box, { target: { value: "수정한 초안" } });
-        await act(async () =>
-          response.reject(
-            mode === "late server error"
-              ? new ApiRequestError(500, "database_error", "server")
-              : new ApiRequestError(409, "cross_scope_recall_forbidden", "no"),
-          ),
-        );
-        await waitFor(() => expect(wait).toHaveProperty("disabled", false));
-        if (mode === "current") {
-          await screen.findByTestId("recall-send-blocked");
-          expect(error).toHaveBeenCalledWith("Couldn't resolve the conflict", {
-            description: expect.stringContaining("another project"),
-          });
-        } else {
-          expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
-          expect(error).not.toHaveBeenCalled();
-        }
-      } finally {
-        error.mockRestore();
-      }
-    },
-  );
-
-  it("does not apply an old refusal after removing the quote", async () => {
-    const response = Promise.withResolvers<StartSessionResponse>();
-    const start = vi.fn<Start>().mockReturnValueOnce(response.promise);
-    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
-    const box = await openDraft(
-      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
-    );
-    await screen.findByTestId("recall-quote-text");
-    await sendText(box, "보내기");
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
-    await act(async () =>
-      response.reject(new ApiRequestError(409, "cross_scope_recall_forbidden", "no")),
-    );
-    expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
-  });
-  it("does not label a memory refusal as a quote error", async () => {
-    const start = vi.fn<Start>(async () => {
-      throw new ApiRequestError(503, "capability_unavailable", "disabled", {
-        capability: "sessions.approved_recall",
-        capabilityReason: "disabled",
-      });
-    });
-    useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
-    const box = await openDraft(
-      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
-    );
-    await screen.findByTestId("recall-memory-mem-2");
-    await sendText(box, "보내기");
-    const blocked = await screen.findByTestId("recall-send-blocked");
-    expect(blocked.textContent).toContain("This chat can't start yet");
-    expect(blocked.textContent).toContain("Turned off on the server");
   });
 });

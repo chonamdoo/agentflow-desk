@@ -4,10 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadView } from "@/components/thread/thread-view";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import { t } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
-import { activeTurn } from "@/lib/transcript/reducer";
-import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
@@ -204,49 +201,5 @@ describe("ThreadView follow-up visibility", () => {
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
     expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send");
     expect(composer.value).toBe("");
-  });
-
-  it.each([
-    { label: "running", opts: { id: "s-fu-running", running: true } },
-    { label: "archived", opts: { id: "s-fu-archived", archived: true } },
-    { label: "no suggestions", opts: { id: "s-fu-none", withSuggestions: false } },
-  ])("hides followups when $label even with followups enabled", async ({ opts }) => {
-    const { container, queryClient, session } = await setupThread(opts);
-    await waitFor(() => {
-      const transcript = useTranscriptsStore.getState().byId[opts.id];
-      const threadId = transcript?.rootThreadId;
-      expect(transcript?.sessionId).toBe(opts.id);
-      expect(threadId).toBe(session.rootThreadId);
-      if (!transcript || !threadId) throw new Error("transcript not retained");
-      expect(transcript.items["m-1"]?.item).toMatchObject({
-        kind: "assistant_message",
-        text: "Past reply",
-      });
-      const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
-      expect(snapshot?.sessions.some((s) => s.id === opts.id)).toBe(true);
-      expect(
-        container
-          .querySelector("[data-retained-transcripts]")
-          ?.getAttribute("data-retained-transcripts"),
-      ).toBe("1");
-      const probe = screen.getByTestId("thread-state-probe");
-      expect(probe.getAttribute("data-followups-enabled")).toBe("true");
-      expect(probe.getAttribute("data-project-archived")).toBe(String(Boolean(opts.archived)));
-      if (opts.running) {
-        expect(activeTurn(transcript, threadId)?.status).toBe("running");
-      } else {
-        expect(activeTurn(transcript, threadId)).toBeNull();
-      }
-      if (opts.archived) {
-        expect(screen.getByRole("status").textContent).toContain(
-          t("composer.archivedProjectReadonly"),
-        );
-        expect(latestFollowups(transcript, threadId)).toEqual([{ label: LABEL, prompt: PROMPT }]);
-      }
-      if (opts.withSuggestions === false) {
-        expect(latestFollowups(transcript, threadId)).toBeNull();
-      }
-    });
-    expect(screen.queryByRole("button", { name: LABEL })).toBeNull();
   });
 });

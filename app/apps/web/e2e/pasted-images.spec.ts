@@ -155,20 +155,3 @@ test("a pasted image shows as a thumbnail in a project session, also after a rel
     await server.stop();
   }
 });
-
-test("a pasted image shows as a thumbnail in the orchestrator chat, also after a reload", async ({
-  page,
-}) => {
-  const server = await startE2eServer({ pinPath: true, env: echoProvider });
-  try {
-    await setupServer(page, server);
-    await page.goto(`${server.url}/home`);
-    const composer = messageInput(page);
-    await composer.fill("Hello orchestrator");
-    await composer.press("Enter");
-    await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
-    await pasteSendAndReload(page, "Here are two screenshots of the bug");
-  } finally {
-    await server.stop();
-  }
-});

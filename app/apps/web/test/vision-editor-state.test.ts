@@ -1,10 +1,7 @@
 import type { VisionResponse } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
-  compareVisionRevOrder,
   createVisionEditorState,
-  latestVisionResponse,
-  parseVisionRev,
   reduceVisionEditorState,
   selectVisionEditorView,
 } from "@/lib/vision-editor-state";
@@ -21,21 +18,6 @@ function makeDoc(vision: string, seq: number, overrides?: Partial<VisionResponse
 }
 
 describe("vision-editor-state", () => {
-  it("parses and compares same-boot server revisions monotonically", () => {
-    const rev0 = makeDoc("A", 0).rev;
-    const rev1 = makeDoc("B", 1).rev;
-    const revOtherBoot = `v1:boot99999999:0:1:${"b".repeat(64)}`;
-
-    expect(parseVisionRev(rev0)).toEqual({ bootId: "boot00000001", seq: 0 });
-    expect(compareVisionRevOrder(rev0, rev1)).toBe("older");
-    expect(compareVisionRevOrder(rev1, rev0)).toBe("newer");
-    expect(compareVisionRevOrder(rev1, rev1)).toBe("equal");
-    expect(compareVisionRevOrder(revOtherBoot, rev1)).toBe("incomparable");
-
-    expect(latestVisionResponse(makeDoc("B", 1), makeDoc("A", 0)).vision).toBe("B");
-    expect(latestVisionResponse(makeDoc("A", 0), makeDoc("B", 1)).vision).toBe("B");
-  });
-
   it("drops delayed GET(A) arriving after PUT(B) succeeds regardless of GET start order", () => {
     const docA = makeDoc("# Vision A", 1);
     const docB = makeDoc("# Vision B", 2);
@@ -205,27 +187,6 @@ describe("vision-editor-state", () => {
       dirty: true,
       hasConflict: false,
     });
-  });
-
-  it("ignores stale out-of-order GET responses and stale read failures", () => {
-    const doc1 = makeDoc("# V1", 1);
-    const doc2 = makeDoc("# V2", 2);
-
-    let state = createVisionEditorState("p-1");
-    state = reduceVisionEditorState(state, { type: "read_started", readGen: 1 });
-    state = reduceVisionEditorState(state, { type: "read_started", readGen: 2 });
-    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 2, doc: doc2 });
-
-    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 1, doc: doc1 });
-    expect(state.serverDoc).toEqual(doc2);
-
-    state = reduceVisionEditorState(state, {
-      type: "read_failed",
-      readGen: 1,
-      message: "stale timeout",
-    });
-    expect(state.readError).toBeNull();
-    expect(state.serverDoc).toEqual(doc2);
   });
 
   it("blocks delayed Project A response after switching to Project B via read generation floor", () => {

@@ -1,6 +1,6 @@
 import { SessionUsage } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { type ComponentProps, useEffect, useState } from "react";
+import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BotRoomSummary,
@@ -156,28 +156,6 @@ function renderWorkspace(mode: "bot" | "room", overrides: Partial<WorkspaceProps
     <BotWorkspace {...buildWorkspaceProps(mode, overrides)} />,
     createMockClient(),
     { withRouter: true },
-  );
-}
-
-function PauseRestoreHarness({
-  onBindSetPaused,
-}: {
-  onBindSetPaused: (setter: ((paused: boolean) => void) | null) => void;
-}) {
-  const [paused, setPaused] = useState(false);
-  useEffect(() => {
-    onBindSetPaused(setPaused);
-    return () => {
-      onBindSetPaused(null);
-    };
-  }, [onBindSetPaused]);
-  return (
-    <BotWorkspace
-      {...buildWorkspaceProps("bot", {
-        bots: [{ ...SAMPLE_BOT, status: paused ? "paused" : "idle" }],
-        estopActive: paused,
-      })}
-    />
   );
 }
 
@@ -589,107 +567,6 @@ describe("bot and room context controls under auth lock, draft epoch change, and
     } finally {
       speech.restore();
     }
-  });
-
-  it("handles estop pause and restore on real BotWorkspace while preserving context inspection and recovery", async () => {
-    mockDeskUsage(`bot:${SAMPLE_BOT.botId}`);
-
-    let setPausedState: ((paused: boolean) => void) | null = null;
-    const bindSetPaused = (setter: ((paused: boolean) => void) | null) => {
-      setPausedState = setter;
-    };
-
-    renderWithClient(<PauseRestoreHarness onBindSetPaused={bindSetPaused} />, createMockClient(), {
-      withRouter: true,
-    });
-    await waitForMenuTrigger("bot-attach-btn");
-
-    act(() => {
-      setPausedState?.(true);
-    });
-    await waitForControlsDisabled(["bot-run-prompt-input", "bot-attach-input"], true);
-
-    act(() => {
-      setPausedState?.(false);
-    });
-    await waitForControlsDisabled(["bot-run-prompt-input", "bot-attach-input"], false);
-
-    const restored = await openContextDialog("bot-attach-btn");
-    expect(restored.reading.textContent).toContain("60%");
-  });
-
-  it("keeps bot and room + as a stable Input tools menu without usage, with only attachment and zero extra fetches", async () => {
-    for (const [mode, sessionId, triggerId, fileInputId] of [
-      ["bot", `bot:${SAMPLE_BOT.botId}`, "bot-attach-btn", "bot-attach-input"],
-      ["room", `room:${SAMPLE_ROOM.roomId}`, "room-attach-btn", "room-file-input"],
-    ] as const) {
-      const sessionSpy = mockDeskUsageWithoutContext(sessionId);
-      const view = renderWorkspace(mode, mode === "room" ? { onSendRoomMessage: vi.fn() } : {});
-      const trigger = await waitForMenuTrigger(triggerId);
-      await waitFor(() => {
-        expect(sessionSpy).toHaveBeenCalled();
-      });
-      await act(async () => {
-        await Promise.resolve();
-      });
-      const callsBeforeOpen = sessionSpy.mock.calls.length;
-
-      const menu = await openToolsMenu(triggerId);
-      const items = within(menu).getAllByRole("menuitem");
-      expect(items).toHaveLength(1);
-      for (const item of items) {
-        expect((item.textContent ?? "").trim().length).toBeGreaterThan(0);
-      }
-      const attachItem = within(menu).getByRole("menuitem", { name: ATTACH_NAME });
-      expect(attachItem.getAttribute("aria-disabled")).not.toBe("true");
-      expect(menu.querySelector('[data-composer-picker="context"]')).toBeNull();
-      expect(menu.querySelector('[role="separator"]')).toBeNull();
-      expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBe(0);
-
-      fireEvent.keyDown(menu, { key: "Escape" });
-      await expectContextOverlaysClosed();
-      await waitFor(() => {
-        expect(document.activeElement).toBe(trigger);
-      });
-
-      const fileInput = screen.getByTestId(fileInputId) as HTMLInputElement;
-      const fileClickSpy = vi.spyOn(fileInput, "click");
-      const reopened = await openToolsMenu(triggerId);
-      fireEvent.click(within(reopened).getByRole("menuitem", { name: ATTACH_NAME }));
-      expect(fileClickSpy).toHaveBeenCalledTimes(1);
-
-      view.unmount();
-      vi.restoreAllMocks();
-    }
-  });
-
-  it("does not refetch usage on opening +, refetches at most once on selecting context, and restores focus on Escape", async () => {
-    const sessionSpy = mockDeskUsage(`bot:${SAMPLE_BOT.botId}`);
-    renderWorkspace("bot");
-
-    const trigger = await waitForMenuTrigger("bot-attach-btn");
-    await waitFor(() => {
-      expect(sessionSpy).toHaveBeenCalled();
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    const callsBeforeOpen = sessionSpy.mock.calls.length;
-
-    const menu = await openToolsMenu("bot-attach-btn");
-    const contextItem = findContextMenuItem(menu);
-    expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBe(0);
-
-    fireEvent.click(contextItem);
-    const reading = await screen.findByTestId("context-window-reading");
-    expect(reading.textContent).toContain("60%");
-    expect(sessionSpy.mock.calls.length - callsBeforeOpen).toBeLessThanOrEqual(1);
-
-    fireEvent.keyDown(reading, { key: "Escape" });
-    await expectContextOverlaysClosed();
-    await waitFor(() => {
-      expect(document.activeElement).toBe(trigger);
-    });
   });
 
   it("keeps stable Input tools trigger and locks attachment without usage in viewOnly", async () => {

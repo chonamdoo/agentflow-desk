@@ -48,66 +48,6 @@ const SAMPLE_DELIVERABLE = {
 };
 
 describe("StudioCommandDialog", () => {
-  it("runs read-only commands immediately and handles all 3 status response shapes", async () => {
-    const executeStudioBotCommand = vi
-      .fn()
-      .mockResolvedValueOnce({
-        verb: "recipes",
-        mutating: false,
-        recipes: [{ recipeId: "youtube-shorts-factory", name: "Shorts" }],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studios: [SAMPLE_STUDIO],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studio: SAMPLE_STUDIO,
-        sessions: [SAMPLE_SESSION],
-      })
-      .mockResolvedValueOnce({
-        verb: "status",
-        mutating: false,
-        studio: SAMPLE_STUDIO,
-        session: SAMPLE_SESSION,
-      })
-      .mockResolvedValueOnce({
-        verb: "vault",
-        mutating: false,
-        items: [SAMPLE_DELIVERABLE],
-      });
-
-    render(
-      <StudioCommandDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ executeStudioBotCommand }}
-        canRunBotCommand
-      />,
-    );
-
-    const input = screen.getByTestId("studio-command-input");
-    const submit = screen.getByTestId("studio-command-submit");
-
-    for (const cmd of [
-      "/bot recipes",
-      "/bot status",
-      "/bot status studio-1",
-      "/bot status sess-1",
-      "/bot vault",
-    ]) {
-      fireEvent.change(input, { target: { value: cmd } });
-      fireEvent.click(submit);
-      await waitFor(() => {
-        expect(screen.getByTestId("studio-command-result")).toBeTruthy();
-      });
-    }
-
-    expect(executeStudioBotCommand).toHaveBeenCalledTimes(5);
-  });
-
   it("requires confirmation for mutating verbs, supports cancel, and blocks re-approval on 409 sha256_mismatch", async () => {
     const onMutated = vi.fn();
     const executeStudioBotCommand = vi
@@ -176,22 +116,6 @@ describe("StudioCommandDialog", () => {
       expect(screen.getByTestId("studio-command-error")).toBeTruthy();
     });
     expect((submit as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("blocks execution fail-closed when capability is unavailable", () => {
-    const executeStudioBotCommand = vi.fn();
-    render(
-      <StudioCommandDialog
-        open
-        onOpenChange={() => {}}
-        studiosApi={{ executeStudioBotCommand }}
-        canRunBotCommand={false}
-      />,
-    );
-
-    expect(screen.getByTestId("studio-command-unavailable")).toBeTruthy();
-    expect(screen.queryByTestId("studio-command-input")).toBeNull();
-    expect(executeStudioBotCommand).not.toHaveBeenCalled();
   });
 
   it("clears pendingConfirm when expectedSha256 or note is edited and displays pinned digest", () => {

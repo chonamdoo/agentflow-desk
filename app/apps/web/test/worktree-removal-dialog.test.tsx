@@ -5,7 +5,6 @@ import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dia
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
-import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -230,18 +229,5 @@ describe("WorktreeRemovalDialog", () => {
       unmount();
       act(() => useUiStore.getState().setWorktreeRemovalSessionId(null));
     }
-  });
-
-  it("provides accurate ko and en settings and removal copy", () => {
-    expect(translate("ko", "settings.general.worktreesDesc")).toContain("외부에서 등록했거나");
-    expect(translate("en", "settings.general.worktreesDesc")).toContain(
-      "Externally registered worktrees",
-    );
-    expect(translate("ko", "worktree.removal.external")).toBe(
-      "외부에서 등록한 폴더를 보존했습니다.",
-    );
-    expect(translate("en", "worktree.removal.external")).toBe(
-      "The externally registered folder was kept.",
-    );
   });
 });

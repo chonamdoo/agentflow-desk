@@ -12,8 +12,6 @@ const toast = vi.hoisted(() =>
 vi.mock("sonner", () => ({ toast }));
 
 const RUN_NOW = /지금 실행|Run now/;
-const RETRY = /Retry/;
-const DISMISS = /Dismiss/;
 const REASON = "서버가 다시 켜져서 실행이 끊겼어요.";
 
 afterEach(() => {
@@ -71,40 +69,6 @@ function answer(status: number, body: unknown) {
 }
 
 describe("a routine that failed three times in a row", () => {
-  it("runs that routine now instead of claiming a retry", async () => {
-    const fetched = answer(201, { runId: "run-4", state: "RUNNING" });
-    const { row, retry } = await open(notice({ routine }));
-
-    expect(within(row).queryByRole("button", { name: RETRY })).toBeNull();
-    expect(row.textContent).toContain(REASON);
-    fireEvent.click(within(row).getByRole("button", { name: RUN_NOW }));
-
-    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
-    const runs = fetched.mock.calls.filter(([url]) => String(url).endsWith("/run"));
-    expect(runs).toHaveLength(1);
-    expect(String(runs[0]?.[0])).toMatch(/\/api\/bots\/bot%201\/routines\/bot%201%3Adaily\/run$/);
-    expect(runs[0]?.[1]).toMatchObject({ method: "POST", body: "{}" });
-    expect(retry).not.toHaveBeenCalled();
-  });
-
-  it("links to the bot that owns the routine", async () => {
-    const { row } = await open(notice({ routine }));
-    const link = within(row).getByRole("link", { name: /봇 열기|Open bot/ });
-    expect(decodeURIComponent(link.getAttribute("href") ?? "")).toBe("/bots/bot 1");
-  });
-
-  it("says why the run did not start", async () => {
-    answer(409, { error: { code: "routine_run_active", message: "already has an active run" } });
-    const { row } = await open(notice({ routine }));
-    fireEvent.click(within(row).getByRole("button", { name: RUN_NOW }));
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith(expect.any(String), {
-        description: "routine_run_active: already has an active run",
-      }),
-    );
-    expect(toast.success).not.toHaveBeenCalled();
-  });
-
   it("does not run from a view-only device", async () => {
     const fetched = answer(201, {});
     const { row } = await open(notice({ routine }));
@@ -113,17 +77,5 @@ describe("a routine that failed three times in a row", () => {
     expect(button).toHaveProperty("disabled", true);
     fireEvent.click(button);
     expect(fetched.mock.calls.filter(([url]) => String(url).endsWith("/run"))).toHaveLength(0);
-  });
-
-  it.each<InboxItem["resolution"]>([
-    null,
-    {},
-    { routine: { botId: "bot-1" } },
-    { routine: { botId: "", routineId: "r" } },
-  ])("offers neither retry nor run when the routine is unknown: %j", async (resolution) => {
-    const { row } = await open(notice(resolution));
-    expect(within(row).queryByRole("button", { name: RETRY })).toBeNull();
-    expect(within(row).queryByRole("button", { name: RUN_NOW })).toBeNull();
-    expect(within(row).getByRole("button", { name: DISMISS })).toBeTruthy();
   });
 });

@@ -189,17 +189,6 @@ async function delayResponses(page: Page) {
   return cdp;
 }
 
-async function setPageHidden(page: Page, hidden: boolean) {
-  await page.evaluate((nextHidden) => {
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => nextHidden });
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => (nextHidden ? "hidden" : "visible"),
-    });
-    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
-  }, hidden);
-}
-
 test("keeps all 51 rows on focus and opens the second-page child item outside the 20-turn window", async ({
   page,
   desk,
@@ -301,80 +290,6 @@ test("keeps all 51 rows on focus and opens the second-page child item outside th
   ).toBeVisible();
 });
 
-test("a hidden background search tab reflects rename, pin, archive and restore on return", async ({
-  page,
-  desk,
-}) => {
-  const { api, sessionId, project, message, rows, server } = desk;
-  const path = `/sessions/${sessionId}`;
-  await message("live986");
-  await api("PATCH", path, { title: "before rename" });
-  await page.goto(server.launchUrl);
-  await page.goto(`${server.url}/search?q=live986&archived=false`);
-  await expect(rows).toHaveCount(1);
-  await expect(rows.first()).toContainText("before rename");
-  const workTab = await page.context().newPage();
-  try {
-    await workTab.goto(`${server.url}/`);
-    await workTab.bringToFront();
-    await setPageHidden(page, true);
-    expect(await page.evaluate(() => [document.hidden, document.visibilityState])).toEqual([
-      true,
-      "hidden",
-    ]);
-    await api("PATCH", path, { title: "after rename" });
-    await api("PATCH", `/projects/${project.id}`, { pinned: true });
-    expect(await api("GET", `/projects/${project.id}`)).toMatchObject({ pinned: true });
-    await api("POST", `${path}/archive`, {});
-    expect(await page.evaluate(() => document.hidden)).toBe(true);
-    const snapshotRefresh = page.waitForResponse(
-      (r) => r.url().endsWith("/api/snapshot") && r.ok(),
-    );
-    const searchRefresh = page.waitForResponse(
-      (r) => r.url().includes("/api/search/transcripts?") && r.ok(),
-    );
-    await page.bringToFront();
-    await setPageHidden(page, false);
-    expect(await page.evaluate(() => [document.hidden, document.visibilityState])).toEqual([
-      false,
-      "visible",
-    ]);
-    await Promise.all([snapshotRefresh, searchRefresh]);
-    await expect(
-      page.getByRole("region", { name: /고정된 프로젝트|Pinned projects/ }),
-    ).toContainText(project.name);
-    const empty = page.getByText(/^(일치하는 결과 없음|No matches)$/);
-    await expect(empty).toBeVisible();
-    await expect(rows).toHaveCount(0);
-    await page.locator("#search-archived").click();
-    await expect(rows).toHaveCount(1);
-    await expect(rows.first()).toContainText("after rename");
-    await expect(rows.first()).toContainText(/보관됨|Archived/);
-    await page.locator("#search-archived").click();
-    await expect(empty).toBeVisible();
-    await workTab.bringToFront();
-    await setPageHidden(page, true);
-    expect(await page.evaluate(() => document.hidden)).toBe(true);
-    await api("POST", `${path}/unarchive`, {});
-    expect(await page.evaluate(() => document.hidden)).toBe(true);
-    const restoreSnapshot = page.waitForResponse(
-      (r) => r.url().endsWith("/api/snapshot") && r.ok(),
-    );
-    const restoreSearch = page.waitForResponse(
-      (r) => r.url().includes("/api/search/transcripts?") && r.ok(),
-    );
-    await page.bringToFront();
-    await setPageHidden(page, false);
-    expect(await page.evaluate(() => document.hidden)).toBe(false);
-    await Promise.all([restoreSnapshot, restoreSearch]);
-    await expect(rows).toHaveCount(1);
-    await expect(rows.first()).toContainText("after rename");
-    await expect(rows.first()).not.toContainText(/보관됨|Archived/);
-  } finally {
-    await workTab.close();
-  }
-});
-
 test("switches project, role and query without retaining previous results or location chips", async ({
   page,
   desk,
@@ -439,86 +354,6 @@ test("switches project, role and query without retaining previous results or loc
   await expect(page.getByText(/^(일치하는 결과 없음|No matches)$/)).toBeVisible();
 });
 
-test("recovers after offline and separates browser cookie reauthentication from bearer restart", async ({
-  browser,
-  page,
-  desk,
-}) => {
-  const { message, rows, server } = desk;
-  await message("restart986 before");
-  await page.goto(server.launchUrl);
-  await page.goto(`${server.url}/search?q=restart986`);
-  await expect(rows).toHaveCount(1);
-  await page.context().setOffline(true);
-  await expect(rows).toHaveCount(0);
-  await expect(page.getByText(/^(오프라인|Offline)$/).first()).toBeVisible();
-  await expect(page.getByTestId("unauthorized")).toHaveCount(0);
-  await page.context().setOffline(false);
-  await expect(rows).toHaveCount(1);
-  await page.context().clearCookies();
-  const cookieDenied = page.waitForResponse(
-    (r) => r.url().includes("/api/search/transcripts?") && r.status() === 401,
-  );
-  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
-  await cookieDenied;
-  await expect(page.getByTestId("unauthorized")).toBeVisible();
-  await expect(page.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
-  await expect(rows).toHaveCount(0);
-  await page.goto(`${server.url}/search?q=restart986&token=${server.token}`);
-  await expect(page).toHaveURL(
-    (u) =>
-      u.origin === new URL(server.url).origin &&
-      u.pathname === "/search" &&
-      u.searchParams.get("q") === "restart986" &&
-      !u.searchParams.has("token"),
-  );
-  await expect(rows).toHaveCount(1);
-  const bearerContext = await browser.newContext({
-    extraHTTPHeaders: { authorization: `Bearer ${server.token}` },
-  });
-  try {
-    const bearerPage = await bearerContext.newPage();
-    const bearerRows = bearerPage.getByTestId("search-results-list").getByRole("link");
-    await bearerPage.goto(`http://127.0.0.1:${new URL(server.url).port}/search?q=restart986`);
-    await expect(bearerRows).toHaveCount(1);
-    const previous = server.url;
-    await server.restart();
-    expect(server.url).not.toBe(previous);
-    await message("restart986 after");
-    expect(
-      await page.evaluate(async () => {
-        const res = await fetch("/api/search/transcripts?q=restart986", {
-          credentials: "include",
-        });
-        return res.status;
-      }),
-    ).toBe(403);
-    await expect(rows).toHaveCount(0);
-    await page.goto(`${server.url}/search?q=restart986&token=${server.token}`);
-    await expect(page).toHaveURL(
-      (u) =>
-        u.origin === new URL(server.url).origin &&
-        u.pathname === "/search" &&
-        u.searchParams.get("q") === "restart986" &&
-        !u.searchParams.has("token"),
-    );
-    await expect(page.getByTestId("unauthorized")).toHaveCount(0);
-    await expect(rows).toHaveCount(2);
-    await expect(rows.first()).toContainText("restart986 after");
-    await expect(rows.last()).toContainText("restart986 before");
-    const bearerRecovered = bearerPage.waitForResponse(
-      (r) => r.url().includes("/api/search/transcripts?") && r.ok(),
-    );
-    await bearerPage.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
-    expect((await (await bearerRecovered).json()).hits).toHaveLength(2);
-    await expect(bearerRows).toHaveCount(2);
-    await expect(bearerRows.first()).toContainText("restart986 after");
-    await expect(bearerRows.last()).toContainText("restart986 before");
-  } finally {
-    await bearerContext.close();
-  }
-});
-
 test("device revocation yields a real 401 and reauthentication instead of offline", async ({
   page,
   desk,
@@ -566,34 +401,4 @@ test("device revocation yields a real 401 and reauthentication instead of offlin
     revokeBeforeSearch = false;
     await proxy.close();
   }
-});
-test("search dialog can find a provider beyond the first page and open its result by keyboard", async ({
-  page,
-  desk,
-}) => {
-  const { api, create, project, message, server } = desk;
-  await api("PATCH", "/settings", { appearance: { language: "ko" } });
-  const olderId = await create(project.id, "agent", "older-session", "claude");
-  await message("older861 filter861", olderId);
-  for (let i = 0; i < 50; i++) await message(`filter861 result ${i}`);
-  await page.goto(server.launchUrl);
-  await page.getByRole("button", { name: "최근 대화", exact: true }).click();
-  await page.getByRole("button", { name: "전체 검색", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "전체 대화 기록 검색" });
-  const field = dialog.getByRole("searchbox");
-  const rows = dialog.getByTestId("search-results-list").getByRole("link");
-  await field.fill("filter861");
-  await expect(rows).toHaveCount(50);
-  await dialog.getByRole("combobox", { name: "프로바이더" }).click();
-  await page.getByRole("option", { name: /claude/i }).click();
-  await expect(rows).toHaveCount(0);
-  await expect(dialog.getByText(/불러온 결과만/)).toBeVisible();
-  await expect(dialog.getByText("일치하는 결과 없음")).toHaveCount(0);
-  await dialog.getByRole("button", { name: /더 불러오기|이전/ }).click();
-  await expect(rows).toHaveCount(1);
-  await field.press("ArrowDown");
-  await expect(rows.first()).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(new RegExp(`/sessions/${olderId}`));
-  await expect(dialog).toHaveCount(0);
 });

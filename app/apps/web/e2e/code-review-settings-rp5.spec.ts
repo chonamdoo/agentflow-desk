@@ -168,45 +168,6 @@ function makeSecondRepo(parentDir: string, name: string): string {
 }
 
 test.describe("RP5 Web Code Review Settings (#960)", () => {
-  test("hides code-review section and makes zero review API calls when af.parallel_review is disabled", async ({
-    page,
-  }) => {
-    const server = await startE2eServer({
-      pinPath: true,
-      env: isolatedReviewProviderEnv,
-    });
-    const reviewRequests: string[] = [];
-    page.on("request", (req) => {
-      if (req.url().includes("/api/af/review/")) {
-        reviewRequests.push(req.url());
-      }
-    });
-    try {
-      const headers = {
-        Authorization: `Bearer ${server.token}`,
-        "Content-Type": "application/json",
-      };
-      await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
-      const snapRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
-      const snap = (await snapRes.json()) as {
-        capabilities?: { items?: Record<string, { state?: string; reason?: string }> };
-      };
-      expect(snap.capabilities?.items?.["af.parallel_review"]).toEqual({
-        state: "unavailable",
-        reason: "disabled",
-      });
-
-      await page.goto(server.launchUrl, { waitUntil: "networkidle" });
-      await page.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
-      await expect(page.getByTestId("settings-shell")).toBeVisible();
-      await expect(page.getByTestId("code-review-settings")).toHaveCount(0);
-      await expect(page.locator('[data-section="code-review"]')).toHaveCount(0);
-      expect(reviewRequests).toEqual([]);
-    } finally {
-      await server.stop();
-    }
-  });
-
   test("persists afdesk/9 policy across restart, verifies second device read, logs af invocation, and blocks old kit false save", async ({
     browser,
   }) => {

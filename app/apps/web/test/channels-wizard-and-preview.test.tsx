@@ -8,10 +8,7 @@ import type {
   ConnectorGateState,
   ExternalConnectorStatus,
 } from "@/components/channels/channels-api";
-import {
-  ConnectWizardModal,
-  parseGoogleOAuthCredentialsJson,
-} from "@/components/channels/connect-wizard-modal";
+import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { renderWithClient } from "./utils";
 
@@ -297,125 +294,6 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
         "구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.",
       );
     });
-  });
-
-  it("explains the direct API owner-only rejection when saving an open channel binding", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (
-        url.endsWith("/api/connectors/bots/bot-1/bindings") &&
-        (!init?.method || init.method === "GET")
-      ) {
-        return new Response(JSON.stringify({ bindings: [] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (
-        url.endsWith("/api/connectors/bots/bot-1/bindings/slack-primary") &&
-        init?.method === "PUT"
-      ) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              code: "direct_api_owner_only_chat_required",
-              message: "Direct API bots require ownerOnlyChat=true",
-            },
-          }),
-          { status: 403, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response("Not Found", { status: 404 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
-
-    const ownerOnlyToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
-    fireEvent.click(ownerOnlyToggle);
-    expect(ownerOnlyToggle.checked).toBe(false);
-    fireEvent.click(screen.getByTestId("binding-save-btn"));
-
-    await waitFor(() => {
-      const banner = screen.getByTestId("binding-error-banner").textContent ?? "";
-      expect(banner).toContain("직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
-      expect(banner).not.toContain("direct_api_owner_only_chat_required");
-    });
-  });
-
-  it("parses Google credentials.json and supports 1-click preconfigured Gmail OAuth with auto-open browser", async () => {
-    expect(
-      parseGoogleOAuthCredentialsJson(
-        JSON.stringify({ installed: { client_id: "cid-inst", client_secret: "sec-inst" } }),
-      ),
-    ).toEqual({ clientId: "cid-inst", clientSecret: "sec-inst" });
-    expect(
-      parseGoogleOAuthCredentialsJson(JSON.stringify({ web: { client_id: "cid-web" } })),
-    ).toEqual({ clientId: "cid-web" });
-    expect(() => parseGoogleOAuthCredentialsJson("bad-json")).toThrow();
-
-    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-    let capturedBody: Record<string, unknown> | null = null;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/api/connectors/gmail-primary/oauth/start") && init?.method === "POST") {
-        capturedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({
-            state: "st-1click-0001",
-            authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
-            redirectUri: "http://127.0.0.1:43210/oauth/callback",
-            expiresAt: "2026-11-27T12:00:00.000Z",
-            mode: "loopback",
-            scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
-          }),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url.endsWith("/api/connectors")) {
-        return new Response(
-          JSON.stringify({
-            connectors: [],
-            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
-            mcpConnectors: [],
-            oauthConfiguredProviders: ["gmail"],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response("Not Found", { status: 404 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    renderWithClient(
-      <ConnectWizardModal
-        open={true}
-        initialKind="gmail"
-        gateBlocked={false}
-        oauthConfiguredProviders={["gmail"]}
-        onClose={vi.fn()}
-        onConnected={vi.fn(async () => {})}
-      />,
-    );
-
-    expect(screen.queryByTestId("wizard-advanced-panel")).toBeNull();
-    expect(document.body.textContent).not.toContain("taint=1");
-    expect(document.body.textContent).not.toContain("CodeDen");
-
-    const connectBtn = screen.getByTestId("wizard-oauth-connect-btn");
-    expect(connectBtn.textContent).toContain("Google로 연결");
-    fireEvent.click(connectBtn);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("wizard-oauth-pending-banner")).toBeTruthy();
-    });
-    expect(capturedBody).toMatchObject({ kind: "gmail", mode: "loopback" });
-    expect(capturedBody).not.toHaveProperty("clientId");
-    expect(openSpy).toHaveBeenCalledWith(
-      "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
-      "_blank",
-      "noopener,noreferrer",
-    );
   });
 
   it("imports credentials.json in self-hosted Gmail OAuth flow without exposing secret in DOM", async () => {

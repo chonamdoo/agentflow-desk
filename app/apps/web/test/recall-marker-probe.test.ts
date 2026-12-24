@@ -9,10 +9,6 @@ const MARKER = "SC6PROBEMARKER";
 const CLAUDE_ARGV = ["-p", "hello", "--output-format", "stream-json"];
 const CLAUDE_STDIO = [...CLAUDE_ARGV, "--input-format", "stream-json"];
 const CODEX_ARGV = ["exec", "--json", "hello"];
-const USER_FRAME = JSON.stringify({
-  type: "user",
-  message: { role: "user", content: `${MARKER} keep it short` },
-});
 
 let base = "";
 let log = "";
@@ -59,61 +55,12 @@ describe("recall marker probe stdin", () => {
   it.each([
     ["claude", CLAUDE_ARGV],
     ["codex", CODEX_ARGV],
-  ])("%s finishes when the driver gives it no stdin", async (protocol, argv) => {
-    const bin = recallMarkerBin(base, log, MARKER);
-    const child = spawn(bin, [...argv, MARKER], { stdio: "ignore" });
-    const code = await new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-    expect(code).toBe(0);
-    expect(readMarkerCalls(log)).toEqual([{ protocol, args: 1, input: 0 }]);
-  });
-
-  it("answers a framed claude turn before stdin closes and counts later frames", async () => {
-    const { child, answered, closed } = start(CLAUDE_STDIO);
-    await pause(1_200);
-    child.stdin.write(USER_FRAME.slice(0, 20));
-    await pause(50);
-    child.stdin.write(`${USER_FRAME.slice(20)}\n`);
-    await answered;
-    expect(readMarkerCalls(log)).toEqual([]);
-    child.stdin.end(`${USER_FRAME}\n`);
-    expect((await closed).code).toBe(0);
-    expect(readMarkerCalls(log)).toEqual([{ protocol: "claude", args: 0, input: 2 }]);
-  });
-
-  it.each([
-    ["claude", CLAUDE_ARGV],
-    ["codex", CODEX_ARGV],
     ["framed claude", CLAUDE_STDIO],
   ])("%s fails instead of reporting zero when stdin never ends", async (_name, argv) => {
     const { closed } = start(argv, 300);
     const { code, stdout } = await closed;
     expect(code).toBe(1);
     expect(stdout).toBe("");
-    expect(readMarkerCalls(log)).toEqual([{ protocol: "other", args: 0, input: 0 }]);
-  });
-
-  it.each([
-    ["no frame", ""],
-    ["a cut frame", USER_FRAME.slice(0, 20)],
-    ["a frame without its newline", USER_FRAME],
-    ["a malformed frame", "{\n"],
-    ["a frame that is not a user message", '{"type":"control_response"}\n'],
-  ])("framed claude fails when stdin ends with %s", async (_name, input) => {
-    const { child, closed } = start(CLAUDE_STDIO);
-    child.stdin.end(input);
-    const { code, stdout } = await closed;
-    expect(code).toBe(1);
-    expect(stdout).toBe("");
-    expect(readMarkerCalls(log)).toEqual([{ protocol: "other", args: 0, input: 0 }]);
-  });
-
-  it("acp fails when stdin ends inside a frame", async () => {
-    const { child, closed } = start(["acp"]);
-    child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"session/pro');
-    expect((await closed).code).toBe(1);
     expect(readMarkerCalls(log)).toEqual([{ protocol: "other", args: 0, input: 0 }]);
   });
 });

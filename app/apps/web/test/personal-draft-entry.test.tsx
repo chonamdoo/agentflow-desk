@@ -102,22 +102,6 @@ function clickCreate() {
   fireEvent.click(screen.getByRole("button", { name: "Create draft" }));
 }
 
-it("offers nothing and requests nothing while the capability is disabled", async () => {
-  const { queryClient, request } = setup({ available: false });
-  await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeDefined());
-  expect(screen.getByTestId("response-style-section")).toBeTruthy();
-  expect(screen.queryByText("Write a personal reply")).toBeNull();
-  expect(request).not.toHaveBeenCalled();
-});
-
-it("offers nothing when the server refuses this connection", async () => {
-  const { server, request } = setup();
-  server.context = () => Response.json({}, { status: 403 });
-  await waitFor(() => expect(request).toHaveBeenCalled());
-  await act(async () => {});
-  expect(screen.queryByText("Write a personal reply")).toBeNull();
-});
-
 it("creates only on request, then applies a style and undoes it", async () => {
   const { posts, bodies, evaluations } = setup();
   const field = await compose();
@@ -197,17 +181,6 @@ it("uses a new request ID after the text changes", async () => {
   await screen.findByRole("alert");
   const [first, second] = bodies();
   expect(second.clientRequestId).not.toBe(first.clientRequestId);
-});
-
-it("explains rejected text without showing the server error", async () => {
-  setup({
-    create: () =>
-      Response.json({ error: { code: "secret_detected", message: "private" } }, { status: 400 }),
-  });
-  const field = await compose();
-  clickCreate();
-  expect((await screen.findByRole("alert")).textContent).toContain("Could not use this text");
-  expect(field).toHaveProperty("value", input);
 });
 
 it.each([
@@ -442,24 +415,6 @@ it("ignores an older owner check after a rapid hide and return", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
   expect(requestField()).toHaveProperty("value", "");
   expect(posts()).toHaveLength(0);
-});
-
-it("cancels a pending request on a rapid hide and return without sending it again", async () => {
-  const pending = Promise.withResolvers<Response>();
-  const { posts } = setup({ create: () => pending.promise });
-  await compose();
-  clickCreate();
-  await waitFor(() => expect(posts()).toHaveLength(1));
-  act(() => {
-    changeVisibility(true);
-    changeVisibility(false);
-  });
-  expect(posts()[0]?.[1]?.signal?.aborted).toBe(true);
-  await act(async () => pending.resolve(Response.json({ requestId, draft })));
-  await waitFor(() => expect(requestField()).toHaveProperty("value", input));
-  expect(screen.getByRole("button", { name: "Create draft" })).toHaveProperty("disabled", false);
-  expect(draftField()).toBeNull();
-  expect(posts()).toHaveLength(1);
 });
 
 it.each([

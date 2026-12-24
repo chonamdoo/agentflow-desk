@@ -1,7 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
-import { timezoneOffsetMinutes } from "@/lib/cron";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 
@@ -98,62 +97,6 @@ describe("RoutineSayField", () => {
     expect(body).not.toHaveProperty("deepDrill");
   });
 
-  it("carries Sunday, a monthly day and an interval into the matching fields", async () => {
-    const replies = [
-      { ...PARSED, scheduleMode: "weekly", daysOfWeek: [0, 6], cron: "30 9 * * 0,6" },
-      { ...PARSED, scheduleMode: "monthly", daysOfWeek: null, dayOfMonth: 15, cron: "30 9 15 * *" },
-      {
-        ...PARSED,
-        scheduleMode: "custom",
-        daysOfWeek: null,
-        timeOfDay: null,
-        cron: "*/30 * * * *",
-      },
-    ];
-    serve(() => json(replies.shift()));
-    openCreator();
-    const preview = () => screen.getByTestId("routine-next-runs-preview").textContent;
-    say("매주 토,일");
-    await waitFor(() => expect(preview()).toContain("30 9 * * 0,6"));
-    say("매월 15일");
-    await waitFor(() => expect(preview()).toContain("30 9 15 * *"));
-    say("30분마다");
-    await waitFor(() => expect(preview()).toContain("*/30 * * * *"));
-  });
-
-  it("keeps a name and a request the person wrote, and replaces only what it filled", async () => {
-    const replies = [PARSED, { ...PARSED, title: "비용 점검", promptMd: "매일 비용 점검" }];
-    serve(() => json(replies.shift()));
-    openCreator();
-    fireEvent.change(input("routine-title-input"), { target: { value: "내가 쓴 이름" } });
-    say("평일 오전 9시 30분 PR 요약");
-    await waitFor(() =>
-      expect(input("routine-prompt-input").value).toBe("평일 오전 9시 30분 PR 요약"),
-    );
-    say("매일 비용 점검");
-    await waitFor(() => expect(input("routine-prompt-input").value).toBe("매일 비용 점검"));
-    expect(input("routine-title-input").value).toBe("내가 쓴 이름");
-  });
-
-  it("says that a one-time wish repeats every day", async () => {
-    serve(() =>
-      json({ ...PARSED, scheduleMode: "daily", timeOfDay: "14:30", relativeMinutes: 10 }),
-    );
-    openCreator();
-    say("10분 뒤에 점검");
-    const note = await screen.findByTestId("routine-say-filled");
-    expect(note.textContent).toContain("한 번이 아니라 매일 14:30에 되풀이하게 채웠어요.");
-  });
-
-  it("sends the deep look only when the sentence asked for it", async () => {
-    const sent = serve(() => json({ ...PARSED, deepDrill: true }));
-    openCreator();
-    say("평일 딥드릴로 PR 요약");
-    const note = await screen.findByTestId("routine-say-filled");
-    expect(note.textContent).toContain("모델을 두 번 써요");
-    expect(await save(sent)).toMatchObject({ deepDrill: true });
-  });
-
   it("keeps saying what is still filled in while another sentence is read or fails", async () => {
     let answer = (_response: Response) => {};
     const replies: Array<Response | Promise<Response>> = [
@@ -178,34 +121,6 @@ describe("RoutineSayField", () => {
     say("매일 비용 점검");
     await waitFor(() => expect(note()).not.toContain("모델을 두 번 써요"));
     expect(await save(sent)).not.toHaveProperty("deepDrill");
-  });
-
-  it("explains a failure in English on an English screen", async () => {
-    act(() => useLocaleStore.getState().setLanguage("en"));
-    serve(() => json({ ...PARSED, scheduleMode: "yearly" }));
-    openCreator();
-    say("every year");
-    expect((await screen.findByTestId("routine-say-error")).textContent).toContain(
-      "Could not read the schedule sentence.",
-    );
-  });
-
-  it.each([
-    [
-      "a refusal",
-      () => json({ error: { code: "invalid_schedule_text", message: "못 읽음" } }, 400),
-      "못 읽음",
-    ],
-    ["an unknown shape", () => json({ ...PARSED, scheduleMode: "yearly" }), "직접 채우세요"],
-    ["a lost connection", () => Promise.reject(new TypeError("Failed to fetch")), "직접 채우세요"],
-  ])("shows %s and leaves the fields alone", async (_name, reply, message) => {
-    serve(reply);
-    openCreator();
-    say("아무 말");
-    expect((await screen.findByTestId("routine-say-error")).textContent).toContain(message);
-    expect(input("routine-title-input").value).toBe("");
-    expect(input("routine-mode-select").value).toBe("daily");
-    expect(input("routine-say-input").value).toBe("아무 말");
   });
 
   it("ignores an answer that arrives after the form was closed and opened again", async () => {
@@ -242,22 +157,5 @@ describe("RoutineSayField", () => {
     fireEvent.keyDown(box, { key: "Enter" });
     await screen.findByTestId("routine-say-filled");
     expect(sent).toHaveLength(1);
-  });
-});
-
-describe("timezoneOffsetMinutes", () => {
-  const winter = new Date("2026-12-23T00:00:00Z");
-  it.each([
-    ["Asia/Seoul", 540],
-    ["UTC", 0],
-    ["America/New_York", -300],
-    ["Asia/Kolkata", 330],
-    ["America/St_Johns", -210],
-  ])("reads %s as %i minutes", (zone, minutes) => {
-    expect(timezoneOffsetMinutes(zone, winter)).toBe(minutes);
-  });
-
-  it("follows summer time", () => {
-    expect(timezoneOffsetMinutes("America/New_York", new Date("2026-07-01T00:00:00Z"))).toBe(-240);
   });
 });

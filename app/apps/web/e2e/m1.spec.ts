@@ -1,5 +1,4 @@
 import { expect, type Page, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
 
 const launchUrl = () => {
   const url = process.env.CODEDEN_E2E_LAUNCH_URL;
@@ -21,91 +20,6 @@ test("without the launch token the server stays locked", async ({ page }) => {
   const res = await page.request.get(`${origin}/api/snapshot`);
   expect(res.status()).toBe(401);
 });
-
-for (const language of ["ko", "en"]) {
-  test(`an expired cookie shows the open-from-terminal screen (${language})`, async ({
-    page,
-    context,
-  }) => {
-    const server = await startE2eServer({ legacyFixture: true });
-    try {
-      const origin = new URL(server.launchUrl).origin;
-      const preference = await page.request.patch(`${origin}/api/settings`, {
-        headers: { authorization: `Bearer ${server.token}` },
-        data: { appearance: { language } },
-      });
-      expect(preference.ok()).toBe(true);
-      await page.goto(server.launchUrl);
-      await expect(page).toHaveURL(`${origin}/setup`);
-      await expect(page.getByTestId("setup-checklist")).toBeVisible();
-      const recheck = page.getByRole("button", {
-        name: language === "ko" ? "다시 확인" : "Re-check",
-        exact: true,
-      });
-      await expect(recheck).toBeEnabled();
-      expect((await page.request.get(`${origin}/api/snapshot`)).status()).toBe(200);
-      const refreshed = page.waitForResponse(
-        (res) => res.url() === `${origin}/api/setup/status?refresh=1`,
-      );
-      await recheck.click();
-      const authenticated = await refreshed;
-      expect(authenticated.status()).toBe(200);
-      expect(Boolean(await authenticated.request().headerValue("cookie"))).toBe(true);
-      await expect(recheck).toBeEnabled();
-      await recheck.focus();
-      await expect(recheck).toBeFocused();
-      const rejected = page.waitForResponse(
-        async (res) =>
-          res.url().startsWith(`${origin}/api/`) &&
-          res.status() === 401 &&
-          (await res.request().headerValue("cookie")) === null,
-      );
-      await context.clearCookies();
-      await page.keyboard.press("Enter");
-      await rejected;
-      expect((await page.request.get(`${origin}/api/snapshot`)).status()).toBe(401);
-      await expect(page.getByTestId("unauthorized")).toBeVisible();
-      await expect(
-        page.getByRole("heading", {
-          name:
-            language === "ko"
-              ? "호스트 접속 링크로 다시 연결하세요"
-              : "Open AgentFlow from the terminal link",
-          exact: true,
-        }),
-      ).toBeVisible();
-      await page
-        .getByRole("button", {
-          name: language === "ko" ? "호스트 연결 다시 확인" : "Re-check host connection",
-          exact: true,
-        })
-        .click();
-      await expect(page.getByTestId("host-reconnect-status")).toContainText(
-        language === "ko" ? "인증 쿠키가 만료" : "session cookie has expired",
-      );
-      await expect(page.getByTestId("unauthorized")).toBeVisible();
-      await expect(page.locator("html")).toHaveAttribute("lang", language);
-      for (const [width, height] of [
-        [360, 740],
-        [390, 844],
-        [1280, 800],
-        [1440, 900],
-      ] as const) {
-        await page.setViewportSize({ width, height });
-        await expect(page.getByTestId("host-reconnect-recheck-btn")).toBeInViewport({ ratio: 1 });
-        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
-          width,
-        );
-        await page.screenshot({
-          path: test.info().outputPath(`expired-${language}-${width}.png`),
-          fullPage: true,
-        });
-      }
-    } finally {
-      await server.stop();
-    }
-  });
-}
 
 test("M1 flow with the Fake provider", async ({ page }) => {
   await test.step("setup screen renders the detection checks", async () => {

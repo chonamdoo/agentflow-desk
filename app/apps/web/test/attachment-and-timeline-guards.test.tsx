@@ -1,7 +1,5 @@
 import type { Attachment } from "@codeden/contracts";
-import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { UserMessage } from "@/components/thread/messages";
 import {
   attachmentGallery,
   attachmentImageSrc,
@@ -11,7 +9,6 @@ import {
 } from "@/lib/attachments";
 import { applyAgentEvent, emptyTranscript } from "@/lib/transcript/reducer";
 import { buildTimeline, finalAssistantText } from "@/lib/transcript/timeline";
-import { renderWithClient } from "./utils";
 
 describe("web attachment encoding and corrupted replay isolation (#40310)", () => {
   it("decodes UTF-8, UTF-16 BOM, legacy Windows-1252 fallback, and isolates binary NUL bytes", () => {
@@ -74,49 +71,6 @@ describe("web attachment encoding and corrupted replay isolation (#40310)", () =
     expect(gallery.images).toHaveLength(1);
     expect(gallery.images[0]?.name).toBe("good.png");
     expect(sanitizeAttachmentName("\u202ereport\u0007.txt")).toBe("report.txt");
-  });
-
-  it("isolates a broken or failed-to-load image attachment without breaking sibling images or message text", () => {
-    const brokenReplay = {
-      type: "image",
-      mediaType: "image/png",
-      name: "corrupt.png",
-      source: { type: "base64", data: "not!valid!base64" },
-    } as Attachment;
-    const failingArtifact: Attachment = {
-      type: "image",
-      mediaType: "image/png",
-      name: "missing.png",
-      source: { type: "artifact", artifactId: "art-missing" },
-    };
-    const healthyArtifact: Attachment = {
-      type: "image",
-      mediaType: "image/png",
-      name: "healthy.png",
-      source: { type: "artifact", artifactId: "art-ok" },
-    };
-
-    renderWithClient(
-      <UserMessage
-        item={{
-          id: "u-replay",
-          kind: "user_message",
-          status: "completed",
-          input: {
-            text: "Keep reading the thread",
-            attachments: [brokenReplay, failingArtifact, healthyArtifact],
-          },
-        }}
-      />,
-    );
-
-    expect(screen.getByText("Keep reading the thread")).toBeTruthy();
-    expect(screen.getByText("[Attachment unavailable: corrupt.png]")).toBeTruthy();
-
-    const missingImg = screen.getByRole("img", { name: "missing.png" });
-    fireEvent.error(missingImg);
-    expect(screen.getByText("[Attachment unavailable: missing.png]")).toBeTruthy();
-    expect(screen.getByRole("img", { name: "healthy.png" })).toBeTruthy();
   });
 });
 

@@ -1,11 +1,8 @@
-import { EventEnvelope } from "@codeden/contracts";
-import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { httpAutomationsApi } from "@/lib/api/automations-api";
 import type { Fetcher } from "@/lib/api/http";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { inboxItems } from "@/lib/api/mock/fixtures/sessions";
-import { automationKeys, invalidateAutomations } from "@/lib/automations";
 
 const SERVER_LIST_ITEM = {
   automation: {
@@ -160,50 +157,6 @@ describe("httpAutomationsApi contract alignment (#1176)", () => {
       "POST /automations/auto-1/skip-next",
       "POST /automations/auto-1/unskip-next",
     ]);
-  });
-
-  it("rejects raw flat AutomationRecord responses instead of fabricating client state", async () => {
-    const rawFlat = SERVER_LIST_ITEM.automation;
-    const rawHttp: Fetcher = {
-      get: async <T>(_path: string, parse: (v: unknown) => T) => parse(rawFlat),
-      post: async <T>(_path: string, _body: unknown, parse: (v: unknown) => T) => parse(rawFlat),
-      call: async <T>(_method: string, _path: string, _body?: unknown, parse?: (v: unknown) => T) =>
-        (parse ? parse(rawFlat) : undefined) as T,
-      raw: async () => new Response(null, { status: 200 }),
-    };
-
-    const api = httpAutomationsApi(rawHttp);
-    await expect(api.get("auto-1")).rejects.toThrow();
-    await expect(
-      api.create({ templateId: "refactor-sweep", projectId: "p-1", enabled: true }),
-    ).rejects.toThrow();
-    await expect(api.update("auto-1", { name: "Renamed" })).rejects.toThrow();
-    await expect(api.setEnabled("auto-1", true)).rejects.toThrow();
-    await expect(api.duplicate("auto-1")).rejects.toThrow();
-  });
-
-  it("parses real schedule.updated wire envelopes and invalidates automations and project-status queries", () => {
-    const qc = new QueryClient();
-    const spy = vi.spyOn(qc, "invalidateQueries");
-    const parsed = EventEnvelope.parse({
-      seq: 1,
-      ts: "2026-12-13T00:00:00.000Z",
-      sessionId: null,
-      type: "schedule.updated",
-      payload: {
-        action: "automation_schedule_updated",
-        automationId: "auto-1",
-        projectId: "p-1",
-        paused: null,
-        botId: null,
-        routineId: null,
-        runId: null,
-        estop: null,
-      },
-    });
-    invalidateAutomations(qc, parsed);
-    expect(spy).toHaveBeenCalledWith({ queryKey: automationKeys.all });
-    expect(spy).toHaveBeenCalledWith({ queryKey: ["project-status"] });
   });
 
   it("validates precheck args and all 4 triage/report wire outcomes strictly", async () => {

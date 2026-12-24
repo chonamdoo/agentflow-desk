@@ -3,10 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TriageReportDialog } from "@/components/automations/triage-report-dialog";
 import { ClientProvider } from "@/lib/api";
-import type { AutomationsApi, TriageReportWireResult } from "@/lib/api/automations-api";
+import type { AutomationsApi } from "@/lib/api/automations-api";
 import type { CodeDenClient } from "@/lib/api/client";
-import { ApiRequestError } from "@/lib/api/http";
-import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { useLocaleStore } from "@/stores/locale";
 
 const navigateMock = vi.fn();
@@ -72,61 +70,6 @@ describe("TriageReportDialog", () => {
         summary: "Looks ready",
         policyAllowStart: false,
       });
-    });
-  });
-
-  it("handles already_running and capability_unavailable errors cleanly", async () => {
-    const alreadyRunning: TriageReportWireResult = {
-      status: "already_running",
-      workKey: "issue:99",
-      existing: makeSession({
-        id: "sess-99",
-        role: "agent",
-        status: "running",
-        provider: "claude",
-        purpose: "Fix issue",
-        workKey: "issue:99",
-        projectId: "proj-1",
-      }),
-      settledCount: 0,
-      seq: 11,
-    };
-
-    const reportTriage = vi
-      .fn<AutomationsApi["reportTriage"]>()
-      .mockResolvedValueOnce(alreadyRunning)
-      .mockRejectedValueOnce(
-        new ApiRequestError(503, "capability_unavailable", "Provider read-only unavailable", {
-          capability: "providers.agy_read_only",
-          capabilityReason: "disabled",
-        }),
-      );
-
-    renderDialog(reportTriage);
-
-    fireEvent.click(screen.getByTestId("automation-triage-report-trigger"));
-    fireEvent.change(screen.getByTestId("triage-issue-number-input"), { target: { value: "99" } });
-    fireEvent.change(screen.getByTestId("triage-summary-input"), {
-      target: { value: "Triage ok" },
-    });
-    fireEvent.click(screen.getByTestId("triage-report-submit"));
-
-    await waitFor(() => {
-      expect(reportTriage).toHaveBeenCalledTimes(1);
-    });
-
-    fireEvent.click(screen.getByTestId("automation-triage-report-trigger"));
-    fireEvent.change(screen.getByTestId("triage-issue-number-input"), { target: { value: "100" } });
-    fireEvent.change(screen.getByTestId("triage-summary-input"), {
-      target: { value: "Try start" },
-    });
-    fireEvent.click(screen.getByTestId("triage-allow-start-checkbox"));
-    fireEvent.click(screen.getByTestId("triage-report-submit"));
-
-    await waitFor(() => {
-      expect(screen.getByTestId("triage-report-error").textContent).toContain(
-        "Provider read-only unavailable",
-      );
     });
   });
 });

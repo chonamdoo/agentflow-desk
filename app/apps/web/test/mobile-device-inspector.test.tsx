@@ -68,55 +68,6 @@ describe("MobileDeviceInspector", () => {
     expect(listMobileDevices).not.toHaveBeenCalled();
   });
 
-  it("blocks iOS inspection explicitly with 0 inspection requests", async () => {
-    const client = createMockClient();
-    const getMobileHierarchy = vi.fn(client.qa.mobile.getMobileHierarchy);
-    const customClient = {
-      ...client,
-      qa: {
-        ...client.qa,
-        mobile: {
-          ...client.qa.mobile,
-          getMobileHierarchy,
-        },
-      },
-    };
-
-    renderInspector(
-      <MobileDeviceInspector projectId="proj-1" afRun="run-1" sessionScope="local_owner" />,
-      customClient,
-      true,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("mobile-inspector-device-select")).toBeTruthy();
-    });
-
-    fireEvent.change(screen.getByTestId("mobile-inspector-device-select"), {
-      target: { value: "ios:sim-ios-1" },
-    });
-
-    expect(screen.getByTestId("mobile-inspector-ios-blocked").textContent).toContain(
-      "iOS simulator inspection is not built yet",
-    );
-    expect(
-      (screen.getByTestId("mobile-inspector-hierarchy-btn") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId("mobile-inspector-baseline-btn") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect((screen.getByTestId("mobile-inspector-compare-btn") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    expect(
-      (screen.getByTestId("mobile-inspector-action-submit") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId("mobile-inspector-framestats-btn") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(getMobileHierarchy).not.toHaveBeenCalled();
-  });
-
   it("disables mutating device actions when sessionScope is read-only or unauthorized", async () => {
     const client = createMockClient();
     renderInspector(

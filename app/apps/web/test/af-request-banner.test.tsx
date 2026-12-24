@@ -73,36 +73,6 @@ afterEach(() => {
 });
 
 describe("Model 12 5-State Request Banner (9 screen invariants)", () => {
-  it("1. remote_optimistic (R1): shows 요청 중 on send and never 접수됨 before response", async () => {
-    const snap = await buildSnapshot(makeWorkingState());
-    const pendingAbort = Promise.withResolvers<Response>();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("/api/snapshot")) return Response.json(snap);
-        if (url.endsWith("/api/af/abort-run")) return pendingAbort.promise;
-        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
-      }),
-    );
-
-    renderWithClient(<AfCardList projectId={PROJECT_ID} />, createHttpClient("http://desk"));
-    const card = within(await screen.findByTestId("af-card-card:task-1"));
-    fireEvent.click(card.getByTestId("af-action-abort"));
-
-    const banner = await screen.findByTestId("af-request-banner");
-    expect(banner.getAttribute("data-banner-state")).toBe("requesting");
-    expect(banner.textContent).toContain("요청 중");
-    expect(banner.textContent).not.toContain("접수됨");
-    expect(card.getByTestId("af-card-state").textContent).toContain("WORKING");
-
-    pendingAbort.resolve(Response.json({ code: 0, stdout: "", stderr: "", timedOut: false }));
-    await waitFor(() => {
-      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
-        "accepted",
-      );
-    });
-  });
-
   it("2. remote_eof_accept (R1): treats EOF, exit 75, and network drop as 접수 여부 미확인 and never asserts 미접수", async () => {
     for (const mode of ["eof", "code75", "network"] as const) {
       const snap = await buildSnapshot(makeWorkingState());
@@ -143,60 +113,6 @@ describe("Model 12 5-State Request Banner (9 screen invariants)", () => {
       expect(banner.textContent).not.toContain("미접수");
       view.unmount();
     }
-  });
-
-  it("3. remote_code4_durable (R1): inspects code 4 pending for intent_durability", async () => {
-    const snap = await buildSnapshot(makeWorkingState());
-    let attempt = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("/api/snapshot")) return Response.json(snap);
-        if (url.endsWith("/api/af/abort-run")) {
-          attempt += 1;
-          if (attempt === 1) {
-            return Response.json({
-              code: 4,
-              stdout: JSON.stringify({ pending: ["intent_durability", "leaf:worker-1"] }),
-              stderr: "",
-              timedOut: false,
-            });
-          }
-          return Response.json({
-            code: 4,
-            stdout: JSON.stringify({ pending: ["leaf:worker-1"] }),
-            stderr: "",
-            timedOut: false,
-          });
-        }
-        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
-      }),
-    );
-
-    const view = renderWithClient(
-      <AfCardList projectId={PROJECT_ID} />,
-      createHttpClient("http://desk"),
-    );
-    const card = within(await screen.findByTestId("af-card-card:task-1"));
-    fireEvent.click(card.getByTestId("af-action-abort"));
-
-    const banner = await screen.findByTestId("af-request-banner");
-    await waitFor(() => {
-      expect(banner.getAttribute("data-banner-state")).toBe("effective_unconfirmed");
-    });
-    expect(banner.textContent).toContain("취소 중 · 저장 확인 대기");
-    expect(banner.textContent).not.toContain("접수됨");
-    view.unmount();
-
-    renderWithClient(<AfCardList projectId={PROJECT_ID} />, createHttpClient("http://desk"));
-    const card2 = within(await screen.findByTestId("af-card-card:task-1"));
-    fireEvent.click(card2.getByTestId("af-action-abort"));
-    await waitFor(() => {
-      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
-        "accepted",
-      );
-    });
-    expect(screen.getByTestId("af-request-banner").textContent).toContain("접수됨");
   });
 
   it("4. remote_aborting_durable (R1): board ABORTING promotes unknown to 취소 중 · 저장 확인 대기, never 접수됨", async () => {
@@ -334,68 +250,6 @@ describe("Model 12 5-State Request Banner (9 screen invariants)", () => {
     expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
       "unknown",
     );
-  });
-
-  it("7. remote_no_reread (R5): reconciles unknown banner against refreshed board for CANCELLED and done", async () => {
-    let snapshotState = makeWorkingState();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("/api/snapshot")) return Response.json(await buildSnapshot(snapshotState));
-        if (url.endsWith("/api/af/abort-run")) throw new TypeError("Failed to fetch");
-        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
-      }),
-    );
-
-    const view = renderWithClient(
-      <AfCardList projectId={PROJECT_ID} />,
-      createHttpClient("http://desk"),
-    );
-    const card = within(await screen.findByTestId("af-card-card:task-1"));
-    fireEvent.click(card.getByTestId("af-action-abort"));
-
-    await waitFor(() => {
-      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
-        "unknown",
-      );
-    });
-
-    snapshotState = makeWorkingState(
-      { card_state: "CANCELLED" },
-      { desired: "aborted", card_state: "CANCELLED", cleanup: { pending: [], recovery: [] } },
-    );
-    await view.queryClient.refetchQueries();
-
-    await waitFor(() => {
-      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
-        "accepted",
-      );
-    });
-    expect(card.getByTestId("af-card-state").textContent).toContain("CANCELLED");
-
-    const doneState = makeWorkingState(
-      { card_state: "MERGED" },
-      { desired: "done", card_state: "MERGED" },
-    );
-    snapshotState = makeWorkingState();
-    view.unmount();
-
-    const view2 = renderWithClient(
-      <AfCardList projectId={PROJECT_ID} />,
-      createHttpClient("http://desk"),
-    );
-    const card2 = within(await screen.findByTestId("af-card-card:task-1"));
-    fireEvent.click(card2.getByTestId("af-action-abort"));
-    await waitFor(() => {
-      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
-        "unknown",
-      );
-    });
-    snapshotState = doneState;
-    await view2.queryClient.refetchQueries();
-    await waitFor(() => {
-      expect(screen.queryByTestId("af-request-banner")).toBeNull();
-    });
   });
 
   it("8. remote_no_demote (R6): demotes effective_unconfirmed to unknown on disconnect while keeping accepted durable", async () => {

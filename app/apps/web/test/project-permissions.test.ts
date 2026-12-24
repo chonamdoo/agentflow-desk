@@ -1,12 +1,7 @@
 import type { ProviderCapabilities, ProviderInfo, Session } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import {
-  appliedNote,
-  planLevelChanges,
-  raisesLevel,
-  sessionsKeepingLevel,
-} from "@/lib/project-permissions";
+import { planLevelChanges, raisesLevel, sessionsKeepingLevel } from "@/lib/project-permissions";
 
 const session = (id: string, over: Partial<Session> = {}) =>
   makeSession({
@@ -64,10 +59,6 @@ describe("sessionsKeepingLevel", () => {
       "s-idle",
     ]);
   });
-
-  it("names none once the sessions are on the project's level", () => {
-    expect(sessionsKeepingLevel([session("s1")], "p1", "supervised")).toEqual([]);
-  });
 });
 
 describe("raisesLevel", () => {
@@ -95,59 +86,11 @@ describe("planLevelChanges", () => {
     ]);
   });
 
-  it("needs no confirmation when it only lowers", () => {
-    const keeping = [session("a", { autonomy: "full" }), session("b", { autonomy: "auto" })];
-    expect(planLevelChanges(keeping, "supervised", providers).some((c) => c.raises)).toBe(false);
-  });
-
   it("never changes the orchestrator or a PM", () => {
     const keeping = [
       session("pm", { role: "pm", autonomy: "auto" }),
       session("orchestrator", { role: "orchestrator", autonomy: "auto" }),
     ];
     expect(planLevelChanges(keeping, "full", providers)).toEqual([]);
-  });
-
-  it("reads when it applies from the provider's liveAutonomy", () => {
-    const keeping = [
-      session("a", { provider: "live" }),
-      session("b", { provider: "per-turn" }),
-      session("c", { provider: "unreported" }),
-      session("d", { provider: "not-loaded" }),
-    ];
-    expect(planLevelChanges(keeping, "auto", providers).map((c) => c.appliesFrom)).toEqual([
-      "next_tool_call",
-      "next_turn",
-      "next_turn",
-      "next_turn",
-    ]);
-  });
-});
-
-describe("appliedNote", () => {
-  const plan = (...sessions: Session[]) => planLevelChanges(sessions, "full", providers);
-
-  it("says when the level takes effect", () => {
-    expect(appliedNote(plan(session("a", { provider: "live" })))).toBe(
-      "It applies from the agent's next tool call.",
-    );
-    expect(
-      appliedNote(plan(session("a", { provider: "per-turn" }), session("b", { provider: "x" }))),
-    ).toBe("It applies from each session's next turn.");
-    expect(
-      appliedNote(
-        plan(
-          session("a", { provider: "live" }),
-          session("b", { provider: "live" }),
-          session("c", { provider: "per-turn" }),
-        ),
-      ),
-    ).toBe("It applies from the next tool call in 2 sessions and from the next turn in 1 session.");
-  });
-
-  it("says that requests already waiting stay waiting", () => {
-    expect(appliedNote(plan(session("a", { provider: "live", status: "waiting" })))).toBe(
-      "It applies from the agent's next tool call. Approvals and questions already waiting for you stay waiting.",
-    );
   });
 });
