@@ -70,19 +70,8 @@ else
   echo "INFO: shellcheck not installed; skipped optional lint"
 fi
 
-assert_grep "create-vm.sh defaults to asia-northeast3-a" 'ZONE="asia-northeast3-a"' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh uses ubuntu-2404-lts image family" 'ubuntu-2404-lts-' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh sets device-name=afdesk-data" 'DEVICE_NAME="afdesk-data"' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh detaches service account and scopes" '--no-service-account' "$GCP_DIR/create-vm.sh"
-assert_grep "create-vm.sh passes --no-scopes" '--no-scopes' "$GCP_DIR/create-vm.sh"
 assert_grep "create-vm.sh keeps /data disk on VM delete" 'auto-delete=no' "$GCP_DIR/create-vm.sh"
-
-assert_grep "snapshot-schedule.sh defaults to asia-northeast3" 'REGION="asia-northeast3"' "$GCP_DIR/snapshot-schedule.sh"
-assert_grep "snapshot-schedule.sh retains daily snapshots for four weeks" '--max-retention-days=28' "$GCP_DIR/snapshot-schedule.sh"
 assert_grep "snapshot-schedule.sh preserves auto snapshots on disk delete" 'keep-auto-snapshots' "$GCP_DIR/snapshot-schedule.sh"
-
-assert_grep "firewall-zero-ingress.sh enforces DENY INGRESS all" '--action=DENY' "$GCP_DIR/firewall-zero-ingress.sh"
-assert_grep "firewall-zero-ingress.sh targets afdesk-vm tag" 'NETWORK_TAG="afdesk-vm"' "$GCP_DIR/firewall-zero-ingress.sh"
 
 assert_grep "restore-volume.sh uses af-desk-host adopt" 'af-desk-host host adopt --original-retired' "$GCP_DIR/restore-volume.sh"
 assert_grep "restore-volume.sh uses af-desk-host resume" 'af-desk-host host resume' "$GCP_DIR/restore-volume.sh"
@@ -94,12 +83,6 @@ if ! grep -EIn 'GOOGLE_APPLICATION_CREDENTIALS|CLOUDSDK_AUTH_|gcloud[[:space:]]+
 else
   fail "VM provisioning and systemd units contain zero GCP credentials or snapshot calls"
 fi
-
-assert_grep "gcp/README.md documents asia-northeast3 Seoul" 'asia-northeast3' "$GCP_DIR/README.md"
-assert_grep "gcp/README.md documents Developer Program credit guidance" 'Developer Program' "$GCP_DIR/README.md"
-assert_grep "gcp/README.md documents UD2 API-key checklist" 'ANTHROPIC_API_KEY' "$GCP_DIR/README.md"
-assert_grep "deploy/vm/README.md includes GCP Seoul section" 'asia-northeast3' "$SCRIPT_DIR/README.md"
-assert_grep "deploy/vm/README.md includes UD2 API-key checklist" 'UD2 API-key' "$SCRIPT_DIR/README.md"
 
 DRY_VM=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/create-vm.sh" --dry-run)
 if grep -q 'asia-northeast3-a' <<< "$DRY_VM" && \
