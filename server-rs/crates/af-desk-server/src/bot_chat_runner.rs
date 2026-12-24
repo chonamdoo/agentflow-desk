@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
@@ -40,6 +41,7 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
+use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 #[cfg(any(test, feature = "test-support"))]
@@ -163,6 +165,22 @@ const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+pub(crate) fn localize_answer_language(prompt: String, data_dir: &Path) -> String {
+    if af_desk_db::read_ui_locale(&af_desk_db::read_settings_json(data_dir)) != "en" {
+        return prompt;
+    }
+    [
+        RESPONSE_GUIDANCE,
+        ROOM_RESPONSE_GUIDANCE,
+        DEEP_DRILL_PASS1_PROMPT,
+    ]
+    .into_iter()
+    .fold(prompt, |text, fixed| {
+        let english = fixed.replacen("Answer in Korean unless", "Answer in English unless", 1);
+        text.replace(fixed, &english)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacySubagentHarness {
     Cursor,
@@ -258,7 +276,6 @@ fn legacy_readonly_subagent_invocation(
 
     let mut args = vec![
         "-p".to_string(),
-        frame_prompt(prompt, prefixed_role, handoff),
         "--output-format".to_string(),
         "json".to_string(),
     ];
@@ -277,8 +294,11 @@ fn legacy_readonly_subagent_invocation(
         }
         (_, ToolProfile::WriteWorker) => {}
     }
+    args.push("--".to_string());
+    args.push(frame_prompt(prompt, prefixed_role, handoff));
 
     crate::providers::ProcessSpec {
+        input: None,
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
@@ -3006,12 +3026,14 @@ pub fn try_build_bot_pass_invocation(
         })?;
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
                 acp_turn: None,
             },
             TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
@@ -3030,6 +3052,7 @@ pub fn try_build_bot_pass_invocation(
             effective_profile,
         );
         return Ok(CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -3439,6 +3462,7 @@ impl BotCliTurn {
             .filter(|s| !s.is_empty());
         let shared_instructions = resolve_bot_shared_instructions(
             &runtime.data_dir,
+            &spec.provider,
             spec.cwd,
             spec.is_bound_project,
             bot_project_id,
@@ -4797,7 +4821,10 @@ async fn run_delegated_bot_turn(
     merge_activity_events(&mut delegated_events, &cli.skill_events);
     let display_name = sanitize_progress_display_name(mentioned_bot["displayName"].as_str());
     let role = mentioned_bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
 
     let delegated_turn_base = format!("{}:delegated:{}", host_turn.message_id, trace.invocation_id);
@@ -4856,7 +4883,10 @@ async fn run_delegated_bot_turn(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{delegated_turn_base}:pass1");
@@ -6307,6 +6337,7 @@ fn is_outside_project_read_dir(cwd: &Path, read_dir: &Path) -> bool {
 
 fn resolve_bot_shared_instructions(
     data_dir: &Path,
+    provider: &str,
     cwd: &Path,
     is_bound_project: bool,
     project_id: Option<&str>,
@@ -6317,12 +6348,16 @@ fn resolve_bot_shared_instructions(
         return EffectiveInstructions::load_for_bot(data_dir, None, false, include_response_style);
     }
     let effective_project_dir = project_read_dir.unwrap_or(cwd);
-    let outside_checkout = is_outside_project_read_dir(cwd, effective_project_dir);
+    let repo_instruction_files = if is_outside_project_read_dir(cwd, effective_project_dir) {
+        RepoInstructionFiles::OutsideCheckout
+    } else {
+        crate::root_instruction_fallback::for_bot(provider, effective_project_dir)
+    };
     EffectiveInstructions::load_for_bot_project(
         data_dir,
         Some(effective_project_dir),
         project_id,
-        outside_checkout,
+        &repo_instruction_files,
         include_response_style,
     )
 }
@@ -6923,10 +6958,14 @@ async fn run_single_subagent_task(
         .as_deref()
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role_name);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role_name),
+        &runtime.data_dir,
+    );
     let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
     let shared_instructions = resolve_bot_shared_instructions(
         &runtime.data_dir,
+        &task_call.slot.harness,
         &cwd,
         is_bound_project,
         turn.bot["projectId"].as_str(),
@@ -8335,7 +8374,10 @@ async fn run_bot_passes(
 
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
-    let identity = build_bot_identity_prompt(&display_name, role);
+    let identity = localize_answer_language(
+        build_bot_identity_prompt(&display_name, role),
+        &runtime.data_dir,
+    );
     let execution_mode = if turn.is_deep_drill() {
         REWRITE_AND_EXECUTE
     } else {
@@ -8627,7 +8669,10 @@ async fn run_bot_passes(
         CliProgressSignal::PHASE_START,
     );
     let rewrite_instructions = TurnInstructions::with_bot_identity(
-        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+        localize_answer_language(
+            build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref()),
+            &runtime.data_dir,
+        ),
         cli.shared_instructions.clone(),
     );
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
@@ -9512,8 +9557,12 @@ mod tests {
                 "-c",
                 "skills.bundled.enabled=false",
                 "--",
-                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
+                "-",
             ]
+        );
+        assert_eq!(
+            codex.input.as_deref(),
+            Some("[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger")
         );
         assert_eq!(
             codex
@@ -9537,7 +9586,6 @@ mod tests {
             claude.args,
             vec![
                 "-p",
-                "audit ledger",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -9556,6 +9604,7 @@ mod tests {
                 "--no-session-persistence",
             ]
         );
+        assert_eq!(claude.input.as_deref(), Some("audit ledger"));
         assert_eq!(
             claude
                 .args
@@ -9699,6 +9748,24 @@ mod tests {
     }
 
     #[test]
+    fn answer_language_rewrites_only_the_fixed_guidance() {
+        let dir = std::env::temp_dir().join(format!("af-answer-language-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join("settings.json"),
+            json!({"locale": "en", "appearance": {"language": "en"}}).to_string(),
+        )
+        .expect("settings");
+        let user_text = "Answer in Korean unless I write in French.";
+        let identity = build_bot_identity_prompt("Helper", "assistant");
+        let localized = localize_answer_language(format!("{identity}\n\n{user_text}"), &dir);
+        assert!(localized.contains("Answer in English unless the user asks otherwise."));
+        assert!(localized.ends_with(user_text));
+        assert_eq!(localized.matches("Answer in Korean unless").count(), 1);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn bot_system_prompt_stays_byte_identical_across_utc_dates_and_subagent_roster_changes() {
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("date");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("date");
@@ -9782,12 +9849,7 @@ mod tests {
                         .find(|w| w[0] == "--append-system-prompt")
                         .map(|w| w[1].clone())
                         .expect("append system prompt");
-                    let user = spawn
-                        .args
-                        .windows(2)
-                        .find(|w| w[0] == "-p")
-                        .map(|w| w[1].clone())
-                        .expect("user prompt");
+                    let user = spawn.input.clone().expect("user prompt");
                     (sys, user)
                 }
                 other => panic!("expected OneShotCli for Claude, got {other:?}"),
@@ -10697,9 +10759,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-iso"));
         assert!(
-            pool.host_default_account_auth_generations
-                .get("acc-codex-iso")
-                .is_none()
+            !pool
+                .host_default_account_auth_generations
+                .contains_key("acc-codex-iso")
         );
         let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(mapped, None);
@@ -11610,6 +11672,40 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
+    fn legacy_subagent_pass_sends_chat_text_as_written() {
+        let build = |text: &str| {
+            build_bot_pass_invocation(
+                "cursor",
+                text,
+                Some("model-x"),
+                None,
+                "",
+                None,
+                ToolProfile::NoTools,
+            )
+        };
+        let reference = build("reference").args;
+        let texts = [
+            "--help",
+            "-x value",
+            "--",
+            "- 첫 항목\n- 둘째 항목",
+            "  빈칸  ",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            let args = build(text).args;
+            let split = args.len() - 1;
+            assert_eq!(args[split - 1], "--", "text {index}");
+            assert_eq!(args[split], *text, "text {index}");
+            assert_eq!(
+                args[..split],
+                reference[..reference.len() - 1],
+                "text {index}"
+            );
+        }
+    }
+
+    #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
         for harness in ["cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(
@@ -11621,10 +11717,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 None,
                 ToolProfile::NoTools,
             );
-            let joined = inv
-                .acp_turn
-                .as_ref()
-                .map_or_else(|| inv.args.join(" "), |plan| plan.prompt.clone());
+            let joined = inv.acp_turn.as_ref().map_or_else(
+                || {
+                    format!(
+                        "{} {}",
+                        inv.args.join(" "),
+                        inv.input.as_deref().unwrap_or_default()
+                    )
+                },
+                |plan| plan.prompt.clone(),
+            );
             assert!(
                 joined.contains("<subagent_handback>"),
                 "{harness} missing handback instructions: {joined}"
@@ -12315,6 +12417,57 @@ done
     }
 
     #[test]
+    fn bot_gets_one_root_file_only_when_its_cli_cannot_read_it_inside_the_project() {
+        let root = std::env::temp_dir().join(format!("bot-root-file-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        for dir in [&data_dir, &project, &outside] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .expect("settings");
+        fs::write(data_dir.join("INSTRUCTIONS.md"), "Global rule.\n").expect("global");
+        fs::write(project.join("AGENTS.md"), "Agents rule.\n").expect("agents");
+        let load = |provider: &str, cwd: &Path, bound: bool, read_dir: Option<&Path>| {
+            resolve_bot_shared_instructions(&data_dir, provider, cwd, bound, None, read_dir, true)
+                .as_deref()
+                .map(ToOwned::to_owned)
+        };
+        let base = "[Global Instructions]\nGlobal rule.";
+        let with_agents = format!("{base}\n\n[Project AGENTS.md]\nAgents rule.");
+
+        assert_eq!(
+            load("claude", &project, true, None).as_deref(),
+            Some(with_agents.as_str())
+        );
+        for provider in ["codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, true, None).as_deref(),
+                Some(base),
+                "{provider}"
+            );
+        }
+        for provider in ["claude", "codex", "agy"] {
+            assert_eq!(
+                load(provider, &project, false, None).as_deref(),
+                Some(base),
+                "{provider} unbound"
+            );
+            assert_eq!(
+                load(provider, &outside, true, Some(&project)).as_deref(),
+                Some(with_agents.as_str()),
+                "{provider} outside the project"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn direct_bot_turn_resolves_bound_and_default_project_cwd() {
         let root =
             std::env::temp_dir().join(format!("af-bot-cwd-test-{}", af_desk_db::write::new_uuid()));
@@ -12542,6 +12695,7 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -12838,6 +12992,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"BLOCK_HEAD\"*)\n\
                      printf 'call:BLOCK_HEAD\\n' >> \"{}\"\n\
@@ -13090,6 +13245,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"NEXT_OK\"*)\n\
                      printf 'call:NEXT\\n' >> \"{}\"\n\

@@ -36,11 +36,11 @@ import {
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
+import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
-  AutonomySettings,
   GeneralSettings,
   ProviderSettings,
   UtilitySettings,
@@ -51,6 +51,7 @@ import { ImageSettings } from "@/components/settings/sections-images";
 import { NotificationSettings } from "@/components/settings/sections-media";
 import { NetworkSettings } from "@/components/settings/sections-network";
 import { VoiceSettings } from "@/components/settings/sections-voice";
+import { ServerDeploymentSection } from "@/components/settings/server-deployment-card";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
@@ -208,7 +209,7 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.general",
     descKey: "settings.desc.general",
     keywords:
-      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 general theme language",
+      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 스킬 general theme language skill",
     icon: Settings2,
     render: () => (
       <>
@@ -350,6 +351,7 @@ const SECTIONS: SettingsSectionDef[] = [
           </SettingRow>
         </SettingsSection>
         <WebUpdateSection />
+        <ServerDeploymentSection />
         <NetworkSettings />
         <RunnerDiagnosticsSection />
         <RealtimeDiagnosticsSection />

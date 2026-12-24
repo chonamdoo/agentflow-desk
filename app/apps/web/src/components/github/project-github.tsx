@@ -54,6 +54,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { GithubState } from "@/lib/api/feature-apis";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -182,7 +183,7 @@ function PrRow({
             <span className="shrink-0 font-mono text-2xs tabular-nums text-[var(--fg3)]">
               #{pr.number}
             </span>
-            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-medium text-[var(--fg)]">
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
               {pr.title}
             </span>
           </div>
@@ -291,7 +292,7 @@ function IssueRow({
           >
             {issue.author ? (
               <>
-                <span className="grid size-4 place-items-center rounded-full bg-[var(--agent-3)] text-[9px] font-bold text-[var(--tile-bg)]">
+                <span className="grid size-4 place-items-center rounded-full bg-[var(--agent-3)] text-[length:var(--t-3xs)] font-bold text-[var(--tile-bg)]">
                   {authorInitial}
                 </span>
                 <span className="max-w-24 truncate">{issue.author}</span>
@@ -504,6 +505,7 @@ function IssueStartDialog({
   );
   const [providerId, setProviderId] = useState<string>(defaultResolved.provider?.id ?? "");
   const [autonomy, setAutonomy] = useState<AutonomyLevel>(defaultResolved.autonomy);
+  const capNote = useCapNote(useOwnerCap());
   const [serverConflict, setServerConflict] = useState<{
     record: ConflictRecord;
     request: StartSessionRequestInit;
@@ -708,6 +710,7 @@ function IssueStartDialog({
               {availableLevels.map((lvl) => (
                 <option key={lvl} value={lvl}>
                   {t(`composer.level.${lvl}`)}
+                  {capNote(lvl) ? ` · ${capNote(lvl)}` : ""}
                 </option>
               ))}
             </select>
