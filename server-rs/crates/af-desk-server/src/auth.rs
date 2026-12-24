@@ -1063,6 +1063,7 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {
         return true;
@@ -2186,6 +2187,26 @@ mod cds_denied_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_deployment_is_denied_to_mobile_and_qa_node_but_other_update_reads_stay() {
+        for method in [Method::GET, Method::HEAD] {
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                assert!(is_cds_denied_path(
+                    &method,
+                    "/api/updates/deployment",
+                    scope
+                ));
+            }
+            for scope in ["mobile:standard", "mobile:readonly"] {
+                assert!(!is_cds_denied_path(&method, "/api/updates", scope));
+            }
+        }
+        assert!(!is_ssh_attach_denied_path(
+            &Method::GET,
+            "/api/updates/deployment"
+        ));
     }
 
     #[test]
