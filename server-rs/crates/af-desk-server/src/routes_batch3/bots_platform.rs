@@ -2887,7 +2887,7 @@ async fn room_delivery_action(
     }
 }
 
-fn trimmed_str<'v>(value: Option<&'v Value>) -> Option<&'v str> {
+fn trimmed_str(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
