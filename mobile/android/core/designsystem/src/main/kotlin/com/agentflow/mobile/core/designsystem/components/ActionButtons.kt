@@ -51,14 +51,14 @@ private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
 private val ButtonPadding = PaddingValues(horizontal = AgentFlowLegacySpacing.dp15, vertical = AgentFlowSpacing.s2u)
 
 @Composable
-private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
+private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color, wrapLabel: Boolean = false) {
     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleMedium.let { if (wrapLabel) it.breakingAtWords() else it },
             textAlign = TextAlign.Center,
-            maxLines = 1,
+            maxLines = if (wrapLabel) Int.MAX_VALUE else 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -77,6 +77,7 @@ fun PrimaryActionButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    wrapLabel: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val disabledContainer = primaryDisabledContainerColor(tokens)
@@ -107,7 +108,7 @@ fun PrimaryActionButton(
             disabledContentColor = disabledContent,
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else disabledContent, wrapLabel) }
 }
 
 internal fun secondaryActionContainerColor(tokens: AgentFlowColors): Color =
@@ -120,6 +121,7 @@ fun SecondaryActionButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    wrapLabel: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -149,7 +151,7 @@ fun SecondaryActionButton(
             disabledContentColor = tokens.fg4,
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.fg else tokens.fg4) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.fg else tokens.fg4, wrapLabel) }
 }
 
 @Composable

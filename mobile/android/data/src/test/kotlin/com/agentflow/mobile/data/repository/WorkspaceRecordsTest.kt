@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.CommandEvent
+import com.agentflow.mobile.domain.repository.GitChange
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -69,7 +70,7 @@ class WorkspaceRecordsTest {
             server.enqueue(MockResponse().setBody("""{"session":$session}"""))
             server.enqueue(MockResponse().setBody("""{"branch":"main","ahead":1,"behind":2,"files":[{"status":"??","path":"demo.txt"}],"truncated":true}"""))
             val result = workspace.record(current, "p", git).getOrThrow()
-            assertEquals(ProjectRecord.Git("main", 1, 2, listOf("??  demo.txt"), true), result)
+            assertEquals(ProjectRecord.Git("main", 1, 2, listOf(GitChange("??", "demo.txt")), true), result)
             assertEquals("/api/sessions/s", server.takeRequest().path)
             assertEquals("/api/sessions/s/git/status", server.takeRequest().path)
             server.enqueue(MockResponse().setBody("""{"session":$session,"items":[

@@ -7,7 +7,9 @@ import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
+import com.agentflow.mobile.core.network.api.GitWorkApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
+import com.agentflow.mobile.core.network.api.gitWorkApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
@@ -103,6 +105,10 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideWorkspaceApi(retrofit: Retrofit): WorkspaceApi = retrofit.create(WorkspaceApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideGitWorkApi(retrofit: Retrofit): GitWorkApi = gitWorkApi(retrofit)
 
     @Provides
     @Singleton
