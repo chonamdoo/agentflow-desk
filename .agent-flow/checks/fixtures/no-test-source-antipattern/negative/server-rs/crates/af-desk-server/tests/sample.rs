@@ -9,4 +9,8 @@ fn low_value_antipatterns_fail() {
         "a, b",
         "custom msg",
     );
+    let _raw_c = cr#"a "b"#;
+    let _bracket = include_str!["../src/lib.rs"];
+    let _brace = include_str! {"../src/brace.rs"};
+    let _around = include_str!("fixtures/../../src/around.rs");
 }

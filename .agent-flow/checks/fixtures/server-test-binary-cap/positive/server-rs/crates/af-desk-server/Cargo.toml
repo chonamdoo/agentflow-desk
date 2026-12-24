@@ -1,0 +1,7 @@
+[package]
+name = "af-desk-server"
+version = "0.1.0"
+
+[[test]]
+name = "domain_a"
+required-features = ["extra"]

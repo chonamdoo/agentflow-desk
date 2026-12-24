@@ -10,6 +10,7 @@ cd "$target"
 python3 -I - "$rule_id" <<'PY'
 import hashlib
 import json
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -18,21 +19,23 @@ rule_id = sys.argv[1]
 violations = []
 
 legacy_file = Path(".agent-flow/checks/no-test-source-antipattern-legacy.txt")
-legacy_fps = set()
+legacy_fps = {}
 if legacy_file.is_file():
-    for raw in legacy_file.read_text("utf-8", errors="ignore").splitlines():
+    for line_no, raw in enumerate(legacy_file.read_text("utf-8", errors="ignore").splitlines(), 1):
         s = raw.strip()
         if s:
-            legacy_fps.add(s)
+            legacy_fps[s] = line_no
+matched_legacy_fps = set()
 
 SRC_EXTS = (".rs", ".ts", ".tsx", ".js", ".jsx", ".kt", ".kts", ".swift", ".py", ".css")
 FIXTURE_DIRS = ("fixtures/", "testdata/", "golden/")
 UPPER_CONST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9]*_[A-Z0-9_]+$")
-WEB_COUNT_RE = re.compile(r"(?:expect\(\s*totalVarRefs\s*\)\.toBe\(\s*[1-9]\d*\s*\)|totalVarRefs\s*===\s*[1-9]\d*)")
+WEB_COUNT_RE = re.compile(r"(?:expect\(\s*totalVarRefs\s*\)\s*\.toBe\(\s*[1-9]\d*\s*,?\s*\)|totalVarRefs\s*===\s*[1-9]\d*)")
+MACRO_OPEN_RE = re.compile(r"\s*!\s*[(\[{]")
 RUST_CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'")
 
 def is_fixture_path_literal(s: str) -> bool:
-    norm = s.replace("\\", "/").lower()
+    norm = posixpath.normpath(s.replace("\\", "/")).lower()
     return any(tok in norm for tok in FIXTURE_DIRS)
 
 def match_rust_char_literal(src: str, i: int) -> int:
@@ -77,7 +80,7 @@ def strip_rust_comments_keep_lines(src: str) -> str:
             out.append(src[i:char_end])
             i = char_end
             continue
-        if c in ("r", "b") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+        if c in ("r", "b", "c") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
             j = i + 1 if c == "r" else (i + 2 if i + 1 < n and src[i + 1] == "r" else -1)
             if j != -1 and j < n:
                 hashes = 0
@@ -111,7 +114,6 @@ def strip_rust_comments_keep_lines(src: str) -> str:
     return "".join(out)
 
 def iter_rust_macro_calls(cleaned: str, macro_names):
-    needles = [(name, name + "!(") for name in macro_names]
     n = len(cleaned)
     i = 0
     while i < n:
@@ -120,7 +122,7 @@ def iter_rust_macro_calls(cleaned: str, macro_names):
         if char_end != -1:
             i = char_end
             continue
-        if c in ("r", "b") and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_")):
+        if c in ("r", "b", "c") and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_")):
             j = i + 1 if c == "r" else (i + 2 if i + 1 < n and cleaned[i + 1] == "r" else -1)
             if j != -1 and j < n:
                 hashes = 0
@@ -144,13 +146,14 @@ def iter_rust_macro_calls(cleaned: str, macro_names):
             continue
         matched = None
         if i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_"):
-            for name, needle in needles:
-                if cleaned.startswith(needle, i):
-                    matched = (name, needle)
-                    break
+            for name in macro_names:
+                if cleaned.startswith(name, i):
+                    opened = MACRO_OPEN_RE.match(cleaned, i + len(name))
+                    if opened:
+                        matched = (name, opened.end())
+                        break
         if matched is not None:
-            name, needle = matched
-            start = i + len(needle)
+            name, start = matched
             depth = 1
             j = start
             while j < n and depth > 0:
@@ -159,7 +162,7 @@ def iter_rust_macro_calls(cleaned: str, macro_names):
                 if inner_char_end != -1:
                     j = inner_char_end
                     continue
-                if ch in ("r", "b") and (j == 0 or not (cleaned[j - 1].isalnum() or cleaned[j - 1] == "_")):
+                if ch in ("r", "b", "c") and (j == 0 or not (cleaned[j - 1].isalnum() or cleaned[j - 1] == "_")):
                     k = j + 1 if ch == "r" else (j + 2 if j + 1 < n and cleaned[j + 1] == "r" else -1)
                     if k != -1 and k < n:
                         hashes = 0
@@ -181,9 +184,9 @@ def iter_rust_macro_calls(cleaned: str, macro_names):
                         elif sc == '"':
                             break
                     continue
-                if ch == "(":
+                if ch in "([{":
                     depth += 1
-                elif ch == ")":
+                elif ch in ")]}":
                     depth -= 1
                 j += 1
             if depth == 0:
@@ -315,6 +318,7 @@ def add(rel_path: str, line_no: int, code: str, norm_sig: str, message: str):
     digest = hashlib.sha256(norm_sig.encode("utf-8")).hexdigest()[:16]
     fp = f"{rule_id}:{code}:{rel_path}:{digest}"
     if fp in legacy_fps:
+        matched_legacy_fps.add(fp)
         return
     violations.append({
         "ruleId": rule_id,
@@ -333,7 +337,7 @@ for root_rel in ("server-rs/crates", "experiments/desk-gpui/crates"):
         if "/tests/" not in rel:
             continue
         raw = path.read_text("utf-8", errors="ignore")
-        if "include_str!(" not in raw and "assert_eq!(" not in raw:
+        if "include_str" not in raw and "assert_eq" not in raw:
             continue
         cleaned = strip_rust_comments_keep_lines(raw)
         for name, line_no, inner in iter_rust_macro_calls(cleaned, ("include_str", "assert_eq")):
@@ -377,7 +381,8 @@ if web_root.is_dir():
             if "totalVarRefs" not in raw:
                 continue
             in_block = False
-            for idx, line in enumerate(raw.splitlines(), 1):
+            code_lines = []
+            for line in raw.splitlines():
                 code_chars = []
                 i, n = 0, len(line)
                 while i < n:
@@ -396,16 +401,26 @@ if web_root.is_dir():
                         continue
                     code_chars.append(line[i])
                     i += 1
-                code = "".join(code_chars)
-                m = WEB_COUNT_RE.search(code)
-                if m:
-                    add(
-                        rel,
-                        idx,
-                        "total-var-refs",
-                        " ".join(m.group(0).split()),
-                        "brittle totalVarRefs exact-count snapshot is forbidden",
-                    )
+                code_lines.append("".join(code_chars))
+            code = "\n".join(code_lines)
+            for m in WEB_COUNT_RE.finditer(code):
+                add(
+                    rel,
+                    code.count("\n", 0, m.start()) + 1,
+                    "total-var-refs",
+                    " ".join(m.group(0).split()),
+                    "brittle totalVarRefs exact-count snapshot is forbidden",
+                )
+
+for fp, line_no in legacy_fps.items():
+    if fp not in matched_legacy_fps:
+        violations.append({
+            "ruleId": rule_id,
+            "path": legacy_file.as_posix(),
+            "line": line_no,
+            "fingerprint": f"{rule_id}:dead-legacy:{fp}",
+            "message": "legacy fingerprint matches no code; delete this line so the removed test cannot come back",
+        })
 
 print(json.dumps({"schemaVersion": "af-arch-check/1", "violations": violations}))
 PY

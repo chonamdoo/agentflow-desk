@@ -31,18 +31,54 @@ case "$cap" in
     ;;
 esac
 
-top_count=$(find "$tests_dir" -maxdepth 1 -type f -name '*.rs' | wc -l | tr -d ' ')
-dir_count=$(find "$tests_dir" -mindepth 2 -maxdepth 2 -type f -name 'main.rs' | wc -l | tr -d ' ')
-explicit_count=0
-if [ -f "$cargo_toml" ]; then
-  explicit_count=$(grep -c '^[[:space:]]*\[\[test\]\]' "$cargo_toml" || true)
-fi
-count=$((top_count + dir_count + explicit_count))
+python3 -I - "$rule_id" "$tests_dir" "$cargo_toml" "$cap" <<'PY'
+import json
+import posixpath
+import re
+import sys
+from pathlib import Path
 
-if [ "$count" -gt "$cap" ]; then
-  printf '{"schemaVersion":"af-arch-check/1","violations":[{"ruleId":"%s","path":"%s","line":1,"fingerprint":"%s:cap-exceeded","message":"af-desk-server integration test binary count %s (top=%s, main=%s, cargo_test=%s) exceeds cap %s; add cases to an existing domain suite instead of creating a new test binary"}]}\n' \
-    "$rule_id" "$tests_dir" "$rule_id" "$count" "$top_count" "$dir_count" "$explicit_count" "$cap"
-  exit 0
-fi
+rule_id, tests_dir, cargo_toml, cap = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])
 
-printf '{"schemaVersion":"af-arch-check/1","violations":[]}\n'
+declared = []
+autotests = True
+table = ""
+manifest = cargo_toml.read_text("utf-8", errors="ignore") if cargo_toml.is_file() else ""
+for raw in manifest.splitlines():
+    line = raw.strip()
+    if line.startswith("["):
+        table = line.split("#", 1)[0].strip()
+        if table == "[[test]]":
+            declared.append({})
+        continue
+    if table == "[package]" and re.match(r"autotests\s*=\s*false\b", line):
+        autotests = False
+    if table == "[[test]]":
+        m = re.match(r"""(name|path)\s*=\s*["']([^"']+)["']""", line)
+        if m:
+            declared[-1][m.group(1)] = m.group(2)
+
+names = {t["name"] for t in declared if "name" in t}
+paths = {posixpath.normpath(t["path"]) for t in declared if "path" in t}
+discovered = []
+if autotests:
+    discovered = [(f.stem, f) for f in tests_dir.glob("*.rs") if f.is_file()]
+    discovered += [(f.parent.name, f) for f in tests_dir.glob("*/main.rs") if f.is_file()]
+auto_count = sum(
+    1
+    for name, f in discovered
+    if name not in names and f.relative_to(cargo_toml.parent).as_posix() not in paths
+)
+count = auto_count + len(declared)
+
+violations = []
+if count > cap:
+    violations.append({
+        "ruleId": rule_id,
+        "path": tests_dir.as_posix(),
+        "line": 1,
+        "fingerprint": f"{rule_id}:cap-exceeded",
+        "message": f"af-desk-server integration test binary count {count} (auto={auto_count}, cargo_test={len(declared)}) exceeds cap {cap}; add cases to an existing domain suite instead of creating a new test binary",
+    })
+print(json.dumps({"schemaVersion": "af-arch-check/1", "violations": violations}))
+PY

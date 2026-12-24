@@ -495,6 +495,7 @@ scope_globs = ["server-rs/crates/af-desk-server/tests/**/*.rs", "server-rs/crate
 command = [".agent-flow/checks/server-test-binary-cap.sh"]
 timeout_sec = 30
 origin = "ADR-0001-no-over-testing"
+remove_when = "AI 작성 PR의 새 이슈별 시험 바이너리 시도가 세 달 연속 0건 (ADR-0002 §2.3)"
 
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/server-test-binary-cap/positive"
@@ -510,7 +511,7 @@ scope_globs = ["server-rs/crates/*/tests/**/*.rs", "experiments/desk-gpui/crates
 command = [".agent-flow/checks/no-test-source-antipattern.sh"]
 timeout_sec = 30
 origin = "ADR-0001-no-over-testing"
-remove_when = "기존 레거시 위반 정리 완료 후 .agent-flow/checks/no-test-source-antipattern-legacy.txt 삭제"
+remove_when = "AI 작성 PR의 소스 grep·상수 자기비교 시험이 세 달 연속 0건 (ADR-0002 §2.3); legacy 목록은 마지막 지문이 사라지면 삭제"
 
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/no-test-source-antipattern/positive"
