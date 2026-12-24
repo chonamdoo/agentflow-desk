@@ -2,6 +2,8 @@ package com.agentflow.mobile
 
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -16,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -123,24 +126,22 @@ class ChatStartShellTest {
         start()
     }
 
+    private fun desk(scope: MobileScope) = HostProfile(
+        id = "desk",
+        displayName = "desk",
+        baseUrl = server.url("/").toString().trimEnd('/'),
+        transportKind = TailscaleTransportKind.LAN_FALLBACK,
+        scope = scope.wire,
+        isActive = true,
+        pairedAtEpochMs = 1L,
+    )
+
     @Before
     fun pair() {
         SoftwareAndroidKeyStore.key.set(null)
         Security.addProvider(SoftwareAndroidKeyStore)
         runBlocking {
-            store.saveProfiles(
-                listOf(
-                    HostProfile(
-                        id = "desk",
-                        displayName = "desk",
-                        baseUrl = server.url("/").toString().trimEnd('/'),
-                        transportKind = TailscaleTransportKind.LAN_FALLBACK,
-                        scope = MobileScope.MOBILE_STANDARD.wire,
-                        isActive = true,
-                        pairedAtEpochMs = 1L,
-                    ),
-                ),
-            )
+            store.saveProfiles(listOf(desk(MobileScope.MOBILE_STANDARD)))
             store.saveToken("desk", "token")
         }
     }
@@ -176,7 +177,11 @@ class ChatStartShellTest {
         composeRule.onNodeWithTag("home-project-target-picker").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("프로젝트 바꾸기").assertIsDisplayed()
-        composeRule.onNode(hasText(project) and hasText("대화", substring = true) and isSelectable()).performClick()
+        composeRule.onNode(hasText(project) and hasText("대화", substring = true) and isSelectable()).pressInSheet()
+    }
+
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
     }
 
     @Test
@@ -282,6 +287,16 @@ class ChatStartShellTest {
         composeRule.waitUntil(10_000) { prefs.lastChat("desk") == LastChat("p-alpha", "s-new") }
     }
 
+    @Test
+    fun aViewOnlyDeviceSeesNoStartLineOnTheNewConversation() {
+        runBlocking { store.saveProfiles(listOf(desk(MobileScope.MOBILE_READONLY))) }
+        launch(LastChat("p-beta", "s-beta"))
+        awaitChat("Beta", "Beta 최신 대화")
+        switchTo("Gamma")
+        awaitChat("Gamma", "새 대화")
+        composeRule.onNodeWithTag("new-chat-start-line", useUnmergedTree = true).assertDoesNotExist()
+    }
+
     private fun sendFromANewConversationAndHoldTheAnswer() {
         holdProjectRequest = true
         launch(LastChat("p-beta", "s-beta"))
@@ -330,7 +345,7 @@ class ChatStartShellTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText(WAITS_FOR_SEND).assertIsDisplayed()
         composeRule.onNodeWithTag("project-target-all").assertIsNotEnabled()
-        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).performClick()
+        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).pressInSheet()
         awaitChat("Alpha", "Alpha 최근 대화")
     }
 
