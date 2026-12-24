@@ -474,7 +474,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await openInbox(page, server);
-    const icon = page.locator('link[rel~="icon"]');
+    const icon = page.locator('link[rel~="icon"]').first();
     const toast = page.getByTestId("attention-toast");
     await expect(icon).toHaveAttribute("href", "/favicon.svg");
     await page.keyboard.press("Shift");
@@ -571,7 +571,7 @@ test("Open goes straight to the waiting session", async ({ page, request }) => {
       await toast.getByRole("button", { name: "Open" }).click();
       await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
       await expect(toast).toHaveCount(0);
-      const icon = page.locator('link[rel~="icon"]');
+      const icon = page.locator('link[rel~="icon"]').first();
       await expect(icon).toHaveAttribute("data-attention", "waiting");
       const approveBtn = page
         .getByTestId("session-tool-approvals-list")
@@ -655,7 +655,7 @@ test("existing pending approval on a fresh tab stays silent while a new session 
       }
       await freshPage.keyboard.press("Shift");
 
-      const freshIcon = freshPage.locator('link[rel~="icon"]');
+      const freshIcon = freshPage.locator('link[rel~="icon"]').first();
       const freshToast = freshPage.getByTestId("attention-toast");
       await expect(freshIcon).toHaveAttribute("href", /^data:image\/png;base64,/);
       await expect(freshIcon).toHaveAttribute("data-attention", "waiting");
@@ -824,7 +824,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
       try {
         await openInbox(page, server, proxy.url);
         await expect.poll(() => hasReadySocket(0), { timeout: 15_000 }).toBe(true);
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -1002,7 +1002,7 @@ test("replaying an exact duplicate approval frame keeps a single cue", async ({
         })
         .toBe(true);
 
-      const icon = page.locator('link[rel~="icon"]');
+      const icon = page.locator('link[rel~="icon"]').first();
       const toast = page.getByTestId("attention-toast");
       await expect(icon).toHaveAttribute("href", "/favicon.svg");
       await page.keyboard.press("Shift");
@@ -1204,7 +1204,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         const isolatedProjectId = isolatedProject.project?.id ?? isolatedProject.id ?? "";
         expect(isolatedProjectId).not.toBe("");
 
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");

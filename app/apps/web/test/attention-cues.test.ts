@@ -182,6 +182,28 @@ describe("favicon badge", () => {
   const link = () => document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   const image = {} as CanvasImageSource;
 
+  it("badges every icon link, since the browser may show any of them, and restores each", async () => {
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      '<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />',
+    );
+    const links = () => [...document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]')];
+    const loadImage = vi.fn(async () => image);
+    const badge = createFaviconBadge({ loadImage });
+
+    badge.set(true);
+    expect(loadImage).toHaveBeenCalledWith("/favicon.svg");
+    await vi.waitFor(() =>
+      expect(links().map((el) => el.getAttribute("href"))).toEqual([dataUrl, dataUrl]),
+    );
+
+    badge.set(false);
+    expect(links().map((el) => [el.getAttribute("href"), el.getAttribute("type")])).toEqual([
+      ["/favicon.svg", "image/svg+xml"],
+      ["/favicon-32x32.png", "image/png"],
+    ]);
+  });
+
   it("draws an amber dot on the favicon and restores the original", async () => {
     const loadImage = vi.fn(async () => image);
     const badge = createFaviconBadge({ loadImage });
