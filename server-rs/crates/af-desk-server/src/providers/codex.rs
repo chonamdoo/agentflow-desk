@@ -262,6 +262,7 @@ impl ProviderAdapter for CodexAdapter {
             af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
@@ -659,7 +660,8 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                 {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -2205,6 +2207,7 @@ mod tests {
             cwd: root.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();

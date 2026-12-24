@@ -1372,6 +1372,9 @@ mod tests {
     <div data-testid={`${id}-suffix`} />
     <div data-testid={`tmpl spaced-${id}`} />
     <div data-testid={`tmpl-call-${id}`.trim()} />
+    <Segmented<Mode> testId="typed-phone" />
+    <Form.Pick<Record<string, () => void>, { tone: ">" }, "a>b"> testId="typed-nested" />
+    <Pick<"> testId='inside-type-text' "> />
   </>
 );
 export const options = [{ testId: "object-field" }];
@@ -1379,7 +1382,13 @@ export const options = [{ testId: "object-field" }];
         )
         .expect("write");
 
-        let present = ["prop-phone", "tmpl-target-*", "tmpl-row-*-answer-*"];
+        let present = [
+            "prop-phone",
+            "tmpl-target-*",
+            "tmpl-row-*-answer-*",
+            "typed-phone",
+            "typed-nested",
+        ];
         let absent = [
             "prop-ghost",
             "prop-*",
@@ -1394,6 +1403,7 @@ export const options = [{ testId: "object-field" }];
             "*",
             "*-suffix",
             "tmpl-call-*",
+            "inside-type-text",
         ];
         let fm = root.join("map.md");
         let body: String = present

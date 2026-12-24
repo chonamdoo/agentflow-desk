@@ -30,6 +30,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
      WHERE worktree_retire_state = 'pending' \
        AND (worktree_origin <> 'desk_created' \
          OR archived_at IS NULL \
+         OR deleted_at IS NOT NULL \
          OR worktree_removed_at IS NOT NULL \
          OR project_id IS NULL \
          OR TRIM(COALESCE(project_id, '')) = '' \
@@ -39,6 +40,7 @@ const SWEEP_CLEAR_OUT_OF_SCOPE_SQL: &str = "UPDATE sessions \
 const SWEEP_PENDING_PROBE_SQL: &str = "SELECT 1 FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
      LIMIT 1";
@@ -47,6 +49,7 @@ const SWEEP_ADMIT_SQL: &str = "UPDATE sessions AS s \
      WHERE worktree_retire_state = 'idle' \
        AND worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND project_id IS NOT NULL \
        AND TRIM(COALESCE(project_id, '')) <> '' \
@@ -64,6 +67,7 @@ const SWEEP_PENDING_PAGE_SQL: &str = "SELECT id, project_id, worktree_path, upda
      FROM sessions \
      WHERE worktree_origin = 'desk_created' \
        AND archived_at IS NOT NULL \
+       AND deleted_at IS NULL \
        AND worktree_removed_at IS NULL \
        AND worktree_retire_state = 'pending' \
        AND project_id IS NOT NULL \
@@ -647,13 +651,13 @@ pub(crate) fn record_worktree_identity_on_conn(
         let Some(req_wt) = requested_worktree else {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree proof requires an explicit worktreePath",
+                "Nara-created worktree proof requires an explicit worktreePath",
             ));
         };
         let Some(key) = normalize_worktree_path_key(path) else {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree path is empty",
+                "Nara-created worktree path is empty",
             ));
         };
         if proof.session_id != session_id
@@ -664,7 +668,7 @@ pub(crate) fn record_worktree_identity_on_conn(
         {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree proof does not match the session binding",
+                "Nara-created worktree proof does not match the session binding",
             ));
         }
         let proj_path: Option<String> = conn
@@ -677,31 +681,31 @@ pub(crate) fn record_worktree_identity_on_conn(
         let Some(proj_path) = proj_path else {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree project does not exist or is archived",
+                "Nara-created worktree project does not exist or is archived",
             ));
         };
         if worktree_paths_match(&proj_path, &key) || covers_path(&key, &proj_path) {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree cannot match or contain the project repository root",
+                "Nara-created worktree cannot match or contain the project repository root",
             ));
         }
         if is_shared_worktree_on_conn(conn, session_id, &key)? {
             return Err(conflict(
                 "worktree_binding_mismatch",
-                "Desk-created worktree path is already referenced by another session",
+                "Nara-created worktree path is already referenced by another session",
             ));
         }
         let meta = fs::symlink_metadata(&key).map_err(|_| {
             conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree path could not be verified",
+                "Nara-created worktree path could not be verified",
             )
         })?;
         if !meta.is_dir() {
             return Err(conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree path is not a directory",
+                "Nara-created worktree path is not a directory",
             ));
         }
         let identity = worktree_fingerprint(Path::new(&key), &meta).ok_or_else(|| {
@@ -713,13 +717,13 @@ pub(crate) fn record_worktree_identity_on_conn(
         if !is_registered_fingerprint(&identity) {
             return Err(conflict(
                 "worktree_unapproved_repository",
-                "Desk-created worktree is not a registered linked git worktree",
+                "Nara-created worktree is not a registered linked git worktree",
             ));
         }
         if identity != proof.fingerprint {
             return Err(conflict(
                 "worktree_identity_mismatch",
-                "Desk-created worktree fingerprint does not match creation proof",
+                "Nara-created worktree fingerprint does not match creation proof",
             ));
         }
         conn.execute(

@@ -317,14 +317,13 @@ export const enSettings = {
   "settings.tokenSaver.title": "Token saver",
   "settings.tokenSaver.noneLoaded": "none of the loaded providers",
   "settings.tokenSaver.desc":
-    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes Nara's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them: you, project managers, the orchestrator, the factory or automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
+    "Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes Nara's own rules. Sessions get it on providers whose system prompt holds for the whole conversation ({covered}), whoever started them, including you, project managers, the factory and automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.",
   "settings.tokenSaver.defaultLevel": "Default level",
   "settings.tokenSaver.default": "Default",
   "settings.tokenSaver.off": "Off",
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "Home assistant",
   "settings.tokenSaver.rolePm": "Project chat",
   "settings.tokenSaver.roleAgent": "Agent sessions",
   "settings.tokenSaver.projectHelp":

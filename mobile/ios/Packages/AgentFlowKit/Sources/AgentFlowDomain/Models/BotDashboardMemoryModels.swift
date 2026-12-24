@@ -709,6 +709,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
     public let confirmedBy: String?
     public let metrics: [BotDashboardMetric]
     public let decisionItems: [BotDashboardDecisionItem]
+    public let decisionsVersion: String?
     public let pendingApprovalsCount: Int
     public let staleAfterSec: Int
     public let lastDataUpdatedAt: Int64?
@@ -733,6 +734,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         confirmedBy: String? = nil,
         metrics: [BotDashboardMetric] = [],
         decisionItems: [BotDashboardDecisionItem] = [],
+        decisionsVersion: String? = nil,
         pendingApprovalsCount: Int = 0,
         staleAfterSec: Int = 900,
         lastDataUpdatedAt: Int64? = nil,
@@ -756,6 +758,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         self.confirmedBy = confirmedBy
         self.metrics = metrics
         self.decisionItems = decisionItems
+        self.decisionsVersion = decisionsVersion
         self.pendingApprovalsCount = pendingApprovalsCount
         self.staleAfterSec = staleAfterSec
         self.lastDataUpdatedAt = lastDataUpdatedAt
@@ -782,6 +785,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         case confirmedBy
         case metrics
         case decisionItems
+        case decisionsVersion
         case pendingApprovalsCount
         case staleAfterSec
         case lastDataUpdatedAt
@@ -808,6 +812,7 @@ public struct BotDashboardSnapshot: Codable, Sendable, Equatable, Hashable {
         self.confirmedBy = try container.decodeIfPresent(String.self, forKey: .confirmedBy)
         self.metrics = try container.decodeIfPresent([BotDashboardMetric].self, forKey: .metrics) ?? []
         self.decisionItems = try container.decodeIfPresent([BotDashboardDecisionItem].self, forKey: .decisionItems) ?? []
+        self.decisionsVersion = try container.decodeIfPresent(String.self, forKey: .decisionsVersion)
         self.pendingApprovalsCount = try container.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
         self.staleAfterSec = try container.decodeIfPresent(Int.self, forKey: .staleAfterSec) ?? 900
         self.lastDataUpdatedAt = try container.decodeIfPresent(Int64.self, forKey: .lastDataUpdatedAt)
@@ -1909,7 +1914,8 @@ public protocol BotDashboardMemoryClientProtocol: Sendable {
     ) async throws -> BotDashboardConfirmOutcome
     func updateDecisions(
         botId: String,
-        items: [BotDashboardDecisionItem]
+        items: [BotDashboardDecisionItem],
+        expectedVersion: String?
     ) async throws -> [BotDashboardDecisionItem]
     func deleteDashboard(botId: String) async throws -> BotDashboardSnapshot
     func restoreDashboard(botId: String) async throws -> BotDashboardSnapshot

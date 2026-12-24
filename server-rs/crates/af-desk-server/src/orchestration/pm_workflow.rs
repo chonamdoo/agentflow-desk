@@ -1,16 +1,27 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 
-use super::pm_mcp::{INVALID_PARAMS_CODE, PmStatusRow, PmToolError};
+use super::pm_mcp::{PmPlanSlice, PmStatusRow, PmToolError};
 use crate::features::af_cli::cli::{FactoryStageOverrideParams, apply_factory_stage_overrides};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
 use crate::features::af_cli::compositions;
 
 const ROW_KIND: &str = "workflow";
-const PLAN_REFUSAL: &str = "`composition` is not supported in `plan_slices` yet: the approval card cannot show it. Omit it, or start one worker with `start_session`";
+const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
+const CHANGED_AFTER_APPROVAL: &str = "the workflow of this approved change was changed or removed, so it was not started; restore the file and retry, or to use the changed workflow: with two or more changes to redo the PM makes a new plan and the person approves it, and with one the person asks the PM again and the PM starts it with `start_session`";
+const NOT_SHOWN: &str = "이 화면이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 화면을 새로고침하거나 앱을 업데이트한 뒤 다시 승인해 주세요.";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Nara kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanComposition {
+    pub selector: String,
+    pub label: String,
+    pub disposition: Option<String>,
+    pub sha256: String,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Usable {
@@ -80,23 +91,21 @@ pub(super) async fn rows(
         .collect())
 }
 
-pub(super) async fn check(
+async fn find(data_dir: &Path, root: &Path, selector: &str) -> Result<Option<Value>, PmToolError> {
+    compositions::find_item(data_dir, root, selector)
+        .await
+        .map_err(|(_, message)| invalid(message))
+}
+
+async fn check_item(
     data_dir: &Path,
     (project_id, root): &(String, PathBuf),
+    item: &Value,
     selector: &str,
     worker_provider: &str,
 ) -> Result<(), PmToolError> {
-    let item = compositions::find_item(data_dir, root, selector)
-        .await
-        .map_err(|(_, message)| invalid(message))?
-        .ok_or_else(|| {
-            PmToolError::new(
-                "composition_not_found",
-                "this project has no such workflow; read the list with `get_project_status` and filter `workflow`",
-            )
-        })?;
     let kit_runs_custom = compositions::supports_custom_workflows(data_dir, project_id, root);
-    match usable(&item, kit_runs_custom) {
+    match usable(item, kit_runs_custom) {
         Usable::Ready => {}
         Usable::NeedsManaged => {
             return Err(PmToolError::new("composition_needs_managed", NEEDS_MANAGED));
@@ -106,6 +115,80 @@ pub(super) async fn check(
     with_step_models(data_dir, root, Some(selector), worker_provider, Vec::new())
         .await
         .map(|_| ())
+}
+
+pub(super) async fn check(
+    data_dir: &Path,
+    project: &(String, PathBuf),
+    selector: &str,
+    worker_provider: &str,
+) -> Result<PlanComposition, PmToolError> {
+    let item = find(data_dir, &project.1, selector).await?.ok_or_else(|| {
+        PmToolError::new(
+            "composition_not_found",
+            "this project has no such workflow; read the list with `get_project_status` and filter `workflow`",
+        )
+    })?;
+    check_item(data_dir, project, &item, selector, worker_provider).await?;
+    let text = |key: &str| item[key].as_str().map(ToString::to_string);
+    let Some(sha256) = text("sha256") else {
+        return Err(invalid("the workflow file could not be read".to_string()));
+    };
+    Ok(PlanComposition {
+        selector: selector.to_string(),
+        label: text("label").unwrap_or_else(|| selector.to_string()),
+        disposition: text("disposition"),
+        sha256,
+    })
+}
+
+pub(super) async fn confirm_unchanged(
+    data_dir: &Path,
+    project: &(String, PathBuf),
+    planned: &PlanComposition,
+    worker_provider: &str,
+) -> Result<(), PmToolError> {
+    let item = find(data_dir, &project.1, &planned.selector)
+        .await?
+        .filter(|item| item["sha256"] == planned.sha256.as_str())
+        .ok_or_else(|| PmToolError::new("composition_changed", CHANGED))?;
+    check_item(data_dir, project, &item, &planned.selector, worker_provider).await
+}
+
+pub(super) fn without_checks(slice_ref: &str) -> String {
+    format!(
+        "slice `{slice_ref}` takes no `composition`: without checks it has no `af` run and is done in a work session, so a workflow cannot be used; remove `composition` from it"
+    )
+}
+
+pub(super) fn after_approval(error: PmToolError) -> PmToolError {
+    if error.code == "composition_changed" {
+        PmToolError::new(error.code, CHANGED_AFTER_APPROVAL)
+    } else {
+        error
+    }
+}
+
+pub(super) fn require_shown(slices: &[PmPlanSlice], shown: bool) -> Result<(), PmToolError> {
+    if shown || slices.iter().all(|slice| slice.composition.is_none()) {
+        return Ok(());
+    }
+    Err(PmToolError::new("composition_not_shown", NOT_SHOWN))
+}
+
+pub(super) fn add_to_plan(mut stored: Vec<Value>, slices: &[PmPlanSlice]) -> Vec<Value> {
+    for (value, slice) in stored.iter_mut().zip(slices) {
+        if let (Some(map), Some(composition)) = (value.as_object_mut(), &slice.composition) {
+            map.insert("composition".to_string(), json!(composition));
+        }
+    }
+    stored
+}
+
+pub(crate) fn sent_choice<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 pub(super) fn add_to_start_body(body: &mut Value, composition: Option<&str>) {
@@ -144,18 +227,9 @@ pub(super) async fn with_step_models(
     .map_err(|(code, message)| PmToolError::new(code, message))
 }
 
-pub(super) fn refuse_in_plan(slice: &Map<String, Value>) -> Result<(), PmToolError> {
-    if slice.contains_key("composition") {
-        return Err(PmToolError::new(INVALID_PARAMS_CODE, PLAN_REFUSAL));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
-
-    use serde_json::json;
 
     use super::*;
 

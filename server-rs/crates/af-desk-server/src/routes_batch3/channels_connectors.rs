@@ -24,6 +24,7 @@ use crate::routes_batch3::connectors_runtime::{
     resolve_vault, restore_remembered_secrets,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::send_execute;
 use crate::vault::{PersistenceMode, ServerVault};
 
 const PAIRING_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -1592,8 +1593,14 @@ async fn handle_connectors(
                     );
                 }
                 Some("send-execute") => {
+                    if let Some(resp) = send_execute::refuse_other_projects(ctx, &cid).await {
+                        return Some(resp);
+                    }
                     let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
                     let _conn_guard = conn_lock.lock().await;
+                    if let Some(resp) = send_execute::already_started_response(ctx, &cid).await {
+                        return Some(resp);
+                    }
                     if let Err(resp) = require_connector_gate_open(ctx).await {
                         return Some(resp);
                     }

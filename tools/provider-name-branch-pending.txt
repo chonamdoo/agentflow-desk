@@ -40,7 +40,6 @@ app/apps/web/src/lib/new-session.ts 3
 app/apps/web/src/routes/setup.tsx 1
 app/packages/contracts/src/agent-config.ts 6
 app/packages/contracts/src/api.ts 2
-app/packages/contracts/src/bots/schemas.ts 3
 app/packages/contracts/src/harness-progress.ts 7
 app/packages/contracts/src/images-api.ts 2
 app/packages/contracts/src/settings.ts 3

@@ -187,6 +187,7 @@ pub struct ClaimOutboundSendInput {
     pub bot_id: String,
     pub run_id: String,
     pub policy_epoch: i64,
+    pub estop_epoch: Option<i64>,
     pub payload_sha256: String,
     pub effect_id: String,
 }
@@ -444,6 +445,198 @@ fn get_connector_on_conn(
         )
         .optional()?;
     Ok(rec)
+}
+
+pub(crate) fn create_outbound_send_approval_on_tx(
+    tx: &Connection,
+    input: &CreateOutboundSendApprovalInput,
+) -> Result<(OutboundSendApprovalRecord, Value), DbError> {
+    let action_class = match input.action_class.as_str() {
+        "send" | "write_external" => input.action_class.as_str(),
+        other => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_action_class",
+                message: format!("Unsupported outbound actionClass '{other}'"),
+            });
+        }
+    };
+    if input.preview.recipients_or_target.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "empty_recipients",
+            message: "recipientsOrTarget must contain at least one recipient or target".to_string(),
+        });
+    }
+    if input.preview.body_preview.trim().is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "empty_body_preview",
+            message: "bodyPreview must be non-empty".to_string(),
+        });
+    }
+    for sha in &input.preview.attachment_sha256s {
+        if !is_lower_hex_64(sha) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_attachment_sha256",
+                message: "attachmentSha256s entries must be 64-character lowercase hex".to_string(),
+            });
+        }
+    }
+    let payload_sha256 = compute_outbound_send_payload_sha256(&input.preview);
+    let approval_id = format!("send_{}", new_uuid());
+    let action_id = input
+        .action_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("act_{}", new_uuid()));
+    let now = now_millis();
+    let ttl = input
+        .ttl_ms
+        .unwrap_or(OUTBOUND_APPROVAL_TTL_MS)
+        .clamp(5_000, 60 * 60_000);
+    let expires_at = now + ttl;
+
+    let connector = get_connector_on_conn(tx, &input.preview.connector_id)?.ok_or_else(|| {
+        DbError::NotFound {
+            code: "connector_not_found",
+            message: format!("Connector '{}' not found", input.preview.connector_id),
+        }
+    })?;
+    if connector.kind != input.preview.kind {
+        return Err(DbError::InvalidInput {
+            code: "connector_kind_mismatch",
+            message: "Preview kind does not match stored connector kind".to_string(),
+        });
+    }
+    let binding_mode: Option<String> = tx
+        .query_row(
+            "SELECT mode FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2",
+            params![input.bot_id, input.preview.connector_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match binding_mode.as_deref() {
+        Some("send_with_approval" | "owner_chat") => {}
+        Some(other) => {
+            return Err(DbError::Forbidden {
+                code: "binding_send_forbidden",
+                message: format!(
+                    "Bot channel binding mode '{other}' does not allow outbound sends"
+                ),
+            });
+        }
+        None => {
+            return Err(DbError::Forbidden {
+                code: "binding_not_found",
+                message: "Bot is not bound to this connector".to_string(),
+            });
+        }
+    }
+    let policy_epoch: i64 = tx
+        .query_row(
+            "SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?1",
+            [&input.bot_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(1)
+        .max(1);
+
+    tx.execute(
+        "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
+         reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, 'pending', ?8, ?9)",
+        params![
+            approval_id,
+            input.bot_id,
+            input.run_id,
+            action_id,
+            action_class,
+            payload_sha256,
+            policy_epoch,
+            now,
+            expires_at
+        ],
+    )?;
+
+    let recips_json = serde_json::to_string(&input.preview.recipients_or_target)?;
+    let att_json = serde_json::to_string(&input.preview.attachment_sha256s)?;
+    tx.execute(
+        "INSERT INTO outbound_send_approvals (approval_id, connector_id, kind, account_label, \
+         recipients_json, subject, body_preview, attachments_json, thread_id, payload_sha256, \
+         status, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11)",
+        params![
+            approval_id,
+            input.preview.connector_id,
+            input.preview.kind,
+            input.preview.account_label,
+            recips_json,
+            input.preview.subject,
+            input.preview.body_preview,
+            att_json,
+            input.preview.thread_id,
+            payload_sha256,
+            now
+        ],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.approval.created",
+        &json!({
+            "approvalId": approval_id,
+            "botId": input.bot_id,
+            "runId": input.run_id,
+            "actionId": action_id,
+        }),
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "connector.send_requested",
+        &json!({
+            "approvalId": approval_id,
+            "connectorId": input.preview.connector_id,
+            "botId": input.bot_id,
+            "runId": input.run_id,
+        }),
+    )?;
+
+    let preview_json = json!({
+        "connectorId": input.preview.connector_id,
+        "kind": input.preview.kind,
+        "accountLabel": input.preview.account_label,
+        "recipientsOrTarget": input.preview.recipients_or_target,
+        "subject": input.preview.subject,
+        "bodyPreview": input.preview.body_preview,
+        "attachmentCount": input.preview.attachment_count,
+        "attachmentSha256s": input.preview.attachment_sha256s,
+        "threadId": input.preview.thread_id,
+        "payloadSha256": payload_sha256,
+    });
+    let rec = OutboundSendApprovalRecord {
+        approval_id: approval_id.clone(),
+        connector_id: input.preview.connector_id.clone(),
+        kind: input.preview.kind.clone(),
+        account_label: input.preview.account_label.clone(),
+        recipients: input.preview.recipients_or_target.clone(),
+        subject: input.preview.subject.clone(),
+        body_preview: input.preview.body_preview.clone(),
+        attachment_sha256s: input.preview.attachment_sha256s.clone(),
+        thread_id: input.preview.thread_id.clone(),
+        payload_sha256,
+        effect_id: None,
+        send_status: "pending".to_string(),
+        bot_id: input.bot_id.clone(),
+        run_id: input.run_id.clone(),
+        action_id,
+        action_class: action_class.to_string(),
+        policy_epoch,
+        bot_approval_status: "pending".to_string(),
+        expires_at,
+        created_at: now,
+        executed_at: None,
+    };
+    Ok((rec, preview_json))
 }
 
 impl DeskDb {
@@ -782,196 +975,8 @@ impl DeskDb {
         &self,
         input: &CreateOutboundSendApprovalInput,
     ) -> Result<(OutboundSendApprovalRecord, Value), DbError> {
-        let action_class = match input.action_class.as_str() {
-            "send" | "write_external" => input.action_class.as_str(),
-            other => {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_action_class",
-                    message: format!("Unsupported outbound actionClass '{other}'"),
-                });
-            }
-        };
-        if input.preview.recipients_or_target.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "empty_recipients",
-                message: "recipientsOrTarget must contain at least one recipient or target"
-                    .to_string(),
-            });
-        }
-        if input.preview.body_preview.trim().is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "empty_body_preview",
-                message: "bodyPreview must be non-empty".to_string(),
-            });
-        }
-        for sha in &input.preview.attachment_sha256s {
-            if !is_lower_hex_64(sha) {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_attachment_sha256",
-                    message: "attachmentSha256s entries must be 64-character lowercase hex"
-                        .to_string(),
-                });
-            }
-        }
-        let payload_sha256 = compute_outbound_send_payload_sha256(&input.preview);
-        let approval_id = format!("send_{}", new_uuid());
-        let action_id = input
-            .action_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("act_{}", new_uuid()));
-        let now = now_millis();
-        let ttl = input
-            .ttl_ms
-            .unwrap_or(OUTBOUND_APPROVAL_TTL_MS)
-            .clamp(5_000, 60 * 60_000);
-        let expires_at = now + ttl;
-
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let connector = get_connector_on_conn(tx, &input.preview.connector_id)?
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "connector_not_found",
-                        message: format!("Connector '{}' not found", input.preview.connector_id),
-                    })?;
-                if connector.kind != input.preview.kind {
-                    return Err(DbError::InvalidInput {
-                        code: "connector_kind_mismatch",
-                        message: "Preview kind does not match stored connector kind".to_string(),
-                    });
-                }
-                let binding_mode: Option<String> = tx
-                    .query_row(
-                        "SELECT mode FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2",
-                        params![input.bot_id, input.preview.connector_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match binding_mode.as_deref() {
-                    Some("send_with_approval" | "owner_chat") => {}
-                    Some(other) => {
-                        return Err(DbError::Forbidden {
-                            code: "binding_send_forbidden",
-                            message: format!(
-                                "Bot channel binding mode '{other}' does not allow outbound sends"
-                            ),
-                        });
-                    }
-                    None => {
-                        return Err(DbError::Forbidden {
-                            code: "binding_not_found",
-                            message: "Bot is not bound to this connector".to_string(),
-                        });
-                    }
-                }
-                let policy_epoch: i64 = tx
-                    .query_row(
-                        "SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?1",
-                        [&input.bot_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or(1)
-                    .max(1);
-
-                tx.execute(
-                    "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
-                     reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, 'pending', ?8, ?9)",
-                    params![
-                        approval_id,
-                        input.bot_id,
-                        input.run_id,
-                        action_id,
-                        action_class,
-                        payload_sha256,
-                        policy_epoch,
-                        now,
-                        expires_at
-                    ],
-                )?;
-
-                let recips_json = serde_json::to_string(&input.preview.recipients_or_target)?;
-                let att_json = serde_json::to_string(&input.preview.attachment_sha256s)?;
-                tx.execute(
-                    "INSERT INTO outbound_send_approvals (approval_id, connector_id, kind, account_label, \
-                     recipients_json, subject, body_preview, attachments_json, thread_id, payload_sha256, \
-                     status, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11)",
-                    params![
-                        approval_id,
-                        input.preview.connector_id,
-                        input.preview.kind,
-                        input.preview.account_label,
-                        recips_json,
-                        input.preview.subject,
-                        input.preview.body_preview,
-                        att_json,
-                        input.preview.thread_id,
-                        payload_sha256,
-                        now
-                    ],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.approval.created",
-                    &json!({
-                        "approvalId": approval_id,
-                        "botId": input.bot_id,
-                        "runId": input.run_id,
-                        "actionId": action_id,
-                    }),
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "connector.send_requested",
-                    &json!({
-                        "approvalId": approval_id,
-                        "connectorId": input.preview.connector_id,
-                        "botId": input.bot_id,
-                        "runId": input.run_id,
-                    }),
-                )?;
-
-                let preview_json = json!({
-                    "connectorId": input.preview.connector_id,
-                    "kind": input.preview.kind,
-                    "accountLabel": input.preview.account_label,
-                    "recipientsOrTarget": input.preview.recipients_or_target,
-                    "subject": input.preview.subject,
-                    "bodyPreview": input.preview.body_preview,
-                    "attachmentCount": input.preview.attachment_count,
-                    "attachmentSha256s": input.preview.attachment_sha256s,
-                    "threadId": input.preview.thread_id,
-                    "payloadSha256": payload_sha256,
-                });
-                let rec = OutboundSendApprovalRecord {
-                    approval_id: approval_id.clone(),
-                    connector_id: input.preview.connector_id.clone(),
-                    kind: input.preview.kind.clone(),
-                    account_label: input.preview.account_label.clone(),
-                    recipients: input.preview.recipients_or_target.clone(),
-                    subject: input.preview.subject.clone(),
-                    body_preview: input.preview.body_preview.clone(),
-                    attachment_sha256s: input.preview.attachment_sha256s.clone(),
-                    thread_id: input.preview.thread_id.clone(),
-                    payload_sha256,
-                    effect_id: None,
-                    send_status: "pending".to_string(),
-                    bot_id: input.bot_id.clone(),
-                    run_id: input.run_id.clone(),
-                    action_id,
-                    action_class: action_class.to_string(),
-                    policy_epoch,
-                    bot_approval_status: "pending".to_string(),
-                    expires_at,
-                    created_at: now,
-                    executed_at: None,
-                };
-                Ok((rec, preview_json))
-            })
+            with_write_tx(conn, |tx| create_outbound_send_approval_on_tx(tx, input))
         })
     }
 
@@ -1046,6 +1051,14 @@ impl DeskDb {
                         code: "estop_active",
                         message: "Global E-Stop is active; outbound send execution is blocked"
                             .to_string(),
+                    });
+                }
+                if let Some(approved) = input.estop_epoch
+                    && approved != crate::write_bots::estop_epoch_on_conn(tx)?
+                {
+                    return Err(DbError::Conflict {
+                        code: "estop_epoch_changed",
+                        message: "Nara was stopped after this send was approved".to_string(),
                     });
                 }
                 let row = tx
@@ -1215,6 +1228,7 @@ impl DeskDb {
                         "approvalId": approval_id,
                         "connectorId": connector_id,
                         "effectId": effect_id,
+                        "deliveredAt": delivered_at_iso,
                     }),
                 )?;
                 Ok(())
@@ -1222,36 +1236,21 @@ impl DeskDb {
         })
     }
 
-    pub fn void_failed_outbound_send(
-        &self,
-        approval_id: &str,
-        connector_id: &str,
-        error_msg: &str,
-    ) -> Result<(), DbError> {
-        let now = now_millis();
+    pub fn withdraw_unsent_outbound_approval(&self, approval_id: &str) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE outbound_send_approvals \
-                     SET status = 'void' \
-                     WHERE approval_id = ?1 AND connector_id = ?2 AND status = 'executed'",
-                    params![approval_id, connector_id],
+                let withdrawn = tx.execute(
+                    "UPDATE outbound_send_approvals SET status = 'void' \
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    [approval_id],
                 )?;
-                tx.execute(
-                    "UPDATE external_connectors \
-                     SET last_error = ?2, updated_at = ?3 \
-                     WHERE id = ?1",
-                    params![connector_id, error_msg, now],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "connector.send_failed",
-                    &json!({
-                        "approvalId": approval_id,
-                        "connectorId": connector_id,
-                    }),
-                )?;
+                if withdrawn > 0 {
+                    tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' \
+                         WHERE approval_id = ?1 AND status IN ('pending', 'approved')",
+                        [approval_id],
+                    )?;
+                }
                 Ok(())
             })
         })

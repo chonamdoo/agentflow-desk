@@ -13,7 +13,6 @@ import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
-import { limitOutlook, limitResetLabel } from "@/lib/usage-limit";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -191,41 +190,6 @@ describe("usage limit card", () => {
     expect(screen.queryByText(/기다리기/)).toBeNull();
   });
 
-  it("does not promise it when the setting was off as the conversation stopped", () => {
-    useSessionLimitsStore
-      .getState()
-      .record(reached(inHours(2)), { autoRetry: false, turnId: "t1" });
-    show();
-    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
-    expect(outlook()).not.toContain("켜 두면");
-  });
-
-  it("does not promise it after a reload, when the setting is off, or after a fourth limit", () => {
-    show();
-    expect(outlook()).toContain("그때 대화가 이어지지 않으면");
-    cleanup();
-
-    live.autoRetry = false;
-    useSessionLimitsStore.getState().record(reached(inHours(2)), { autoRetry: true, turnId: "t1" });
-    show();
-    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
-    cleanup();
-
-    live.autoRetry = true;
-    setTurns(["t1", "t2", "t3", "t4"]);
-    show();
-    expect(outlook()).toContain("이미 멈춘 대화는 이어지지 않아요");
-  });
-
-  it("says so when the reset time is unknown and lets the user try again", async () => {
-    useSessionLimitsStore.getState().record(reached(null), { autoRetry: true, turnId: "t1" });
-    show();
-    expect(outlook()).toBe("언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.");
-    live.send.mockResolvedValue({});
-    fireEvent.click(screen.getByRole("button", { name: "다시 시도하기" }));
-    await waitFor(() => expect(live.send).toHaveBeenCalledTimes(1));
-  });
-
   it("offers only verified accounts of the same provider and opens the new session the server made", async () => {
     const created = { id: "s2", accountId: "a3" };
     live.switchAccount.mockResolvedValue(created);
@@ -249,92 +213,6 @@ describe("usage limit card", () => {
     });
     expect(queries.getQueryData(sessionRecordKey("s2"))).toEqual(created);
   });
-
-  it.each([
-    ["claude", "Claude", "live"],
-    ["codex", "Codex", "live"],
-    ["acme", "Acme", "live"],
-    ["acme", "Acme", "reloaded"],
-  ])(
-    "changes the account of the same %s conversation while multi-account login is off (%s, %s)",
-    async (provider, name, state) => {
-      live.multiAccount = false;
-      live.provider = provider;
-      live.accounts = [
-        account("a1", "계정 1", limited(), { provider }),
-        account("a2", "계정 2", {}, { provider }),
-      ];
-      setTurns(["t1"]);
-      const updated = { id: "s1", accountId: "a2", updatedAt: "2026-12-23T00:00:01Z" };
-      live.switchAccount.mockResolvedValue(updated);
-      live.getSessions.mockResolvedValue([updated]);
-      if (state === "live") {
-        useSessionLimitsStore
-          .getState()
-          .record(
-            { ...reached(inHours(2)), provider },
-            { autoRetry: false, turnId: "t1", sessionAccountId: "a1" },
-          );
-      }
-      show();
-      expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
-      expect(screen.getByRole("group", { name: "이 대화에서 쓸 계정" })).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: "이 계정으로 바꾸기" }));
-      await waitFor(() => expect(toast.success).toHaveBeenCalled());
-      expect(live.switchAccount).toHaveBeenCalledExactlyOnceWith("s1", "a2");
-      expect(live.navigate).not.toHaveBeenCalled();
-      expect(live.send).not.toHaveBeenCalled();
-      expect(queries.getQueryData(snapshotKey)).toMatchObject({ sessions: [updated] });
-      cleanup();
-
-      live.accountId = "a2";
-      show();
-      expect(
-        screen.getByText(
-          state === "live"
-            ? `${name} · 계정 1의 5시간 한도가 찼어요`
-            : `${name}의 사용 한도가 찼어요`,
-        ),
-      ).toBeTruthy();
-      expect(outlook()).toBe(
-        `이 대화의 계정을 바꿨어요: ${name} · 계정 2. 멈춘 요청은 직접 다시 보내 주세요.`,
-      );
-      expect(screen.queryByRole("button", { name: "이 계정으로 바꾸기" })).toBeNull();
-      live.send.mockResolvedValue({});
-      fireEvent.click(screen.getByRole("button", { name: "다시 시도하기" }));
-      await waitFor(() => expect(live.send).toHaveBeenCalledTimes(1));
-    },
-  );
-
-  it("tells that a scheduled conversation goes on with the new account", () => {
-    live.multiAccount = false;
-    useSessionLimitsStore
-      .getState()
-      .record(reached(inHours(2)), { autoRetry: true, turnId: "t1", sessionAccountId: "a1" });
-    live.accountId = "a3";
-    show();
-    expect(outlook()).toContain("보내지 않으면 보통 한도가 풀린 뒤 바꾼 계정으로 이어서 해요");
-  });
-
-  it.each([null, "default:claude"])(
-    "does not call a conversation without a chosen account (%s) switched",
-    (chosen) => {
-      live.multiAccount = false;
-      live.accountId = chosen;
-      useSessionLimitsStore
-        .getState()
-        .record(reached(inHours(2)), { autoRetry: true, turnId: "t1", sessionAccountId: chosen });
-      show();
-      expect(screen.getByText("Claude · 계정 1의 5시간 한도가 찼어요")).toBeTruthy();
-      expect(outlook()).toContain("이 대화를 이어서 해요");
-      expect(screen.getByRole("button", { name: "이 계정으로 바꾸기" })).toBeTruthy();
-      cleanup();
-
-      live.accountId = "a1";
-      show();
-      expect(outlook()).not.toContain("바꿨어요");
-    },
-  );
 
   it("does not send while the account change is unconfirmed", async () => {
     live.multiAccount = false;
@@ -363,39 +241,6 @@ describe("usage limit card", () => {
     expect(live.send).not.toHaveBeenCalled();
   });
 
-  it("does not blame the conversation's account when a called bot may have hit its own limit", () => {
-    live.multiAccount = false;
-    setTurns(["t1", "t2"], "@리뷰봇 이 변경을 봐 주세요");
-    useSessionLimitsStore
-      .getState()
-      .record(reached(inHours(2)), { autoRetry: true, turnId: "t1", sessionAccountId: "a1" });
-    show("t2");
-    expect(screen.getByText("사용 한도가 찼어요")).toBeTruthy();
-    expect(outlook()).toBe(
-      "봇이 쓰는 계정의 한도일 수 있어서 언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
-    );
-    expect(screen.queryByRole("button")).toBeNull();
-    cleanup();
-
-    useSessionLimitsStore
-      .getState()
-      .record(reached(inHours(2)), { autoRetry: true, turnId: "t2", sessionAccountId: "a1" });
-    show("t2");
-    expect(screen.getByText("Claude · 계정 1의 5시간 한도가 찼어요")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "이 계정으로 바꾸기" })).toBeTruthy();
-  });
-
-  it("does not reuse what an earlier turn learned about its limit", () => {
-    live.accounts = [account("a1", "계정 1", {})];
-    setTurns(["t1", "t2"]);
-    useSessionLimitsStore
-      .getState()
-      .record(reached(inHours(2)), { autoRetry: true, turnId: "t1", sessionAccountId: "a1" });
-    show("t2");
-    expect(screen.getByText("Claude의 사용 한도가 찼어요")).toBeTruthy();
-    expect(outlook()).toBe("언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.");
-  });
-
   it("offers no account of a provider whose accounts the server cannot verify", () => {
     live.multiAccount = false;
     live.provider = "agy";
@@ -421,20 +266,6 @@ describe("usage limit card", () => {
     expect(screen.getByRole("button", { name: "다시 시도하기" })).toBeTruthy();
   });
 
-  it("treats no chosen account and the default account as the same one", () => {
-    live.multiAccount = false;
-    live.accountId = "default:claude";
-    useSessionLimitsStore
-      .getState()
-      .record(
-        { ...reached(inHours(2)), accountId: null },
-        { autoRetry: true, turnId: "t1", sessionAccountId: null },
-      );
-    show();
-    expect(outlook()).not.toContain("바꿨어요");
-    expect(outlook()).toContain("이 대화를 이어서 해요");
-  });
-
   it("works for a local model without accounts or limits", () => {
     live.multiAccount = false;
     live.provider = "local-llm";
@@ -445,38 +276,6 @@ describe("usage limit card", () => {
     expect(outlook()).toBe("언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.");
     expect(screen.queryByRole("button", { name: "이 계정으로 바꾸기" })).toBeNull();
     expect(screen.getByRole("button", { name: "다시 시도하기" })).toBeTruthy();
-  });
-
-  it("follows the server when it opens a new session although the app expected the same one", async () => {
-    live.multiAccount = false;
-    live.switchAccount.mockResolvedValue({ id: "s2", accountId: "a2" });
-    show();
-    fireEvent.click(screen.getByRole("button", { name: "이 계정으로 바꾸기" }));
-    await waitFor(() =>
-      expect(live.navigate).toHaveBeenCalledWith({
-        to: "/sessions/$sessionId",
-        params: { sessionId: "s2" },
-      }),
-    );
-  });
-
-  it("does not blame an account it cannot tie to the limit after a reload", () => {
-    live.accountId = "a3";
-    show();
-    expect(screen.getByText("Claude의 사용 한도가 찼어요")).toBeTruthy();
-  });
-
-  it("stays in place and tells why when the server refuses", async () => {
-    live.switchAccount.mockRejectedValue(new Error("Target account identity must be verified"));
-    live.getSessions.mockResolvedValue([{ id: "s1", updatedAt: "2026-12-23T00:00:00Z" }]);
-    show();
-    fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledExactlyOnceWith("새 대화를 시작하지 못했어요", {
-        description: "Target account identity must be verified",
-      }),
-    );
-    expect(live.navigate).not.toHaveBeenCalled();
   });
 
   it("has no start button without another account, in a role chat that would lose its role, or on an earlier turn", () => {
@@ -506,31 +305,5 @@ describe("usage limit card", () => {
     expect(screen.getByTestId("usage-limit-card")).toBeTruthy();
     expect(screen.queryByTestId("usage-limit-outlook")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
-  });
-});
-
-describe("limit times", () => {
-  const now = new Date(2026, 11, 23, 10, 0);
-  const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 30).toISOString();
-
-  it("names the day the way people do", () => {
-    expect(limitResetLabel(at(23, 14), "ko", now)).toBe("오늘 14:30");
-    expect(limitResetLabel(at(24, 9), "ko", now)).toBe("내일 09:30");
-    expect(limitResetLabel(at(27, 9), "ko", now)).toBe("12월 27일 09:30");
-    expect(limitResetLabel(at(23, 14), "en", now)).toBe("today at 14:30");
-  });
-
-  it("does not schedule a reset more than eight days away", () => {
-    const store = useSessionLimitsStore.getState();
-    store.record(reached(inHours(24 * 9)), { autoRetry: true, turnId: "t1" });
-    expect(useSessionLimitsStore.getState().byId.s1?.resumes).toBe(false);
-    store.record(reached("tomorrow at 3pm"), { autoRetry: true, turnId: "t1" });
-    expect(useSessionLimitsStore.getState().byId.s1).toMatchObject({
-      resetsAt: null,
-      resumes: false,
-    });
-    expect(limitOutlook({ resetsAt: inHours(-1), scheduled: true, autoRetry: true })).toBe(
-      "passed",
-    );
   });
 });

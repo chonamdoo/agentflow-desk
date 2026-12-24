@@ -569,6 +569,9 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
     if let Some(scope) = caller.session_tool_scope() {
         let names = scope.tools();
         if let Some(tools) = payload["tools"].as_array_mut() {
+            if scope == crate::work_items::SessionMcpScope::WorkTask {
+                tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
+            }
             tools.retain(|entry| {
                 entry["name"]
                     .as_str()
@@ -1693,7 +1696,18 @@ async fn handle_tool_call(
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
-            if let Some(work_item_res) =
+            if let McpCaller::ScopedToken { session_id, .. } = caller
+                && caller.session_tool_scope()
+                    == Some(crate::work_items::SessionMcpScope::WorkTask)
+                && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
+            {
+                mutated = true;
+                crate::orchestration::pm_work_tools::execute_work_task_tool(
+                    tool, &args, session_id, ctx.db,
+                )
+                .await
+                .map(McpToolOutput::structured)
+            } else if let Some(work_item_res) =
                 crate::work_items::execute_mcp_work_items_tool(tool, &args, caller, ctx.db).await
             {
                 match work_item_res {

@@ -21,6 +21,34 @@ function stubPut(reply: unknown) {
   return calls;
 }
 
+describe("provider binding list over HTTP", () => {
+  it("reads every binding when one name is unknown to this web build", async () => {
+    const binding = (bindingId: string, harness: string) => ({
+      bindingId,
+      harness,
+      model: "default",
+      authMode: "none",
+      vaultRef: null,
+      endpoint: null,
+      adapter: null,
+      accountId: null,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          bindings: [binding("b-known", "codex"), binding("b-unknown", "never-heard-of")],
+        }),
+      ),
+    );
+    const listed = await createHttpClient("http://desk").listProviderBindings();
+    expect(listed.map((item) => [item.bindingId, item.harness])).toEqual([
+      ["b-known", "codex"],
+      ["b-unknown", "never-heard-of"],
+    ]);
+  });
+});
+
 describe("provider binding save over HTTP", () => {
   it("parses the server's flat save response and drops affectedBots", async () => {
     stubPut({
