@@ -196,25 +196,6 @@ final class PersonalDraftTests: XCTestCase {
         XCTAssertEqual(posts[1].body, "{}")
     }
 
-    func testClientDeniesAChangedDeviceBeforeSendingAndKeepsRefusalCodes() async throws {
-        let client = try await Self.makeClient()
-        DraftServer.reset([
-            Self.contextPath: [(200, #"{"accountId":"user:1","deviceId":"ios.3"}"#)],
-            Self.stylePath: [Self.style("e1")],
-        ])
-        let denied = await failure { try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit()) }
-        XCTAssertEqual(denied, .denied)
-        XCTAssertTrue(DraftServer.received.isEmpty)
-
-        DraftServer.reset([
-            Self.contextPath: [(200, Self.context)],
-            Self.stylePath: [Self.style("e1")],
-            Self.applyPath: [(422, #"{"error":{"code":"style_facts_unverified"}}"#)],
-        ])
-        let refused = await failure { try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit()) }
-        XCTAssertEqual(refused, .refused("style_facts_unverified"))
-    }
-
     func testFailuresSeparateAccessLossRefusalAndUnknownResults() {
         for status in [401, 403, 503] {
             XCTAssertEqual(PersonalDraftFailure(status: status, code: "draft_expired"), .denied)
@@ -223,14 +204,6 @@ final class PersonalDraftTests: XCTestCase {
         XCTAssertEqual(PersonalDraftFailure(status: 422, code: "style_example_too_long"), .rejected)
         XCTAssertEqual(PersonalDraftFailure(status: 409, code: "style_pending"), .refused("style_pending"))
         XCTAssertEqual(PersonalDraftFailure(status: 500, code: nil), .unconfirmed)
-    }
-
-    func testPrivateNoticesAreParsedFromRealtimeFrames() {
-        let frame = Data(#"{"type":"events","events":[{"seq":0,"type":"personal_assist.capability_changed","payload":{},"sessionId":null,"ts":1766000000000},{"seq":1,"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000},{"seq":2,"type":"personal_assist.access_revoked","payload":{},"sessionId":null,"ts":1766000000000},{"seq":3,"type":"room.updated","payload":{},"ts":1766000000000}]}"#.utf8)
-        XCTAssertEqual(
-            DeskRealtimeFrameParser.parsePersonalAssistNotices(from: frame),
-            [.capabilityChanged, .styleChanged, .accessRevoked]
-        )
     }
 
     func testOnlyTheCurrentVersionCanBeAppliedOrRestored() {

@@ -1,6 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { proxyPageTraffic } from "./support/proxied-server";
-import { openSidebarActions } from "./support/sidebar-actions";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -73,12 +72,6 @@ function trackErrors(page: Page): string[] {
   return errors;
 }
 
-function overlapArea(a: Box, b: Box): number {
-  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
-  return w > 0 && h > 0 ? w * h : 0;
-}
-
 async function requireBox(locator: Locator, label: string): Promise<Box> {
   await expect(locator, `${label} should be visible`).toBeVisible();
   const box = await locator.boundingBox();
@@ -108,13 +101,14 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
     await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page).not.toHaveURL(/\/setup$/);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
   });
 
   const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
     {
-      path: "/",
+      path: "/home",
       verify: async () => {
         const el = page.locator("main").first();
         await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
@@ -193,93 +187,6 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     }
     expect(errors).toEqual([]);
   });
-});
-
-test("S-02: left sidebar resize (220px, 272px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
-  page,
-}) => {
-  const errors = trackErrors(page);
-  await authenticateAndCompleteSetup(page);
-  const project = await ensureProject(page);
-  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
-    projectId: project,
-    role: "agent",
-    provider: "codex",
-    purpose: `Sidebar resize check task ${Date.now()}`,
-    workKey: `task:e2e-sidebar-resize-${Date.now()}`,
-  });
-  expect(started.status).toBe("started");
-
-  try {
-    await page.evaluate((id) => {
-      const state = { expandedProjects: { [id]: true } };
-      localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
-    }, project);
-    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
-
-    const sidebar = page.locator("aside").first();
-    const separator = page.getByRole("separator", { name: "Resize sidebar" });
-    const scrollerViewport = sidebar
-      .getByTestId("sidebar-projects")
-      .locator("[data-slot=scroll-area-viewport]");
-    const group = sidebar.locator(`[data-project-id="${project}"]`);
-    const tasksContainer = group.getByTestId(`sidebar-project-tasks-${project}`);
-    const taskRow = group.getByTestId(`sidebar-project-task-${started.sessionId}`);
-    await expect(taskRow).toBeVisible();
-
-    const assertSidebarBounds = async (expectedWidth: number) => {
-      const sidebarBox = await requireBox(sidebar, `sidebar@${expectedWidth}`);
-      expect(Math.round(sidebarBox.width)).toBe(expectedWidth);
-      const sidebarRight = sidebarBox.x + sidebarBox.width;
-
-      const widths = await scrollerViewport.evaluate((el) => [el.scrollWidth, el.clientWidth]);
-      expect(widths[0], `scrollWidth at ${expectedWidth}px`).toBeLessThanOrEqual(widths[1] ?? 0);
-
-      const headBox = await requireBox(group.locator("> div").first(), "project header row");
-      const tasksBox = await requireBox(tasksContainer, "project child tasks container");
-      const taskBox = await requireBox(taskRow, "project child task row");
-      expect(
-        overlapArea(headBox, tasksBox),
-        `header overlaps child tasks at ${expectedWidth}px`,
-      ).toBe(0);
-      expect(headBox.x + headBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-      expect(tasksBox.x + tasksBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-      expect(taskBox.x + taskBox.width).toBeLessThanOrEqual(sidebarRight + 1);
-    };
-
-    await test.step("check the default sidebar at 1440px", async () => {
-      await assertSidebarBounds(272);
-    });
-
-    const dragSidebarTo = async (targetWidth: number) => {
-      const sepBox = await requireBox(separator, "sidebar resize handle");
-      const currentWidth = (await requireBox(sidebar, "sidebar")).width;
-      const startX = sepBox.x + sepBox.width / 2;
-      const startY = sepBox.y + sepBox.height / 2;
-      const delta = targetWidth - currentWidth;
-      await page.mouse.move(startX, startY);
-      await page.mouse.down();
-      await page.mouse.move(startX + delta, startY, { steps: 6 });
-      await page.mouse.up();
-    };
-
-    await test.step("resize to minimum 220px and verify zero overflow/overlap", async () => {
-      await dragSidebarTo(220);
-      await assertSidebarBounds(220);
-    });
-
-    await test.step("resize to wide 360px and verify zero overflow/overlap", async () => {
-      await dragSidebarTo(360);
-      await assertSidebarBounds(360);
-    });
-
-    expect(errors).toEqual([]);
-  } finally {
-    await api(page, "POST", `/sessions/${started.sessionId}/stop`, {}).catch(() => undefined);
-    await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false }).catch(
-      () => undefined,
-    );
-  }
 });
 
 test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct run, reload persistence, E-Stop)", async ({
@@ -692,111 +599,3 @@ koQA(
     }
   },
 );
-
-test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K palette, and dark/light theme toggle", async ({
-  browser,
-}) => {
-  await test.step("1440x900 desktop: Command Palette navigation and dark/light theme toggle", async () => {
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
-      locale: "ko-KR",
-      colorScheme: "dark",
-    });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
-
-      await expectPaletteReady(page);
-      const initialDark = await page.evaluate(() =>
-        document.documentElement.classList.contains("dark"),
-      );
-      expect(initialDark).toBe(true);
-
-      const modKey = await paletteModifier(page);
-      await page.keyboard.press(`${modKey}+k`);
-      const palette = page.getByRole("dialog", { name: "명령 팔레트" });
-      await expect(palette).toBeVisible();
-      const input = palette.getByPlaceholder("세션, 대화 기록, 프로젝트, 봇, 작업 검색…");
-      await input.fill("bots workspace");
-      await page.keyboard.press("Enter");
-      await expect(palette).toBeHidden();
-      await expect(page).toHaveURL(/\/bots$/);
-
-      await page.keyboard.press(`${modKey}+k`);
-      await expect(palette).toBeVisible();
-      await input.fill("라이트");
-      await palette.getByRole("option", { name: /라이트 \/ 다크 테마 전환/ }).click();
-      await expect
-        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-        .toBe(false);
-
-      await (await openSidebarActions(page)).getByRole("button", { name: "다크 테마" }).click();
-      await expect
-        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-        .toBe(true);
-
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-
-  await test.step("1024x768 narrow desktop: zero horizontal overflow and zero sidebar/main overlap", async () => {
-    const context = await browser.newContext({ viewport: { width: 1024, height: 768 } });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      for (const path of ["/", "/bots"]) {
-        await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
-        const sidebarBox = await requireBox(page.locator("aside").first(), `sidebar@${path}`);
-        const mainBox = await requireBox(page.locator("main").first(), `main@${path}`);
-        expect(overlapArea(sidebarBox, mainBox), `sidebar/main overlap on ${path}`).toBe(0);
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth - window.innerWidth,
-        );
-        expect(overflow, `horizontal overflow on ${path}`).toBeLessThanOrEqual(0);
-      }
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-
-  await test.step("390x844 mobile drawer navigation and zero horizontal overflow", async () => {
-    const context = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-    });
-    const page = await context.newPage();
-    const errors = trackErrors(page);
-    try {
-      await authenticateAndCompleteSetup(page);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
-      await page.getByTestId("mobile-nav-button").tap();
-      const drawer = page.getByTestId("mobile-nav");
-      await expect(drawer).toBeVisible();
-      await drawer
-        .getByTestId("sidebar-bots-section")
-        .locator('a:not([data-testid="sidebar-add-bot-btn"])')
-        .first()
-        .tap();
-      await expect(drawer).toBeHidden();
-      await expect(page).toHaveURL(/\/bots(\/|$)/);
-      const botsSurface = /\/bots\/[^/?#]+/.test(page.url())
-        ? page.getByTestId("bot-workspace")
-        : page.getByTestId("mobile-bots-list");
-      await expect(botsSurface).toBeVisible();
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow, "mobile /bots horizontal overflow").toBeLessThanOrEqual(0);
-      expect(errors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-});

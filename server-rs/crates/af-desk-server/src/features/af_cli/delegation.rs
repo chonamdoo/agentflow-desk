@@ -992,7 +992,9 @@ fn stop_block_cause(
         StopEnforceError::Denied(PolicyDenyReason::ReadOnlyUnavailable) => {
             "프로바이더가 읽기 전용 실행을 지원하지 않아"
         }
-        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => "대상 경로가 보호 경로라",
+        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => {
+            "대상 폴더가 보호하는 폴더이거나 실제 위치를 확인할 수 없어"
+        }
         StopEnforceError::StateUnavailable(db_err) => {
             crate::policy_shadow::log_stop_state_unavailable(db_err);
             "정지 상태를 확인하지 못해"

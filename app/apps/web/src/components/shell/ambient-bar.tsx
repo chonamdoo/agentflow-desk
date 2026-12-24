@@ -11,7 +11,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
   Activity,
-  AlertCircle,
   AlertTriangle,
   ArrowUpDown,
   ChevronDown,
@@ -19,6 +18,7 @@ import {
   Monitor,
   Search,
   Shield,
+  ShieldCheck,
   Square,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -212,7 +212,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
             data-testid="ambient-needs-you"
             className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
           >
-            <AlertCircle className="size-3 shrink-0" />
+            <ShieldCheck className="size-3 shrink-0" />
             <span>{t("ambient.needsYou", { count: confirmCount })}</span>
           </Link>
         )}
@@ -773,7 +773,7 @@ export function AmbientStatusFooter({
         )}
         style={openInboxCount > 0 ? { color: "var(--needs)" } : undefined}
       >
-        {openInboxCount > 0 && <AlertCircle className="size-3 shrink-0" />}
+        {openInboxCount > 0 && <ShieldCheck className="size-3 shrink-0" />}
         <span className="tabular-nums">
           {t("ambient.confirmCompact", { count: openInboxCount })}
         </span>

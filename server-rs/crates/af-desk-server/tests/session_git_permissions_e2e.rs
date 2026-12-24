@@ -770,6 +770,12 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
     git(&own_nested, &["config", "user.name", "Test"]);
     git(&own_nested, &["config", "user.email", "test@example.com"]);
     commit_file(&own_nested, "tracked.txt");
+    let in_plain = plain.join("derived");
+    let folder = in_plain.to_str().expect("path");
+    git(
+        &desk.work,
+        &["worktree", "add", "-q", "-b", "derived", folder],
+    );
     let (project_a, project_b) = (desk.project_a.clone(), desk.project_b.clone());
     for (what, caller, project, folder) in [
         ("own worktree", &only_b, &project_b, &outside),
@@ -778,6 +784,12 @@ async fn an_allowed_session_never_changes_another_projects_repository() {
             &only_b,
             &project_b,
             &inside_a,
+        ),
+        (
+            "own worktree inside a project without git",
+            &only_b,
+            &project_b,
+            &in_plain,
         ),
         ("own subfolder", &only_b, &project_b, &inside_b),
         (

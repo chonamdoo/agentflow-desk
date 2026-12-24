@@ -815,7 +815,7 @@ const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
-    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+    if crate::policy_shadow::is_forbidden_config_filename(rel_path)
         || af_policy::is_protected_write_target(rel_path, &[])
     {
         return true;
@@ -824,14 +824,13 @@ fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if af_protocol::policy::is_forbidden_config_filename(seg) {
+        if crate::policy_shadow::is_forbidden_config_filename(seg) {
             return true;
         }
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
-        ) {
+        if matches!(lower.as_str(), ".ssh" | ".gnupg" | ".aws")
+            || crate::swarm_scope_core::PROTECTED_ROOT_DIRS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -1041,6 +1040,28 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     chunks
 }
 
+fn numstat_rename_readings(path: &str) -> impl Iterator<Item = (String, String)> {
+    let sides = path.split_once(" => ");
+    let braced = sides.and_then(|(left, right)| {
+        let (prefix, old) = left.rsplit_once('{')?;
+        let (new, suffix) = right.split_once('}')?;
+        let join = |name: &str| {
+            format!("{prefix}{name}{suffix}")
+                .replace("//", "/")
+                .trim_start_matches('/')
+                .to_string()
+        };
+        Some((join(old), join(new)))
+    });
+    let plain = sides.map(|(old, new)| {
+        (
+            old.trim_matches('"').to_string(),
+            new.trim_matches('"').to_string(),
+        )
+    });
+    [braced, plain].into_iter().flatten()
+}
+
 fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
     let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
@@ -1050,25 +1071,29 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
             continue;
         };
         let binary = add.trim() == "-" && del.trim() == "-";
-        let clean_path = path
-            .rsplit_once(" => ")
-            .map(|(_, rhs)| rhs.trim_end_matches('}'))
-            .unwrap_or(path);
-        let matched = patches
-            .iter()
-            .find(|(p, _, _)| p == path || p == clean_path);
+        let renamed = numstat_rename_readings(path).find(|(_, new)| {
+            patches
+                .iter()
+                .any(|(p, _, change)| p == new && *change == "rename")
+        });
+        let new_path = renamed.as_ref().map_or(path, |(_, new)| new.as_str());
+        let matched = patches.iter().find(|(p, _, _)| p == new_path);
         let (patch, change) = match matched {
             Some((_, sec, ch)) => (sec.clone(), *ch),
             None => (String::new(), "modify"),
         };
-        files.push(json!({
-            "path": path,
+        let mut file = json!({
+            "path": new_path,
             "change": change,
             "additions": add.parse::<u64>().unwrap_or(0),
             "deletions": del.parse::<u64>().unwrap_or(0),
             "binary": binary,
             "patch": patch
-        }));
+        });
+        if let Some((old, _)) = &renamed {
+            file["previousPath"] = json!(old);
+        }
+        files.push(file);
     }
     files
 }
@@ -1096,6 +1121,43 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
         patch.push('\n');
     }
     (patch, lines.len())
+}
+
+fn with_file_header(path: &str, change: &str, patch: String) -> String {
+    let (mut offset, mut old_header, mut plain_header) = (0, None, None);
+    for line in patch
+        .split_inclusive('\n')
+        .take_while(|line| !line.starts_with("@@"))
+    {
+        if line.starts_with("diff --git ") {
+            return patch;
+        }
+        if line.starts_with("+++ ") {
+            plain_header = plain_header.or(old_header);
+        }
+        old_header = line.starts_with("--- ").then_some(offset);
+        offset += line.len();
+    }
+    let mut out = format!("diff --git a/{path} b/{path}\n");
+    if plain_header.is_none() {
+        let old = if change == "add" {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{path}")
+        };
+        let new = if change == "delete" {
+            "/dev/null".to_string()
+        } else {
+            format!("b/{path}")
+        };
+        out.push_str(&format!("--- {old}\n+++ {new}\n"));
+    }
+    let body = &patch[plain_header.unwrap_or(0)..];
+    if body.is_empty() {
+        out.pop();
+    }
+    out.push_str(body);
+    out
 }
 
 fn applied_diff_file(record: &Value) -> Option<Value> {
@@ -1142,7 +1204,7 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
         None => return None,
     };
     Some(json!({
-        "path": path, "change": change, "patch": patch,
+        "path": path, "change": change, "patch": with_file_header(path, change, patch),
         "additions": additions, "deletions": deletions, "binary": binary,
     }))
 }
@@ -2356,23 +2418,27 @@ async fn handle_harness_qa_evidence(
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/harness-progress" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
-        let res = run_db(ctx.db, |db| db.list_harness_progress()).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut runs = db.list_harness_progress(scope.allowed_in(db)?.as_deref())?;
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut runs)?;
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            runs.retain(|run| {
+                let project_id = run.get("projectId").and_then(Value::as_str);
+                project_filter
+                    .as_deref()
+                    .is_none_or(|wanted| scope.allows_requested(Some(wanted), project_id, &aliases))
+                    && provider_filter
+                        .as_deref()
+                        .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
+            });
+            Ok(runs)
+        })
+        .await;
         return Some(match res {
-            Ok(runs) => {
-                let filtered: Vec<Value> = runs
-                    .into_iter()
-                    .filter(|r| {
-                        let pid_ok = project_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("projectId").and_then(Value::as_str) == Some(p));
-                        let prov_ok = provider_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("provider").and_then(Value::as_str) == Some(p));
-                        pid_ok && prov_ok
-                    })
-                    .collect();
+            Ok(filtered) => {
                 let count = filtered.len();
                 json_response_opts(
                     StatusCode::OK,
@@ -2398,7 +2464,16 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_harness_progress(&rid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
+            found.pop().ok_or_else(|| DbError::NotFound {
+                code: "harness_progress_not_found",
+                message: format!("Harness progress not found for run {rid}"),
+            })
+        })
+        .await;
         return Some(match res {
             Ok(snapshot) => {
                 json_response_opts(StatusCode::OK, &snapshot, ctx.csp_host, ctx.skip_csp)
@@ -2424,11 +2499,15 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
                 db.list_qa_evidence(
-                    pid.as_deref(),
+                    pid.as_deref().filter(|_| !scope.is_restricted()),
                     rid.as_deref(),
                     lyr.as_deref(),
-                    scope.project_filter(db)?,
+                    |project_id| {
+                        !scope.is_restricted()
+                            || scope.allows_requested(pid.as_deref(), Some(project_id), &aliases)
+                    },
                 )
             })
             .await;
@@ -2633,6 +2712,37 @@ async fn handle_harness_qa_evidence(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sensitive_untracked_path_tests {
+    use super::is_sensitive_untracked_git_status_path;
+    use crate::providers::registered_descriptors;
+
+    #[test]
+    fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {
+        for descriptor in registered_descriptors() {
+            for name in descriptor.credential_file_names() {
+                assert!(is_sensitive_untracked_git_status_path(name), "{name}");
+                assert!(!is_sensitive_untracked_git_status_path(&format!(
+                    "src/{name}.md"
+                )));
+            }
+            for dir in descriptor.settings_dirs() {
+                for hidden in [
+                    format!("{dir}/notes.md"),
+                    format!("sub/{}/notes.md", dir.to_ascii_uppercase()),
+                ] {
+                    assert!(is_sensitive_untracked_git_status_path(&hidden), "{hidden}");
+                }
+                let visible = format!("src/{}/notes.md", dir.trim_start_matches('.'));
+                assert!(
+                    !is_sensitive_untracked_git_status_path(&visible),
+                    "{visible}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3042,5 +3152,75 @@ mod workbench_subpath_tests {
         let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
         assert_eq!(capped.len(), 2);
         assert!(is_truncated);
+    }
+}
+
+#[cfg(test)]
+mod applied_diff_header_tests {
+    use super::applied_diff_file;
+    use serde_json::json;
+
+    #[test]
+    fn recorded_patches_are_served_as_exactly_one_file_diff() {
+        let hunk = "@@ -1 +1 @@\n-a\n+b\n";
+        let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank = format!("\n{git}");
+        let index = format!("Index: x\n===\n{git}");
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank_plain = format!("\n{plain}");
+        let mail_plain =
+            format!("From 0123 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{plain}");
+        let mut wrong = Vec::new();
+        for (action, path, patch, expected) in [
+            (
+                "edit",
+                "src/a.rs",
+                Some(hunk),
+                format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{hunk}"),
+            ),
+            (
+                "add",
+                "empty.txt",
+                None,
+                "diff --git a/empty.txt b/empty.txt\n--- /dev/null\n+++ b/empty.txt".to_string(),
+            ),
+            (
+                "delete",
+                "old.txt",
+                Some("@@ -1 +0,0 @@\n-a\n"),
+                "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+                    .to_string(),
+            ),
+            (
+                "rename",
+                "my dir/\"q\".txt",
+                Some(""),
+                "diff --git a/my dir/\"q\".txt b/my dir/\"q\".txt\n--- a/my dir/\"q\".txt\n+++ b/my dir/\"q\".txt"
+                    .to_string(),
+            ),
+            (
+                "edit",
+                "x.png",
+                Some("Binary files a/x.png and b/x.png differ\n"),
+                "diff --git a/x.png b/x.png\n--- a/x.png\n+++ b/x.png\nBinary files a/x.png and b/x.png differ\n"
+                    .to_string(),
+            ),
+            ("edit", "x", Some(git), git.to_string()),
+            ("edit", "x", Some(plain), git.to_string()),
+            ("edit", "x", Some(&blank), blank.clone()),
+            ("edit", "x", Some(&index), index.clone()),
+            ("edit", "x", Some(&blank_plain), git.to_string()),
+            ("edit", "x", Some(&mail_plain), git.to_string()),
+        ] {
+            let mut record = json!({"path": path, "action": action, "state": "applied"});
+            if let Some(patch) = patch {
+                record["patch"] = json!(patch);
+            }
+            let file = applied_diff_file(&record).expect("applied record");
+            if file["patch"] != expected {
+                wrong.push((patch.map(str::to_owned), file["patch"].clone()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

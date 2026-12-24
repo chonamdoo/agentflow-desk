@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
 use af_desk_db::{DbError, DeskDb};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::routes_batch1::run_db;
@@ -10,13 +11,23 @@ pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
 
 /// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnWake {
     pub grant: WakeGrant,
     pub user_turn_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl TurnWake {
+    pub(crate) fn encode(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    pub(crate) fn decode(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoleTarget {
     Orchestrator,
     Pm(String),
@@ -49,7 +60,7 @@ impl RoleTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeProvenance {
     User,
     TransitionNotice,
@@ -78,7 +89,7 @@ pub enum WakeOrigin<'a> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeGrant {
     home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
     target: RoleTarget,
@@ -428,7 +439,11 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
                 project_paused: false,
                 requested_provider: &session.provider,
                 requested_model: session.model.as_deref(),
-                requested_account: session.account_id.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    db,
+                    &session.provider,
+                    session.account_id.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
@@ -471,7 +486,11 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
                 project_paused: false,
                 requested_provider: &session.provider,
                 requested_model: session.model.as_deref(),
-                requested_account: session.account_id.as_deref(),
+                requested_account: crate::policy_shadow::precheck_account(
+                    &shadow_db,
+                    &session.provider,
+                    session.account_id.as_deref(),
+                ),
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_target: None,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -17,6 +17,7 @@ use crate::providers::drivers::{
     frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
     json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
+use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
@@ -24,7 +25,7 @@ use crate::providers::{
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
     SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::{
     CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
@@ -34,6 +35,8 @@ use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
     expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
+use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const FIRST_VERSION_REPORTING_SESSION_COST_TOTAL: &str = "2.1.277";
 
@@ -340,9 +343,12 @@ mod auto_mode_fallback {
         }
         replaced.then(|| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: spawn.input.clone(),
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
+                login_guard: spawn.login_guard,
+                settings_at: spawn.settings_at,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1056,13 +1062,15 @@ pub use auto_mode_fallback::{
 /// Adapter implementation for the `claude` (Claude Code) provider CLI.
 pub struct ClaudeAdapter;
 
+const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
+
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "claude",
-        aliases: &["claude-code"],
+        id: REGISTRATION.id,
+        aliases: REGISTRATION.aliases,
         binary_name: "claude",
-        display_name: "Claude",
+        display_name: REGISTRATION.display_name,
         setup: SetupSpec {
             label: "Claude Code",
             subtitle: "Anthropic 구독 CLI",
@@ -1079,12 +1087,23 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,
+        limit_scope: REGISTRATION.limit_scope,
+        min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
             user_dir: ".claude",
             file_name: "CLAUDE.md",
@@ -1092,7 +1111,12 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         config_root: Some(ConfigRootSpec {
             dir: ".claude",
+            write_root: ConfigWriteRoot::Claude,
             blocked_files: &[".credentials.json"],
+        }),
+        login_store: None,
+        login_dir_rule: LoginDirRule::Argv(|args, run| {
+            crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
@@ -1107,6 +1131,7 @@ impl ProviderAdapter for ClaudeAdapter {
         },
         turn: TurnSpec {
             startup_timeout: StartupTimeout::Standard,
+            output: TurnOutput::Stream(StreamDialect::ClaudeStreamJson),
         },
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
@@ -1116,13 +1141,28 @@ impl ProviderAdapter for ClaudeAdapter {
             af_coding_delegation: true,
             text_only_one_shot: true,
             supports_isolated_bot_resume: false,
+            supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
-            usage_mode: UsageMode::PerTurnDelta,
+            usage_mode: REGISTRATION.usage_mode,
+            usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_tool_approval: true,
+            interactive_question: true,
+            subagent_stop: true,
+            history_hide: false,
+            hooks: true,
+            skill_switches: true,
+            cli_memory: crate::providers::CliMemory::AutoSaves {
+                turn_off: turn_off_claude_auto_memory,
+            },
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".claude/skills"),
+            override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
         cli_update: CliUpdateSpec {
-            managed_local_cli: true,
+            managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
@@ -1135,6 +1175,7 @@ impl ProviderAdapter for ClaudeAdapter {
     };
 }
 
+const CLAUDE_AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 const CLAUDE_READ_ONLY_SESSION_TOOLS: &str = "Read,Grep,Glob";
 const CLAUDE_READ_ONLY_BOT_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
 const CLAUDE_BOT_WORKSPACE_WRITE_TOOLS: &str = "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch";
@@ -1171,6 +1212,63 @@ fn claude_abs_dir_glob_rule(tool: &str, dir: &Path) -> Option<String> {
         format!("//{trimmed}")
     };
     Some(format!("{tool}({prefixed}/**)"))
+}
+
+fn turn_off_claude_auto_memory(transport: &mut TurnTransport) -> Result<(), ProviderError> {
+    let TurnTransport::OneShotCli { spawn, .. } = transport else {
+        return Err(crate::providers::cli_memory_not_off());
+    };
+    let account_env = AccountRuntimeEnv {
+        env: spawn.env.clone(),
+        env_remove: spawn.env_remove.clone(),
+    };
+    let inherited = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let config_dir = super::claude_isolation::resolve_effective_claude_config_dir_with(
+        &account_env,
+        inherited.as_deref(),
+        isolated_bin_dir_from_env().is_some(),
+    )?
+    .or_else(|| {
+        spawn
+            .env
+            .get("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .map(|home| home.join(".claude"))
+    })
+    .ok_or_else(crate::providers::cli_memory_not_off)?;
+    let mut config_dirs = vec![config_dir.clone()];
+    if let Ok(resolved) = std::fs::canonicalize(&config_dir)
+        && resolved != config_dir
+    {
+        config_dirs.push(resolved);
+    }
+    let deny_rules = config_dirs
+        .iter()
+        .flat_map(|dir| {
+            ["Read", "Edit", "Write"]
+                .map(|tool| format!("{tool}(/{}/**)", dir.join("projects").display()))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let known = claude_option_value_at(&spawn.args, "--disallowedTools")
+        .and_then(|at| spawn.args.get_mut(at));
+    match known {
+        Some(rules) => {
+            rules.push(',');
+            rules.push_str(&deny_rules);
+        }
+        None => spawn
+            .args
+            .extend(["--disallowedTools".to_string(), deny_rules]),
+    }
+    spawn
+        .env_remove
+        .retain(|key| key != CLAUDE_AUTO_MEMORY_OFF_ENV);
+    spawn
+        .env
+        .insert(CLAUDE_AUTO_MEMORY_OFF_ENV.to_string(), "1".to_string());
+    Ok(())
 }
 
 fn claude_protected_name_deny_rules(dir: &Path) -> Vec<String> {
@@ -1269,14 +1367,27 @@ impl PermissionMapping for ClaudeAdapter {
     }
 }
 
+fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
+    let mut at = 0;
+    while at + 1 < args.len() {
+        if args[at] == option {
+            return Some(at + 1);
+        }
+        let skips_value = matches!(
+            args[at].as_str(),
+            "--append-system-prompt" | "--resume" | "--model" | "--effort"
+        );
+        at += if skips_value { 2 } else { 1 };
+    }
+    None
+}
+
 fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     if extra_tools.is_empty() {
         return;
     }
-    if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
-        && idx + 1 < args.len()
-    {
-        let mut existing: Vec<String> = args[idx + 1]
+    if let Some(at) = claude_option_value_at(args, "--allowedTools") {
+        let mut existing: Vec<String> = args[at]
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1287,7 +1398,7 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
                 existing.push(tool.clone());
             }
         }
-        args[idx + 1] = existing.join(",");
+        args[at] = existing.join(",");
     } else {
         args.push("--allowedTools".to_string());
         args.push(extra_tools.join(","));
@@ -1375,9 +1486,6 @@ impl ClaudeAdapter {
             && request.permission.policy() == TurnPermissionPolicy::Supervised
             && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
-        if !supervised_stdio {
-            args.push(framed_prompt.clone());
-        }
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -1387,19 +1495,22 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan.as_ref() {
+        let settings = match isolation_plan.as_ref() {
+            Some(plan) => Some(plan.settings_json.clone()),
+            None => supervised_stdio.then(|| {
+                serde_json::json!({
+                    "permissions": {
+                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                    }
+                })
+                .to_string()
+            }),
+        };
+        let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
-            args.push(plan.settings_json.clone());
-        } else if supervised_stdio {
-            let ask_settings = serde_json::json!({
-                "permissions": {
-                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                }
-            })
-            .to_string();
-            args.push("--settings".to_string());
-            args.push(ask_settings);
-        }
+            args.push(settings);
+            args.len() - 1
+        });
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1552,10 +1663,9 @@ impl ClaudeAdapter {
                 allowed_rules.push("WebFetch".to_string());
             }
             if request.permission.profile() == ToolProfile::NoTools
-                && let Some(idx) = args.iter().position(|arg| arg == "--tools")
-                && idx + 1 < args.len()
+                && let Some(at) = claude_option_value_at(&args, "--tools")
             {
-                let mut existing: Vec<String> = args[idx + 1]
+                let mut existing: Vec<String> = args[at]
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1566,7 +1676,7 @@ impl ClaudeAdapter {
                         existing.push(tool.clone());
                     }
                 }
-                args[idx + 1] = existing.join(",");
+                args[at] = existing.join(",");
             }
             append_claude_allowed_tools(&mut args, &allowed_rules);
         }
@@ -1574,7 +1684,8 @@ impl ClaudeAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                     && let Some(config_path) = &wi.mcp_config_path
                 {
                     append_claude_mcp_attachment(
@@ -1737,9 +1848,16 @@ impl ClaudeAdapter {
         }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: (!supervised_stdio).then_some(framed_prompt),
                 args,
                 env,
                 env_remove,
+                login_guard: LoginDirGuard::for_turn(
+                    SupportedProvider::Claude,
+                    request.isolation,
+                    isolation_plan.is_some(),
+                ),
+                settings_at,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2617,14 +2735,16 @@ mod tests {
     fn sample_claude_auto_transport() -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some("hello".to_string()),
                 args: vec![
                     "-p".to_string(),
-                    "hello".to_string(),
                     "--permission-mode".to_string(),
                     "auto".to_string(),
                 ],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,
@@ -3150,7 +3270,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+    fn claude_prompt_is_delivered_once_by_stdin() {
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
@@ -3265,8 +3385,9 @@ mod tests {
                         "{label}"
                     );
                 } else {
-                    assert_eq!(argv_deliveries, 1, "{label}: {args:?}");
-                    assert_eq!(args[1], framed, "{label}: {args:?}");
+                    assert_eq!(argv_deliveries, 0, "{label}: {args:?}");
+                    assert_eq!(spawn.input.as_ref(), Some(&framed), "{label}: {args:?}");
+                    assert_eq!(args[1], "--output-format", "{label}: {args:?}");
                     assert!(interactive_control.is_none(), "{label}");
                     assert!(
                         !args
@@ -3316,6 +3437,86 @@ mod tests {
             .spawn_spec()
             .args
             .clone()
+    }
+
+    #[test]
+    fn only_a_known_cli_memory_can_be_turned_off_and_existing_rules_stay() {
+        use crate::providers::{CliMemory, ProcessSpec, SupportedProvider, TurnTransport};
+        let transport = |args: &[&str]| TurnTransport::OneShotCli {
+            spawn: ProcessSpec {
+                input: None,
+                args: args.iter().map(ToString::to_string).collect(),
+                env: std::collections::BTreeMap::from([(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/nonexistent/profile".to_string(),
+                )]),
+                env_remove: vec!["CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string()],
+                login_guard: Default::default(),
+                settings_at: None,
+            },
+            dialect: super::StreamDialect::ClaudeStreamJson,
+            startup_timeout: super::StartupTimeout::Standard,
+            interactive_control: None,
+        };
+        let rules = "Read(//nonexistent/profile/projects/**),\
+                     Edit(//nonexistent/profile/projects/**),\
+                     Write(//nonexistent/profile/projects/**)";
+        let memory = SupportedProvider::Claude
+            .descriptor()
+            .capabilities
+            .cli_memory;
+        for (before, after) in [
+            (
+                vec!["-p"],
+                vec!["-p".to_string(), "--disallowedTools".into(), rules.into()],
+            ),
+            (
+                vec!["--disallowedTools", "Edit(//work/.git)", "--no-chrome"],
+                vec![
+                    "--disallowedTools".to_string(),
+                    format!("Edit(//work/.git),{rules}"),
+                    "--no-chrome".into(),
+                ],
+            ),
+            (
+                vec!["--append-system-prompt", "--disallowedTools", "--no-chrome"],
+                vec![
+                    "--append-system-prompt".to_string(),
+                    "--disallowedTools".into(),
+                    "--no-chrome".into(),
+                    "--disallowedTools".into(),
+                    rules.into(),
+                ],
+            ),
+        ] {
+            let mut changed = transport(&before);
+            memory.turn_off(&mut changed).expect("memory off");
+            let TurnTransport::OneShotCli { spawn, .. } = &changed else {
+                panic!("one-shot transport");
+            };
+            assert_eq!(spawn.args, after);
+            assert_eq!(spawn.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
+            assert!(spawn.env_remove.is_empty());
+
+            let mut same = transport(&before);
+            CliMemory::NeverSaves
+                .turn_off(&mut same)
+                .expect("nothing to turn off");
+            assert_eq!(same, transport(&before));
+            let refused = CliMemory::Unknown.turn_off(&mut same).unwrap_err();
+            assert_eq!(refused.code(), "capability_unavailable");
+        }
+    }
+
+    #[test]
+    fn an_option_value_that_reads_like_an_option_is_skipped() {
+        let mut args = Vec::new();
+        for flag in ["--append-system-prompt", "--resume", "--model", "--effort"] {
+            args.extend([flag.to_string(), "--tools".to_string()]);
+        }
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), None);
+        args.extend(["--tools".to_string(), "Read".to_string()]);
+        assert_eq!(super::claude_option_value_at(&args, "--tools"), Some(9));
     }
 
     #[test]

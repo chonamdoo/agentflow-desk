@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
+#[path = "support/material_input.rs"]
+mod material_input;
+
 const TOKEN: &str = "project-materials-e2e-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
