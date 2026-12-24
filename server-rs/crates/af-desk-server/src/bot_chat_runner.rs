@@ -12962,7 +12962,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
-                 [ \"$last\" != - ] || last=$(/bin/cat)\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"BLOCK_HEAD\"*)\n\
                      printf 'call:BLOCK_HEAD\\n' >> \"{}\"\n\
@@ -13215,7 +13215,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
-                 [ \"$last\" != - ] || last=$(/bin/cat)\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"NEXT_OK\"*)\n\
                      printf 'call:NEXT\\n' >> \"{}\"\n\

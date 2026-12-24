@@ -88,9 +88,9 @@ import sys
 from pathlib import Path
 
 if sys.argv[-1] == "-":
-    sys.argv[-1] = sys.stdin.read()
+    sys.argv[-1] = (sys.stdin.read() or sys.exit('fake cli: empty input'))
 elif "-p" in sys.argv and "--input-format" not in sys.argv:
-    sys.argv.insert(sys.argv.index("-p") + 1, sys.stdin.read())
+    sys.argv.insert(sys.argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 args = sys.argv[1:]
 instructions = ""
 mcp_servers = {{}}

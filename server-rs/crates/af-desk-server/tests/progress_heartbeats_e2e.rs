@@ -144,7 +144,7 @@ fn write_slow_mock_provider(path: &Path) {
         path,
         format!(
             r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 set -eu
 for arg do prompt=$arg; done
 /bin/sleep 0.11

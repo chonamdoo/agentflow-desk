@@ -280,3 +280,32 @@ async fn phone_messages_reach_the_provider_as_written() {
     fx.server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn fake_cli_input_reading_lines_match() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let marker = concat!("[ -p /dev/", "stdin ]");
+    let expected = r#"if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi"#;
+    let mut pending = vec![crate_root.join("src"), crate_root.join("tests")];
+    let mut lines = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path)
+                .expect("source")
+                .replace("\\\"", "\"");
+            for line in source.lines().filter(|line| line.contains(marker)) {
+                assert!(line.contains(expected), "{}: {line}", path.display());
+                lines += 1;
+            }
+        }
+    }
+    assert!(lines > 100, "{lines}");
+}

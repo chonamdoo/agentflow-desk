@@ -36,7 +36,7 @@ import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
 if "-p" in argv and "--input-format" not in argv:
-    argv.insert(argv.index("-p") + 1, sys.stdin.read())
+    argv.insert(argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
 servers = {}
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -118,7 +118,7 @@ for i, arg in enumerate(argv):
     if arg in ("--resume", "resume") and i + 1 < len(argv):
         resume_sid = argv[i + 1]
         break
-stdin_prompt = sys.stdin.read() if "acp" not in argv and "exec" in argv and "-" in argv else ""
+stdin_prompt = (sys.stdin.read() or sys.exit('fake cli: empty input')) if "acp" not in argv and "exec" in argv and "-" in argv else ""
 record = {
     "argv": argv,
     "servers": sorted(servers),

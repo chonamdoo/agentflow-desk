@@ -19,7 +19,7 @@ const TOKEN: &str = "policy-autonomy-e2e-token-0123456789";
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FAKE_PROVIDER_SCRIPT: &str = r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 MCP_JSON=""
 PREV=""
 for arg in "$@"; do
@@ -1259,7 +1259,7 @@ async fn b1_mobile_followup_usage_limit_auto_retry_preserves_narrowed_grant() {
     let b1_cli = fx.root.join("fake-b1-provider.sh");
     let b1_script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
 printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
 USER_FRAME=''
@@ -1603,7 +1603,7 @@ async fn m4_queued_turn_provenance_persists_in_db_and_narrows_when_missing() {
     let slow_cli = fx.root.join("fake-m4-provider.sh");
     let slow_script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
 printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
 case "$*" in
@@ -2069,7 +2069,7 @@ async fn f3_resume_recovery_room_queue_steer_and_prefix_delete() {
     let room_cli = fx.root.join("fake-f3-room-provider.sh");
     let room_script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
 printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
 case "$*" in
@@ -2624,7 +2624,7 @@ async fn room_queue_endpoint_owner_queue_and_steer_record_their_grants_with_the_
     let room_cli = fx.root.join("fake-c3-room-provider.sh");
     let room_script = format!(
         r#"#!/bin/sh
-if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) shift; set -- -p "$(/bin/cat)" "$@" ;; *" exec "*" - ") afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$(/bin/cat)" ;; esac; fi
+if [ -p /dev/stdin ]; then case " $* " in *--input-format*) ;; " -p "*) afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; shift; set -- -p "$afi" "$@" ;; *" exec "*" - ") afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi" ;; esac; fi
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
 case "$ARGS_FLAT" in
   *'[User Message] C3_ROOM_OWNER_QUEUED '*) record='{root}/owner.args' ;;
