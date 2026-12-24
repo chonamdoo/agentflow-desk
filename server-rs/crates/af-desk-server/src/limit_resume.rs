@@ -104,7 +104,7 @@ enum Attempt {
 
 enum WorkPlace {
     Chat,
-    Paused,
+    Stopped,
     Full,
     Admitted(WorkSessionSlot),
 }
@@ -205,8 +205,8 @@ async fn find_work_place(
     let Some(task) = task else {
         return Ok(WorkPlace::Chat);
     };
-    if task.pause().is_some() {
-        return Ok(WorkPlace::Paused);
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&runtime.data_dir)) {
+        return Ok(WorkPlace::Stopped);
     }
     let backend = DeskPmBackend::new(
         Arc::clone(&runtime.db),
@@ -258,7 +258,7 @@ async fn resume(runtime: &AutomationRuntime, reservation: &LimitResumeReservatio
     let slot = match find_work_place(runtime, &reservation.session_id).await {
         Ok(WorkPlace::Chat) => None,
         Ok(WorkPlace::Admitted(slot)) => Some(slot),
-        Ok(WorkPlace::Paused) => {
+        Ok(WorkPlace::Stopped) => {
             return close(runtime, reservation, LimitResumeReason::Stopped).await;
         }
         Ok(WorkPlace::Full) => return Attempt::Full,

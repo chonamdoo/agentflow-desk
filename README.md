@@ -124,7 +124,7 @@ sh tools/lint-diff.sh --staged
 
 ```sh
 python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel web test/bot-summary-format.test.ts
+python3 tools/dev-check.py --parallel web test/browser-viewport.test.ts
 python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py ios
 python3 tools/dev-check.py server --workspace
