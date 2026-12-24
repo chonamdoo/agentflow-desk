@@ -310,6 +310,16 @@ pub struct TranscriptPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionRecord,
+    pub threads: Vec<ThreadRecord>,
+    pub turns: Vec<TurnRecord>,
+    pub items: Vec<ItemRecord>,
+    pub queued_messages: Vec<QueuedMessageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotResponse {
     pub seq: i64,
     pub session: SessionRecord,

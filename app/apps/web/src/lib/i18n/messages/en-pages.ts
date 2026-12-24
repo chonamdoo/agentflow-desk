@@ -1709,6 +1709,7 @@ export const enPages = {
   "time.compareLastTurn": "as of its last turn, {ago}",
   "thread.work.step": "{count} step",
   "thread.work.steps": "{count} steps",
+  "thread.work.outputHidden": "Output hidden because it may contain secrets.",
   "status.skip.overlap": "Previous run still going",
   "status.skip.concurrency": "Concurrency cap reached",
   "status.skip.quiet_hours": "Inside quiet hours",
