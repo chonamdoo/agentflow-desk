@@ -117,6 +117,13 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
 }
 
+internal fun projectSessionBlockedText(reason: ProjectSessionComposerLockReason): String =
+    if (reason == ProjectSessionComposerLockReason.AUTH_EXPIRED) {
+        ConnectionExpiredNotice.MESSAGE_KO
+    } else {
+        projectSessionLockNoticeText(reason)
+    }
+
 @Composable
 fun ProjectSessionScreen(
     state: ProjectSessionUiState,
@@ -361,7 +368,7 @@ fun ProjectSessionScreen(
                     SessionQuestionCard(
                         userQuestion = userQuestion,
                         disabledReason = when {
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
+                            lockReason != null -> projectSessionBlockedText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
                             onAnswerQuestion == null ->
                                 projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)

@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.SessionToolApproval
@@ -91,7 +92,7 @@ internal fun toolApprovalBlockedReason(
     nowMs: Long,
     authExpired: Boolean = false,
 ): String = when {
-    authExpired -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.AUTH_EXPIRED)
+    authExpired -> ConnectionExpiredNotice.MESSAGE_KO
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."

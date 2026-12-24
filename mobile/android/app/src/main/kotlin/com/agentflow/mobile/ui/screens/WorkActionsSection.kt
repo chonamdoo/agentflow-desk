@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.ActionButtonState
@@ -31,7 +32,7 @@ import com.agentflow.mobile.domain.mvi.WorkActionAttempt
 import com.agentflow.mobile.domain.mvi.WorkActionWait
 
 internal fun workActionsBlockedReason(scope: String, offline: Boolean, authExpired: Boolean = false): String? = when {
-    authExpired -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    authExpired -> ConnectionExpiredNotice.MESSAGE_KO
     offline -> "연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요."
     !MobileScope.isMobileOwner(scope) -> "이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요."
     else -> null

@@ -7,11 +7,14 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.CreateOncallReproPlanDraft
 import com.agentflow.mobile.core.model.HostMode
@@ -94,11 +97,22 @@ class ConnectionExpiredFormTest {
         viewModel.updateQuickInput("매일 9시 점검")
         viewModel.refresh()
 
+        val bot = BotSummary(
+            botId = "bot-1",
+            slug = "bot-1",
+            displayName = "점검 봇",
+            role = "ops",
+            cardState = CardState.IDLE,
+            characterState = BotCharacterState.IDLE,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 1,
+        )
+
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 SchedulesScreen(
                     state = viewModel.state.value,
-                    bots = persistentListOf(),
+                    bots = persistentListOf(bot),
                     scope = MobileScope.MOBILE_STANDARD.wire,
                     estopActive = false,
                     hostMode = HostMode.NORMAL,

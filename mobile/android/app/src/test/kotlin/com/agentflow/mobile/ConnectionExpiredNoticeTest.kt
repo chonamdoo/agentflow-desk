@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -42,10 +43,14 @@ import com.agentflow.mobile.core.model.PersonalActionKind
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalAssistCapabilities
+import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.SessionQuestion
+import com.agentflow.mobile.core.model.SessionQuestionOption
+import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
@@ -283,6 +288,26 @@ class ConnectionExpiredNoticeTest {
                             provider = provider,
                         ),
                         inputText = "보낼 글",
+                        messages = persistentListOf(
+                            ProjectSessionMessage(
+                                "m-1",
+                                BotChatRole.ASSISTANT,
+                                "어디에 배포할까요?",
+                                createdAtEpochMs = 1L,
+                                userQuestion = SessionUserQuestion(
+                                    requestId = "r-1",
+                                    status = "in_progress",
+                                    questions = persistentListOf(
+                                        SessionQuestion(
+                                            id = "q-1",
+                                            question = "어디에 배포할까요?",
+                                            options = persistentListOf(SessionQuestionOption("o-1", "스테이징")),
+                                            allowFreeText = false,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
                         errorMessage = if (expired) "session_revoked" else null,
                     ),
                     scope = MobileScope.MOBILE_STANDARD.wire,
@@ -308,6 +333,7 @@ class ConnectionExpiredNoticeTest {
                 reconnects = 0
             }
             assertOneNotice(DRAFT_LOST)
+            compose.onAllNodesWithText(SHORT).assertCountEquals(1)
             compose.onAllNodesWithTag("composer-primary-action").assertCountEquals(0)
             compose.onNodeWithText("도구 승인 자리").assertIsDisplayed()
             compose.onAllNodesWithText("대화를 불러오지 못했습니다").assertCountEquals(0)

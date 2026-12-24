@@ -644,7 +644,7 @@ private fun StarterUsageExamplesBlock(
                     }
                     if (lockReason != null) {
                         Text(
-                            text = projectSessionLockNoticeText(lockReason),
+                            text = projectSessionBlockedText(lockReason),
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.fg3,
                         )
