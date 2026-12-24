@@ -18,7 +18,7 @@ return o};
 
 const browser = await chromium.launch({ headless: true });
 const open = async errors => {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, offline: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, offline: true, reducedMotion: 'reduce' });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(page0);
   await page.addStyleTag({ content: "*{transition:none!important;animation:none!important}" });
@@ -46,7 +46,7 @@ const screens = async ([device, light]) => {
     const bad = [];
     let count = 0;
     const dead = where => {
-      for (const e of document.querySelectorAll(".stage button:not([data-a]):not([disabled])")) bad.push(`${where} 반응 없는 단추 ${e.textContent.trim() || e.getAttribute("aria-label")}`);
+      for (const e of document.querySelectorAll(".stage button:not([data-a]):not([disabled])")) bad.push(`${where} 반응 없는 버튼 ${e.textContent.trim() || e.getAttribute("aria-label")}`);
     };
     const inspect = where => {
       count += 1;
@@ -59,6 +59,19 @@ const screens = async ([device, light]) => {
         const target = action.match(/^(?:go|view):(\w+)$/) || action.match(/^sheet:n_(\w+)$/);
         if (target && target[1] !== "chat" && !X[target[1]]) bad.push(`${where} 없는 화면 ${action}`);
       }
+      const top = frame.querySelector("[role=dialog]") || frame;
+      if (top.querySelectorAll(".b.p").length > 1) bad.push(`${where} 강조 버튼 둘 이상`);
+      for (const e of top.querySelectorAll(".note0 .b, .acts .b")) {
+        const range = document.createRange();
+        range.selectNodeContents(e);
+        const [text, box] = [range.getBoundingClientRect(), e.getBoundingClientRect()];
+        if (text.left < box.left || text.right > box.right) bad.push(`${where} 버튼 밖 글 ${e.textContent}`);
+        if (box.height > 48) bad.push(`${where} 큰 버튼 ${e.textContent}`);
+        if (e.closest(".note0") && box.width > frame.clientWidth / 2) bad.push(`${where} 큰 버튼 ${e.textContent}`);
+      }
+      const log = top.querySelector(".log:has(> .sxb)");
+      const last = log && [...log.querySelectorAll(".sxb .b")].pop();
+      if (last && S.at === "chat" && !S.pan && last.getBoundingClientRect().bottom > log.getBoundingClientRect().bottom) bad.push(`${where} 입력창에 가린 버튼 ${last.textContent}`);
       if (frame.querySelector('path[d="undefined"]')) bad.push(`${where} 없는 아이콘`);
       if (frame.querySelectorAll("[role=dialog],[role=alertdialog]").length > 1) bad.push(`${where} 창 겹침`);
       dead(where);
@@ -71,7 +84,7 @@ const screens = async ([device, light]) => {
     SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
     for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
     start(); S.sheet = "model"; draw(); inspect("모델 고르기");
-    const choices = root => [...root.querySelectorAll('[role=radio],[role=checkbox]')].filter(e => e.dataset.a.startsWith("ck:"));
+    const choices = root => [...root.querySelectorAll('[role=radio],[role=checkbox]')].filter(e => !e.disabled && e.dataset.a.startsWith("ck:"));
     const pick = where => {
       for (let n = 0; n < choices(document.querySelector(".f")).length; n += 1) {
         const before = choices(document.querySelector(".f"))[n];
@@ -83,6 +96,25 @@ const screens = async ([device, light]) => {
     };
     for (const id of Object.keys(X)) { start(); HD.view(id); draw(); pick(id); }
     SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; draw(); pick(x.t); });
+    const settled = e => ["aria-pressed", "aria-selected", "aria-current", "aria-checked"].some(k => ["true", "page"].includes(e.getAttribute(k)));
+    const press = (where, open) => {
+      open(); draw();
+      const buttons = () => [...(document.querySelector(".f [role=dialog]") || document.querySelector(".f")).querySelectorAll("button[data-a]")];
+      const total = buttons().length;
+      for (let n = 0; n < total; n += 1) {
+        open(); draw();
+        const e = buttons()[n];
+        if (!e || e.disabled || settled(e) || ["send", "sds", `go:${S.at}`, `pan:${S.pan}`].includes(e.dataset.a) || (S.at === "set" && e.dataset.a === "go:look")) continue;
+        const look = () => document.querySelector("#stage").innerHTML + document.querySelector("#msg")?.value;
+        const [before, name] = [look(), e.textContent.trim() || e.getAttribute("aria-label")];
+        e.click();
+        if (look() === before) bad.push(`${where} 눌러도 그대로 ${name} ${e.dataset.a}`);
+      }
+    };
+    if (!l) {
+      for (const id of Object.keys(X)) press(id, () => { start(); HD.view(id); });
+      SIT.forEach((x, n) => press(x.t, () => { HD.sxgo(n); S.dev = d; }));
+    }
     start(); HD.halt(1); HD.halt(1);
     if (!S.halt) bad.push("모두 멈추기를 두 번 누르면 다시 켜짐");
     start(); S.tab = "gal"; draw();
