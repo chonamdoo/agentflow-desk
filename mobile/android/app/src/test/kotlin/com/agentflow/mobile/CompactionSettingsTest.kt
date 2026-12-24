@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHasNoClickAction
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -28,6 +30,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ComposerUsage
@@ -153,7 +156,8 @@ class CompactionSettingsTest {
         val minimum = with(compose.density) { 44.dp.toPx() }
         val touch = compose.onNodeWithTag("compaction-idle-switch").fetchSemanticsNode().touchBoundsInRoot
         assertTrue("$touch", touch.width >= minimum && touch.height >= minimum)
-        compose.onNodeWithTag("compaction-idle-switch").assertIsOff().performClick()
+        compose.onNodeWithTag("compaction-idle-switch").assertIsOff()
+            .performTouchInput { click(Offset(center.x, center.y - 21.dp.toPx())) }
         awaitText("50% 이상. 이보다 적게 찬 대화는 그대로 둬요.")
         compose.onNodeWithTag("compaction-idle-switch").assertIsOn()
         compose.onNodeWithTag("compaction-idle-percent").performScrollTo().performClick()
