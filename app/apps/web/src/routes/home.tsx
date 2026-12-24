@@ -372,7 +372,7 @@ function ProjectResumePickerDialog({
                 placeholder={t("home.projectPickerSearchPlaceholder")}
                 aria-label={t("home.projectPickerSearchPlaceholder")}
                 data-testid="home-project-picker-search"
-                className="min-h-11 pl-9"
+                className="min-h-11 pl-[calc(var(--s7u)+var(--s1u))]"
               />
             </div>
             <div className="flex items-center justify-between text-xs text-[var(--fg3)]">
