@@ -406,10 +406,13 @@ network_access = true
             trusted_project_dirs(&trusted, &nested),
             [repo.clone(), nested.clone()]
         );
-        assert_eq!(trusted_project_dirs(&trusted, &linked), [linked.clone()]);
+        assert_eq!(
+            trusted_project_dirs(&trusted, &linked),
+            std::slice::from_ref(&linked)
+        );
         assert_eq!(
             trusted_project_dirs(&config(&nested, "trusted"), &nested),
-            [nested.clone()]
+            std::slice::from_ref(&nested)
         );
         for untrusted in [
             BTreeMap::new(),

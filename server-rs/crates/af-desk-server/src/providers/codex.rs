@@ -273,6 +273,11 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
+            cli_memory: crate::providers::CliMemory::NeverSaves,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
