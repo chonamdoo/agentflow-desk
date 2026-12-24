@@ -72,14 +72,14 @@ describe("af-compositions contracts", () => {
     ).toBe(false);
     const exactLimit = "a".repeat(AF_COMPOSITION_MAX_BYTES);
     expect(utf8ByteLength(exactLimit)).toBe(AF_COMPOSITION_MAX_BYTES);
-    expect(AfCheckCompositionRequest.safeParse({ project: "proj-1", yaml: exactLimit }).success).toBe(
-      true,
-    );
+    expect(
+      AfCheckCompositionRequest.safeParse({ project: "proj-1", yaml: exactLimit }).success,
+    ).toBe(true);
     const overLimit = "가".repeat(Math.floor(AF_COMPOSITION_MAX_BYTES / 3) + 1);
     expect(utf8ByteLength(overLimit)).toBeGreaterThan(AF_COMPOSITION_MAX_BYTES);
-    expect(AfCheckCompositionRequest.safeParse({ project: "proj-1", yaml: overLimit }).success).toBe(
-      false,
-    );
+    expect(
+      AfCheckCompositionRequest.safeParse({ project: "proj-1", yaml: overLimit }).success,
+    ).toBe(false);
   });
 
   it("round-trips list, detail, check, save, and delete payloads", () => {

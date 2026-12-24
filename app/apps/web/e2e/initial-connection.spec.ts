@@ -1,5 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
+import type { startE2eServer } from "./support/server";
 
 async function setup(
   page: Page,
@@ -33,7 +34,7 @@ for (const theme of ["light", "dark"] as const) {
   test(`wait for the first snapshot, then resume the requested screen in ${theme} mode`, async ({
     page,
   }, info) => {
-    const server = await startE2eServer({ useAfStub: true });
+    const server = await startProxiedServer({ useAfStub: true });
     try {
       await setup(page, server, theme);
       for (const [width, height] of [
@@ -45,11 +46,11 @@ for (const theme of ["light", "dark"] as const) {
         await page.setViewportSize({ width, height });
         const { promise, resolve } = Promise.withResolvers<void>();
         const requested = page.waitForRequest("**/api/snapshot*");
-        await page.route(
-          "**/api/snapshot*",
-          async (route) => {
+        server.onPageRequest(
+          "/api/snapshot",
+          async () => {
             await promise;
-            await route.continue();
+            return undefined;
           },
           { times: 1 },
         );
@@ -120,12 +121,13 @@ for (const theme of ["light", "dark"] as const) {
 }
 
 test("authentication failure goes to the existing sign-in notice", async ({ page }) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     await setup(page, server, "light");
-    await page.route("**/api/snapshot*", (route) =>
-      route.fulfill({ status: 401, json: { error: "unauthorized" } }),
-    );
+    server.onPageRequest("/api/snapshot", () => ({
+      status: 401,
+      json: { error: "unauthorized" },
+    }));
     await page.reload();
     await expect(page.getByTestId("unauthorized")).toBeVisible();
     await expect(page.getByTestId("initial-connection")).toHaveCount(0);
@@ -135,14 +137,14 @@ test("authentication failure goes to the existing sign-in notice", async ({ page
 });
 
 test("an unfinished setup proceeds to setup after the first snapshot", async ({ page }) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   const hold = Promise.withResolvers<void>();
   try {
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
+    server.onPageRequest(
+      "/api/snapshot",
+      async () => {
         await hold.promise;
-        await route.continue();
+        return undefined;
       },
       { times: 1 },
     );
@@ -158,16 +160,15 @@ test("an unfinished setup proceeds to setup after the first snapshot", async ({ 
 });
 
 test("a failed first read and its retry leave the workspace available", async ({ page }, info) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   const hold = Promise.withResolvers<void>();
   try {
     await setup(page, server, "light");
     let reads = 0;
-    await page.route("**/api/snapshot*", async (route) => {
-      if (++reads === 1)
-        return route.fulfill({ status: 503, json: { error: "temporarily unavailable" } });
+    server.onPageRequest("/api/snapshot", async () => {
+      if (++reads === 1) return { status: 503, json: { error: "temporarily unavailable" } };
       await hold.promise;
-      await route.continue();
+      return undefined;
     });
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
@@ -186,15 +187,15 @@ test("going offline while waiting leaves the connection screen", async ({
   page,
   context,
 }, info) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   const hold = Promise.withResolvers<void>();
   try {
     await setup(page, server, "light");
-    await page.route(
-      "**/api/snapshot*",
-      async (route) => {
+    server.onPageRequest(
+      "/api/snapshot",
+      async () => {
         await hold.promise;
-        await route.continue();
+        return undefined;
       },
       { times: 1 },
     );
