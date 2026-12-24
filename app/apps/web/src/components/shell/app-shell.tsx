@@ -128,7 +128,6 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
-  const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
   const togglePanel = useToggleRightPanel();
   const tab = useRouterState({
     select: (s) => {
@@ -136,17 +135,26 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
       return search.tab ?? (search.archived ? "work" : undefined);
     },
   });
+  const projectChatId =
+    (tab ?? "chat") === "chat" && pathname.replace(/\/$/, "") === `/projects/${params.projectId}`
+      ? params.projectId
+      : undefined;
+  const projectChat = useRoleSession("pm", projectChatId ?? null);
+  const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const hasSideChat = Boolean(
+    sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
+  );
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
   useEffect(() => {
-    layout.setActiveRightSessionId(sessionId ?? null);
-    layout.setShellSessionId(sessionId ?? null);
+    layout.setActiveRightSessionId(sideChatParentId ?? null);
+    layout.setShellSessionId(sideChatParentId ?? null);
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
     return () => layout.setShellSessionId(null);
   }, [
-    sessionId,
+    sideChatParentId,
     pathname,
     tab,
     routeProject,
@@ -169,7 +177,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
     sheetPanels: viewport.sheetPanels,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
+  const panel = sideChatParentId && (hasWorkbench || hasSideChat) ? sideChatParentId : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
