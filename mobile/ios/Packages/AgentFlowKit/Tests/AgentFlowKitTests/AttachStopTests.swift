@@ -4,6 +4,36 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+private final class AttachStopRefusalURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var status = 401
+
+    static func respond(status: Int) {
+        lock.lock()
+        self.status = status
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let status = Self.status
+        Self.lock.unlock()
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 final class AttachStopTests: XCTestCase {
     private func decode(_ json: String) throws -> AttachStopSnapshot {
         try JSONDecoder().decode(AttachStopSnapshot.self, from: Data(json.utf8))
@@ -110,6 +140,34 @@ final class AttachStopTests: XCTestCase {
         XCTAssertFalse(request(reloading: true).canRead)
         connection.requiresRepair = true
         XCTAssertFalse(request().canRead)
+    }
+
+    func testOnlyAnExpiredLoginAsksToSignInAgain() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AttachStopRefusalURLProtocol.self]
+        let api = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let profiles = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: api)
+        let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        let host = RemoteHostProfile(id: "a", label: "a", baseURL: url, scope: .standard)
+        try await profiles.saveProfile(host, bearerToken: "tok")
+        _ = try await profiles.selectProfile(id: host.id)
+        let client = WorkspaceClient(api: api, profiles: profiles, host: host)
+        let request = AttachStopRequest(
+            scope: DirectoryScope(ConnectionState(profiles: [host], activeProfileId: host.id)),
+            projectID: "p",
+            active: true,
+            reloading: false
+        )
+
+        AttachStopRefusalURLProtocol.respond(status: 401)
+        let expired = await AttachStopReader.read(request, client: client)
+        XCTAssertNil(expired.stops)
+        XCTAssertTrue(expired.unauthorized)
+
+        AttachStopRefusalURLProtocol.respond(status: 500)
+        let broken = await AttachStopReader.read(request, client: client)
+        XCTAssertNil(broken.stops)
+        XCTAssertFalse(broken.unauthorized)
     }
 
     func testNothingStoppedIsOnlySaidAfterTheAnswerArrives() throws {
