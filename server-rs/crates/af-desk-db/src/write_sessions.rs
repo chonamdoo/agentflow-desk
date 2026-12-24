@@ -1092,6 +1092,15 @@ pub(crate) fn session_login_on_conn(
     session_id: &str,
     provider: &str,
 ) -> Result<Option<Option<String>>, DbError> {
+    Ok(recorded_session_login_on_conn(conn, session_id, provider)?
+        .map(|login| login.filter(|account| !account.starts_with("default:"))))
+}
+
+fn recorded_session_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<Option<Option<String>>, DbError> {
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).ok();
     let account_of = |login: Value| login["accountId"].as_str().map(ToString::to_string);
     let flag = |key: String| {
@@ -5028,9 +5037,13 @@ impl DeskDb {
                     session_login_on_conn(tx, session_id, provider)?
                         .is_some_and(|used| used.as_deref() == account_id)
                         && tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns \
-                             WHERE session_id = ?1 AND status = 'completed')",
-                            [session_id],
+                            "SELECT EXISTS(SELECT 1 FROM turns t \
+                             WHERE t.session_id = ?1 AND t.status = 'completed' AND (\
+                             EXISTS(SELECT 1 FROM usage_ledger u WHERE u.session_id = ?1 \
+                             AND u.turn_id = t.id AND u.provider = ?2) \
+                             OR NOT EXISTS(SELECT 1 FROM usage_ledger u \
+                             WHERE u.session_id = ?1 AND u.turn_id = t.id)))",
+                            params![session_id, provider],
                             |row| row.get(0),
                         )?
                 }

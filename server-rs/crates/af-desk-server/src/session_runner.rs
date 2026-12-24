@@ -9610,6 +9610,13 @@ pub fn spawn_session_turn_with_provenance(
                             ) {
                                 return;
                             }
+                            if pre_err.code == "account_login_required" {
+                                let sid = session.id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.release_unproven_session_login(&sid, provider.id())
+                                })
+                                .await;
+                            }
                             fail_turn_and_notify(
                                 &db,
                                 &realtime,
