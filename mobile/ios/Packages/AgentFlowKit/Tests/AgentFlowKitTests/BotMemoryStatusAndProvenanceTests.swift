@@ -70,4 +70,88 @@ final class BotMemoryStatusAndProvenanceTests: XCTestCase {
         XCTAssertFalse(BotMemoryNoteStatus.forgotten.canForget)
         XCTAssertFalse(BotMemoryNoteStatus.revoked.canForget)
     }
+
+    func testActiveNotePastExpiresAtResolvesToExpiredInEffectiveStatusGraphAndFilter() {
+        let nowMs: Int64 = 1_800_000_000_000
+        let activeValid = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-valid",
+            title: "유효 기억",
+            body: "본문",
+            provenance: .verified,
+            status: .active,
+            expiresAt: nowMs + 60_000
+        )
+        let activeExpired = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-past",
+            title: "만료 지난 활성 기억",
+            body: "본문",
+            provenance: .verified,
+            status: .active,
+            expiresAt: nowMs - 1_000
+        )
+        let activeExactExpiry = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-exact",
+            title: "정각 만료 기억",
+            body: "본문",
+            provenance: .verified,
+            status: .active,
+            expiresAt: nowMs
+        )
+        let pending = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-pending",
+            title: "승인 대기 기억",
+            body: "본문",
+            provenance: .proposed,
+            status: .pending
+        )
+        let quarantined = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-quarantined",
+            title: "격리 기억",
+            body: "본문",
+            provenance: .proposed,
+            status: .quarantined,
+            sourceTaint: 1,
+            sourceRef: "web:ext"
+        )
+        let unknown = BotMemoryNote(
+            botId: "b1",
+            noteId: "n-unknown",
+            title: "미확인 상태",
+            body: "본문",
+            provenance: .unverified,
+            status: .unknown
+        )
+
+        XCTAssertEqual(activeValid.effectiveStatus(at: nowMs), .active)
+        XCTAssertEqual(activeExpired.effectiveStatus(at: nowMs), .expired)
+        XCTAssertEqual(activeExpired.effectiveStatus(at: nowMs).labelKo, "만료됨")
+        XCTAssertEqual(activeExactExpiry.effectiveStatus(at: nowMs), .expired)
+        XCTAssertEqual(pending.effectiveStatus(at: nowMs), .pending)
+        XCTAssertEqual(quarantined.effectiveStatus(at: nowMs), .quarantined)
+        XCTAssertEqual(unknown.effectiveStatus(at: nowMs), .unknown)
+
+        let graph = BotMemoryGraphSummary.build(
+            botId: "b1",
+            notes: [activeValid, activeExpired, activeExactExpiry, pending, quarantined, unknown],
+            pack: nil,
+            globalMemories: [],
+            auditEntries: [],
+            nowMillis: nowMs
+        )
+        XCTAssertEqual(graph.activeBotNoteCount, 1)
+        XCTAssertEqual(graph.proposedBotNoteCount, 1)
+        XCTAssertEqual(graph.quarantinedBotNoteCount, 1)
+        XCTAssertEqual(graph.inactiveBotNoteCount, 3)
+
+        XCTAssertEqual(graph.edges.first { $0.id == "bot:n-past" }?.injectionStateLabel, "만료됨(주입 차단)")
+        XCTAssertEqual(graph.edges.first { $0.id == "bot:n-quarantined" }?.injectionStateLabel, "격리됨(주입 차단)")
+        XCTAssertEqual(graph.edges.first { $0.id == "bot:n-quarantined" }?.tone, .refusal)
+        XCTAssertEqual(graph.edges.first { $0.id == "bot:n-pending" }?.injectionStateLabel, "승인 대기(미주입)")
+        XCTAssertEqual(graph.edges.first { $0.id == "bot:n-unknown" }?.injectionStateLabel, "상태 미확인(미주입)")
+    }
 }

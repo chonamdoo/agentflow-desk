@@ -11,10 +11,34 @@ import AppKit
 #endif
 
 final class AppUpdateAndComposerTests: XCTestCase {
-    func testReducerRejectsOtherProductReleaseAndDropsStaleResponse() {
+
+    func testReducerBlocksDuplicateChecksDropsLateAndNonCheckingResponsesAndRejectsTargetMismatch() {
         let reducer = AppUpdateReducer()
         let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
-        let firstCheck = reducer.reduce(state: AppUpdateState(installed: installed), intent: .check(isOnline: true))
+        let initial = AppUpdateState(installed: installed)
+
+        let unsolicitedMeta = OfficialReleaseMetadata(
+            productId: InstalledAppIdentity.iosProductId,
+            platform: InstalledAppIdentity.iosPlatform,
+            channel: .appStore,
+            latestVersion: "1.1.0",
+            summary: "Should be ignored while idle"
+        )
+        let ignoredWhileIdle = reducer.reduce(
+            state: initial,
+            intent: .received(.success(unsolicitedMeta), generation: 0)
+        )
+        XCTAssertEqual(ignoredWhileIdle.state.phase, .idle)
+
+        let firstCheck = reducer.reduce(state: initial, intent: .check(isOnline: true))
+        XCTAssertEqual(firstCheck.state.phase, .checking)
+        XCTAssertEqual(firstCheck.state.activeGeneration, 1)
+        XCTAssertEqual(firstCheck.effects, [.fetchRelease(installed: installed, generation: 1)])
+        XCTAssertFalse(firstCheck.state.canStartCheck)
+
+        let duplicateCheck = reducer.reduce(state: firstCheck.state, intent: .check(isOnline: true))
+        XCTAssertTrue(duplicateCheck.effects.isEmpty)
+        XCTAssertEqual(duplicateCheck.state.activeGeneration, 1)
 
         let serverPayload = OfficialReleaseMetadata(
             productId: "agentflow-desk",
@@ -33,6 +57,12 @@ final class AppUpdateAndComposerTests: XCTestCase {
         }
         XCTAssertFalse(mismatched.state.showsHomeNotice)
         XCTAssertFalse(mismatched.state.hasApplyGuideAction)
+
+        let duplicateDeliveryAfterError = reducer.reduce(
+            state: mismatched.state,
+            intent: .received(.success(unsolicitedMeta), generation: 1)
+        )
+        XCTAssertEqual(duplicateDeliveryAfterError.state.phase, mismatched.state.phase)
 
         let secondCheck = reducer.reduce(state: mismatched.state, intent: .check(isOnline: true))
         XCTAssertEqual(secondCheck.state.activeGeneration, 2)
@@ -68,5 +98,4 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let zero = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"observed","usedTokens":0,"usedPercent":0}"#.utf8))
         XCTAssertEqual(zero.percent, 0)
     }
-
 }

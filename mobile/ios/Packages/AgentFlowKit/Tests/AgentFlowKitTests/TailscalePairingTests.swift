@@ -25,6 +25,20 @@ final class TailscalePairingTests: XCTestCase {
         XCTAssertEqual(TailscaleAddressClassifier.classify(host: "desk.example.org"), .external)
     }
 
+    func testPairingUriParserRejectsInvalidOrCredentialMissingURIs() {
+        XCTAssertThrowsError(try PairingUriParser.parse("https://desk.tail.ts.net")) { error in
+            XCTAssertEqual(error as? PairingParseError, .unsupportedScheme("https"))
+        }
+
+        XCTAssertThrowsError(try PairingUriParser.parse("agentflow://pair?token=cds_abc")) { error in
+            XCTAssertEqual(error as? PairingParseError, .missingHost)
+        }
+
+        XCTAssertThrowsError(try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net")) { error in
+            XCTAssertEqual(error as? PairingParseError, .missingCredential)
+        }
+    }
+
     func testPairingUriParserRejectsExternalCleartextEndpointComponentsAndInvalidTemplates() {
         XCTAssertThrowsError(
             try PairingUriParser.parse("agentflow://pair?host=https://attacker.example&token=cds_abc")

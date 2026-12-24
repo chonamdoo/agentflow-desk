@@ -385,25 +385,110 @@ final class ConversationRecallTests: XCTestCase {
         )
     }
 
-    func testSessionSendBodyCarriesMessageIdMemoryExclusionAndQuoteReferenceOnly() throws {
-        let quote = QuoteRef(
-            sessionId: "sess-1",
-            itemId: "item-1",
-            contentRevision: 1,
-            contentSha256: String(repeating: "a", count: 64)
-        )
+    func testDecodeAndEncodeRecallWirePayloadsMatchRustContract() throws {
+        let searchJson = #"""
+        {
+          "query": "백업",
+          "hits": [
+            {
+              "sessionId": "sess-1",
+              "threadId": "sess-1",
+              "itemId": "item-1",
+              "anchorItemId": "item-1",
+              "kind": "user_message",
+              "speakerOrigin": "owner",
+              "projectId": "proj-1",
+              "visibilityScope": "private_session",
+              "snippet": "배포 전에는 반드시 마이그레이션 백업을 확인하세요.",
+              "createdAt": "2026-12-16T01:00:00Z"
+            }
+          ],
+          "nextCursor": "42"
+        }
+        """#
+        let decodedSearch = try JSONDecoder().decode(OwnerTranscriptSearchResponse.self, from: Data(searchJson.utf8))
+        XCTAssertEqual(decodedSearch.query, "백업")
+        XCTAssertEqual(decodedSearch.hits.count, 1)
+        XCTAssertEqual(decodedSearch.hits.first?.speakerOrigin, "owner")
+        XCTAssertEqual(decodedSearch.nextCursor, "42")
+
+        let source = sampleSource()
+        let quoteRefData = try JSONEncoder().encode(source.quoteRef)
+        let quoteRefObject = try XCTUnwrap(JSONSerialization.jsonObject(with: quoteRefData) as? [String: Any])
+        XCTAssertEqual(Set(quoteRefObject.keys), ["sessionId", "itemId", "contentRevision", "contentSha256"])
+        XCTAssertNil(quoteRefObject["text"])
+
+        let listJson = #"""
+        {
+          "items": [
+            {
+              "memoryId": "mem-1",
+              "approvedBy": "desktop_owner:local-human",
+              "sourceSessionId": "sess-1",
+              "sourceItemId": "item-1",
+              "contentRevision": 1,
+              "contentSha256": "\#(Self.sampleSha)",
+              "projectId": "proj-1",
+              "targetKind": "new_session",
+              "visibilityScope": "private_session",
+              "pinned": true,
+              "approvedAt": "2026-12-16T02:00:00Z",
+              "status": "active",
+              "supersedesId": null,
+              "statusReason": null,
+              "updatedAt": "2026-12-16T02:00:00Z"
+            }
+          ],
+          "nextSession": {
+            "memoryIds": ["mem-1"],
+            "skipped": [
+              { "memoryId": "mem-2", "reasonCode": "excluded_this_request" }
+            ],
+            "totalBytes": 512
+          }
+        }
+        """#
+        let decodedList = try JSONDecoder().decode(RecallMemoryListResponse.self, from: Data(listJson.utf8))
+        XCTAssertEqual(decodedList.items.first?.memoryId, "mem-1")
+        XCTAssertEqual(decodedList.items.first?.pinned, true)
+        XCTAssertEqual(decodedList.nextSession?.memoryIds, ["mem-1"])
+        XCTAssertEqual(decodedList.nextSession?.skipped.first?.reasonCode, "excluded_this_request")
+        XCTAssertEqual(decodedList.nextSession?.totalBytes, 512)
+
+        let auditJson = #"""
+        {
+          "items": [
+            {
+              "auditId": "aud-1",
+              "actor": "mobile:standard",
+              "action": "one_shot_quote",
+              "sourceSessionId": "sess-1",
+              "sourceItemId": "item-1",
+              "memoryId": null,
+              "targetSessionId": "sess-2",
+              "clientMessageId": "cmid-1",
+              "at": "2026-12-16T03:00:00Z",
+              "decision": "allow",
+              "reasonCode": null
+            }
+          ]
+        }
+        """#
+        let decodedAudit = try JSONDecoder().decode(RecallAuditListResponse.self, from: Data(auditJson.utf8))
+        XCTAssertEqual(decodedAudit.items.count, 1)
+        XCTAssertEqual(decodedAudit.items.first?.decision, "allow")
+
         let messageDto = SendSessionMessageRequestDTO(
             text: "적용해 주세요",
-            quoteRefs: [quote],
+            quoteRefs: [source.quoteRef],
             excludeMemoryIds: ["mem-2"],
             clientMessageId: "cmid-99"
         )
         let msgData = try JSONEncoder().encode(messageDto)
         let msgObject = try XCTUnwrap(JSONSerialization.jsonObject(with: msgData) as? [String: Any])
         XCTAssertEqual(msgObject["clientMessageId"] as? String, "cmid-99")
+        XCTAssertEqual((msgObject["quoteRefs"] as? [[String: Any]])?.count, 1)
         XCTAssertEqual(msgObject["excludeMemoryIds"] as? [String], ["mem-2"])
-        let quoteRefs = try XCTUnwrap(msgObject["quoteRefs"] as? [[String: Any]])
-        XCTAssertEqual(quoteRefs.map { Set($0.keys) }, [["sessionId", "itemId", "contentRevision", "contentSha256"]])
 
         let plainDto = SendSessionMessageRequestDTO(text: "일반 메시지")
         let plainData = try JSONEncoder().encode(plainDto)

@@ -73,6 +73,51 @@ final class WorkflowDelegationProgressTests: XCTestCase {
         return WorkspaceClient(api: apiClient, profiles: profileStore, host: profile)
     }
 
+    func testLegacySuccessHasNoVerificationClaim() throws {
+        let plainData = Data("""
+        {
+          "workflowRunId": "wfr_old_done",
+          "workflowId": "wf_1",
+          "botId": "bot_1",
+          "status": "SUCCEEDED",
+          "stepCount": 2,
+          "completedSteps": 2,
+          "currentStepIndex": 1
+        }
+        """.utf8)
+
+        let plainDto = try JSONDecoder().decode(WorkflowRunDTO.self, from: plainData)
+        let plainRun = DtoMapper.mapWorkflowRun(plainDto)
+
+        XCTAssertEqual(plainRun.status, .succeeded)
+        XCTAssertNil(plainRun.verifiedStepIndexes)
+        let plainLabel = workflowRunProgressLabel(plainRun)
+        XCTAssertEqual(plainLabel, "완료")
+        XCTAssertNotEqual(plainLabel, "코딩 검증 완료")
+
+        let emptyVerifiedData = Data("""
+        {
+          "workflowRunId": "wfr_unverified_done",
+          "workflowId": "wf_1",
+          "botId": "bot_1",
+          "status": "SUCCEEDED",
+          "stepCount": 2,
+          "completedSteps": 2,
+          "currentStepIndex": 1,
+          "verifiedStepIndexes": []
+        }
+        """.utf8)
+
+        let emptyVerifiedDto = try JSONDecoder().decode(WorkflowRunDTO.self, from: emptyVerifiedData)
+        let emptyVerifiedRun = DtoMapper.mapWorkflowRun(emptyVerifiedDto)
+
+        XCTAssertEqual(emptyVerifiedRun.status, .succeeded)
+        XCTAssertEqual(emptyVerifiedRun.verifiedStepIndexes, [])
+        let emptyVerifiedLabel = workflowRunProgressLabel(emptyVerifiedRun)
+        XCTAssertEqual(emptyVerifiedLabel, "기록상 완료 · 코딩 검증 미확인")
+        XCTAssertNotEqual(emptyVerifiedLabel, "코딩 검증 완료")
+    }
+
     func testRunHistoryRejectsForeignBot() async throws {
         let client = try await makeWorkspaceClient()
 
