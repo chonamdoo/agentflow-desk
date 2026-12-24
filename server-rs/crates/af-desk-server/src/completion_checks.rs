@@ -19,7 +19,7 @@ use af_desk_db::completion_checks::{
     can_session_run_checks, check_command_str, check_effective_timeout_sec, compute_commands_hash,
     read_project_completion_checks_setting, session_retry_choice,
 };
-use af_desk_db::models::{ProjectRecord, SessionRecord};
+use af_desk_db::models::{ProjectRecord, SessionRecord, serialize_session_record_value};
 use af_desk_db::project_config::{CHECK_MAX_TIMEOUT_SEC, diagnose_project_config};
 use af_desk_db::settings::{
     is_direct_api_runtime_id, is_provider_disabled, read_disabled_providers, read_settings_json,
@@ -515,6 +515,35 @@ pub fn show_approved_commands_on_db(
         eprintln!("completion_checks shown commands warning: {err}");
         session
     })
+}
+
+pub fn show_approved_commands_on_triage_start(
+    db: &DeskDb,
+    feature_enabled: bool,
+    data_dir: &Path,
+    result: &mut Value,
+) {
+    if !matches!(
+        result["start"]["status"].as_str(),
+        Some("started" | "queued")
+    ) {
+        return;
+    }
+    let Some(Ok(session)) = result["start"]["sessionId"]
+        .as_str()
+        .map(|id| db.get_session(id))
+    else {
+        return;
+    };
+    let shown = show_approved_commands_on_db(db, feature_enabled, data_dir, session);
+    let Ok(shown) = serialize_session_record_value(&shown) else {
+        return;
+    };
+    for path in ["/session", "/start/session"] {
+        if let Some(record) = result.pointer_mut(path) {
+            *record = shown.clone();
+        }
+    }
 }
 
 async fn refresh_shown_commands(env: &CheckEnv, session: &SessionRecord) {

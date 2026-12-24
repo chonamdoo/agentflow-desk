@@ -4603,6 +4603,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let turn_id_for_create = turn_id_ref.clone();
     let side_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let provider_update_side = Arc::clone(&ctx.state.provider_update);
+    let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
@@ -4666,6 +4667,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             &Value::Object(req_body),
             af_desk_db::UsageInitiatorKind::from_grant(side_actor_grant),
         )?;
+        let session = crate::completion_checks::show_approved_commands_on_db(
+            db,
+            checks_enabled,
+            &data_dir_side,
+            session,
+        );
         Ok((session, seq, registry))
     })
     .await;

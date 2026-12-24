@@ -2880,6 +2880,36 @@ async fn a_chat_shows_the_switch_only_while_the_owner_approves_the_commands() {
     chat.srv.set_test_completion_checks_enabled(true);
     let forked = chat.call(Method::POST, &fork, json!({})).await;
     assert_eq!(forked["session"]["checks"], expected, "{forked}");
+    let side = format!("/api/sessions/{session}/side-chat");
+    let aside = chat.call(Method::POST, &side, json!({})).await;
+    assert_eq!(aside["session"]["checks"], expected, "{aside}");
+
+    let unchosen = json!({
+        "commands": [{ "command": "true", "timeoutSec": 30 }],
+        "untilPass": true,
+        "maxRounds": 3
+    });
+    let report = "/api/automations/triage/report";
+    let mut issue = json!({ "projectId": chat.project, "issueNumber": 7, "title": "later" });
+    let waiting = chat.call(Method::POST, report, issue.clone()).await;
+    let accept = format!(
+        "/api/automations/triage/{}/accept",
+        waiting["item"]["id"].as_str().expect("inbox item")
+    );
+    let accepted = chat
+        .call(Method::POST, &accept, json!({ "provider": "claude" }))
+        .await;
+    assert_eq!(
+        accepted["start"]["session"]["checks"], unchosen,
+        "{accepted}"
+    );
+    issue["issueNumber"] = json!(8);
+    issue["policyAllowStart"] = json!(true);
+    issue["provider"] = json!("claude");
+    issue["startedBy"] = json!({ "kind": "user" });
+    let started = chat.call(Method::POST, report, issue).await;
+    assert_eq!(started["session"]["checks"], unchosen, "{started}");
+    assert_eq!(started["start"]["session"]["checks"], unchosen, "{started}");
     chat.srv.set_test_completion_checks_enabled(false);
     reconcile_on_boot(&chat.check_env()).await;
     let restarted = chat.db.get_session(&session).expect("session");

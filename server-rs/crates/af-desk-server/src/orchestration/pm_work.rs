@@ -388,8 +388,19 @@ impl WorkSupervisor {
         let first_message = first_message(task, &work, &snapshot.tasks);
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
+        let checks_enabled = crate::completion_checks::is_feature_enabled(&self.state);
+        let data_dir = self.data_dir.clone();
         let moved = match run_db(&self.db, move |db| {
-            db.start_pm_work_session(&task_id, &done_checks, &first_message)
+            let started = db.start_pm_work_session(&task_id, &done_checks, &first_message)?;
+            if let Some(Ok(session)) = started.session_id.as_deref().map(|id| db.get_session(id)) {
+                crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    session,
+                );
+            }
+            Ok(started)
         })
         .await
         {
