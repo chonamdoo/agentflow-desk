@@ -35,6 +35,7 @@ pub mod factory;
 pub mod features;
 pub mod file_line_check;
 pub mod git_env;
+pub(crate) mod github_remote;
 pub(crate) mod harness_issue_tool;
 pub mod hill_climb_runs;
 pub mod host_adopt;
