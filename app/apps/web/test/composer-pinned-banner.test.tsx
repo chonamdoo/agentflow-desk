@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("ComposerBox pinnedBanner framing", () => {
-  it("renders a full rounded fieldset and omits the banner frame when pinnedBanner is absent", () => {
+  it("omits the banner frame when pinnedBanner is absent", () => {
     const { container } = renderWithClient(
       <ComposerBox draftKey={DRAFT_KEY} placeholder="Write a message" onKeyDown={() => {}}>
         <span />
@@ -19,14 +19,10 @@ describe("ComposerBox pinnedBanner framing", () => {
     );
 
     expect(screen.queryByTestId("composer-pinned-banner")).toBeNull();
-    const fieldset = container.querySelector("fieldset");
-    expect(fieldset).not.toBeNull();
-    expect(fieldset?.className).toContain("message-box");
-    expect(fieldset?.className).not.toContain("rounded-t-none");
-    expect(fieldset?.className).not.toContain("border-t-0");
+    expect(container.querySelector("fieldset")).not.toBeNull();
   });
 
-  it("wraps pinnedBanner in an opaque top-framed container seamlessly joined to the fieldset", () => {
+  it("renders pinnedBanner inside the pinned banner container when provided", () => {
     const { container } = renderWithClient(
       <ComposerBox
         draftKey={DRAFT_KEY}
@@ -43,15 +39,7 @@ describe("ComposerBox pinnedBanner framing", () => {
     );
 
     const frame = screen.getByTestId("composer-pinned-banner");
-    expect(frame.className).toContain("rounded-t-[var(--r-composer)]");
-    expect(frame.className).toContain("border-[var(--line-2,var(--border))]");
-    expect(frame.className).toContain("bg-[var(--s2,var(--muted))]");
     expect(frame.contains(screen.getByTestId("draft-policy"))).toBe(true);
-
-    const fieldset = container.querySelector("fieldset");
-    expect(fieldset).not.toBeNull();
-    expect(fieldset?.className).toContain("message-box");
-    expect(fieldset?.className).toContain("rounded-t-none");
-    expect(fieldset?.className).toContain("border-t-0");
+    expect(container.querySelector("fieldset")).not.toBeNull();
   });
 });

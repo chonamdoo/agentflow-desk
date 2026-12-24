@@ -95,6 +95,7 @@ class SessionToolApprovalLiveTest {
         val all = mutableListOf<SessionToolApproval>()
         var refusal: ParityFailureException? = null
         var listFailure: ParityFailureException? = null
+        var historyFailure: ParityFailureException? = null
         val lostAnswers = ArrayDeque<CompletableDeferred<Unit>>()
 
         fun settle(id: String, status: String, decision: String? = null, reason: String? = null) {
@@ -110,6 +111,7 @@ class SessionToolApprovalLiveTest {
             val read = all.filter { it.sessionId == sessionId && (status == null || it.status == status) }
             slowReads.removeFirstOrNull()?.await()
             listFailure?.let { return Result.failure(it) }
+            historyFailure?.takeIf { status == null }?.let { return Result.failure(it) }
             return Result.success(read)
         }
 
@@ -368,6 +370,40 @@ class SessionToolApprovalLiveTest {
             setOf("다른 기기에서 Edit 실행을 거절했어요.", "답할 시간이 지나 Bash 요청이 자동으로 거절됐어요."),
             vm.state.value.approvalNotice.orEmpty().lines().toSet(),
         )
+    }
+
+    @Test
+    fun aRefusalIsStillToldWhenARefreshOvertakesTheReload() {
+        server.all += approval("a1", provider = "never-seen-provider")
+        openConversation()
+        server.refusal = ParityFailureException("action_hash_mismatch", "승인 대상이 변경됐습니다.", isConflict = true)
+        val slow = CompletableDeferred<Unit>()
+        server.slowReads += slow
+        vm.decideToolApproval(server.all.single(), "approve")
+        compose.waitForIdle()
+        announce()
+        slow.complete(Unit)
+        compose.waitForIdle()
+        assertEquals(listOf("a1"), shown())
+        assertEquals("승인 대상이 변경됐습니다.", vm.state.value.approvalsError)
+
+        announce()
+        assertNull(vm.state.value.approvalsError)
+    }
+
+    @Test
+    fun aReasonThatCouldNotBeReadIsReadAgainOnTheNextRefresh() {
+        server.all += approval("a1", provider = "never-seen-provider")
+        openConversation()
+        server.settle("a1", "denied", "deny")
+        server.historyFailure = disconnected
+        announce()
+        assertEquals(emptyList<String>(), shown())
+        assertNull(vm.state.value.approvalNotice)
+
+        server.historyFailure = null
+        announce()
+        assertEquals("다른 기기에서 Edit 실행을 거절했어요.", vm.state.value.approvalNotice)
     }
 
     @Test
