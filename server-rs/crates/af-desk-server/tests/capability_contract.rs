@@ -52,6 +52,7 @@ const EXPECTED_IDS: &[&str] = &[
     "images.remote_fetch",
     "images.connection_test",
     "app.self_update",
+    "updates.server_deployment",
     "qa.summary_model",
     "automations.import",
     "automations.starter",
