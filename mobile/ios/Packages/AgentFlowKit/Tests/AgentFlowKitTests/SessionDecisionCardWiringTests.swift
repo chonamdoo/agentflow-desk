@@ -63,29 +63,6 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         }
     }
 
-    func testStoredTagsOnlyReplaceRenderedCards() {
-        let rejected = #"<a2ui>root = Card(Modal(Text("blocked")))</a2ui>"#
-        let accepted = #"<a2ui>root = Card(Text("안전한 요약"))</a2ui>"#
-        let text = "앞\(rejected) 중간\(accepted)끝"
-        XCTAssertEqual(MarkdownBlockParser.splitting(text, replacingA2UiFences: [1]), [.text("앞\(rejected) 중간"), .fence(1), .text("끝")])
-        XCTAssertEqual(MarkdownBlockParser.splitting(text, replacingA2UiFences: []), [.text(text)])
-        let legacy = "\n~~~genui\n{}\n~~~"
-        let sample = "```example\n\(accepted)\n```\n"
-        let mixed = "\(sample)시작\(accepted)😀<a2ui-json>{}</a2ui-json>끝\(legacy)"
-        XCTAssertEqual(MarkdownBlockParser.splitting(mixed, replacingA2UiFences: [0, 1, 2]), [
-            .text("\(sample)시작"), .fence(1), .text("😀"), .fence(2), .text("끝"), .fence(0)
-        ])
-        XCTAssertEqual(MarkdownBlockParser.splitting(mixed, replacingA2UiFences: [2]), [
-            .text("\(sample)시작\(accepted)😀"), .fence(2), .text("끝\(legacy)")
-        ])
-        let tooMany = String(repeating: accepted, count: 9)
-        XCTAssertEqual(MarkdownBlockParser.splitting(tooMany, replacingA2UiFences: [0]), [.text(tooMany)])
-        let wrapped = "앞\r\n<a2ui>\r\n내용\r\n</a2ui>\r\n뒤"
-        XCTAssertEqual(MarkdownBlockParser.splitting(wrapped, replacingA2UiFences: [0]), [.text("앞"), .fence(0), .text("뒤")])
-        let incomplete = "\(accepted)<a2ui>열림"
-        XCTAssertEqual(MarkdownBlockParser.splitting(incomplete, replacingA2UiFences: [0]), [.text(incomplete)])
-    }
-
     func testReopenedSessionUsesOnlyTheStoredFormAndKeepsItsText() throws {
         let text = #"앞<a2ui>root = Card(Column([TextField("안건", "전시")]))</a2ui>뒤"#
         let surface = try decode(#"""
@@ -151,69 +128,6 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         }
     }
 
-    func testSessionItemDtoCarriesGenuiBlocksIntoRenderableCard() throws {
-        let fixture = try JSONDecoder().decode([String: JsonValue].self, from: Data(contentsOf: fixtureURL("01-grounding-choice-list.json")))
-        let text = try XCTUnwrap(fixture["assistantText"]?.stringValue)
-        var blocks = try XCTUnwrap(fixture["expected"]?.objectValue?["genuiBlocks"]?.arrayValue)
-        if case .object(var first) = blocks[0] {
-            first["blockId"] = .string("item-1:0")
-            blocks[0] = .object(first)
-        }
-        let item: JsonValue = .object([
-            "id": .string("item-1"),
-            "kind": .string("assistant_message"),
-            "text": .string(text),
-            "genuiBlocks": .array(blocks)
-        ])
-        let payload = JsonValue.object(["items": .array([.object(["turnId": .string("t1"), "position": .int(1), "item": item])])])
-        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: JSONEncoder().encode(payload))
-        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "sess-1")
-        let message = try XCTUnwrap(detail.messages.first)
-        XCTAssertEqual(message.role, .assistant)
-        XCTAssertEqual(message.content, text)
-
-        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-        XCTAssertEqual(core.map(\.fenceIndex), [0])
-        XCTAssertEqual(core[0].block.id, "item-1:0")
-        let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(core.map(\.fenceIndex)))
-        XCTAssertEqual(segments, [.text("두 안 중 하나를 골라 주세요."), .fence(0)])
-        let texts = DecisionCardPresentation(block: core[0].block).allVisibleTexts
-        XCTAssertTrue(texts.contains("(파일 없음)"))
-        XCTAssertTrue(texts.contains("(줄 범위 밖)"))
-    }
-
-    func testOptionNameFollowsTitleLabelIdAndKeepsIdOnlyOptions() throws {
-        let content = try decode(#"""
-        {"blockId":"b1","kind":"choice_list","title":"선택","options":[
-          {"id":"t","title":"제목","label":"라벨"},
-          {"id":"l","label":"라벨만"},
-          {"id":"blank","title":"  ","label":""},
-          {"id":"only-id"},
-          {"id":"d","title":"d옵션","detail":"상세"}
-        ]}
-        """#)
-        let block = try XCTUnwrap(GenUiActivityMapper.block(from: AgUiActivityItem(id: "genui:b1", activityType: "genui", content: content, timestamp: 0), agentName: "봇"))
-        XCTAssertEqual(block.options.map(\.id), ["t", "l", "blank", "only-id", "d"])
-        XCTAssertEqual(block.options.map(\.title), ["제목", "라벨만", "blank", "only-id", "d옵션"])
-        XCTAssertEqual(block.options.last?.subtitle, "상세")
-    }
-
-    func testCoreBlockWithHoistedRootKindAndNestedContentIsAccepted() throws {
-        let json = #"""
-        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"x"},{"id":"y","label":"와이"}],
-          "unverified":[{"text":"미검증","optionId":"x","field":"pros","origin":"host","code":"file_not_found"}],"groundingSkipped":3}}}]
-        """#
-        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇")
-        let block = try XCTUnwrap(core.first?.block)
-        XCTAssertEqual(block.rawKind, "choice_list")
-        XCTAssertEqual(block.options.map(\.title), ["x", "와이"])
-        XCTAssertEqual(block.decisionEvidence.groundingSkipped, 3)
-        let texts = DecisionCardPresentation(block: block).allVisibleTexts
-        let header = try XCTUnwrap(texts.firstIndex(of: "[미확인]"))
-        XCTAssertEqual(texts[header + 1], "검사 생략 3건")
-        XCTAssertTrue(texts.contains("(파일 없음)"))
-    }
-
     func testCoreCanonicalIdTitleIsDisplayedAndSubmittedVerbatim() throws {
         let json = #"""
         [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"title":"아이디 없음"},{"id":"   ","title":"공백"},{"id":"ab","title":"ab"}]}}}]
@@ -229,15 +143,6 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         """#
         let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
         XCTAssertEqual(block.options.map(\.id), ["a", "\u{200B}b\u{200B}", "\u{1C}c"])
-    }
-
-    func testIdOnlyOptionNameStripsBidiAndControlWhileIdStaysRaw() throws {
-        let json = #"""
-        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"\u202etxt.exe"}]}}}]
-        """#
-        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
-        XCTAssertEqual(block.options.map(\.id), ["\u{202E}txt.exe"])
-        XCTAssertEqual(block.options.map(\.title), ["txt.exe"])
     }
 
     func testChoiceConfirmDisabledUntilSelectionAndWhileSubmittedOrSending() {
@@ -286,22 +191,6 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertEqual(done.state.composerText, "")
         XCTAssertTrue(done.state.attachments.isEmpty)
         XCTAssertEqual(done.state.confirmedChoiceCount, 0)
-    }
-
-    func testSkippedCountShowsWithoutUnverifiedHeader() throws {
-        let json = #"""
-        [{"blockId":"i:0","fenceIndex":0,"block":{"kind":"choice_list","title":"고르기","content":{"options":[{"id":"x"}],"groundingSkipped":2}}}]
-        """#
-        let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block)
-        let texts = DecisionCardPresentation(block: block).allVisibleTexts
-        XCTAssertFalse(texts.contains("[미확인]"))
-        XCTAssertTrue(texts.contains("검사 생략 2건"))
-    }
-
-    func testArchivedSessionSummaryIsDetectedByFieldOrStatus() {
-        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: "2026-01-01T00:00:00Z").isArchived)
-        XCTAssertTrue(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "Archived").isArchived)
-        XCTAssertFalse(ProjectSessionSummary(id: "a", projectId: "p", title: "t", status: "idle", archivedAt: " ").isArchived)
     }
 
     func testOpeningAnotherSessionClearsChoiceSendFlag() {

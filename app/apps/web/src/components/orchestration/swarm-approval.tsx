@@ -4,7 +4,7 @@ import { RotateCcw } from "lucide-react";
 import { useRef } from "react";
 import { toast } from "sonner";
 import { Badge, Button, type DsStatusTone, Well } from "@/components/ui/design-system";
-import { WorkPlanCard } from "@/components/work/plan-card";
+import { startDraft } from "@/components/work/start-draft";
 import { useClient } from "@/lib/api";
 import type {
   SwarmBatchDetail,
@@ -21,8 +21,14 @@ import {
   settleSwarmBatchesRefresh,
   swarmBatchesQueryKey,
 } from "@/lib/swarm-batch-events";
-import { useWorkBoard } from "@/lib/work-tasks";
+import { kindLabel, useWorkBoard } from "@/lib/work-tasks";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
+  PlanWorkflow,
+  planRefusalToast,
+  type ShownWorkflows,
+  shownWorkflows,
+} from "./plan-workflow";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -181,26 +187,24 @@ export function SwarmApproval({
       batchId,
       planSha,
       action,
+      shown,
     }: {
       scopeProjectId: string;
       batchId: string;
       planSha: string;
       action: "approve" | "reject";
+      shown: ShownWorkflows;
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action);
+      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action, ...shown);
     },
     onSuccess: (result, { action, scopeProjectId }) => {
       if (result.dispatchError) {
+        const started = t("role.swarmStarted", {
+          count: result.slices.filter((s) => s.afRunId).length,
+        });
         toast.error(
-          result.dispatchError.message,
-          work.ownerId
-            ? undefined
-            : {
-                description: t("role.swarmStarted", {
-                  count: result.slices.filter((s) => s.afRunId).length,
-                }),
-              },
+          ...planRefusalToast(result.dispatchError, t, work.ownerId ? undefined : started),
         );
         return;
       }
@@ -219,7 +223,7 @@ export function SwarmApproval({
         );
       }
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -247,12 +251,12 @@ export function SwarmApproval({
         unknown: result.unknown.length,
       });
       if (result.dispatchError) {
-        toast.error(result.dispatchError.message, { description: summary });
+        toast.error(...planRefusalToast(result.dispatchError, t, summary));
         return;
       }
       toast.success(summary);
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
@@ -266,10 +270,12 @@ export function SwarmApproval({
 
   const canAct = () => !actionLocked && !isBusy && inFlightBatchesRef.current.size === 0;
 
-  const handleDecide = (batchId: string, planSha: string, action: "approve" | "reject") => {
+  const handleDecide = (batch: SwarmBatchDetail, action: "approve" | "reject") => {
     if (!canAct()) return;
+    const { batchId, planSha } = batch;
+    const shown: ShownWorkflows = action === "approve" ? shownWorkflows(batch.slices) : [];
     inFlightBatchesRef.current.add(batchId);
-    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action });
+    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action, shown });
   };
 
   const handleRetry = (batch: SwarmBatchDetail, sliceRefs: readonly string[]) => {
@@ -321,18 +327,7 @@ export function SwarmApproval({
       {visibleBatches.map((batch) => {
         const meta = batchMeta(batch.state);
         const isProposed = batch.state === "proposed";
-        if (isProposed && work.ownerId) {
-          return (
-            <WorkPlanCard
-              key={batch.planSha + batch.batchId}
-              batch={batch}
-              tasks={work.board?.tasks ?? []}
-              sessionId={work.ownerId}
-              disabled={isBusy || actionLocked}
-              onDecide={(action) => handleDecide(batch.batchId, batch.planSha, action)}
-            />
-          );
-        }
+        const planOwnerId = isProposed ? work.ownerId : null;
         const unknownCount = unknownSliceCount(batch);
         const scopeReason = isProposed
           ? null
@@ -348,7 +343,11 @@ export function SwarmApproval({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-semibold">{t(meta.titleKey)}</h3>
+                <h3 className="font-semibold">
+                  {planOwnerId
+                    ? t("work.planTitle", { count: batch.slices.length })
+                    : t(meta.titleKey)}
+                </h3>
                 <Badge tone={meta.tone} data-testid={`swarm-batch-state-${batch.batchId}`}>
                   {t(meta.badgeKey)}
                 </Badge>
@@ -389,6 +388,13 @@ export function SwarmApproval({
                 const sliceIsUnknown = isUnknownSlice(slice);
                 const sliceCanRetry =
                   !isProposed && isSliceRetryEligible(slice) && slice.ref.trim().length > 0;
+                const task = planOwnerId
+                  ? work.board?.tasks.find(
+                      (other) => other.batchId === batch.batchId && other.ref === slice.ref,
+                    )
+                  : undefined;
+                const kind = kindLabel(task?.kind, t);
+                const after = task?.waitingFor.map((other) => other.title ?? other.ref) ?? [];
 
                 return (
                   <li
@@ -400,10 +406,16 @@ export function SwarmApproval({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <strong>{slice.ref}</strong>
+                        <strong>{task?.title ?? slice.ref}</strong>
                         <span className="text-xs text-fg3">
+                          {kind ? `${kind} · ` : null}
                           {slice.provider} / {slice.model} {slice.effort}
                         </span>
+                        {after.length > 0 && (
+                          <Badge tone="idle" plain>
+                            {t("work.planAfter", { names: after.join(", ") })}
+                          </Badge>
+                        )}
                         {!isProposed && (
                           <Badge
                             tone={statusMeta.tone}
@@ -453,8 +465,15 @@ export function SwarmApproval({
                     <p className="whitespace-pre-wrap">
                       {slice.task ?? t("role.swarmMissingTask")}
                     </p>
-                    <div className="font-mono text-xs text-fg3">{slice.ownedPaths.join(", ")}</div>
-                    <code className="font-mono text-xs">{slice.acceptanceCommand}</code>
+                    <PlanWorkflow sliceRef={slice.ref} workflow={slice.composition} />
+                    {slice.ownedPaths.length > 0 && (
+                      <div className="font-mono text-xs text-fg3">
+                        {slice.ownedPaths.join(", ")}
+                      </div>
+                    )}
+                    {slice.acceptanceCommand && (
+                      <code className="font-mono text-xs">{slice.acceptanceCommand}</code>
+                    )}
 
                     {!isProposed && sliceIsUnknown && (
                       <p
@@ -488,11 +507,22 @@ export function SwarmApproval({
                       actionLocked ||
                       (action === "approve" && batch.slices.some((s) => !s.task))
                     }
-                    onClick={() => handleDecide(batch.batchId, batch.planSha, action)}
+                    onClick={() => handleDecide(batch, action)}
                   >
-                    {t(action === "approve" ? "role.swarmApprove" : "role.swarmReject")}
+                    {planOwnerId
+                      ? t(action === "approve" ? "work.planStart" : "work.planSingle")
+                      : t(action === "approve" ? "role.swarmApprove" : "role.swarmReject")}
                   </Button>
                 ))}
+                {planOwnerId && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => startDraft(planOwnerId, t("work.planReviseDraft"))}
+                  >
+                    {t("work.planRevise")}
+                  </Button>
+                )}
               </div>
             )}
 

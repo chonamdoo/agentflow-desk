@@ -10,10 +10,9 @@ import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   type SideChatEntry,
+  useAskedSideChats,
   useOpenSideChat,
-  useSideChats,
   useSideChatTitle,
-  wasAsked,
 } from "@/lib/side-chat";
 
 export function SideChatMenuItem({
@@ -47,7 +46,7 @@ const RECENT = 5;
 export function PastSideChats({ parentId }: { parentId: string }) {
   const { t, lang } = useI18n();
   const titleOf = useSideChatTitle("sideChat.untitled");
-  const chats = useSideChats(parentId).filter(wasAsked);
+  const chats = useAskedSideChats(parentId);
   const open = useOpenSideChat();
   const [all, setAll] = useState(false);
   const focusOnShow = useCallback((node: HTMLDivElement | null) => node?.focus(), []);

@@ -1,15 +1,15 @@
 import {
   WORK_TASK_DONE_CODE,
-  WORK_TASKS_ACTIVE_CODE,
+  WORK_TASKS_NOT_STOPPED_CODE,
   type WorkTask,
   WorkTaskBoard,
   WorkTaskDetail,
   WorkTaskResponse,
-  WorkTasksActiveBody,
+  WorkTasksNotStoppedBody,
 } from "@codeden/contracts";
 import { ApiRequestError, type Fetcher } from "./http";
 
-export type WorkTasksArchiveChoice = "keep" | "stop";
+export type WorkTasksArchiveChoice = "stop";
 
 export interface WorkTasksApi {
   board(sessionId: string): Promise<WorkTaskBoard>;
@@ -17,10 +17,12 @@ export interface WorkTasksApi {
   resume(sessionId: string, taskId: string): Promise<WorkTask>;
 }
 
-export function openWorkTasks(error: unknown): WorkTask[] | null {
-  if (!(error instanceof ApiRequestError) || error.code !== WORK_TASKS_ACTIVE_CODE) return null;
-  const body = WorkTasksActiveBody.safeParse(error.conflictBody);
-  return body.success && body.data.tasks.length > 0 ? body.data.tasks : null;
+export function notStoppedCount(error: unknown): number | null {
+  if (!(error instanceof ApiRequestError) || error.code !== WORK_TASKS_NOT_STOPPED_CODE) {
+    return null;
+  }
+  const body = WorkTasksNotStoppedBody.safeParse(error.conflictBody);
+  return body.success ? body.data.openCount : null;
 }
 
 export function isWorkTaskDoneError(error: unknown): boolean {

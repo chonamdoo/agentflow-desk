@@ -1,4 +1,4 @@
-import type { Session, Snapshot, WorkTask } from "@codeden/contracts";
+import type { Session, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
@@ -16,18 +16,18 @@ import {
 } from "@/components/ui/alert-dialog";
 import { WorkStatusBadge } from "@/components/work/work-status";
 import { useClient } from "@/lib/api";
-import { openWorkTasks, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
+import { notStoppedCount, type WorkTasksArchiveChoice } from "@/lib/api/work-tasks-api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { workTasksKey } from "@/lib/work-task-events";
-import { elapsedLabel, taskLine } from "@/lib/work-tasks";
-
-interface OpenWork {
-  tasks: WorkTask[];
-  stopped: boolean;
-  at: number;
-}
+import {
+  elapsedLabel,
+  findOpenWork,
+  type OpenWork,
+  taskLine,
+  useWorkTasksAvailable,
+} from "@/lib/work-tasks";
 
 const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
 
@@ -127,13 +127,16 @@ export function useStartFresh(session: Session, running: boolean) {
       void openRoleChat(freshSession);
       const { projectId } = session;
       if (openWork && projectId) {
-        const note = openWork.stopped
-          ? "work.freshLeft"
-          : workTasks === "stop"
+        const { left, tasks } = openWork;
+        const count = left === undefined ? tasks.length : workTasks === "stop" ? 0 : left;
+        const note =
+          workTasks === "stop"
             ? "work.freshStopped"
-            : "work.freshKept";
+            : left === undefined
+              ? "work.freshKept"
+              : "work.freshLeft";
         toast.success(t("work.freshStarted"), {
-          description: t(note, { count: openWork.tasks.length }),
+          description: count > 0 ? t(note, { count }) : undefined,
           action: {
             label: t("work.openArchive"),
             onClick: () =>
@@ -155,12 +158,12 @@ export function useStartFresh(session: Session, running: boolean) {
         },
       });
     },
-    onError: (error, workTasks) => {
-      const tasks = openWorkTasks(error);
-      if (tasks) {
-        const stopped = workTasks === "stop";
-        if (stopped) void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
-        setOpenWork({ tasks, stopped, at: Date.now() });
+    onError: (error) => {
+      const left = notStoppedCount(error);
+      if (openWork && left !== null) {
+        void queryClient.invalidateQueries({ queryKey: workTasksKey(session.id) });
+        const retried = openWork.left !== undefined;
+        setOpenWork({ tasks: [], unread: false, at: Date.now(), left, retried });
         return;
       }
       toast.error("Couldn't start fresh", {
@@ -168,6 +171,15 @@ export function useStartFresh(session: Session, running: boolean) {
       });
     },
   });
+  const workOn = useWorkTasksAvailable();
+  const lookUpWork = useMutation({
+    mutationFn: () => findOpenWork(client.workTasks, session.id),
+    onSuccess: (work) => {
+      if (work) setOpenWork(work);
+      else mutation.mutate(undefined);
+    },
+  });
+  const pending = lookUpWork.isPending || mutation.isPending;
   const projectArchived = useProjectArchived(session.projectId);
   const available = isRole(session) && !session.archivedAt;
   return {
@@ -175,7 +187,7 @@ export function useStartFresh(session: Session, running: boolean) {
     available,
     /** Why it can't run right now (null when it can). */
     blocked: available
-      ? mutation.isPending
+      ? pending
         ? "Starting fresh…"
         : projectArchived
           ? "The project is archived"
@@ -190,8 +202,11 @@ export function useStartFresh(session: Session, running: boolean) {
         session={session}
         open={confirming}
         onOpenChange={setConfirming}
-        pending={mutation.isPending}
+        pending={pending}
         openWork={openWork}
+        onAsk={() =>
+          session.role === "pm" && workOn ? lookUpWork.mutate() : mutation.mutate(undefined)
+        }
         onConfirm={(workTasks) => mutation.mutate(workTasks)}
       />
     ),
@@ -204,6 +219,7 @@ function StartFreshDialog({
   onOpenChange,
   pending,
   openWork,
+  onAsk,
   onConfirm,
 }: {
   session: Session;
@@ -211,67 +227,84 @@ function StartFreshDialog({
   onOpenChange: (open: boolean) => void;
   pending: boolean;
   openWork: OpenWork | null;
+  onAsk: () => void;
   onConfirm: (workTasks?: WorkTasksArchiveChoice) => void;
 }) {
   const { t } = useI18n();
   const name = roleName(session);
   if (openWork) {
-    const { tasks, stopped, at } = openWork;
-    const count = tasks.length;
-    const unstarted = tasks.every((task) => task.reason === "start_unknown");
-    const body = !stopped
-      ? "work.archiveBody"
-      : unstarted
-        ? "work.archiveLeftStart"
-        : "work.archiveLeftStop";
-    const keep = !stopped
-      ? "work.archiveKeep"
-      : count > 1
-        ? "work.archiveLeftKeepMany"
-        : "work.archiveLeftKeep";
+    const { tasks, unread, left, retried, at } = openWork;
+    const count = left ?? tasks.length;
+    const [title, body] =
+      left !== undefined
+        ? [t("work.archiveLeftTitle", { count }), t("work.freshNotStarted")]
+        : count === 0
+          ? [t("work.unreadTitle"), t("work.unread")]
+          : [t("work.archiveTitle", { count }), t("work.archiveBody")];
     return (
-      <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!pending) onOpenChange(next);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t(stopped ? "work.archiveLeftTitle" : "work.archiveTitle", { count })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>{t(body)}</AlertDialogDescription>
+            <AlertDialogTitle>{title}</AlertDialogTitle>
+            <AlertDialogDescription>{body}</AlertDialogDescription>
           </AlertDialogHeader>
-          <ul
-            data-testid="open-work-tasks"
-            className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
-          >
-            {tasks.map((task) => (
-              <li
-                key={task.id}
-                className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
-              >
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate font-medium">{task.title}</span>
-                  <span className="truncate text-2xs text-fg3">
-                    {[taskLine(task, t), elapsedLabel(task, at, t)].filter(Boolean).join(" · ")}
+          {tasks.length > 0 && (
+            <ul
+              data-testid="open-work-tasks"
+              className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
+            >
+              {tasks.map((task) => (
+                <li
+                  key={task.id}
+                  className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-medium">{task.title}</span>
+                    <span className="truncate text-2xs text-fg3">
+                      {[taskLine(task, t), elapsedLabel(task, at, t)].filter(Boolean).join(" · ")}
+                    </span>
                   </span>
-                </span>
-                <WorkStatusBadge status={task.status} />
-              </li>
-            ))}
-          </ul>
+                  <WorkStatusBadge status={task.status} />
+                </li>
+              ))}
+            </ul>
+          )}
+          {unread && count > 0 && (
+            <p role="status" className="text-2xs text-fg3">
+              {t("work.unread")}
+            </p>
+          )}
+          {retried && (
+            <p role="status" className="text-2xs text-fg3">
+              {t("work.stillNotStopped")}
+            </p>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>{t("work.cancel")}</AlertDialogCancel>
-            {(stopped ? (["keep"] as const) : (["stop", "keep"] as const)).map((action) => (
-              <AlertDialogAction
-                key={action}
-                variant={action === "stop" ? "destructive" : "default"}
-                disabled={pending}
-                onClick={(event) => {
-                  event.preventDefault();
-                  onConfirm(action);
-                }}
-              >
-                {t(action === "stop" ? "work.archiveStop" : keep)}
-              </AlertDialogAction>
-            ))}
+            <AlertDialogAction
+              variant={left === undefined ? "destructive" : "default"}
+              disabled={pending}
+              onClick={(event) => {
+                event.preventDefault();
+                onConfirm("stop");
+              }}
+            >
+              {t(left === undefined ? "work.archiveStop" : "work.retryStop")}
+            </AlertDialogAction>
+            <AlertDialogAction
+              disabled={pending}
+              onClick={(event) => {
+                event.preventDefault();
+                onConfirm();
+              }}
+            >
+              {t(left === undefined ? "work.archiveKeep" : "work.archiveLeftKeep")}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -295,7 +328,7 @@ function StartFreshDialog({
             onClick={(e) => {
               // Closed by `onSuccess`, so a refusal keeps the dialog's context.
               e.preventDefault();
-              onConfirm();
+              onAsk();
             }}
           >
             Start fresh

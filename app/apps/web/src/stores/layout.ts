@@ -91,7 +91,6 @@ export interface WorkPanelContext {
 }
 
 export interface RightPanelContext {
-  sessionId: string | null;
   mode: RightPanelLayout["mode"];
   work: WorkPanelContext | null;
 }
@@ -113,6 +112,7 @@ interface LayoutState {
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
   sideChat: { parentSessionId: string; sessionId: string } | null;
+  sideChatOnScreen: boolean;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   shellSessionId: string | null;
@@ -143,6 +143,13 @@ function isWorkPanelOpen(state: Pick<LayoutState, "work" | "workPanels">): boole
   return state.workPanels[state.work.ownerId] ?? state.work.autoOpen;
 }
 
+export function isRightPanelOpen(
+  state: Pick<LayoutState, "work" | "workPanels" | "rightOpen" | "rightSheetOpen" | "rightMode">,
+): boolean {
+  if (!state.work) return state.rightOpen || state.rightSheetOpen;
+  return state.rightMode === "sheet" ? state.rightSheetOpen : isWorkPanelOpen(state);
+}
+
 export function isInlinePanelOpen(
   state: Pick<LayoutState, "work" | "workPanels" | "rightOpen">,
 ): boolean {
@@ -164,7 +171,7 @@ function panelOpened(
 /** Shell layout: panel sizes, open state and tabs. Persisted per browser. */
 export const useLayoutStore = create<LayoutState>()(
   persist<LayoutState, [], [], Partial<LayoutState>>(
-    (set, get) => ({
+    (set) => ({
       sidebarWidth: null,
       sidebarCollapsed: false,
       rightOpen: true,
@@ -173,6 +180,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightTab: "diff",
       childThread: null,
       sideChat: null,
+      sideChatOnScreen: false,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       shellSessionId: null,
@@ -199,8 +207,7 @@ export const useLayoutStore = create<LayoutState>()(
           if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
           return { activeRightSessionId: sessionId, rightSheetOpen: false };
         }),
-      setRightPanelContext: ({ sessionId, mode, work }) => {
-        get().setActiveRightSessionId(sessionId);
+      setRightPanelContext: ({ mode, work }) =>
         set((s) => {
           const sameWork = s.work?.ownerId === work?.ownerId && s.work?.autoOpen === work?.autoOpen;
           if (s.rightMode === mode && sameWork) return s;
@@ -211,15 +218,11 @@ export const useLayoutStore = create<LayoutState>()(
               ? { rightSheetOpen: false }
               : {}),
           };
-        });
-      },
+        }),
       setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
         set((s) => {
-          if (s.work) {
-            const current = s.rightMode === "sheet" ? s.rightSheetOpen : isWorkPanelOpen(s);
-            return panelOpened(s, open ?? !current);
-          }
+          if (s.work) return panelOpened(s, open ?? !isRightPanelOpen(s));
           const next = open ?? !s.rightOpen;
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? undefined;
           if (!targetSessionId) return { rightOpen: next, rightSheetOpen: next };
@@ -277,6 +280,7 @@ export const useLayoutStore = create<LayoutState>()(
       partialize: ({
         childThread: _c,
         sideChat: _sc,
+        sideChatOnScreen: _so,
         rightSheetOpen: _s,
         activeRightSessionId: _ar,
         rightMode: _rm,

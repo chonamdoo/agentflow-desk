@@ -13,9 +13,9 @@ import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
   ApprovalReviewDetail,
-  dedupeApprovalInboxItems,
   resolveSafeApprovalTarget,
 } from "@/components/inbox/approval-review-detail";
+import { type DecisionFailures, InboxBotApprovals } from "@/components/inbox/bot-approvals";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
@@ -26,13 +26,21 @@ import {
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
 import { ConflictCard } from "@/components/project/conflict-card";
+import {
+  countWaiting,
+  LIVE_BOTS,
+  useBotApprovals,
+  useOpenConflicts,
+  usePendingToolApprovals,
+  withToolApprovals,
+} from "@/components/shell/sidebar/sidebar-bots";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isMockMode, useClient } from "@/lib/api";
+import { isMockMode } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
@@ -46,12 +54,9 @@ import {
 import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   decideSessionToolApproval,
-  fetchPendingToolApprovals,
   fetchSessionToolApprovals,
   invalidatePendingToolApprovals,
-  pendingToolApprovalsKey,
   sessionToolApprovalsKey,
-  sessionToolApprovalToInboxItem,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -268,8 +273,8 @@ function InboxInspector({
           { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt, lang) },
           ...(spec.known
             ? [
-                { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
-                { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
+                { key: "opens", label: t("inbox.kvOpensOn"), value: t(spec.opensOn) },
+                { key: "resolves", label: t("inbox.kvResolvesVia"), value: t(spec.resolvesVia) },
               ]
             : []),
           ...(op
@@ -440,36 +445,30 @@ function InboxInspector({
 }
 
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
-  const client = useClient();
   const { data: snapshot } = useSnapshot();
   const { t } = useI18n();
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
-  const approvalsQuery = useQuery({
-    queryKey: pendingToolApprovalsKey(),
-    queryFn: fetchPendingToolApprovals,
-    enabled: !isMockMode,
-    retry: false,
-    refetchOnWindowFocus: true,
-  });
+  const approvalsQuery = usePendingToolApprovals();
   const pendingToolApprovals = approvalsQuery.data ?? [];
-  const approvalsFailed = listQueryFailed(approvalsQuery);
-  const approvalsLoading = !isMockMode && approvalsQuery.isPending && !approvalsFailed;
-  const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
-  const items = dedupeApprovalInboxItems([
-    ...(snapshot?.inbox ?? NO_ITEMS),
-    ...pendingToolApprovals.map((rec) =>
-      sessionToolApprovalToInboxItem(rec, sessionProjectById.get(rec.sessionId) ?? null),
-    ),
-  ]);
+  const botApprovalsQuery = useBotApprovals();
+  const botCards = botApprovalsQuery.data ?? [];
+  const [decisionFailures, setDecisionFailures] = useState<DecisionFailures>({});
+  const toolApprovalsFailed = listQueryFailed(approvalsQuery);
+  const botApprovalsFailed = listQueryFailed(botApprovalsQuery);
+  const approvalsFailed = toolApprovalsFailed || botApprovalsFailed;
+  const approvalsLoading =
+    (!isMockMode && approvalsQuery.isPending && !toolApprovalsFailed) ||
+    (LIVE_BOTS && botApprovalsQuery.isPending && !botApprovalsFailed);
+  const items = withToolApprovals(snapshot?.inbox ?? NO_ITEMS, pendingToolApprovals, sessions);
   const [filter, setFilter] = useState<InboxFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
-  const conflicts = useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
+  const conflicts = useOpenConflicts();
   const conflictList = conflicts.data ?? [];
   const groups = groupInbox(items, filter);
-  const counts = inboxCounts(items, conflictList.length);
+  const counts = inboxCounts(items, conflictList.length + botCards.length);
   const resolved = recentInboxItems(items, filter);
   const countKnown = (f: InboxFilter) =>
     loaded &&
@@ -477,7 +476,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
   const showApprovalsError = conflictsShown && approvalsFailed;
-  const nothingListed = groups.length === 0 && !showConflicts;
+  const showBotApprovals =
+    conflictsShown &&
+    (botCards.length > 0 || Object.values(decisionFailures).some((failure) => !failure.cardOnly));
+  const nothingListed = groups.length === 0 && !showConflicts && !showBotApprovals;
   const body =
     !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
       ? "loading"
@@ -506,7 +508,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { drawerNav } = useViewport();
   const empty = body === "empty" && !selectedItem && !drawerNav;
   const meta = countKnown("all")
-    ? t("inbox.waitingMeta", { count: counts.all })
+    ? t("inbox.waitingMeta", { count: countWaiting(items, conflictList, botCards.length) })
     : approvalsFailed
       ? t("inbox.countUnavailable")
       : t("inbox.loading");
@@ -529,10 +531,19 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     return () => cancelAnimationFrame(frame);
   }, [focusItemId, focusRendered]);
 
-  const viewConflicts =
-    body === "list" && showConflicts
+  const alsoStaying = [
+    ...(showBotApprovals
+      ? botCards.map((c) => ({ id: c.cardId, title: `${c.botName}: ${c.descriptor.tool}` }))
+      : []),
+    ...(body === "list" && showConflicts
       ? conflictList.map((c) => ({ id: c.id, title: `Already running: ${c.request.purpose}` }))
-      : [];
+      : []),
+  ];
+
+  const retryApprovals = () => {
+    if (toolApprovalsFailed) void approvalsQuery.refetch();
+    if (botApprovalsFailed) void botApprovalsQuery.refetch();
+  };
 
   const handleOpenDetail = (itemId: string) => {
     lastSelectTriggerRef.current =
@@ -577,7 +588,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           icon={<ShieldCheck />}
           title={t("inbox.title")}
           meta={meta}
-          actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
+          actions={<DismissView items={viewItems} alsoStaying={alsoStaying} />}
         />
       )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
@@ -640,8 +651,11 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   title={t("inbox.approvalsError")}
                   hint={t("inbox.approvalsErrorHint")}
                   retryLabel={t("inbox.retryApprovals")}
-                  retrying={approvalsQuery.isFetching}
-                  onRetry={() => void approvalsQuery.refetch()}
+                  retrying={
+                    (toolApprovalsFailed && approvalsQuery.isFetching) ||
+                    (botApprovalsFailed && botApprovalsQuery.isFetching)
+                  }
+                  onRetry={retryApprovals}
                 />
               )}
               {body === "list" && (
@@ -674,6 +688,13 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
                 <div className="space-y-9">
+                  {showBotApprovals && (
+                    <InboxBotApprovals
+                      cards={botCards}
+                      failures={decisionFailures}
+                      onFailures={setDecisionFailures}
+                    />
+                  )}
                   {showConflicts && (
                     <section>
                       <SectionLabel className="mb-3">

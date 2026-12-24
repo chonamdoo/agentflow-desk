@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
@@ -206,7 +207,7 @@ interface EvidenceRepository {
 
 interface AfActionRepository {
     /** Sends the ledger's own action by index; the server derives argv from its projection. */
-    suspend fun act(target: EvidenceTarget, action: AfActionRef): Result<ApprovalOutcome>
+    suspend fun act(target: EvidenceTarget, action: AfActionRef, answer: AfActionAnswer): Result<ApprovalOutcome>
 }
 
 interface UsageRepository {

@@ -28,6 +28,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
@@ -155,12 +156,43 @@ pub async fn handle_af_retro_route(
     None
 }
 
+fn project_not_found(ctx: &Batch2Context<'_>, project_id: &str) -> Response<Full<Bytes>> {
+    json_error_opts(
+        StatusCode::NOT_FOUND,
+        "project_not_found",
+        &format!("Project not found: {project_id}"),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
         .get("project")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+    let is_scoped = scope.is_restricted();
+    if is_scoped {
+        let Some(wanted) = project_id.clone() else {
+            return json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "A project-scoped mobile session must name one of its projects.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        };
+        let visible = run_db(ctx.db, move |db| {
+            Ok(scope.allows(Some(&wanted), &Registry::aliases(db)?))
+        })
+        .await;
+        if !visible.unwrap_or(false) {
+            return project_not_found(ctx, project_id.as_deref().unwrap_or_default());
+        }
+    }
 
     let Some(project_id) = project_id else {
         let res = invoke_af_with_options(AfInvokeOptions {
@@ -208,18 +240,17 @@ async fn handle_af_retro_proposals_get(ctx: &Batch2Context<'_>) -> Response<Full
         };
     };
 
-    let pid_lookup = project_id.clone();
-    let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
-        Ok(proj) => proj,
-        Err(_) => {
-            return json_error_opts(
-                StatusCode::NOT_FOUND,
-                "project_not_found",
-                &format!("Project not found: {project_id}"),
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
+    let mut pid_lookup = project_id.clone();
+    let project = match run_db(ctx.db, move |db| {
+        if is_scoped {
+            Registry::aliases(db)?.storage_id(&mut pid_lookup);
         }
+        db.get_project(&pid_lookup)
+    })
+    .await
+    {
+        Ok(proj) => proj,
+        Err(_) => return project_not_found(ctx, &project_id),
     };
     let cwd = PathBuf::from(&project.path);
     let res = invoke_af_with_options(AfInvokeOptions {

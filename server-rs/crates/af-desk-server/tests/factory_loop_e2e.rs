@@ -13,17 +13,19 @@ use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::af_port::AfInvokerPort;
+use af_desk_server::factory::deployment_port::DeploymentPort;
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::loop_task::{
-    DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
-    FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
+    DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, DbInboxPort, FactoryLoopConfig,
+    FactoryPorts, FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
 };
 use af_desk_server::factory::ports::{
     AfCallRecord, AfPort, BoardCapacity, BoardPrEntry, BoardRunDesired, BoardRunEntry,
     BoardSnapshot, CostSnapshot, DoneSha, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
-    GithubPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable, PrSnapshot, PrState,
-    PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+    GithubPort, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture, PrMergeable,
+    PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
+use af_desk_server::factory::revert_port::RevertPort;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_wave0::HostRuntimeState;
@@ -35,7 +37,7 @@ use af_factory_core::{
     AbortCause, CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, FactoryLimits,
     GateReport, HeldPreviousStage, HeldReason, InboxKind, ItemEvent, ItemStage, ItemState,
     LoopPhase, PrRef, StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind,
-    WorkType,
+    WorkType, WorkflowRun,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -1187,12 +1189,22 @@ impl BuildEnv {
     }
 
     async fn fresh_supervisor_pass(&self, host_mode: HostMode) -> PassReport {
+        self.restarted_pass(host_mode, Arc::new(FakeInbox::new()), false)
+            .await
+    }
+
+    async fn restarted_pass(
+        &self,
+        host_mode: HostMode,
+        inbox: Arc<dyn InboxPort>,
+        watch_open: bool,
+    ) -> PassReport {
         let (_tx, rx) = watch::channel(false);
         let ports = FactoryPorts {
             github: self.gh.clone(),
             af: self.af.clone(),
             clock: self.clock.clone(),
-            inbox: Arc::new(FakeInbox::new()),
+            inbox,
         };
         let mode = HostRuntimeState::new(host_mode).mode_handle();
         let sup = FactorySupervisor::new(
@@ -1204,6 +1216,7 @@ impl BuildEnv {
             s6_loop_cfg(),
             rx,
         );
+        sup.set_post_merge_watch_open(watch_open);
         sup.run_pass(&self.pid, PassTrigger::Tick)
             .await
             .expect("fresh supervisor pass")
@@ -2305,6 +2318,12 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/regression_deploy.rs"]
+mod regression_deploy;
+#[path = "support/regression_revert.rs"]
+mod regression_revert;
+#[path = "support/regression_watch.rs"]
+mod regression_watch;
 #[path = "support/spot_check_cli.rs"]
 mod spot_check_cli;
 async fn ready_cli_env(label: &str, author: &str) -> (BuildEnv, PathBuf, PathBuf, String) {
@@ -3149,12 +3168,12 @@ async fn merge_commit_wait_ignores_item_budget_while_open_pr_is_still_held() {
     env.finish().await;
 }
 
-struct EstopDuringIssueList {
+struct EstopDuringGithubRead {
     inner: Arc<FakeGithub>,
     db: std::sync::Mutex<Option<Arc<DeskDb>>>,
 }
 
-impl EstopDuringIssueList {
+impl EstopDuringGithubRead {
     async fn env(label: &str) -> (BuildEnv, Arc<Self>) {
         let gh = Arc::new(FakeGithub::new("maintainer"));
         let port = Arc::new(Self {
@@ -3186,9 +3205,15 @@ impl EstopDuringIssueList {
     fn arm(&self, env: &BuildEnv) {
         *self.db.lock().expect("arm") = Some(env.db());
     }
+
+    fn stop_if_armed(&self) {
+        if let Some(db) = self.db.lock().expect("armed").take() {
+            db.set_estop(true).expect("estop");
+        }
+    }
 }
 
-impl GithubPort for EstopDuringIssueList {
+impl GithubPort for EstopDuringGithubRead {
     fn viewer_login(&self) -> PortFuture<'_, Result<String, PortError>> {
         self.inner.viewer_login()
     }
@@ -3198,9 +3223,7 @@ impl GithubPort for EstopDuringIssueList {
         repo: &'a RepoRef,
         since: Timestamp,
     ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
-        if let Some(db) = self.db.lock().expect("armed").take() {
-            db.set_estop(true).expect("estop");
-        }
+        self.stop_if_armed();
         self.inner.list_issues(repo, since)
     }
 
@@ -3220,19 +3243,28 @@ impl GithubPort for EstopDuringIssueList {
         self.inner.pr_status(repo, number)
     }
 
-    fn branch_ci<'a>(
+    fn commit_runs<'a>(
         &'a self,
         repo: &'a RepoRef,
-        branch: &'a str,
         sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-        self.inner.branch_ci(repo, branch, sha)
+        limit: usize,
+    ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
+        self.stop_if_armed();
+        self.inner.commit_runs(repo, sha, limit)
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self.inner.deployments()
+    }
+
+    fn reverts(&self) -> &dyn RevertPort {
+        self.inner.reverts()
     }
 }
 
 #[tokio::test]
 async fn merge_commit_wait_stops_on_estop_and_records_once_after_release() {
-    let (env, port) = EstopDuringIssueList::env("merge-commit-estop").await;
+    let (env, port) = EstopDuringGithubRead::env("merge-commit-estop").await;
     let head = "e".repeat(40);
     seed_gates_item(&env, 946, &head);
     env.gh
@@ -3270,7 +3302,7 @@ async fn merge_commit_wait_stops_on_estop_and_records_once_after_release() {
 
 #[tokio::test]
 async fn merge_commit_checks_then_estop_keeps_gates_from_starting() {
-    let (env, port) = EstopDuringIssueList::env("merge-commit-gates-estop").await;
+    let (env, port) = EstopDuringGithubRead::env("merge-commit-gates-estop").await;
     env.db()
         .update_project(&env.pid, &json!({ "factoryLimits": {} }))
         .expect("drop budget");
@@ -5692,6 +5724,7 @@ async fn factory_notice_summary_runs_the_utility_cli_and_falls_back() {
         &cli,
         format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 case "$*" in
   *"utility job 'noticeSummaries'"*)
     echo noticeSummaries >> "{root}/utility.log"

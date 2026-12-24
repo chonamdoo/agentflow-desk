@@ -772,14 +772,17 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     let vault = resolve_vault(ctx);
     let vault_key = format!("mcp.{canonical_bot_id}.{connector_id}");
     let vault_ref = format!("vault:{vault_key}");
-    if let Err(err) = vault.set_secret(&vault_key, &serialized_cfg, persistence_mode) {
-        let msg = scrub_connector_error_text(&err.to_string(), &headers);
-        return ctx.err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "vault_write_failed",
-            &msg,
-        );
-    }
+    let undo = match vault.set_secret_with_undo(&vault_key, &serialized_cfg, persistence_mode) {
+        Ok((_, undo)) => undo,
+        Err(err) => {
+            let msg = scrub_connector_error_text(&err.to_string(), &headers);
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vault_write_failed",
+                &msg,
+            );
+        }
+    };
 
     let bid_write = canonical_bot_id.clone();
     let cid_write = connector_id.clone();
@@ -796,7 +799,7 @@ pub(crate) async fn handle_register_bot_mcp_connector(
     })
     .await
     {
-        let _ = vault.delete_secret(&vault_key);
+        vault.undo_write(undo);
         return db_error_response(err, b1);
     }
 

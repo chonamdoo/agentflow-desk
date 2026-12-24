@@ -14,6 +14,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { CommentPolicyCard } from "@/components/ui/decision-card";
 import {
@@ -31,11 +42,13 @@ import {
   parseCommentPolicyBoundary,
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
-import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { cardKeys, DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
   diffScopeKey,
+  fileEntry,
   type ReviewRange,
   scopeFromKey,
 } from "@/lib/diff-review";
@@ -50,6 +63,7 @@ import { useResolvedTheme } from "@/stores/theme";
 import { CollapsedFile, MoreFiles } from "./diff-collapsed";
 import { CompareLegend, CompareMenuItems, sessionName } from "./diff-compare";
 import { DiffLinePicker } from "./diff-line-picker";
+import { PlainPatch } from "./diff-plain";
 import {
   LineComments,
   OutdatedComments,
@@ -159,6 +173,18 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const commentPolicyError =
     data?.commentPolicyError ??
     (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
+  const removedByRestore = useMemo(() => {
+    const first = new Map<string, string>();
+    for (const r of data?.fileEvidence?.files ?? []) {
+      if (r.state === "applied" && !first.has(r.path)) first.set(r.path, r.action);
+    }
+    for (const f of files) if (!first.has(f.path)) first.set(f.path, f.change);
+    return new Set(
+      [...first].flatMap(([path, change]) =>
+        change === "add" || change === "rename" ? [path] : [],
+      ),
+    );
+  }, [data?.fileEvidence, files]);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
@@ -182,9 +208,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const listKey = `${sessionId}\0${scopeKey}`;
   const shown = page.key === listKey ? page.shown : DIFF_LIMITS.filesPerPage;
   const drawn = useMemo(
-    () => visibleFiles(files, shown, (f) => anchors.byPath.has(f.path)),
+    () => visibleFiles(files, shown, (f) => anchors.byFile.has(f)),
     [files, shown, anchors],
   );
+  const keys = useMemo(() => cardKeys(files), [files]);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -387,15 +414,17 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           <div className="space-y-3 p-2">
             {drawn.map((f) => (
               <FilePatch
-                key={f.path}
+                key={keys.get(f)}
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}
-                annotations={anchors.byPath.get(f.path) ?? noComments}
+                files={files}
+                annotations={anchors.byFile.get(f) ?? noComments}
                 ranges={anchors.ranges}
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
-                onRestore={canRestore ? () => restore.mutate([f.path]) : undefined}
+                removedByRestore={removedByRestore.has(f.path)}
+                onRestore={canRestore && f.path ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
             {drawn.length < files.length && (
@@ -416,15 +445,18 @@ function FilePatch({
   sessionId,
   scopeKey,
   file,
+  files,
   annotations,
   ranges,
   options,
   commentable,
+  removedByRestore,
   onRestore,
 }: {
   sessionId: string;
   scopeKey: string;
   file: DiffFile;
+  files: DiffFile[];
   /** This file's lines with comments under them (`useReviewAnchors`). */
   annotations: CommentAnchor[];
   /** Where each placed comment's lines are now, by comment id. */
@@ -432,28 +464,34 @@ function FilePatch({
   options: { theme: "dark" | "light"; split: boolean; wrap: boolean };
   /** Whether lines can be picked and commented on (not in a comparison). */
   commentable: boolean;
+  removedByRestore: boolean;
   onRestore?: () => void;
 }) {
   const card = useCommentButtonLabels();
+  const { t } = useI18n();
   const [opened, setOpened] = useState(() => !isLargePatch(file));
   const open = opened || annotations.length > 0;
   const [picked, setPicked] = useState<SelectedLineRange | null>(null);
   const editingId = useDiffReviewStore(
     (s) =>
       sessionComments(s, sessionId).findLast(
-        (c) => c.path === file.path && c.scopeKey === scopeKey && c.draft !== undefined,
+        (c) => c.draft !== undefined && annotations.some((a) => a.metadata.includes(c.id)),
       )?.id,
   );
   const editingRange = editingId ? ranges.get(editingId) : undefined;
   const onComment = useCallback(
     (selected: SelectedLineRange) => {
       const { range, quote } = captureRange(file.patch, selected);
-      useDiffReviewStore.getState().start(sessionId, { path: file.path, scopeKey, range, quote });
+      const entry = fileEntry(files, file);
+      useDiffReviewStore
+        .getState()
+        .start(sessionId, { path: file.path, scopeKey, range, quote, entry });
       queueMicrotask(() => setPicked(null));
     },
-    [sessionId, scopeKey, file.path, file.patch],
+    [sessionId, scopeKey, file, files],
   );
-  const pickLines = commentable && !file.binary && open;
+  const patch = useMemo(() => (open ? drawablePatch(file) : null), [file, open]);
+  const pickLines = commentable && !file.binary && patch !== null;
   const actions =
     pickLines || onRestore ? (
       <div className="flex items-center gap-1">
@@ -468,17 +506,37 @@ function FilePatch({
           />
         )}
         {onRestore && (
-          <Button
-            variant="secondary"
-            size="xs"
-            className={hoverReveal}
-            onClick={onRestore}
-            aria-label={`Restore ${file.path}`}
-            title={`Restore ${file.path}`}
-          >
-            <RotateCcw />
-            <span className={cardLabel}>Restore file</span>
-          </Button>
+          <AlertDialog key={`${sessionId}\0${scopeKey}`}>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="secondary"
+                size="xs"
+                className={hoverReveal}
+                aria-label={`Restore ${file.path}`}
+                title={`Restore ${file.path}`}
+              >
+                <RotateCcw />
+                <span className={cardLabel}>Restore file</span>
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{t("diff.restoreFileTitle")}</AlertDialogTitle>
+                <AlertDialogDescription className="break-all">
+                  {file.path}
+                  {removedByRestore && (
+                    <span className="block">{t("diff.restoreFileRemoves")}</span>
+                  )}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
+                <AlertDialogAction onClick={onRestore}>
+                  {t("diff.restoreFileConfirm")}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
     ) : null;
@@ -497,9 +555,11 @@ function FilePatch({
         </div>
       ) : !open ? (
         <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
+      ) : patch === null ? (
+        <PlainPatch file={file} wrap={options.wrap} actions={actions} />
       ) : (
         <PatchDiff
-          patch={file.patch}
+          patch={patch}
           options={{
             theme: { dark: "pierre-dark", light: "pierre-light" },
             themeType: options.theme,

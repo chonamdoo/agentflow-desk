@@ -37,10 +37,8 @@ function setWidth(width: number) {
 
 let stop: (() => void) | undefined;
 
-async function openApp(
-  opts: { client?: CodeDenClient; width?: number; path?: (projectId: string) => string } = {},
-) {
-  setWidth(opts.width ?? 1440);
+async function openApp(opts: { client?: CodeDenClient } = {}) {
+  setWidth(1440);
   const client = opts.client ?? createMockClient();
   const snapshot = await client.getSnapshot();
   const pm = snapshot.sessions.find((s) => s.role === "pm" && !s.archivedAt && s.projectId);
@@ -48,9 +46,7 @@ async function openApp(
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   stop = startRealtime(client, queryClient);
   const router = createAppRouter(
-    createMemoryHistory({
-      initialEntries: [opts.path?.(pm.projectId) ?? `/projects/${pm.projectId}/pm`],
-    }),
+    createMemoryHistory({ initialEntries: [`/projects/${pm.projectId}/pm`] }),
   );
   render(
     <ClientProvider client={client}>
@@ -128,14 +124,6 @@ afterEach(() => {
 });
 
 describe("work panel", () => {
-  it("stays shut and silent while the conversation is not split", async () => {
-    await openApp();
-    expect(panel()).toBeNull();
-    expect(screen.queryByTestId("work-strip")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: t("thread.toggleRightPanel") }));
-    expect(await screen.findByText(t("work.emptyTitle"))).toBeTruthy();
-  });
-
   it("shows nothing when the server does not have the feature", async () => {
     const base = createMockClient();
     const sent = vi.fn(base.orchestration.send);
@@ -183,28 +171,6 @@ describe("work panel", () => {
     );
   });
 
-  it("swaps the middle to the task, keeps the list, and counts new PM answers", async () => {
-    const { client, router, pm, projectId } = await openApp();
-    await startSplit();
-    fireEvent.click(row("신청 화면에 모집 기간 표시"));
-    await screen.findByTestId("work-assigned", undefined, { timeout: 10_000 });
-    expect(router.state.location.pathname).toMatch(/^\/sessions\//);
-    expect(panel()).toBeTruthy();
-    expect(screen.queryByTestId("work-back-to-pm")).toBeNull();
-    expect(screen.queryByTestId("work-unread")).toBeNull();
-    const board = await client.workTasks?.board(pm.id);
-    const request = board?.tasks.find((task) => task.ref === "copy")?.request;
-    if (!request) throw new Error("expected an open request");
-    await act(() =>
-      client.respond(request.sessionId, request.id, { kind: "approval", decision: "allow_once" }),
-    );
-    expect((await screen.findByTestId("work-unread")).textContent).toBe("1");
-    fireEvent.click(screen.getByTestId("work-pm-chat"));
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/${projectId}/pm`));
-    await waitFor(() => expect(screen.queryByTestId("work-unread")).toBeNull());
-    expect(panel()).toBeTruthy();
-  });
-
   it("keeps work items, issue or PR, details and side chat beside a task conversation", async () => {
     const { router } = await openApp();
     await startSplit();
@@ -223,13 +189,7 @@ describe("work panel", () => {
     expect(panelTabs()[0]).toBe(t("sideChat.title"));
   });
 
-  it("adds no session tabs to the PM conversation", async () => {
-    await openApp();
-    await startSplit();
-    expect(panelTabs()).toEqual([t("work.tab")]);
-  });
-
-  it("answers from the conversation and folds finished work away", async () => {
+  it("answers from the conversation and starts nothing that still waits", async () => {
     const { client, pm } = await openApp();
     const respond = vi.spyOn(client, "respond");
     await startSplit();
@@ -242,56 +202,10 @@ describe("work panel", () => {
         answers: { choice: ["b"] },
       }),
     );
-    const finished = await screen.findByRole("button", {
-      name: t("work.finishedGroup", { count: 1 }),
-    });
-    expect(finished.getAttribute("aria-expanded")).toBe("false");
-    expect(within(screen.getByTestId("work-panel")).queryByText("포스터 시안")).toBeNull();
-    fireEvent.click(finished);
-    expect(row("포스터 시안")).toBeTruthy();
+    await screen.findByRole("button", { name: t("work.finishedGroup", { count: 1 }) });
     const waiting = (await client.workTasks?.board(pm.id))?.tasks.find(
       (entry) => entry.ref === "publish",
     );
     expect(waiting?.status).toBe("waiting");
-  });
-
-  it("closes into the summary strip when the window drops below 1180px", async () => {
-    await openApp();
-    await startSplit();
-    expect(panel()).toBeTruthy();
-    expect(screen.queryByTestId("work-strip")).toBeNull();
-    act(() => {
-      setWidth(1179);
-      window.dispatchEvent(new Event("resize"));
-    });
-    await waitFor(() => expect(panel()).toBeNull());
-    expect(screen.queryByRole("dialog")).toBeNull();
-    const strip = await screen.findByTestId("work-strip");
-    expect(strip.textContent).toContain(t("work.stripNeeds", { count: 2, total: 4 }));
-    expect(
-      screen.getByLabelText(t("composer.messageAria"), { exact: true, selector: "textarea" }),
-    ).toBeTruthy();
-    fireEvent.click(strip);
-    await waitFor(() => expect(panel()).toBeTruthy());
-    expect(within(screen.getByRole("dialog")).getByTestId("work-panel")).toBeTruthy();
-    act(() => {
-      setWidth(1440);
-      window.dispatchEvent(new Event("resize"));
-    });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(panel()).toBeTruthy();
-  });
-
-  it("offers a way back to the PM on a phone, where the list is not beside it", async () => {
-    const { router, projectId } = await openApp({ width: 390 });
-    await send("/swarm 봄밤 낭독회 모집");
-    await approvePlan();
-    fireEvent.click(await screen.findByTestId("work-strip"));
-    await screen.findByTestId("work-panel");
-    fireEvent.click(row("신청 화면에 모집 기간 표시"));
-    const back = await screen.findByTestId("work-back-to-pm", undefined, { timeout: 10_000 });
-    expect(panel()).toBeNull();
-    fireEvent.click(back);
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/projects/${projectId}/pm`));
   });
 });

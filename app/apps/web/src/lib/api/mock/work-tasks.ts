@@ -1,7 +1,6 @@
 import {
   type RuntimeResponse,
   WORK_TASK_PURPOSE,
-  WORK_TASKS_ACTIVE_CODE,
   WORK_TASKS_SCHEMA,
   WorkTask,
   type WorkTaskBoard,
@@ -14,6 +13,7 @@ import type { SwarmBatchDetail } from "../feature-apis";
 import { ApiRequestError } from "../http";
 import type { WorkTasksApi, WorkTasksArchiveChoice } from "../work-tasks-api";
 import { makeSession } from "./fixtures/helpers";
+import { WORK_PLAN } from "./fixtures/work-tasks";
 import { uid } from "./live";
 import type { MockWorld } from "./world";
 
@@ -32,44 +32,8 @@ interface Board {
 const poster = (fill: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 260"><rect width="200" height="260" fill="${fill}"/><text x="100" y="130" text-anchor="middle" font-size="22" fill="white">봄밤 낭독회</text></svg>`;
 
-const PLAN = [
-  {
-    ref: "dev",
-    kind: "dev",
-    title: "신청 화면에 모집 기간 표시",
-    completion: "human_approval",
-    provider: "claude",
-    model: "opus",
-    after: [],
-  },
-  {
-    ref: "poster",
-    kind: "design",
-    title: "포스터 시안",
-    completion: "human_choice",
-    provider: "codex",
-    model: "gpt-6.1-sol",
-    after: [],
-  },
-  {
-    ref: "copy",
-    kind: "ad",
-    title: "모집 문구",
-    completion: "human_approval",
-    provider: "claude",
-    model: "sonnet",
-    after: [],
-  },
-  {
-    ref: "publish",
-    kind: "ad",
-    title: "예약 게시 준비",
-    completion: "human_approval",
-    provider: "claude",
-    model: "sonnet",
-    after: ["poster", "copy"],
-  },
-] as const;
+const canPauseMockTask = (task: WorkTask) =>
+  !["done", "failed", "paused"].includes(task.status) && task.reason !== "start_unknown";
 
 function isSplitRequest(text: string): boolean {
   return (["ko", "en"] as const).some((lang) =>
@@ -101,7 +65,7 @@ export class MockWorkTasks {
     if (session?.role !== "pm" || !session.projectId || !isSplitRequest(text)) return;
     const batchId = uid("batch");
     const taskText = text.split("\n\n").slice(1).join("\n\n");
-    const tasks = PLAN.map((plan) =>
+    const tasks = WORK_PLAN.map((plan) =>
       WorkTask.parse({
         id: `${batchId}-${plan.ref}`,
         ref: plan.ref,
@@ -113,7 +77,7 @@ export class MockWorkTasks {
         completion: plan.completion,
         waitingFor: plan.after.map((ref) => ({
           ref,
-          title: PLAN.find((entry) => entry.ref === ref)?.title,
+          title: WORK_PLAN.find((entry) => entry.ref === ref)?.title,
         })),
         provider: plan.provider,
         model: plan.model,
@@ -124,7 +88,7 @@ export class MockWorkTasks {
       planSha: `sha-${batchId}`,
       state: "proposed",
       baseOid: "0".repeat(40),
-      slices: PLAN.map((plan) => ({
+      slices: WORK_PLAN.map((plan) => ({
         ref: plan.ref,
         sliceId: `${batchId}-${plan.ref}`,
         attemptCount: 1,
@@ -197,16 +161,9 @@ export class MockWorkTasks {
   }
 
   settleBeforeArchive(sessionId: string, choice: WorkTasksArchiveChoice | undefined): void {
-    const open = this.boards
-      .get(sessionId)
-      ?.tasks.filter((task) => task.status !== "done" && task.status !== "not_started");
-    if (!open?.length || choice === "keep") return;
-    if (!choice) {
-      throw new ApiRequestError(409, WORK_TASKS_ACTIVE_CODE, "Some work tasks are not finished", {
-        conflictBody: { tasks: open },
-      });
-    }
-    for (const task of open) {
+    if (choice !== "stop") return;
+    for (const task of this.boards.get(sessionId)?.tasks ?? []) {
+      if (!canPauseMockTask(task)) continue;
       this.change(sessionId, task.id, { status: "paused", reason: "user", canResume: true });
     }
   }
@@ -257,7 +214,7 @@ export class MockWorkTasks {
           role: "worker",
           parentSessionId: sessionId,
           status: "running",
-          provider: task.provider ?? "claude",
+          provider: task.provider ?? WORK_PLAN[0].provider,
           model: task.model ?? null,
           purpose: WORK_TASK_PURPOSE,
           title: task.title,
@@ -332,7 +289,7 @@ export class MockWorkTasks {
       projectId: session.projectId,
       revision: String(board?.revision ?? 0),
       pm: { answerCount: board?.answers ?? 0, latestAnswerAt: null },
-      tasks: board?.tasks ?? [],
+      tasks: (board?.tasks ?? []).map((task) => ({ ...task, canPause: canPauseMockTask(task) })),
     };
   }
 

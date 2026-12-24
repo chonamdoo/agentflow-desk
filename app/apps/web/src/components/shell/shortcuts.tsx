@@ -20,6 +20,7 @@ import {
   SHORTCUTS,
   type ShortcutId,
 } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { useComposerStore } from "@/stores/composer";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
@@ -36,6 +37,7 @@ const tabs: Record<string, RightTab> = {
 /** Bind app-wide shortcuts. Composer-only shortcuts are handled in the composer. */
 export function useGlobalShortcuts() {
   const navigate = useNavigate();
+  const togglePanel = useToggleRightPanel();
   useEffect(() => {
     const handlers: Partial<Record<ShortcutId, () => void>> = {
       palette: () => useUiStore.getState().setPaletteOpen(!useUiStore.getState().paletteOpen),
@@ -55,7 +57,7 @@ export function useGlobalShortcuts() {
         });
       },
       sidebar: () => useLayoutStore.getState().toggleSidebar(),
-      rightPanel: () => useLayoutStore.getState().toggleRight(),
+      rightPanel: () => togglePanel(),
       focusComposer: () => useComposerStore.getState().focus(),
     };
     for (const [id, tab] of Object.entries(tabs)) {
@@ -76,7 +78,7 @@ export function useGlobalShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate]);
+  }, [navigate, togglePanel]);
 }
 
 /** A grouped list of shortcuts, used by the dialog and Settings. */

@@ -321,9 +321,13 @@ function WorkRequestCard({
   const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
   const detail = useQuery({
     queryKey: [...workTaskDetailKey(ownerId, task.id), request.id],
-    queryFn: () => {
+    queryFn: async () => {
       if (!client.workTasks) throw new Error("Work tasks are unavailable");
-      return client.workTasks.detail(ownerId, task.id);
+      const loaded = await client.workTasks.detail(ownerId, task.id);
+      if (loaded.request?.id !== request.id) {
+        void queryClient.invalidateQueries({ queryKey: workTasksKey(ownerId), exact: true });
+      }
+      return loaded;
     },
   });
   const answer = useMutation({
@@ -347,6 +351,7 @@ function WorkRequestCard({
   const matches = detail.data?.request?.id === request.id;
   const context = matches ? contextOf(request.type, detail.data?.request?.content) : null;
   const title = request.title ?? task.title;
+  if (detail.data && !matches) return null;
   return (
     <section
       aria-label={`${t("work.answerNeeded")} · ${title}`}

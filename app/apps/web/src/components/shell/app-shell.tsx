@@ -1,7 +1,7 @@
 import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
@@ -21,9 +21,10 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { hasStartedTasks, useWorkBoard, useWorkTasksAvailable } from "@/lib/work-tasks";
+import { hasStartedTasks, useWorkBoard } from "@/lib/work-tasks";
 import {
   isInlinePanelOpen,
   RIGHT,
@@ -123,44 +124,40 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const orchestrator = useRoleSession("orchestrator", null);
   const pmProjectId = pathname.replace(/\/$/, "").endsWith("/pm") ? params.projectId : undefined;
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
-  const workTasksOn = useWorkTasksAvailable();
-  const onProjectChat = useRouterState({
-    select: (s): boolean => {
-      const search: { tab?: unknown; archived?: unknown } = s.location.search;
-      return search.tab === "chat" || (search.tab === undefined && !search.archived);
-    },
-  });
-  const chatProjectId =
-    workTasksOn &&
-    params.projectId &&
-    pathname.replace(/\/$/, "") === `/projects/${params.projectId}` &&
-    onProjectChat
-      ? params.projectId
-      : null;
-  const projectChat = useRoleSession("pm", chatProjectId);
   const sessionId =
     params.sessionId ??
-    (pathname === "/home"
-      ? orchestrator?.id
-      : pmProjectId
-        ? pmSession?.id
-        : chatProjectId
-          ? projectChat?.id
-          : undefined);
+    (pathname === "/home" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
-  const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  const togglePanel = useToggleRightPanel();
   const tab = useRouterState({
     select: (s) => {
       const search = s.location.search as { tab?: string; archived?: boolean };
       return search.tab ?? (search.archived ? "work" : undefined);
     },
   });
+  const projectChatId =
+    (tab ?? "chat") === "chat" && pathname.replace(/\/$/, "") === `/projects/${params.projectId}`
+      ? params.projectId
+      : undefined;
+  const projectChat = useRoleSession("pm", projectChatId ?? null);
+  const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const hasSideChat = Boolean(
+    sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
+  );
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
-  const work = useWorkBoard(currentSession);
+  const panelSession = useSession(sideChatParentId);
+  const work = useWorkBoard(panelSession);
+  const releaseShell = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      return () => layout.setShellSessionId(null);
+    },
+    [layout.setShellSessionId],
+  );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
@@ -180,39 +177,44 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const workOwnerId = work.ownerId;
   const workStarted = hasStartedTasks(work.board);
   const answerCount = work.board?.pm.answerCount;
-  const { setRightPanelContext, setShellSessionId, rememberConversation } = layout;
+  const { setActiveRightSessionId, setShellSessionId, setRightPanelContext, rememberConversation } =
+    layout;
   useEffect(() => {
-    setRightPanelContext({
-      sessionId: sessionId ?? null,
-      mode: panelMode,
-      work: workOwnerId ? { ownerId: workOwnerId, autoOpen: workStarted } : null,
-    });
-    setShellSessionId(sessionId ?? null);
+    setActiveRightSessionId(sideChatParentId ?? null);
+    setShellSessionId(sideChatParentId ?? null);
     rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
     if (workOwnerId && answerCount !== undefined) {
       const { seen, markSeen } = useWorkSeenStore.getState();
-      if (sessionId === workOwnerId || seen[workOwnerId] === undefined) {
+      if (sideChatParentId === workOwnerId || seen[workOwnerId] === undefined) {
         markSeen(workOwnerId, answerCount);
       }
     }
-    return () => setShellSessionId(null);
   }, [
-    sessionId,
+    sideChatParentId,
     pathname,
     tab,
     routeProject,
     routeSession,
-    panelMode,
     workOwnerId,
-    workStarted,
     answerCount,
-    setRightPanelContext,
+    setActiveRightSessionId,
     setShellSessionId,
     rememberConversation,
   ]);
-  const panel = sessionId && (hasWorkbench || hasSideChat || workOwnerId) ? sessionId : null;
+  const holdPanelContext = useCallback(
+    (node: HTMLElement | null) => {
+      if (!node) return;
+      setRightPanelContext({
+        mode: panelMode,
+        work: workOwnerId ? { ownerId: workOwnerId, autoOpen: workStarted } : null,
+      });
+    },
+    [setRightPanelContext, panelMode, workOwnerId, workStarted],
+  );
+  const panel =
+    sideChatParentId && (hasWorkbench || hasSideChat || workOwnerId) ? sideChatParentId : null;
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
@@ -220,6 +222,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
   return (
     <div
+      ref={releaseShell}
       data-e810-shell="true"
       data-shell-chrome={effectiveBottomChrome}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
@@ -255,6 +258,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
 
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
+          ref={holdPanelContext}
           key="shell-main"
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         >
@@ -321,7 +325,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
         {panel && useSheetPanel && (
           <Sheet
             open={layout.rightSheetOpen && layout.rightMode !== "inline"}
-            onOpenChange={(open) => layout.toggleRight(open, panel)}
+            onOpenChange={(open) => togglePanel(open, panel)}
           >
             <SheetContent
               side="right"

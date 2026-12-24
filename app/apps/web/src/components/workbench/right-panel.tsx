@@ -21,7 +21,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
-import { useSideChatClosedNote } from "@/lib/side-chat";
+import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useWorkBoard } from "@/lib/work-tasks";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
@@ -90,6 +90,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const noteClosed = useSideChatClosedNote();
+  const togglePanel = useToggleRightPanel();
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
@@ -147,13 +148,11 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       ? "diff"
       : "work";
   const active =
-    !hasWorkbench && !showWork && showSideChat
-      ? "side-chat"
-      : tab === "thread" && showChild
-        ? "thread"
-        : tab === "side-chat" && showSideChat
-          ? "side-chat"
-          : validTab;
+    tab === "thread" && showChild
+      ? "thread"
+      : showSideChat && (tab === "side-chat" || (!hasWorkbench && !showWork))
+        ? "side-chat"
+        : validTab;
 
   return (
     <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
@@ -196,7 +195,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           variant="ghost"
           size="icon-sm"
           className="shrink-0 text-muted-foreground"
-          onClick={() => toggleRight(false, sessionId)}
+          onClick={() => togglePanel(false, sessionId)}
           aria-label="Close panel"
         >
           <X />

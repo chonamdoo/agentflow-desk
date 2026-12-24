@@ -1,0 +1,38 @@
+export const WORK_PLAN = [
+  {
+    ref: "dev",
+    kind: "dev",
+    title: "신청 화면에 모집 기간 표시",
+    completion: "human_approval",
+    provider: "claude",
+    model: "opus",
+    after: [],
+  },
+  {
+    ref: "poster",
+    kind: "design",
+    title: "포스터 시안",
+    completion: "human_choice",
+    provider: "codex",
+    model: "gpt-6.1-sol",
+    after: [],
+  },
+  {
+    ref: "copy",
+    kind: "ad",
+    title: "모집 문구",
+    completion: "human_approval",
+    provider: "claude",
+    model: "sonnet",
+    after: [],
+  },
+  {
+    ref: "publish",
+    kind: "ad",
+    title: "예약 게시 준비",
+    completion: "human_approval",
+    provider: "claude",
+    model: "sonnet",
+    after: ["poster", "copy"],
+  },
+] as const;

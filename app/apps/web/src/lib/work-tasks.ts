@@ -13,6 +13,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { DsStatusTone } from "@/components/ui/design-system";
 import { unreadAnswers, useWorkSeenStore } from "@/stores/work-seen";
 import { ApiRequestError, useClient } from "./api";
+import type { WorkTasksApi } from "./api/work-tasks-api";
 import { useCapabilities } from "./capabilities";
 import type { MessageKey, MessageParams } from "./i18n";
 import { workTasksKey } from "./work-task-events";
@@ -201,6 +202,27 @@ export function elapsedLabel(task: WorkTask, now: number, t: Translate): string 
   if (hours === 0) return t("work.elapsedMinutes", { minutes });
   if (minutes === 0) return t("work.elapsedHours", { hours });
   return t("work.elapsedHoursMinutes", { hours, minutes });
+}
+
+export interface OpenWork {
+  tasks: WorkTask[];
+  unread: boolean;
+  at: number;
+  left?: number;
+  retried?: boolean;
+}
+
+export async function findOpenWork(
+  api: WorkTasksApi | undefined,
+  sessionId: string,
+): Promise<OpenWork | null> {
+  if (!api) return null;
+  try {
+    const tasks = (await api.board(sessionId)).tasks.filter((task) => task.canPause);
+    return tasks.length > 0 ? { tasks, unread: false, at: Date.now() } : null;
+  } catch (error) {
+    return isMissingBoard(error) ? null : { tasks: [], unread: true, at: Date.now() };
+  }
 }
 
 export function liveSummary(tasks: readonly WorkTask[], t: Translate): string {

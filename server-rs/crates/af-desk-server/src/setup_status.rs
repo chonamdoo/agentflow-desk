@@ -406,12 +406,26 @@ impl SetupStatusCache {
 pub fn login_command_spec(tool: &str) -> Option<(&'static str, Vec<&'static str>)> {
     if let Ok(provider) = SupportedProvider::from_id(tool) {
         let setup = provider.descriptor().setup;
-        return Some((setup.login_command, setup.login_args.to_vec()));
+        return setup
+            .sign_in_command()
+            .map(|command| (command, setup.login_args.to_vec()));
     }
     match tool {
         "gh" => Some(("gh auth login", vec!["auth", "login"])),
         _ => None,
     }
+}
+
+pub(crate) fn login_command_refusal(provider: &str, unknown: &str) -> String {
+    SupportedProvider::from_id(provider).map_or_else(
+        |_| unknown.to_string(),
+        |known| {
+            format!(
+                "{} runs without a login command",
+                known.descriptor().display_name
+            )
+        },
+    )
 }
 
 async fn run_all_checks(
@@ -493,6 +507,7 @@ fn is_setup_ready(checks: &[SetupCheck]) -> bool {
             LoginVerification::DeferredToSession => {
                 check.installed && check.logged_in != Some(false)
             }
+            LoginVerification::NotRequired => check.installed,
         }
     })
 }
@@ -520,7 +535,7 @@ fn build_warnings(checks: &[SetupCheck], previous: Option<&SetupStatus>) -> Vec<
 pub(crate) fn base_provider_check(desc: &ProviderDescriptor) -> SetupCheck {
     let mut check = base_check(desc.id, desc.setup.label);
     check.login_deferred_to_session = match desc.setup.login_verification {
-        LoginVerification::CliStatusCommand => false,
+        LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
         LoginVerification::DeferredToSession => true,
     };
     check
