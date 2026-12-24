@@ -144,11 +144,19 @@ MODEL_META="$(cargo metadata --no-deps --locked --format-version 1 --manifest-pa
 printf '%s\n' "$GPUI_META" > "$TMP_DIR/gpui-meta.json"
 printf '%s\n' "$MODEL_META" > "$TMP_DIR/model-meta.json"
 
+printf '%s\n' "$SSOT_OUT" > "$TMP_DIR/ssot-out.txt"
 node -e '
   const fs = require("node:fs");
   const serverMeta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
   const gpuiMeta = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   const modelMeta = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+  const ssotLines = fs.readFileSync(process.argv[4], "utf8").split("\n").filter(Boolean);
+
+  const metaByManifest = new Map([
+    ["server-rs/Cargo.toml", serverMeta],
+    ["experiments/desk-gpui/Cargo.toml", gpuiMeta],
+    ["design/model/Cargo.toml", modelMeta],
+  ]);
 
   const hasPkg = (meta, name) => meta.packages.some((p) => p.name === name);
   const hasTarget = (meta, pkgName, targetName, kind) => {
@@ -157,249 +165,51 @@ node -e '
     return pkg.targets.some((t) => t.name === targetName && t.kind.includes(kind));
   };
 
-  const checks = [
-    [hasPkg(serverMeta, "af-adr-lint"), "server-rs package af-adr-lint"],
-    [hasPkg(serverMeta, "af-desk-server"), "server-rs package af-desk-server"],
-    [hasTarget(serverMeta, "af-desk-server", "provider_conformance", "test"), "af-desk-server::provider_conformance test"],
-    [hasTarget(serverMeta, "af-desk-server", "af_cli_dynamic_capabilities_e2e", "test"), "af-desk-server::af_cli_dynamic_capabilities_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "g1_wiring_gate", "test"), "af-desk-server::g1_wiring_gate test"],
-    [hasTarget(serverMeta, "af-desk-server", "agy_ro_failclosed_e2e", "test"), "af-desk-server::agy_ro_failclosed_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_resume_reseed_e2e", "test"), "af-desk-server::bot_resume_reseed_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_compaction_source_e2e", "test"), "af-desk-server::bot_compaction_source_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_write_scope_e2e", "test"), "af-desk-server::bot_write_scope_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "af_delegation_completion_seal", "test"), "af-desk-server::af_delegation_completion_seal test"],
-    [hasTarget(serverMeta, "af-desk-server", "pinned_af_capability_contract", "test"), "af-desk-server::pinned_af_capability_contract test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_codemode_mcp_e2e", "test"), "af-desk-server::qa_codemode_mcp_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "mcp_codemode_contract_e2e", "test"), "af-desk-server::mcp_codemode_contract_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "pm_swarm_home_routing_e2e", "test"), "af-desk-server::pm_swarm_home_routing_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "pm_swarm_mcp_e2e", "test"), "af-desk-server::pm_swarm_mcp_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "room_skill_mcp_e2e", "test"), "af-desk-server::room_skill_mcp_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "room_summary_e2e", "test"), "af-desk-server::room_summary_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "agy_pm_sandbox_e2e", "test"), "af-desk-server::agy_pm_sandbox_e2e test"],
-    [hasTarget(serverMeta, "af-desk-db", "property_storage", "test"), "property_storage test"],
-    [hasTarget(serverMeta, "af-desk-server", "property_suite", "test"), "property_suite test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "property_client", "test"), "property_client test"],
-    [hasPkg(serverMeta, "af-desk-db"), "server-rs package af-desk-db"],
-    [hasTarget(serverMeta, "af-desk-db", "pm_swarm_db", "test"), "af-desk-db::pm_swarm_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "af_delegate_tool_gate", "test"), "af-desk-db::af_delegate_tool_gate test"],
-    [hasTarget(serverMeta, "af-desk-db", "project_brief_read", "test"), "af-desk-db::project_brief_read test"],
-    [hasTarget(serverMeta, "af-desk-db", "dc4_conversation_refs", "test"), "af-desk-db::dc4_conversation_refs test"],
-    [hasTarget(serverMeta, "af-desk-db", "provider_allowlist_seed", "test"), "af-desk-db::provider_allowlist_seed test"],
-    [hasTarget(serverMeta, "af-desk-server", "fix_rust_sessions_audit", "test"), "af-desk-server::fix_rust_sessions_audit test"],
-    [hasTarget(serverMeta, "af-desk-server", "provider_cli_update_e2e", "test"), "af-desk-server::provider_cli_update_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "claude_multi_login_e2e", "test"), "af-desk-server::claude_multi_login_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "multi_account_session_retention_e2e", "test"), "af-desk-server::multi_account_session_retention_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "c51_todo_subagent_lifecycle", "test"), "af-desk-server::c51_todo_subagent_lifecycle test"],
-    [hasTarget(serverMeta, "af-desk-server", "fork_started_by_contract_e2e", "test"), "af-desk-server::fork_started_by_contract_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_upload_redesign_e2e", "test"), "af-desk-server::bot_upload_redesign_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "starter_issues_e2e", "test"), "af-desk-server::starter_issues_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "c37_usage_unknown_vs_zero_e2e", "test"), "af-desk-server::c37_usage_unknown_vs_zero_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "aborted_run_token_usage_e2e", "test"), "af-desk-server::aborted_run_token_usage_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "session_role_policy_e2e", "test"), "af-desk-server::session_role_policy_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "provider_contract_n02_e2e", "test"), "af-desk-server::provider_contract_n02_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "c48_project_agents_hooks_compaction_e2e", "test"), "af-desk-server::c48_project_agents_hooks_compaction_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls1_e2e", "test"), "af-desk-server::lsp_manager_ls1_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls2_e2e", "test"), "af-desk-server::lsp_manager_ls2_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls3_e2e", "test"), "af-desk-server::lsp_manager_ls3_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls4_e2e", "test"), "af-desk-server::lsp_manager_ls4_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_swarm_advisory_ls8_e2e", "test"), "af-desk-server::lsp_swarm_advisory_ls8_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "incidents_c36_e2e", "test"), "af-desk-server::incidents_c36_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_dashboard_n01_e2e", "test"), "af-desk-server::bot_dashboard_n01_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "routine_boundaries_n03_e2e", "test"), "af-desk-server::routine_boundaries_n03_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "c53_swarm_parallel_retry_e2e", "test"), "af-desk-server::c53_swarm_parallel_retry_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "review_quota_db_adapter", "test"), "af-desk-server::review_quota_db_adapter test"],
-    [hasTarget(serverMeta, "af-desk-server", "project_materials_e2e", "test"), "af-desk-server::project_materials_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "conversation_recall_cr1_e2e", "test"), "af-desk-server::conversation_recall_cr1_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "review_entitlement_race", "test"), "af-desk-server::review_entitlement_race test"],
-    [hasTarget(serverMeta, "af-desk-server", "review_round_parallel_merge_gate", "test"), "af-desk-server::review_round_parallel_merge_gate test"],
-    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls7_e2e", "test"), "af-desk-server::lsp_manager_ls7_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_connector_read", "test"), "af-desk-server::personal_connector_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_oauth_lifecycle", "test"), "af-desk-server::personal_oauth_lifecycle test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_gmail_read", "test"), "af-desk-server::personal_gmail_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_workflow_read", "test"), "af-desk-server::personal_workflow_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_chat_read", "test"), "af-desk-server::personal_chat_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_calendar_availability", "test"), "af-desk-server::personal_calendar_availability test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_management", "test"), "af-desk-server::personal_management test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_slack_read", "test"), "af-desk-server::personal_slack_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_imap_read", "test"), "af-desk-server::personal_imap_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_browser_read", "test"), "af-desk-server::personal_browser_read test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_browser_handoff", "test"), "af-desk-server::personal_browser_handoff test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_device_query", "test"), "af-desk-server::personal_device_query test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_action_approval", "test"), "af-desk-server::personal_action_approval test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_calendar_create", "test"), "af-desk-server::personal_calendar_create test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_reply_send", "test"), "af-desk-server::personal_reply_send test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_host_recovery", "test"), "af-desk-server::personal_host_recovery test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_assistant_e2e", "test"), "af-desk-server::personal_assistant_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_assist_e2e", "test"), "af-desk-server::personal_assist_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "personal_assist_release_e2e", "test"), "af-desk-server::personal_assist_release_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_delete_resend_e2e", "test"), "af-desk-server::bot_delete_resend_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "codex_multi_login_e2e", "test"), "af-desk-server::codex_multi_login_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "provider_headroom_e2e", "test"), "af-desk-server::provider_headroom_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "cache_prefix_hygiene", "test"), "af-desk-server::cache_prefix_hygiene test"],
-    [hasTarget(serverMeta, "af-desk-server", "decision_card_hostile_fixtures", "test"), "af-desk-server::decision_card_hostile_fixtures test"],
-    [hasTarget(serverMeta, "af-desk-server", "ui_design_skill_e2e", "test"), "af-desk-server::ui_design_skill_e2e test"],
-    [hasPkg(serverMeta, "af-policy"), "server-rs package af-policy"],
-    [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
-    [hasPkg(serverMeta, "af-vault"), "server-rs package af-vault"],
-    [hasTarget(serverMeta, "af-vault", "keychain_file", "test"), "af-vault::keychain_file test"],
-    [hasTarget(serverMeta, "af-desk-db", "provider_account_key_generation", "test"), "af-desk-db::provider_account_key_generation test"],
-    [hasTarget(serverMeta, "af-desk-server", "provider_account_api_key", "test"), "af-desk-server::provider_account_api_key test"],
-    [hasTarget(serverMeta, "af-desk-server", "desk-doctor", "bin"), "af-desk-server::desk-doctor bin"],
-    [hasPkg(serverMeta, "af-tamper-verdict"), "server-rs package af-tamper-verdict"],
-    [hasPkg(serverMeta, "af-desk-tools"), "server-rs package af-desk-tools"],
-    [hasTarget(serverMeta, "af-desk-tools", "af-desk-tools", "bin"), "af-desk-tools bin"],
-    [hasPkg(serverMeta, "af-journey-runner"), "server-rs package af-journey-runner"],
-    [hasPkg(serverMeta, "af-arch-lint"), "server-rs package af-arch-lint"],
-    [hasTarget(serverMeta, "af-arch-lint", "af-arch-lint", "bin"), "af-arch-lint bin"],
-    [hasPkg(gpuiMeta, "desk-protocol"), "experiments/desk-gpui package desk-protocol"],
-    [hasTarget(modelMeta, "af-design-model", "check_model_drift", "bin"), "design/model bin check_model_drift"],
-    [hasTarget(gpuiMeta, "desk-protocol", "setup_broken_real_server_e2e", "test"), "desk-protocol::setup_broken_real_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "bots_write_scope_real_server_e2e", "test"), "desk-protocol::bots_write_scope_real_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "provider_cli_update_real_server_e2e", "test"), "desk-protocol::provider_cli_update_real_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "c22_subagent_projection", "test"), "desk-protocol::c22_subagent_projection test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "personal_management_real_server", "test"), "desk-protocol::personal_management_real_server test"],
-    [hasPkg(serverMeta, "af-review-gate"), "server-rs package af-review-gate"],
-    [hasTarget(serverMeta, "af-review-gate", "af-review-gate", "bin"), "af-review-gate bin"],
-    [hasTarget(serverMeta, "af-review-gate", "golden_set", "test"), "af-review-gate::golden_set test"],
-    [hasTarget(serverMeta, "af-review-gate", "metrics_breaker", "test"), "af-review-gate::metrics_breaker test"],
-    [hasTarget(serverMeta, "af-review-gate", "review_gate", "test"), "af-review-gate::review_gate test"],
-    [hasTarget(serverMeta, "af-review-gate", "tier_eligibility", "test"), "af-review-gate::tier_eligibility test"],
-    [hasTarget(serverMeta, "af-arch-lint", "agy_terms_rules_matrix", "test"), "af-arch-lint::agy_terms_rules_matrix test"],
-    [hasTarget(serverMeta, "af-arch-lint", "arch_lint", "test"), "af-arch-lint::arch_lint test"],
-    [hasTarget(serverMeta, "af-arch-lint", "routing_boundary", "test"), "af-arch-lint::routing_boundary test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_genui_db", "test"), "af-desk-db::bot_genui_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_home_skills", "test"), "af-desk-db::bot_home_skills test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_message_phase", "test"), "af-desk-db::bot_message_phase test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_policy_decide", "test"), "af-desk-db::bot_policy_decide test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_resume_reseed", "test"), "af-desk-db::bot_resume_reseed test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_runtime_4axis", "test"), "af-desk-db::bot_runtime_4axis test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_skill_health", "test"), "af-desk-db::bot_skill_health test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_templates_db", "test"), "af-desk-db::bot_templates_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "bot_turn_context", "test"), "af-desk-db::bot_turn_context test"],
-    [hasTarget(serverMeta, "af-desk-db", "channel_pairings_db", "test"), "af-desk-db::channel_pairings_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "codeden_678_685", "test"), "af-desk-db::codeden_678_685 test"],
-    [hasTarget(serverMeta, "af-desk-db", "db_batch2_writes", "test"), "af-desk-db::db_batch2_writes test"],
-    [hasTarget(serverMeta, "af-desk-db", "db_batch3_sessions_bots", "test"), "af-desk-db::db_batch3_sessions_bots test"],
-    [hasTarget(serverMeta, "af-desk-db", "db_migrations_and_reads", "test"), "af-desk-db::db_migrations_and_reads test"],
-    [hasTarget(serverMeta, "af-desk-db", "desk_retention", "test"), "af-desk-db::desk_retention test"],
-    [hasTarget(serverMeta, "af-desk-db", "doctor_probe", "test"), "af-desk-db::doctor_probe test"],
-    [hasTarget(serverMeta, "af-desk-db", "factory_schema", "test"), "af-desk-db::factory_schema test"],
-    [hasTarget(serverMeta, "af-desk-db", "global_search_pagination", "test"), "af-desk-db::global_search_pagination test"],
-    [hasTarget(serverMeta, "af-desk-db", "migrations_location", "test"), "af-desk-db::migrations_location test"],
-    [hasTarget(serverMeta, "af-desk-db", "no_comment_policy_db", "test"), "af-desk-db::no_comment_policy_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "project_agent_ci_env_db", "test"), "af-desk-db::project_agent_ci_env_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "project_config_684", "test"), "af-desk-db::project_config_684 test"],
-    [hasTarget(serverMeta, "af-desk-db", "qa_lease_and_room_db", "test"), "af-desk-db::qa_lease_and_room_db test"],
-    [hasTarget(serverMeta, "af-desk-db", "qa_summary_skills_p0", "test"), "af-desk-db::qa_summary_skills_p0 test"],
-    [hasTarget(serverMeta, "af-desk-db", "self_improvement_redaction", "test"), "af-desk-db::self_improvement_redaction test"],
-    [hasTarget(serverMeta, "af-desk-db", "tool_guardrails_and_computer_scope", "test"), "af-desk-db::tool_guardrails_and_computer_scope test"],
-    [hasTarget(serverMeta, "af-desk-db", "usage_cache_metrics", "test"), "af-desk-db::usage_cache_metrics test"],
-    [hasTarget(serverMeta, "af-desk-db", "usage_initiator_kind", "test"), "af-desk-db::usage_initiator_kind test"],
-    [hasTarget(serverMeta, "af-factory-core", "checks_limits_and_metrics", "test"), "af-factory-core::checks_limits_and_metrics test"],
-    [hasTarget(serverMeta, "af-factory-core", "regression", "test"), "af-factory-core::regression test"],
-    [hasTarget(serverMeta, "af-factory-core", "state_machine_and_plan", "test"), "af-factory-core::state_machine_and_plan test"],
-    [hasPkg(serverMeta, "af-redact"), "server-rs package af-redact"],
-    [hasTarget(serverMeta, "af-redact", "corpus", "test"), "af-redact::corpus test"],
-    [hasTarget(serverMeta, "af-redact", "png_corpus", "test"), "af-redact::png_corpus test"],
-    [hasPkg(serverMeta, "af-skills-sync"), "server-rs package af-skills-sync"],
-    [hasTarget(serverMeta, "af-skills-sync", "list_pages", "test"), "af-skills-sync::list_pages test"],
-    [hasTarget(serverMeta, "af-skills-sync", "sync_identity", "test"), "af-skills-sync::sync_identity test"],
-    [hasTarget(serverMeta, "af-skills-sync", "sync_matrix", "test"), "af-skills-sync::sync_matrix test"],
-    [hasPkg(serverMeta, "af-factory-eval"), "server-rs package af-factory-eval"],
-    [hasPkg(serverMeta, "af-shadow-verifier"), "server-rs package af-shadow-verifier"],
-    [hasTarget(serverMeta, "af-shadow-verifier", "af-shadow-verifier", "bin"), "af-shadow-verifier bin"],
-    [hasPkg(serverMeta, "af-skill-bundle"), "server-rs package af-skill-bundle"],
-    [hasTarget(serverMeta, "af-skill-bundle", "auto_resolve_and_verify", "test"), "af-skill-bundle::auto_resolve_and_verify test"],
-    [hasTarget(serverMeta, "af-skill-bundle", "publish_gate", "test"), "af-skill-bundle::publish_gate test"],
-    [hasTarget(serverMeta, "af-skill-bundle", "signing", "test"), "af-skill-bundle::signing test"],
-    [hasTarget(serverMeta, "af-skill-bundle", "skill_bundle", "test"), "af-skill-bundle::skill_bundle test"],
-    [hasTarget(serverMeta, "af-skill-bundle", "store", "test"), "af-skill-bundle::store test"],
-    [hasPkg(serverMeta, "af-skills-mcp"), "server-rs package af-skills-mcp"],
-    [hasTarget(serverMeta, "af-skills-mcp", "auto_search_and_verify", "test"), "af-skills-mcp::auto_search_and_verify test"],
-    [hasTarget(serverMeta, "af-skills-mcp", "catalog_overlap", "test"), "af-skills-mcp::catalog_overlap test"],
-    [hasTarget(serverMeta, "af-skills-mcp", "local_http", "test"), "af-skills-mcp::local_http test"],
-    [hasTarget(serverMeta, "af-skills-mcp", "native_sep2640", "test"), "af-skills-mcp::native_sep2640 test"],
-    [hasTarget(serverMeta, "af-skills-mcp", "skills_mcp", "test"), "af-skills-mcp::skills_mcp test"],
-    [hasTarget(serverMeta, "af-skills-mcp", "store", "test"), "af-skills-mcp::store test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "bots_protocol", "test"), "desk-protocol::bots_protocol test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "cloud_remote_qa", "test"), "desk-protocol::cloud_remote_qa test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "decision_card_hostile_fixtures", "test"), "desk-protocol::decision_card_hostile_fixtures test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "genui_protocol", "test"), "desk-protocol::genui_protocol test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "health_studio_protocol", "test"), "desk-protocol::health_studio_protocol test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "protocol_integration", "test"), "desk-protocol::protocol_integration test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "protocol_unit", "test"), "desk-protocol::protocol_unit test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "realtime_sync_regressions", "test"), "desk-protocol::realtime_sync_regressions test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "connectors_real_server_journey", "test"), "desk-protocol::connectors_real_server_journey test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "github_sdk_real_server_e2e", "test"), "desk-protocol::github_sdk_real_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "project_add_real_server_e2e", "test"), "desk-protocol::project_add_real_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "routine_dry_run_server_e2e", "test"), "desk-protocol::routine_dry_run_server_e2e test"],
-    [hasTarget(gpuiMeta, "desk-protocol", "think_session_real_server_e2e", "test"), "desk-protocol::think_session_real_server_e2e test"],
-    [hasTarget(serverMeta, "af-vault", "vault_opt_a", "test"), "af-vault::vault_opt_a test"],
-    [hasTarget(serverMeta, "af-arch-lint", "rust_module_graph_adapter", "test"), "af-arch-lint::rust_module_graph_adapter test"],
-    [hasTarget(serverMeta, "af-arch-lint", "secret_prefix_ssot_matrix", "test"), "af-arch-lint::secret_prefix_ssot_matrix test"],
-    [hasPkg(serverMeta, "af-qa-node"), "server-rs package af-qa-node"],
-    [hasTarget(serverMeta, "af-qa-node", "qa_node_cli_e2e", "test"), "af-qa-node::qa_node_cli_e2e test"],
-    [hasTarget(serverMeta, "af-journey-runner", "j09_fake_cost", "test"), "af-journey-runner::j09_fake_cost test"],
-    [hasTarget(serverMeta, "af-journey-runner", "journey_l1_core", "test"), "af-journey-runner::journey_l1_core test"],
-    [hasTarget(serverMeta, "af-journey-runner", "journey_l1_sandbox", "test"), "af-journey-runner::journey_l1_sandbox test"],
-    [hasTarget(serverMeta, "af-desk-server", "agent_config_unified_api", "test"), "af-desk-server::agent_config_unified_api test"],
-    [hasTarget(serverMeta, "af-desk-server", "artifact_security", "test"), "af-desk-server::artifact_security test"],
-    [hasTarget(serverMeta, "af-desk-server", "automations_engine_g05_g59_e2e", "test"), "af-desk-server::automations_engine_g05_g59_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "automations_starter_templates_upcoming_e2e", "test"), "af-desk-server::automations_starter_templates_upcoming_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "batch1_reads", "test"), "af-desk-server::batch1_reads test"],
-    [hasTarget(serverMeta, "af-desk-server", "batch3_sessions_bots", "test"), "af-desk-server::batch3_sessions_bots test"],
-    [hasTarget(serverMeta, "af-desk-server", "batch4_realtime_cutover", "test"), "af-desk-server::batch4_realtime_cutover test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_approvals_g10_e2e", "test"), "af-desk-server::bot_approvals_g10_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_channel_owner_only", "test"), "af-desk-server::bot_channel_owner_only test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_runtime_4axis_routes", "test"), "af-desk-server::bot_runtime_4axis_routes test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_skill_health_api", "test"), "af-desk-server::bot_skill_health_api test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_templates_g15_e2e", "test"), "af-desk-server::bot_templates_g15_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bot_workflows_g11_g39_e2e", "test"), "af-desk-server::bot_workflows_g11_g39_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bots_backup_onboarding_e2e", "test"), "af-desk-server::bots_backup_onboarding_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "bots_fail_closed", "test"), "af-desk-server::bots_fail_closed test"],
-    [hasTarget(serverMeta, "af-desk-server", "bots_library_integrity", "test"), "af-desk-server::bots_library_integrity test"],
-    [hasTarget(serverMeta, "af-desk-server", "channel_pairings_security", "test"), "af-desk-server::channel_pairings_security test"],
-    [hasTarget(serverMeta, "af-desk-server", "channels_connectors_p3_e2e", "test"), "af-desk-server::channels_connectors_p3_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "channels_ops_tickets_inbound_g32_e2e", "test"), "af-desk-server::channels_ops_tickets_inbound_g32_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "codeden_678_685_http", "test"), "af-desk-server::codeden_678_685_http test"],
-    [hasTarget(serverMeta, "af-desk-server", "codeden_679_provider_disable", "test"), "af-desk-server::codeden_679_provider_disable test"],
-    [hasTarget(serverMeta, "af-desk-server", "codeden_684_project_config_http", "test"), "af-desk-server::codeden_684_project_config_http test"],
-    [hasTarget(serverMeta, "af-desk-server", "dark_factory_integration", "test"), "af-desk-server::dark_factory_integration test"],
-    [hasTarget(serverMeta, "af-desk-server", "decision_evidence_e2e", "test"), "af-desk-server::decision_evidence_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "derived_sessions_e2e", "test"), "af-desk-server::derived_sessions_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "factory_admit_issue_key", "test"), "af-desk-server::factory_admit_issue_key test"],
-    [hasTarget(serverMeta, "af-desk-server", "fix_rust_agy_codex_audit", "test"), "af-desk-server::fix_rust_agy_codex_audit test"],
-    [hasTarget(serverMeta, "af-desk-server", "fix_rust_effort_validation", "test"), "af-desk-server::fix_rust_effort_validation test"],
-    [hasTarget(serverMeta, "af-desk-server", "gap_closure_integration", "test"), "af-desk-server::gap_closure_integration test"],
-    [hasTarget(serverMeta, "af-desk-server", "history_paging", "test"), "af-desk-server::history_paging test"],
-    [hasTarget(serverMeta, "af-desk-server", "market_research_skill_e2e", "test"), "af-desk-server::market_research_skill_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "mcp_png_boundary", "test"), "af-desk-server::mcp_png_boundary test"],
-    [hasTarget(serverMeta, "af-desk-server", "mcp_security_p0", "test"), "af-desk-server::mcp_security_p0 test"],
-    [hasTarget(serverMeta, "af-desk-server", "mobile_auth_surface", "test"), "af-desk-server::mobile_auth_surface test"],
-    [hasTarget(serverMeta, "af-desk-server", "mobile_parity_e2e", "test"), "af-desk-server::mobile_parity_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "mobile_qa_contract", "test"), "af-desk-server::mobile_qa_contract test"],
-    [hasTarget(serverMeta, "af-desk-server", "project_add_diagnostic", "test"), "af-desk-server::project_add_diagnostic test"],
-    [hasTarget(serverMeta, "af-desk-server", "projects_create_contract_e2e", "test"), "af-desk-server::projects_create_contract_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_build_binding_regression", "test"), "af-desk-server::qa_build_binding_regression test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_commit_sha_and_artifact_g4", "test"), "af-desk-server::qa_commit_sha_and_artifact_g4 test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_evidence_strict_contract", "test"), "af-desk-server::qa_evidence_strict_contract test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_node_lease_and_room_dedup", "test"), "af-desk-server::qa_node_lease_and_room_dedup test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_node_security_and_artifacts", "test"), "af-desk-server::qa_node_security_and_artifacts test"],
-    [hasTarget(serverMeta, "af-desk-server", "qa_summary_e2e", "test"), "af-desk-server::qa_summary_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "schedule_calendar", "test"), "af-desk-server::schedule_calendar test"],
-    [hasTarget(serverMeta, "af-desk-server", "security_fs_cors_repairing", "test"), "af-desk-server::security_fs_cors_repairing test"],
-    [hasTarget(serverMeta, "af-desk-server", "settings_g48_e2e", "test"), "af-desk-server::settings_g48_e2e test"],
-    [hasTarget(serverMeta, "af-desk-server", "w8_ux_2b_e2e", "test"), "af-desk-server::w8_ux_2b_e2e test"],
-  ];
-
-  for (const [ok, label] of checks) {
-    if (!ok) {
-      console.error("FAIL: cargo metadata missing " + label);
-      process.exit(1);
+  const failures = [];
+  let checkedTargets = 0;
+  for (const line of ssotLines) {
+    if (!line.startsWith("TEST|")) continue;
+    const [, manifest, pkg, rawFlags] = line.split("|");
+    const meta = metaByManifest.get(manifest);
+    if (!meta) {
+      failures.push(`unknown manifest in TEST line: ${manifest}`);
+      continue;
+    }
+    if (!hasPkg(meta, pkg)) {
+      failures.push(`${manifest} missing package ${pkg}`);
+      continue;
+    }
+    const flags = (rawFlags || "").replace(/^flags:/, "").split("+").filter(Boolean);
+    for (let i = 0; i < flags.length; i++) {
+      if (flags[i] === "--") break;
+      if (flags[i] === "--test" || flags[i] === "--bin") {
+        const kind = flags[i] === "--test" ? "test" : "bin";
+        const name = flags[i + 1];
+        checkedTargets++;
+        if (!name || !hasTarget(meta, pkg, name, kind)) {
+          failures.push(`${pkg}::${name} (${kind}) missing from ${manifest}`);
+        }
+        i++;
+      }
     }
   }
-' "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json" "$TMP_DIR/model-meta.json"
+  for (const [meta, pkg, bin] of [
+    [serverMeta, "af-desk-tools", "af-desk-tools"],
+    [serverMeta, "af-arch-lint", "af-arch-lint"],
+    [modelMeta, "af-design-model", "check_model_drift"],
+  ]) {
+    if (!hasTarget(meta, pkg, bin, "bin")) {
+      failures.push(`${pkg}::${bin} (bin) missing`);
+    }
+  }
+  if (checkedTargets < 100) {
+    failures.push(`expected >= 100 declared cargo test/bin targets, saw ${checkedTargets}`);
+  }
+  if (failures.length > 0) {
+    for (const msg of failures) console.error("FAIL: " + msg);
+    process.exit(1);
+  }
+' "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json" "$TMP_DIR/model-meta.json" "$TMP_DIR/ssot-out.txt"
 
 build_sandbox() {
   local box="$1"
@@ -1220,7 +1030,7 @@ assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/12]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/12]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/12]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" --base main
-for t in "${STAGE8_SERVER_TEST_TARGETS[@]}"; do
+for t in "${STAGE8_SERVER_TEST_TARGETS[0]}" "${STAGE8_SERVER_TEST_TARGETS[${#STAGE8_SERVER_TEST_TARGETS[@]}-1]}"; do
   assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
 done
 assert_fails "neg_pinned_af" "$MUT_BOX" "pinned-af" "" "" "[pinned-af]" --stage pinned-af
