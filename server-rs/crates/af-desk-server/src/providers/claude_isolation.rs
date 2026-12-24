@@ -606,11 +606,11 @@ fn extend_string_list(object: &mut Value, key: &str, items: impl IntoIterator<It
     }
 }
 
-pub(crate) fn deny_login_dirs(args: &mut Vec<String>, dirs: &LoginDirs) -> bool {
-    let value_at = args
-        .iter()
-        .position(|arg| arg == "--settings")
-        .map(|flag_at| flag_at + 1);
+pub(crate) fn deny_login_dirs(
+    args: &mut Vec<String>,
+    value_at: Option<usize>,
+    dirs: &LoginDirs,
+) -> bool {
     let mut settings = match value_at {
         Some(at) => match args.get(at).map(|raw| serde_json::from_str::<Value>(raw)) {
             Some(Ok(settings)) if settings.is_object() => settings,

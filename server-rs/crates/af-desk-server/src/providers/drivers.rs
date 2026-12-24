@@ -383,6 +383,7 @@ impl ProviderCli {
             let dirs = LoginDirs::for_turn(data_dir, &spec.env);
             let run = LoginDenyRun {
                 dirs: &dirs,
+                settings_at: spec.settings_at,
                 env: &spec.env,
                 env_remove: &spec.env_remove,
                 inherits_env: !self.clear_inherited_env,
@@ -727,6 +728,7 @@ where
                     cancel_rx: handles.cancel_rx,
                     launch_gate: handles.launch_gate,
                     tool_approval,
+                    live_progress,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
                     auth_records,
@@ -825,17 +827,28 @@ where
             .or_else(|| std::env::current_dir().ok())
             .and_then(|path| std::path::absolute(path).ok());
     }
+    let spawn_failed = |err: std::io::Error| {
+        CliTurnError::new(
+            "cli_spawn_failed",
+            format!("Failed to start {}: {err}", cli.binary.display()),
+        )
+    };
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    let mut input_writer = tokio::task::JoinSet::new();
+    if let Some(input) = spawn.input.clone() {
+        let (mut sender, receiver) = tokio::net::unix::pipe::pipe().map_err(spawn_failed)?;
+        cmd.stdin(receiver.into_blocking_fd().map_err(spawn_failed)?);
+        input_writer.spawn(async move { sender.write_all(input.as_bytes()).await });
+    }
     let mut child = match handles.launch_gate {
         Some(launch) => launch(cmd).await?,
-        None => cmd.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start {}: {err}", cli.binary.display()),
-            )
-        })?,
+        None => {
+            let spawned = cmd.spawn();
+            drop(cmd);
+            spawned.map_err(spawn_failed)?
+        }
     };
     if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
@@ -3674,10 +3687,12 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -3910,10 +3925,12 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let output = run_one_shot(
             &cli,
@@ -4251,10 +4268,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         spec_env.insert("AFDESK_TEST_ALLOWED".to_string(), "1".to_string());
         let spec = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: spec_env,
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -4511,10 +4530,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     #[cfg(unix)]
     fn empty_process_spec() -> ProcessSpec {
         ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         }
     }
 
