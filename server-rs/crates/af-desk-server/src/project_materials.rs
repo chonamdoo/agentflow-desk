@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
     fold_path_case, is_protected_write_target, normalize_slash_path, path_equals_or_under_folded,
+    resolve_path_for_policy_strict, usual_path_spelling,
 };
 use af_skill_bundle::SkillBundleError;
 use af_skill_bundle::fs_no_follow::{
@@ -316,7 +316,8 @@ impl ProtectedScope {
     }
 
     fn for_data_dir_and_home(data_dir: &Path, home: Option<&str>) -> Self {
-        let resolved_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let resolved_data =
+            resolve_path_for_policy_strict(data_dir).unwrap_or_else(|| data_dir.to_path_buf());
         let data_dir_folded =
             fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
         let login_guard = LoginGuard::for_home(&resolved_data, home);
@@ -344,7 +345,10 @@ impl ProtectedScope {
     }
 
     fn is_abs_target_protected(&self, canon_target: &Path) -> bool {
-        let target_norm = normalize_slash_path(&canon_target.to_string_lossy());
+        let Some(usual_target) = usual_path_spelling(canon_target) else {
+            return true;
+        };
+        let target_norm = normalize_slash_path(&usual_target.to_string_lossy());
         let target_folded = fold_path_case(&target_norm);
         if path_equals_or_under_folded(&target_folded, &self.data_dir_folded) {
             return true;
@@ -2317,9 +2321,17 @@ mod tests {
         fs::create_dir_all(&data_dir).expect("create data_dir");
         let settings_dir = home_path.join(".synthetic");
         let store_dir = home_path.join(".synthetic-store");
-        for dir in [&settings_dir, &store_dir] {
+        let linked_store_dir = root.join("linked-store");
+        for dir in [
+            &settings_dir,
+            &store_dir,
+            &linked_store_dir,
+            &home_path.join(".config"),
+        ] {
             fs::create_dir_all(dir).expect("create home dir");
         }
+        std::os::unix::fs::symlink(&linked_store_dir, home_path.join(".config/synthetic"))
+            .expect("link store dir");
         let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
         let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
             &data_dir,
@@ -2364,13 +2376,63 @@ mod tests {
         };
         assert!(known(&settings_dir));
         assert!(!known(&store_dir));
-        for rejected in [store_dir.clone(), store_dir.join("missing")] {
+        for rejected in [
+            store_dir.clone(),
+            store_dir.join("missing"),
+            linked_store_dir,
+        ] {
             assert_eq!(
                 pin_project_root(&rejected, &scope).err(),
                 Some(MaterialFsError::PermissionDenied),
                 "{}",
                 rejected.display()
             );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            fs::create_dir_all(resolved_home.join("notes")).expect("create notes dir");
+            let resolved_data = fs::canonicalize(&data_dir).expect("canonicalize data_dir");
+            let spelled_data = format!("/System/Volumes/Data{}", resolved_data.display());
+            let spelled_scope = ProtectedScope::for_data_dir_and_home(
+                std::path::Path::new(&spelled_data),
+                home_path.to_str(),
+            );
+            for data_scope in [&scope, &spelled_scope] {
+                for target in [
+                    resolved_data.join("a.md"),
+                    format!("{spelled_data}/a.md").into(),
+                ] {
+                    assert!(
+                        data_scope.is_abs_target_protected(&target),
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
+            for (dir, protected) in [
+                (".synthetic", true),
+                (".synthetic-store", true),
+                ("notes", false),
+            ] {
+                let usual = resolved_home.join(dir);
+                let on_data_volume =
+                    std::path::PathBuf::from(format!("/System/Volumes/Data{}", usual.display()));
+                assert_eq!(
+                    pin_project_root(&on_data_volume, &scope).err(),
+                    protected.then_some(MaterialFsError::PermissionDenied),
+                    "{dir}"
+                );
+                for prefix in ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+                    let target =
+                        std::path::PathBuf::from(format!("{prefix}{}/a.md", usual.display()));
+                    assert_eq!(
+                        scope.is_abs_target_protected(&target),
+                        protected,
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }

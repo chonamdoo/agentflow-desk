@@ -190,6 +190,7 @@ fn write_recording_fake_claude(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let script_path = root.join("bin/claude");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{calls_dir}"
 MODE_FILE="{mode_file}"
@@ -868,6 +869,10 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 7).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
+        turn5_unchanged_prompt.contains("Unchanged resumed turn should skip redundant block"),
+        "{turn5_unchanged_prompt}"
+    );
+    assert!(
         !turn5_unchanged_prompt.contains("[Open Work Items]"),
         "ordinary unchanged resumed turn must inject 0 bytes of [Open Work Items]: {turn5_unchanged_prompt}"
     );
@@ -912,6 +917,10 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(st_t7_unchanged, StatusCode::OK);
     let turn7_prompt = wait_for_prompt_file(&calls_dir, 9).await;
     wait_for_session_idle(srv.port, &sid, false).await;
+    assert!(
+        turn7_prompt.contains("Another unchanged resumed turn"),
+        "{turn7_prompt}"
+    );
     assert!(
         !turn7_prompt.contains("[Open Work Items]"),
         "second unchanged resumed turn must also inject 0 bytes: {turn7_prompt}"
@@ -2806,6 +2815,7 @@ async fn c52_compaction_restart_device_switch_and_queue_cancel_preserves_checkli
     let script_path = root.join("bin/claude");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{calls_dir}"
 COUNT_FILE="$CALLS_DIR/count"
