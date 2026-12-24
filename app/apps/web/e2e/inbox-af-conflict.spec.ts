@@ -111,6 +111,15 @@ test("the inbox card lists the files two works both changed", async ({ page }, i
     const card = page.getByTestId(`af-inbox-entry-${id}`);
     await expect(card).toBeVisible();
     await expect(card.getByTestId("af-inbox-conflict-files").locator(".chip")).toHaveText(SHARED);
+    await expect(card.locator("dt:text-is('종류') + dd")).toHaveText("파일 충돌");
+    await card.getByRole("heading").click();
+    const inspector = page.getByTestId("inbox-inspector");
+    await expect(inspector.locator("dt:text-is('발생 조건') + dd")).toHaveText(
+      "동시에 하던 작업들이 같은 파일을 고쳤어요",
+    );
+    await expect(inspector.locator("dt:text-is('해결 방법') + dd")).toHaveText(
+      "먼저 합칠 작업을 고르거나 멈추세요",
+    );
     await card.screenshot({ path: info.outputPath("conflict-card.png"), animations: "disabled" });
     await page.screenshot({ path: info.outputPath("conflict-inbox.png"), animations: "disabled" });
   } finally {
