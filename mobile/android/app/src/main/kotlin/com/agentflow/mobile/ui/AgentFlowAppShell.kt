@@ -113,8 +113,11 @@ import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.AfParityViewModel
 import com.agentflow.mobile.viewmodel.BotParityViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import com.agentflow.mobile.ui.screens.BotParitySection
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
+import com.agentflow.mobile.ui.screens.FollowSwarmPlans
+import com.agentflow.mobile.ui.screens.swarmPlanSlot
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
@@ -174,6 +177,7 @@ fun AgentFlowAppShell(
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
+    val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
@@ -835,6 +839,13 @@ fun AgentFlowAppShell(
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
+                    val openedSession = projectSessionState.session?.takeIf { it.sessionId == key.sessionId }
+                    FollowSwarmPlans(
+                        homeState.activeHost,
+                        openedSession,
+                        projectSessionViewModel.swarmPlanChanges,
+                        swarmPlanViewModel,
+                    )
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
@@ -917,6 +928,7 @@ fun AgentFlowAppShell(
                             null
                         },
                         parityState = sessionParityState,
+                        planSlot = swarmPlanSlot(swarmPlanViewModel, openedSession),
                         onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                             { requestId, answers ->
                                 sessionParityViewModel.answerQuestion(requestId, answers, projectSessionViewModel::refresh)

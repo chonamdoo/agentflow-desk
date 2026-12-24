@@ -241,6 +241,12 @@ class ProjectSessionViewModel internal constructor(
     )
     val toolApprovalChanges: SharedFlow<String> = mutableToolApprovalChanges.asSharedFlow()
 
+    private val mutableSwarmPlanChanges = MutableSharedFlow<String>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val swarmPlanChanges: SharedFlow<String> = mutableSwarmPlanChanges.asSharedFlow()
+
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
@@ -766,8 +772,12 @@ class ProjectSessionViewModel internal constructor(
                     is DeskRealtimeEvent.SessionToolApprovalsChanged -> {
                         if (event.sessionId == sessionId) mutableToolApprovalChanges.tryEmit(sessionId)
                     }
+                    is DeskRealtimeEvent.SwarmPlanChanged -> {
+                        if (event.projectId == mutableState.value.session?.projectId) mutableSwarmPlanChanges.tryEmit(sessionId)
+                    }
                     is DeskRealtimeEvent.Reconnected -> {
                         mutableToolApprovalChanges.tryEmit(sessionId)
+                        mutableSwarmPlanChanges.tryEmit(sessionId)
                         val isRealReconnect = event.reason != "ws_connected" || hasSeenRealtimeDisconnect
                         if (isRealReconnect) {
                             hasSeenRealtimeDisconnect = false

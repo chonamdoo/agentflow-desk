@@ -61,7 +61,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import retrofit2.Response
 
-private class ParityRequestGuard(
+internal class ParityRequestGuard(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
     private val sessionExpiry: SessionExpiry,
@@ -162,7 +162,7 @@ private fun serverLifetimeMs(expiresAt: Long?, response: Response<*>): Long? {
     return endsAt - servedAt - HTTP_DATE_PRECISION_MS
 }
 
-private fun requireCleanId(raw: String, label: String): String {
+internal fun requireCleanId(raw: String, label: String): String {
     val clean = raw.trim()
     if (clean.isEmpty() || clean == "." || clean == ".." || clean.contains('/') || clean.contains('\\')) {
         throw ParityFailureException("invalid_id", "올바르지 않은 $label 식별자입니다.")

@@ -143,6 +143,7 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    planSlot: (@Composable (blockedReason: String?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -159,6 +160,16 @@ fun ProjectSessionScreen(
         sessionSynced = sessionSynced,
     )
     val canSendRole = lockReason == null
+    val planBlockedReason = swarmPlanBlockedReason(
+        resolveProjectSessionComposerLockReason(
+            scope = scope,
+            estopActive = false,
+            hostMode = hostMode,
+            authExpired = authExpired,
+            isOffline = effectiveOffline,
+            sessionSynced = sessionSynced,
+        ),
+    )
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -364,6 +375,11 @@ fun ProjectSessionScreen(
                 )
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            if (planSlot != null) {
+                item(key = "swarm-plan") {
+                    planSlot(planBlockedReason)
+                }
+            }
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()

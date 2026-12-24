@@ -370,6 +370,9 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "swarm_batch" -> payload.optionalString("projectId")
+                ?.let { DeskRealtimeEvent.SwarmPlanChanged(it, timestampMs) }
+
             "bots.estop.updated" -> (payload.optionalBoolean("estop") ?: payload.optionalBoolean("active"))
                 ?.let { DeskRealtimeEvent.EstopChanged(it, timestampMs) }
 

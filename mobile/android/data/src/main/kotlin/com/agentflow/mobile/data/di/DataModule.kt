@@ -25,6 +25,7 @@ import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionWorkItemsRepositoryImpl
+import com.agentflow.mobile.data.repository.SwarmPlanRepositoryImpl
 import com.agentflow.mobile.data.repository.UpdatesRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
@@ -74,6 +75,7 @@ import com.agentflow.mobile.domain.repository.QaResumeStore
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
+import com.agentflow.mobile.domain.repository.SwarmPlanRepository
 import com.agentflow.mobile.domain.repository.UpdatesRepository
 import com.agentflow.mobile.domain.usecase.GenUiHoldArchive
 import dagger.Binds
@@ -237,6 +239,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindSessionWorkItemsRepository(impl: SessionWorkItemsRepositoryImpl): SessionWorkItemsRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindSwarmPlanRepository(impl: SwarmPlanRepositoryImpl): SwarmPlanRepository
 
     @Binds
     @Singleton

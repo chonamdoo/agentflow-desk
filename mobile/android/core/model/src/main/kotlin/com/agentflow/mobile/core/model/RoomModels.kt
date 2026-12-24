@@ -536,6 +536,12 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class SwarmPlanChanged(
+        val projectId: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class EstopChanged(val active: Boolean, override val timestampEpochMs: Long) : DeskRealtimeEvent
 
     @Immutable

@@ -294,6 +294,17 @@
 
 ---
 
+### 9.0 휴대폰에서 PM 병렬 계획 결정
+
+PM 대화 안의 계획 카드 하나에서 병렬 계획을 승인·거절·수정·다시 시도하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Android | `android-tag:swarm-plan-section`, `android-tag:swarm-plan-approve`, `android-tag:swarm-plan-reject`, `android-tag:swarm-plan-reject-confirm`, `android-tag:swarm-plan-revise`, `android-tag:swarm-plan-revise-sheet`, `android-tag:swarm-plan-revise-save`, `android-tag:swarm-plan-blocked`, `android-tag:swarm-plan-notice`, `android-tag:swarm-plan-load-error`, `android-tag:swarm-plan-reload` | 페어링된 Android 세션, 허용한 프로젝트, 결정을 기다리는 계획이 있는 PM 대화 | PM 대화를 열면 작업마다 프로바이더·모델·작업 흐름(이름·끝나는 방식·파일 이름·sha256 앞 12자)이 보인다. `android-tag:swarm-plan-approve`로 승인하면 작업이 시작되고 버튼이 사라진다. 거절은 확인 창을 거친다. 보기 전용 휴대폰은 `android-tag:swarm-plan-blocked`에 까닭이 보이고 버튼이 잠긴다. 응답을 잃으면 다시 보내지 않고 계획을 다시 읽는다. |
+| Server API | `api:/api/projects` | 인증된 세션 | 보기 전용 휴대폰의 결정은 `403 forbidden`, 허용하지 않은 프로젝트의 조회는 `404 project_not_found`, 작업 흐름을 보여 주지 않은 승인은 `composition_not_shown` |
+
+---
+
 ### 9.1 홈에서 프로젝트 찾기와 전달 근거 확인
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
