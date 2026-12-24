@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(
             db.open_role_session_ids("orchestrator", None)
                 .expect("open role sessions"),
-            [fresh.id.clone()]
+            std::slice::from_ref(&fresh.id)
         );
 
         db.set_session_archived(&fresh.id, true)

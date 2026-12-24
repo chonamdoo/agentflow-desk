@@ -1695,6 +1695,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "time.compareLastTurn": "마지막 답변까지, {ago}",
   "thread.work.step": "{count}단계",
   "thread.work.steps": "{count}단계",
+  "thread.work.outputHidden": "비밀 값이 있을 수 있어 출력을 가렸어요.",
   "status.skip.overlap": "앞선 실행이 아직 안 끝남",
   "status.skip.concurrency": "동시 실행 한도를 채움",
   "status.skip.quiet_hours": "조용한 시간",
