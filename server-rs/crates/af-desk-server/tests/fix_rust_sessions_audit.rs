@@ -2797,6 +2797,24 @@ async fn manual_removal_error_precedence_and_safety_gates() {
     srv.shutdown().await;
 }
 
+const FAKE_BOT_CLI: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+case "$1" in
+  --version | app-server)
+    echo "codex-cli 1.0.0"
+    exit 0
+    ;;
+esac
+for arg do last=$arg; done
+case "$last" in
+  *cleanup-lab-direct*) pwd -P >> "$here/direct.cwd" ;;
+  *cleanup-lab-mention*) pwd -P >> "$here/mention.cwd" ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"cleanup-lab"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+
 const FAKE_GH: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 echo "$*" >> "$here/calls.log"
@@ -2970,29 +2988,63 @@ impl CleanupLab {
         .await
     }
 
+    fn forget_recorded_branches(&self) {
+        self.db
+            .with_conn(|conn| {
+                conn.execute("UPDATE sessions SET branch = NULL, base_branch = NULL", [])?;
+                Ok(())
+            })
+            .expect("forget branches");
+    }
+
+    fn install_bot_cli(&self) -> PathBuf {
+        let bin = self.tmp.path().join("bin");
+        fs::create_dir_all(&bin).expect("bot cli dir");
+        let cli = bin.join("codex");
+        fs::write(&cli, FAKE_BOT_CLI).expect("fake bot cli");
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod bot cli");
+        fs::write(
+            self.data_dir().join("settings.json"),
+            r#"{"models":{"custom":{"codex":["gpt-6.2"]}}}"#,
+        )
+        .expect("model list");
+        cli
+    }
+
     async fn start_server(&self) -> CleanupServer {
+        self.start_server_with_cli(None).await
+    }
+
+    async fn start_server_with_cli(&self, cli: Option<&Path>) -> CleanupServer {
         let root = self.tmp.path();
         let token = root.join("token.txt");
         fs::write(&token, format!("{TEST_TOKEN}\n")).expect("token");
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("chmod token");
-        let mut child = af_desk_server::git_env::command_std_without_git_env(env!(
+        let mut command = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
-        ))
-        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-        .env("AFDESK_TEST_GH_BIN", &self.gh)
-        .env("HOME", root.join("home"))
-        .env_remove("AFDESK_TEST_PROVIDER_BIN")
-        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
-        .arg(&token)
-        .arg("--lock-home")
-        .arg(root.join("lock"))
-        .arg("--data-dir")
-        .arg(self.data_dir())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(fs::File::create(root.join("server.stderr")).expect("server log"))
-        .spawn()
-        .expect("spawn server");
+        ));
+        command.env_remove("AFDESK_TEST_PROVIDER_BIN");
+        if let Some(cli) = cli {
+            let dir = cli.parent().expect("cli dir").display();
+            command
+                .env("PATH", format!("{dir}:/usr/bin:/bin"))
+                .env("AFDESK_TEST_PROVIDER_BIN", cli);
+        }
+        let mut child = command
+            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+            .env("AFDESK_TEST_GH_BIN", &self.gh)
+            .env("HOME", root.join("home"))
+            .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+            .arg(&token)
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--data-dir")
+            .arg(self.data_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(fs::File::create(root.join("server.stderr")).expect("server log"))
+            .spawn()
+            .expect("spawn server");
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
         let mut line = String::new();
         std::io::BufRead::read_line(&mut stdout, &mut line).expect("ready line");
@@ -3328,4 +3380,108 @@ async fn hourly_sweep_keeps_a_folder_when_many_branch_lookups_exceed_the_time_li
     fs::remove_file(&slow).expect("fast answers");
     assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 1);
     assert!(!folder.path.exists());
+}
+
+async fn folder_the_bot_ran_in(log: &Path) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(line) = fs::read_to_string(log)
+            .ok()
+            .and_then(|text| text.lines().next().map(str::to_string))
+        {
+            return PathBuf::from(line);
+        }
+        assert!(Instant::now() < deadline, "the bot never ran: {log:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_folder_a_mentioned_bot_works_in_while_its_pull_request_is_open() {
+    let lab = CleanupLab::new("publish-bot", "codex");
+    let folder = lab.folder("bot-work");
+    folder.commit("in review");
+    folder.push_to(&folder.branch);
+    lab.answer("bot-work", "open", &folder.pull("OPEN", &folder.branch));
+    lab.db
+        .create_bot(&json!({
+            "botId": "work-bot",
+            "slug": "work-bot",
+            "displayName": "Work Bot",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+    let cli = lab.install_bot_cli();
+    let server = lab.start_server_with_cli(Some(&cli)).await;
+
+    let messages = format!("/api/sessions/{}/messages", folder.session_id);
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        &messages,
+        Some(json!({ "text": "@work-bot cleanup-lab-mention" })),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let session_folder = folder_the_bot_ran_in(&cli.with_file_name("mention.cwd")).await;
+    assert_eq!(
+        session_folder,
+        fs::canonicalize(&folder.path).expect("session folder")
+    );
+    wait_for_session_status(server.port, &folder.session_id, "idle").await;
+
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        "/api/bots/work-bot/messages",
+        Some(json!({ "content": "cleanup-lab-direct" })),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let own_folder = folder_the_bot_ran_in(&cli.with_file_name("direct.cwd")).await;
+    assert!(own_folder.ends_with("bots/work-bot"), "{own_folder:?}");
+    let notes = own_folder.join("bot-notes.txt");
+    fs::write(&notes, "kept").expect("bot notes");
+
+    let archive = format!("/api/sessions/{}/archive", folder.session_id);
+    let (status, body) = http_req(server.port, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["reason"], "unsafe_worktree", "{body}");
+    let message = body["worktree"]["message"]
+        .as_str()
+        .expect("reason sentence");
+    assert!(message.contains("acme/bot-work#7"), "{body}");
+    assert!(folder.path.join("README.md").exists());
+    drop(server);
+
+    lab.archive_all_ten_days_ago();
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 0);
+    assert!(folder.path.join("README.md").exists());
+
+    lab.answer("bot-work", "open", &json!([]));
+    assert_eq!(lab.sweep(GhCli::with_bin(lab.gh.clone())).await, 1);
+    assert!(!folder.path.exists());
+    assert_eq!(fs::read_to_string(&notes).expect("bot notes"), "kept");
+}
+
+#[tokio::test]
+async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() {
+    let lab = CleanupLab::new("publish-unrecorded", "first-seen");
+    let to_keep = work_folders_to_keep(&lab);
+    let to_remove = work_folders_to_remove(&lab);
+    lab.forget_recorded_branches();
+    lab.archive_all_ten_days_ago();
+
+    assert_eq!(
+        lab.sweep(GhCli::with_bin(lab.gh.clone())).await,
+        to_remove.len()
+    );
+    for folder in &to_remove {
+        assert!(!folder.path.exists(), "{}", folder.branch);
+    }
+    for (folder, _, sentence) in &to_keep {
+        assert!(folder.path.join("README.md").exists(), "{sentence}");
+        let session = lab.db.get_session(&folder.session_id).expect("session");
+        assert!(session.worktree_removed_at.is_none(), "{sentence}");
+    }
 }
