@@ -494,12 +494,17 @@ async fn a_queued_start_that_is_no_longer_queued_is_not_cancelled() {
 }
 
 #[tokio::test]
-async fn a_cancelled_start_that_could_not_be_recorded_again_stays_cancelled_and_can_be_restarted() {
+async fn a_cancelled_start_that_could_not_be_recorded_again_starts_once_when_the_ledger_is_free() {
     let (mut cap, queued) = queued_under_full("cap-queued-lost").await;
-    let old_ids: Vec<String> = queued
+    let old: Vec<(String, usize)> = queued
         .iter()
-        .map(|(_, origin)| request_id_of(&cap.fx.start_calls(origin).pop().expect("queued call")))
+        .map(|(_, origin)| {
+            let calls = cap.fx.start_calls(origin);
+            let sent = calls.last().expect("the call that was queued");
+            (request_id_of(sent), calls.len())
+        })
         .collect();
+    let runs_before = cap.fx.origins();
     cap.fx.af.knob("start_busy_unrecorded", "1");
     cap.set_caps(json!("supervised"), json!("full")).await;
     end_the_running_cards(&cap.fx);
@@ -514,24 +519,55 @@ async fn a_cancelled_start_that_could_not_be_recorded_again_stays_cancelled_and_
         attach.tick_once().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    fs::remove_file(cap.fx.af.state.join("start_busy_unrecorded")).expect("free the lock");
     cap.fx.tick_and_settle().await;
+    assert_eq!(cap.fx.origins(), runs_before);
 
-    assert_eq!(cancelled_requests(&cap.fx), old_ids);
-    let board = String::from_utf8_lossy(&cap.fx.af.run(&["status", "--board", "--all"]).stdout)
-        .into_owned();
-    for ((provider, origin), old_id) in queued.iter().zip(&old_ids) {
-        assert!(
-            !cap.fx.origins().contains(origin),
-            "{origin} must not start by itself"
-        );
-        assert!(
-            board.contains(&format!("\"request_id\":\"{old_id}\"")),
-            "{board}"
-        );
-        cap.fx.start_card(&origin[5..], provider.id()).await;
+    fs::remove_file(cap.fx.af.state.join("start_busy_unrecorded")).expect("free the lock");
+    for (_, origin) in &queued {
         cap.fx.tick_until_origin_runs(origin).await;
     }
-    assert!(board.contains("\"state\":\"cancelled\""), "{board}");
+    let called: Vec<usize> = queued
+        .iter()
+        .map(|(_, origin)| cap.fx.start_calls(origin).len())
+        .collect();
+    cap.fx.af.knob("max_live_runs", "10");
+    cap.fx.tick_and_settle().await;
+
+    let runs = cap.fx.runs_by_origin();
+    assert_eq!(runs.len(), runs_before.len() + queued.len(), "{runs:?}");
+    let board: Value =
+        serde_json::from_slice(&cap.fx.af.run(&["status", "--board"]).stdout).expect("board json");
+    for (((_, origin), (old_id, seen)), called) in queued.iter().zip(&old).zip(called) {
+        let calls = cap.fx.start_calls(origin);
+        assert_eq!(calls.len(), called, "{origin} was called after it started");
+        let new_id = request_id_of(calls.get(*seen).expect("called again"));
+        assert_ne!(&new_id, old_id, "{origin}");
+        for call in &calls[*seen..] {
+            assert_eq!(request_id_of(call), new_id, "{origin}: {call:?}");
+            assert!(
+                !call.iter().any(|arg| arg.starts_with("--exec-arg")),
+                "{origin}: {call:?}"
+            );
+            assert_eq!(call.last(), Some(&format!("work on {}", &origin[5..])));
+        }
+        let mut of_origin = runs.iter().filter(|(found, _)| found == origin);
+        let (_, run) = of_origin.next().expect("run of the origin");
+        assert!(
+            of_origin.next().is_none(),
+            "{origin} started twice: {runs:?}"
+        );
+        assert_eq!(cap.fx.af.run_file(run, "request"), new_id, "{origin}");
+        assert_eq!(cap.fx.af.run_file(run, "exec_args"), "", "{origin}");
+        assert!(
+            board["requests"].as_array().is_some_and(|requests| {
+                requests.iter().any(|request| {
+                    request["request_id"] == old_id.as_str() && request["state"] == "cancelled"
+                })
+            }),
+            "{origin}: {board}"
+        );
+    }
+    let old_ids: Vec<String> = old.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(cancelled_requests(&cap.fx), old_ids);
     cap.fx.shutdown_server().await;
 }
