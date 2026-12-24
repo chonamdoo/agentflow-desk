@@ -1508,6 +1508,7 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
         .env("AFDESK_HOME", root)
         .env("AFDESK_TOKEN", TEST_TOKEN)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .args(["--host", "127.0.0.1", "--port", "0", "--lock-home"])
         .arg(root.join("lock"))
         .arg("--data-dir")
