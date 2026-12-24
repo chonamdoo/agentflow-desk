@@ -31,7 +31,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
             let card = app.buttons["project-start-suggestion-" + expected].firstMatch
             let visible = card.waitForExistence(timeout: 12)
             XCTAssertTrue(home.isSelected)
-            XCTAssertTrue(app.buttons["project-start-material"].exists)
+            XCTAssertTrue(app.buttons["project-start-material"].exists, "시작 화면은 대화가 없는 프로젝트에서만 보여요. 대화가 있으면 그 대화가 열려요")
             XCTAssertTrue(app.staticTexts["project-start-title"].exists)
             save("project-" + tag)
             XCTAssertTrue(visible)
