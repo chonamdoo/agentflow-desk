@@ -163,6 +163,9 @@ describe("Settings.sessions", () => {
     expect(Settings.parse(JSON.parse(JSON.stringify(off)))).toEqual(off);
     expect(off.sessions.prFeedback).toBe(false);
     expect(Settings.safeParse({ sessions: { prFeedback: "yes" } }).success).toBe(false);
+    expect(Settings.parse({ sessions: { pmWorkTasks: true } }).sessions.pmWorkTasks).toBe(true);
+    expect(Settings.parse({}).sessions.pmWorkTasks).toBeUndefined();
+    expect(Settings.safeParse({ sessions: { pmWorkTasks: "yes" } }).success).toBe(false);
   });
 });
 
