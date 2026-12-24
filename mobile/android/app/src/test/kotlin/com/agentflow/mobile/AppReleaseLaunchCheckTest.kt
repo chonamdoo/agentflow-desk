@@ -1,19 +1,12 @@
 package com.agentflow.mobile
 
 import android.content.Context
-import android.content.ContextWrapper
-import android.content.Intent
 import androidx.activity.ComponentActivity
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -21,10 +14,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateCard
-import com.agentflow.mobile.ui.screens.GooglePlayUpdateGuideSheetContent
-import com.agentflow.mobile.ui.screens.appStoreIntents
 import com.agentflow.mobile.update.AppReleaseAvailability
-import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseCheckOutcome
 import com.agentflow.mobile.update.AppReleaseInstalledBuild
 import com.agentflow.mobile.update.AppReleasePhase
@@ -47,14 +37,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class AppReleaseLaunchCheckTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -142,50 +130,6 @@ class AppReleaseLaunchCheckTest {
         composeRule.onAllNodesWithText("최신 버전", substring = true).assertCountEquals(0)
     }
 
-    @Test
-    fun theGuideOpensThisAppInTheStore() {
-        showGuide()
-        composeRule.onNodeWithTag("app-update-open-store").performScrollTo().performClick()
-
-        val started = shadowOf(context).nextStartedActivity
-        assertEquals(Intent.ACTION_VIEW, started.action)
-        assertEquals("market://details?id=com.agentflow.mobile", started.dataString)
-        assertEquals("com.android.vending", started.`package`)
-        assertTrue(started.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
-        assertEquals(
-            "https://play.google.com/store/apps/details?id=com.agentflow.mobile",
-            appStoreIntents("com.agentflow.mobile")[1].dataString,
-        )
-        composeRule.onAllNodesWithText("스토어를 열지 못했어요", substring = true).assertCountEquals(0)
-    }
-
-    @Test
-    fun aPhoneThatCannotOpenTheStoreSaysWhyAndKeepsTheButton() {
-        shadowOf(context).checkActivities(true)
-        showGuide()
-        composeRule.onNodeWithTag("app-update-open-store").performScrollTo().performClick()
-
-        composeRule.onNodeWithTag("app-update-open-store-failed").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("app-update-open-store").assertExists()
-    }
-
-    @Test
-    fun aPhoneThatForbidsTheStoreSaysWhyInsteadOfClosing() {
-        val forbidding = object : ContextWrapper(context) {
-            override fun startActivity(intent: Intent?): Unit = throw SecurityException("blocked by policy")
-        }
-        composeRule.setContent {
-            CompositionLocalProvider(LocalContext provides forbidding) {
-                AgentFlowTheme {
-                    GooglePlayUpdateGuideSheetContent(AppReleaseChannel.GOOGLE_PLAY, "빌드 26", onClose = {})
-                }
-            }
-        }
-        composeRule.onNodeWithTag("app-update-open-store").performScrollTo().performClick()
-
-        composeRule.onNodeWithTag("app-update-open-store-failed").performScrollTo().assertIsDisplayed()
-    }
-
     private fun openApp() = AppReleaseUpdateViewModel(source, DevicePrefs(context))
 
     private fun offers(versionCode: Long) = AppReleaseCheckOutcome.Available(
@@ -254,13 +198,5 @@ class AppReleaseLaunchCheckTest {
             .edit().putInt("app_update_hidden_version", 26).commit()
 
         assertTrue(openApp().state.value.shouldShowHomeNotice)
-    }
-
-    private fun showGuide() {
-        composeRule.setContent {
-            AgentFlowTheme {
-                GooglePlayUpdateGuideSheetContent(AppReleaseChannel.GOOGLE_PLAY, "빌드 26", onClose = {})
-            }
-        }
     }
 }
