@@ -124,6 +124,14 @@ function scopeWarningReason(batch: SwarmBatchDetail, fallback: string): string |
   return null;
 }
 
+function hasBatchActionOrWarning(batch: SwarmBatchDetail): boolean {
+  return (
+    batch.slices.some(isSliceRetryEligible) ||
+    unknownSliceCount(batch) > 0 ||
+    scopeWarningReason(batch, "") !== null
+  );
+}
+
 export function SwarmApproval({
   projectId,
   updatedAt,
@@ -286,7 +294,9 @@ export function SwarmApproval({
   if (refreshFailed && !reconciledData) return loadErrorNotice;
 
   const visibleBatches = (reconciledData?.batches ?? []).filter((batch) =>
-    work.ownerId && batch.state === "active" ? false : VISIBLE_BATCH_STATES.has(batch.state),
+    work.ownerId && batch.state === "active" && !hasBatchActionOrWarning(batch)
+      ? false
+      : VISIBLE_BATCH_STATES.has(batch.state),
   );
   if (!visibleBatches.length) return loadErrorNotice;
 
