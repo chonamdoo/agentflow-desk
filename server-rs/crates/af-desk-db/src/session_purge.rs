@@ -188,7 +188,7 @@ fn run_gate(
         return Ok(RunGate::Over);
     }
     let run = session
-        .af_run_compat
+        .af_run
         .as_deref()
         .map(str::trim)
         .filter(|run| !run.is_empty());
