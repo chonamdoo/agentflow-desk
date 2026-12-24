@@ -840,9 +840,6 @@ async fn dispatch_session_turn_action_locked(
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
-    if is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
@@ -1232,10 +1229,6 @@ async fn dispatch_session_turn_action_locked(
     {
         env.state.rollback_active_account_turn_reservation(res);
     }
-    if !is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
-
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
             env.state.clear_queued_turn_wakes(&sid);
@@ -3162,6 +3155,7 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
                 if crate::policy_shadow::raises_read_only_chat(
                     &current,
                     patch_body.get("autonomy").and_then(Value::as_str),
@@ -3600,6 +3594,7 @@ pub async fn handle(
                         body.get("startMeta").or_else(|| body.get("start_meta")),
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;

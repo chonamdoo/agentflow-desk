@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use af_desk_db::{BotOwned, DbError, DeskDb};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use serde_json::Value;
 
 use crate::approved_recall::RecallProjectScope;
@@ -13,6 +13,7 @@ use crate::mobile_project_scope::{
     Binding, OwnerKind, automation_binding, automation_run_binding, bot_in_scope, found,
     inbox_item_in_scope, project_binding, session_in_scope,
 };
+use crate::phone_send::is_send_execute;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
@@ -50,13 +51,14 @@ pub(crate) enum WriteCheck {
     },
 }
 
-const FIXED_PATH_WORDS: [&str; 30] = [
+const FIXED_PATH_WORDS: [&str; 31] = [
     "backups",
     "board",
     "clone",
     "config-schema",
     "create-options",
     "draft",
+    "empty",
     "estop",
     "events",
     "export",
@@ -92,7 +94,7 @@ enum Item {
     Automation,
     AutomationRun,
     BotOwned(BotOwned),
-    InboxItem,
+    Inbox,
     Ticket,
     ToolApproval,
 }
@@ -122,7 +124,7 @@ impl NamedItem {
                 format!("No automation run {id}"),
             ),
             ["automations", "triage", id, ..] => Self::new(
-                Item::InboxItem,
+                Item::Inbox,
                 id,
                 "inbox_not_found",
                 format!("No inbox item {id}"),
@@ -243,7 +245,7 @@ impl WriteScope<'_> {
                 let ticket = db.load_bot_action_ticket(id)?;
                 return self.bot_item(ticket.map(|ticket| ticket.bot_id));
             }
-            Item::InboxItem => found(db.get_inbox_item(id))?
+            Item::Inbox => found(db.get_inbox_item(id))?
                 .map(|row| inbox_item_in_scope(db, aliases, scope, &row))
                 .transpose()?,
             Item::ToolApproval => db
@@ -405,10 +407,11 @@ fn field_checked_by_handler(path: &str, body: &Value) -> Option<&'static str> {
 }
 
 fn handler_checks_named_owners(path: &str) -> bool {
-    ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
-        .into_iter()
-        .filter_map(|prefix| path.strip_prefix(prefix))
-        .any(|rest| rest.is_empty() || rest.starts_with('/'))
+    is_send_execute(&Method::POST, path)
+        || ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
+            .into_iter()
+            .filter_map(|prefix| path.strip_prefix(prefix))
+            .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub(crate) fn foreign_write_refusal(
@@ -484,7 +487,7 @@ mod tests {
             ),
             (
                 "/api/automations/triage/i1/accept",
-                Some((Item::InboxItem, "i1")),
+                Some((Item::Inbox, "i1")),
             ),
             (
                 "/api/tool-approvals/t1/decision",
@@ -522,6 +525,8 @@ mod tests {
             ("/api/recall/memories", true),
             ("/api/qa/requests", true),
             ("/api/inbox/ack", true),
+            ("/api/connectors/slack-1/send-execute", true),
+            ("/api/connectors/slack-1/send-request", false),
             ("/api/afterwards", false),
             ("/api/sessions", false),
             ("/api/projects/order", false),

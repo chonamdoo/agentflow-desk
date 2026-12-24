@@ -7,6 +7,7 @@ pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub(crate) mod bot_capability_switches;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
@@ -17,6 +18,8 @@ pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
+pub mod budget_alerts;
+pub mod budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
@@ -30,6 +33,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod memory_restore_review;
 pub mod memory_scope;
@@ -37,6 +41,7 @@ pub mod migrate;
 pub mod mobile_push;
 pub mod models;
 pub mod multi_account;
+pub mod outbound_send_outcomes;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
@@ -46,6 +51,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod pm_swarm;
+pub mod post_merge_watch;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
@@ -64,10 +70,12 @@ pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
 pub(crate) mod settings_contract;
+pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
+pub mod telegram_receive;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tool_schema;
@@ -134,11 +142,11 @@ pub use channel_tickets::{
     IssueBotActionTicketInput,
 };
 pub use connectors::{
-    CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput, ConnectorRuntimePatch,
-    ConnectorRuntimeRecord, CreateOutboundSendApprovalInput, EXTERNAL_CONNECTOR_KINDS,
-    OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord, OutboundSendPreviewData,
-    compute_outbound_send_payload_sha256, default_transport_mode_for_kind, is_secret_key_name,
-    is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
+    CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,
+    ConnectorRuntimePatch, ConnectorRuntimeRecord, CreateOutboundSendApprovalInput,
+    EXTERNAL_CONNECTOR_KINDS, OUTBOUND_APPROVAL_TTL_MS, OutboundSendApprovalRecord,
+    OutboundSendPreviewData, compute_outbound_send_payload_sha256, default_transport_mode_for_kind,
+    is_secret_key_name, is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
     normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
 pub use direct_api_binding::{
@@ -207,7 +215,7 @@ pub use settings::{
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
     read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_mobile_allow_conversation_account_switch,
+    read_mcp_remote_registry_hosts, read_mobile_allow_conversation_account_switch,
     read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,
@@ -217,6 +225,7 @@ pub use settings::{
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
 };
+pub use settings_names::{validate_usage_budget, validate_usage_percent, validate_usage_price};
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
     MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,

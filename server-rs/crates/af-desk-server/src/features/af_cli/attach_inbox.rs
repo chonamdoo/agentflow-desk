@@ -11,6 +11,8 @@ use crate::features::af_cli::attach::{
     ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
     attach_contract_json, epoch_ms_to_rfc3339,
 };
+use crate::features::af_cli::conflict_inbox::CONFLICT_KIND;
+use crate::features::af_cli::wait_overdue_inbox::{WAIT_OVERDUE_KIND, overdue_wait_items};
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{AF_INBOX_ID_PREFIX, AfAttachReadView, run_db};
 
@@ -65,6 +67,11 @@ pub fn split_af_inbox_ids(ids: Vec<String>) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn af_inbox_read_only_message(id: &str) -> String {
+    if id.ends_with(&format!(":{WAIT_OVERDUE_KIND}")) {
+        return format!(
+            "Inbox item {id} is computed from how long the run has waited and is read-only; it clears when the wait ends, or when its af.progress deadline is raised or set to 0."
+        );
+    }
     let attach_suffixes = [ATTACH_FAILED_KIND, ATTACH_STALLED_KIND];
     if attach_suffixes
         .iter()
@@ -72,6 +79,10 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
     {
         format!(
             "Inbox item {id} is computed by the attach loop and is read-only; use POST /api/af/attach/retry."
+        )
+    } else if id.ends_with(&format!(":{CONFLICT_KIND}")) {
+        format!(
+            "Inbox item {id} is computed from overlapping worktree changes and is read-only; remove the overlapping paths from one of the worktrees or slices, or have a person decide which work lands first."
         )
     } else {
         format!("Inbox item {id} is computed from af and is read-only.")
@@ -496,6 +507,9 @@ pub fn computed_af_inbox_with_dir(
 ) -> Vec<InboxItemRecord> {
     let mut items = pr_notices.borrow().clone();
     if let Some(dir) = data_dir {
+        if let Some(host) = supervisor.filter(|host| !host.is_class_b_off()) {
+            items.extend(overdue_wait_items(dir, host.now_ms()));
+        }
         items.extend(computed_board_inbox(dir));
     }
     if let Some(supervisor) = supervisor {
@@ -506,6 +520,7 @@ pub fn computed_af_inbox_with_dir(
                 .iter()
                 .filter_map(computed_item),
         );
+        items.extend(supervisor.conflicts().items());
     }
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items

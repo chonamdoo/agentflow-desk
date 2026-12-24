@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use af_protocol::policy::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -15,7 +16,8 @@ pub use af_protocol::settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
     AF_ATTACH_DEFAULT_MAX_FAST_EXITS, AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
     AF_ATTACH_MAX_STALLED_TURNS_LIMIT, AF_ATTACH_SAFE_INTEGER_MAX,
-    AfAttachBackoffSettings as AfAttachSettingsData, RESPONSE_STYLE_DEFAULT_PRESET,
+    AfAttachBackoffSettings as AfAttachSettingsData, AfProgressSettings as AfProgressSettingsData,
+    RESPONSE_STYLE_DEFAULT_PRESET,
     RESPONSE_STYLE_MAX_CUSTOM_CHARS as RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS,
     RESPONSE_STYLE_PRESETS,
 };
@@ -944,6 +946,27 @@ pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
     }
 }
 
+pub fn read_af_progress_settings(settings: &Value) -> AfProgressSettingsData {
+    let section = settings.pointer("/af/progress");
+    let read = |key: &str| {
+        section
+            .and_then(|progress| progress.get(key))
+            .and_then(Value::as_u64)
+            .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+    };
+    let defaults = AfProgressSettingsData::default();
+    AfProgressSettingsData {
+        provider_backoff_deadline_ms: read("providerBackoffDeadlineMs")
+            .unwrap_or(defaults.provider_backoff_deadline_ms),
+        ci_deadline_ms: read("ciDeadlineMs").unwrap_or(defaults.ci_deadline_ms),
+        worker_turn_deadline_ms: read("workerTurnDeadlineMs")
+            .unwrap_or(defaults.worker_turn_deadline_ms),
+        max_retries: read("maxRetries")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(defaults.max_retries),
+    }
+}
+
 fn normalize_af_attach_in_place(settings: &mut Value) {
     let normalized = read_af_attach_settings(settings);
     let Some(root) = settings.as_object_mut() else {
@@ -1433,6 +1456,32 @@ pub fn read_http_endpoint_hosts(settings: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub fn read_mcp_remote_registry_hosts(data_dir: &Path) -> Result<Vec<String>, DbError> {
+    let settings = try_read_persisted_settings_json(data_dir)?;
+    let invalid = || invalid_settings_patch("Saved mcp.remoteRegistryHosts is not a list of hosts");
+    let Some(mcp) = settings.get("mcp") else {
+        return Ok(Vec::new());
+    };
+    let Some(hosts) = mcp
+        .as_object()
+        .ok_or_else(invalid)?
+        .get("remoteRegistryHosts")
+    else {
+        return Ok(Vec::new());
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| {
+            host.as_str()
+                .filter(|raw| is_valid_http_endpoint_host(raw))
+                .map(ToString::to_string)
+                .ok_or_else(invalid)
+        })
+        .collect()
 }
 
 /// Enforces `providers.httpEndpointHosts` on remote provider endpoint URLs when configured.
@@ -2372,6 +2421,26 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("auto") => Some("auto"),
         Some("full") => Some("full"),
         _ => None,
+    }
+}
+
+pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
+    AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .map(AutonomyLevel::as_str)
+}
+
+pub fn canonicalize_requested_autonomy(body: &mut Value) {
+    let requested = requested_autonomy(body);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match requested {
+        Some(level) => {
+            obj.insert("autonomy".to_string(), Value::String(level.to_string()));
+        }
+        None => {
+            obj.remove("autonomy");
+        }
     }
 }
 
@@ -3475,18 +3544,19 @@ mod tests {
         })
         .expect("set legacy project default_provider");
 
-        db.patch_settings_json(
-            &dir,
-            &json!({
+        fs::write(
+            dir.join("settings.json"),
+            json!({
                 "providers": {
                     "default": "opencode",
                     "roles": {
                         "agent": { "provider": "opencode" }
                     }
                 }
-            }),
+            })
+            .to_string(),
         )
-        .expect("patch legacy settings");
+        .expect("seed legacy settings");
 
         let resolved = resolve_session_body_with_enabled_provider(
             &db,
@@ -4237,6 +4307,12 @@ mod tests {
             }
         );
 
+        let file = dir.join("settings.json");
+        let mut saved: Value =
+            serde_json::from_slice(&fs::read(&file).expect("settings")).expect("json");
+        saved["af"]["attach"]["unknownExtra"] = json!("keep");
+        fs::write(&file, saved.to_string()).expect("seed unknown key");
+
         let legacy_large = db
             .patch_settings_json(
                 &dir,
@@ -4246,13 +4322,12 @@ mod tests {
                         "attach": {
                             "fastExitThresholdMs": 25_000,
                             "maxFastExits": 101,
-                            "backoffMs": 1_000_000,
-                            "unknownExtra": "keep"
+                            "backoffMs": 1_000_000
                         }
                     }
                 }),
             )
-            .expect("legacy keys have no 100 cap and unknown keys pass through");
+            .expect("legacy keys have no 100 cap and saved unknown keys are kept");
         assert_eq!(
             read_af_attach_settings(&legacy_large),
             AfAttachSettingsData {
@@ -4798,15 +4873,15 @@ mod tests {
                 "theme": "dark",
                 "models": {
                     "custom": {
-                        "local-1": [{ "id": "x", "label": "Local" }],
+                        "agy": [{ "id": "x", "label": "Local" }],
                         "codex": [{ "id": "x" }]
                     },
-                    "hidden": { "local-1": ["x"], "codex": [] },
+                    "hidden": { "agy": ["x"], "codex": [] },
                     "favorites": [
-                        { "provider": "local-1", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
+                        { "provider": "agy", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
                     ]
                 },
-                "utilityModel": { "provider": "local-1", "model": "m1", "jobs": { "followups": false } }
+                "utilityModel": { "provider": "agy", "model": "m1", "jobs": { "followups": false } }
             }),
         )
         .expect("valid baseline");
