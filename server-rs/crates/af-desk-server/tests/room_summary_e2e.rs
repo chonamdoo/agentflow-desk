@@ -192,7 +192,7 @@ impl Fixture {
 }
 
 fn write_fake_provider(path: &Path) {
-    fs::write(
+    af_desk_server::test_support::write_fake_cli(
         path,
         r#"#!/bin/sh
 set -eu
@@ -280,9 +280,7 @@ else
 fi
 exit 0
 "#,
-    )
-    .expect("write fake provider");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 }
 
 #[tokio::test]

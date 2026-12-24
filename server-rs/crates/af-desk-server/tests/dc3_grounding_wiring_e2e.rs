@@ -4,7 +4,6 @@
 mod room_proposal_provider;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -70,8 +69,10 @@ impl Fx {
             .iter()
             .map(|line| format!("printf '%s\\n' '{line}'\n"))
             .collect();
-        fs::write(&script, format!("#!/bin/sh\nset -eu\n{body}")).expect("write provider");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+        af_desk_server::test_support::write_fake_cli(
+            &script,
+            &format!("#!/bin/sh\nset -eu\n{body}"),
+        );
         self.server.set_test_provider_bin(Some(script));
     }
 

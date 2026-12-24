@@ -44,8 +44,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 fn write_fake_gh(dir: &Path, name: &str, script: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, script).expect("write fake gh");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+    af_desk_server::test_support::write_fake_cli(&path, script);
     path
 }
 

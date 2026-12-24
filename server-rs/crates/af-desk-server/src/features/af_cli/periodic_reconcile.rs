@@ -96,7 +96,6 @@ fn failure(result: &Result<AfInvokeResult, AfInvokeError>) -> Option<(String, St
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -120,8 +119,7 @@ mod tests {
                 "#!/bin/sh\ncd '{}' || exit 9\n[ \"$1\" = reconcile ] || exit 1\necho \"$*|${{AF_HUMAN_SURFACE:-none}}\" >> calls\n{reconcile_body}\n",
                 dir.display()
             );
-            fs::write(&exe, script).expect("write fake af");
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+            crate::test_support::write_fake_cli(&exe, &script);
             fs::write(
                 dir.join("tools.lock.json"),
                 serde_json::json!({ "schema": 1, "af": { "path": exe } }).to_string(),

@@ -84,12 +84,7 @@ fn write_executable(path: &Path, content: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir exe parent");
     }
-    fs::write(path, content).expect("write executable");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod exe");
-    }
+    af_desk_server::test_support::write_fake_cli(path, content);
     path.to_path_buf()
 }
 

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -261,10 +260,7 @@ case "$*" in
     ;;
 esac
 "#;
-    fs::write(path, script).expect("write fake cli");
-    let mut perms = fs::metadata(path).expect("meta").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 fn bucket_turns(body: &Value, field: &str, key: &str) -> i64 {

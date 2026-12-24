@@ -39,12 +39,7 @@ fn migrations_dir() -> PathBuf {
 
 #[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::write(path, body).expect("write script");
-    let mut perms = fs::metadata(path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 async fn http_req(

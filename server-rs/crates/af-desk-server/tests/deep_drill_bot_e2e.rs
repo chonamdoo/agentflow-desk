@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -174,7 +173,9 @@ impl Fixture {
 }
 
 fn write_fake_provider(path: &Path) {
-    fs::write(path, r#"#!/bin/sh
+    af_desk_server::test_support::write_fake_cli(
+        path,
+        r#"#!/bin/sh
 set -eu
 root=${0%/*}
 count=0
@@ -242,8 +243,8 @@ case "$prompt" in
         exit 7
         ;;
 esac
-"#).expect("write fake provider");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+"#,
+    );
 }
 
 async fn read_chat_phases(ws: &mut TestSocket, message_id: &Value, terminal: &str) -> Vec<String> {

@@ -54,12 +54,7 @@ impl Drop for SubprocessServerGuard {
 }
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
-    }
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 fn create_fake_af_skill_mcp_bin(dir: &Path) -> PathBuf {

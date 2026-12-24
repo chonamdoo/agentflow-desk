@@ -295,9 +295,10 @@ impl Fixture {
 }
 
 fn write_fake_room_provider(path: &Path) {
-    fs::write(
+    af_desk_server::test_support::write_fake_cli(
         path,
-        concat!(r#"#!/bin/sh
+        concat!(
+            r#"#!/bin/sh
 set -eu
 root=${0%/*}
 count=0
@@ -334,7 +335,9 @@ printf '%s' "$provider" > "$root/call-$count.provider"
 printf '%s' "$prompt" > "$root/call-$count.prompt"
 printf '%s' "${AF_ROOM_LAUNCH_REQUEST_ID:-}" > "$root/call-$count.request_id"
 
-"#, include_str!("fixtures/room_native_tool.sh"), r#"
+"#,
+            include_str!("fixtures/room_native_tool.sh"),
+            r#"
 case "$prompt" in
     *"REWRITTEN_NON_FIRST_BOT"*)
         printf '%s\n' "{\"session_id\":\"dd-nf-2-$count\",\"result\":\"NON_FIRST_BOT_DONE\"}"
@@ -591,10 +594,9 @@ else
     done
     exit 0
 fi
-"#),
-    )
-    .expect("write fake room provider");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake room provider");
+"#
+        ),
+    );
 }
 
 #[tokio::test]

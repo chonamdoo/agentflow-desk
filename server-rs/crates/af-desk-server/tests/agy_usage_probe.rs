@@ -90,8 +90,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 fn write_fake_agy(bin_dir: &Path, script: &str) {
     fs::create_dir_all(bin_dir).expect("mkdir bin");
     let path = bin_dir.join("agy");
-    fs::write(&path, script).expect("write fake agy");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake agy");
+    af_desk_server::test_support::write_fake_cli(&path, script);
 }
 
 fn pid_is_alive(pid: &str) -> bool {

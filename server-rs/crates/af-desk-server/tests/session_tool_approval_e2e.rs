@@ -47,10 +47,7 @@ fn write_executable(path: &Path, script: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir parent");
     }
-    fs::write(path, script).expect("write script");
-    let mut perms = fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 async fn send_json(

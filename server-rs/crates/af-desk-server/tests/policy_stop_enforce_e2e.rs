@@ -183,10 +183,7 @@ fn write_fake_provider_script(path: &Path, log_path: &Path, pid_path: &Path, slo
             log_path.display()
         )
     };
-    fs::write(path, body).expect("write fake provider script");
-    let mut perms = fs::metadata(path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, &body);
 }
 
 async fn tick_over_cron_slot(

@@ -138,9 +138,7 @@ impl TestHarness {
 
     fn install_fake_af(&self, script: &str) -> PathBuf {
         let af_bin = self.root.join("fake-af.sh");
-        fs::write(&af_bin, script).expect("write fake af");
-        #[cfg(unix)]
-        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        af_desk_server::test_support::write_fake_cli(&af_bin, script);
         let lock_payload = json!({
             "schema": 1,
             "af": {

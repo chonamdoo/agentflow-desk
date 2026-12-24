@@ -38,8 +38,7 @@ fn migrations_dir() -> PathBuf {
 
 fn write_fake_bin(dir: &Path, name: &str, script: &str) {
     let path = dir.join(name);
-    fs::write(&path, script).expect("write fake bin");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+    af_desk_server::test_support::write_fake_cli(&path, script);
 }
 
 fn disable_live_discovery_in_settings(data_dir: &Path) {

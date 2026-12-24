@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -121,8 +120,7 @@ if [ "${1:-}" = "exec" ] || [ "${2:-}" = "exec" ]; then
 fi
 printf '%s\n' '{"type":"result","result":"origin test ok","session_id":"claude-s-1"}'
 "#;
-        fs::write(&bin_path, script).expect("write fake cli");
-        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+        af_desk_server::test_support::write_fake_cli(&bin_path, script);
     }
 
     fn server(&self) -> &RunningServer {

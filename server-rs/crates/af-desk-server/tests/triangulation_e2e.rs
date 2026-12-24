@@ -244,11 +244,14 @@ async fn wait_ws(ws: &mut WsConn, wanted: &str) -> Value {
 }
 
 fn write_fake_cli(path: &Path) {
-    fs::write(
+    af_desk_server::test_support::write_fake_cli(
         path,
-        concat!(r#"#!/bin/sh
+        concat!(
+            r#"#!/bin/sh
 set -eu
-"#, include_str!("fixtures/room_native_tool.sh"), r#"
+"#,
+            include_str!("fixtures/room_native_tool.sh"),
+            r#"
 root=${0%/*} ; count=0 ; mode="split"
 [ -f "$root/count" ] && read -r count < "$root/count"
 count=$((count + 1)) ; printf '%s\n' "$count" > "$root/count"
@@ -325,10 +328,9 @@ else
       *'"method":"session/close"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ; exit 0 ;;
     esac
   done
-fi"#),
-    )
-    .expect("cli");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+fi"#
+        ),
+    );
 }
 
 #[tokio::test]

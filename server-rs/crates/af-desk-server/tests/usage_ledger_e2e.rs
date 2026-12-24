@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -308,8 +307,7 @@ case "$*" in
 esac
 "#
     );
-    fs::write(path, script).expect("write fake cli");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+    af_desk_server::test_support::write_fake_cli(path, &script);
 }
 
 #[test]
@@ -1356,8 +1354,7 @@ case "$*" in
 esac
 "#
     );
-    fs::write(path, script).expect("write session total cli");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod session total cli");
+    af_desk_server::test_support::write_fake_cli(path, &script);
 }
 
 #[tokio::test]

@@ -2,7 +2,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,10 +46,7 @@ fn migrations_dir() -> PathBuf {
 }
 
 fn write_executable(path: &Path, script: &str) {
-    fs::write(path, script).expect("write script");
-    let mut perms = fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 fn write_stateful_stub_tailscale(dir: &Path, state_file: &Path) -> PathBuf {

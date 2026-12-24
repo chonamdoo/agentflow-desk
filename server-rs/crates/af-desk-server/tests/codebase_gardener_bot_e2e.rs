@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -179,8 +178,7 @@ impl GardenerFixture {
         let af_bin = self
             .root
             .join(format!("fake-af-{}.sh", uuid::Uuid::new_v4()));
-        fs::write(&af_bin, script_body).expect("write fake af");
-        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        af_desk_server::test_support::write_fake_cli(&af_bin, script_body);
         let lock_payload = json!({
             "schema": 1,
             "af": {

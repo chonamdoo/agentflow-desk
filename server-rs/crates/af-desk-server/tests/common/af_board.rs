@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -67,8 +66,7 @@ printf '{{"ok":true}}\n'
         state_root = state_root.display(),
         trigger = trigger_line,
     );
-    fs::write(&af_bin, script).expect("write fake af");
-    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    af_desk_server::test_support::write_fake_cli(&af_bin, &script);
     fs::write(
         data_dir.join("tools.lock.json"),
         json!({

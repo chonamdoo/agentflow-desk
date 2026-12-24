@@ -2,7 +2,7 @@
 
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -222,9 +222,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"t-mat"}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":5}}'
 "#;
-    fs::write(script_path, body).expect("write fake provider");
-    #[cfg(unix)]
-    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
+    af_desk_server::test_support::write_fake_cli(script_path, body);
 }
 
 fn write_scoped_mobile_session(

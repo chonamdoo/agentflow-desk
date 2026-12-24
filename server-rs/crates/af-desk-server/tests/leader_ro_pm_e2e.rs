@@ -2,7 +2,6 @@
 
 use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,8 +46,7 @@ fn write_executable(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 fn init_git_repo(repo_dir: &Path) {

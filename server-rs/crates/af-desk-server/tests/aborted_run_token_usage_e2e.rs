@@ -2,7 +2,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,10 +35,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn write_fake_claude_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write fake claude script");
-    let mut perms = fs::metadata(&path).expect("script metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).expect("chmod script");
+    af_desk_server::test_support::write_fake_cli(&path, body);
     path
 }
 

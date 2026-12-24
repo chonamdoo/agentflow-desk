@@ -56,8 +56,7 @@ fn write_exec(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir bin");
     }
-    fs::write(path, body).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, body);
 }
 
 async fn spawn_server(root: &Path, extra_env: &[(&str, &str)]) -> ServerHandle {

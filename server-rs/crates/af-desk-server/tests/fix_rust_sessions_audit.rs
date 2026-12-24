@@ -3001,8 +3001,7 @@ impl CleanupLab {
         let bin = self.tmp.path().join("bin");
         fs::create_dir_all(&bin).expect("bot cli dir");
         let cli = bin.join("codex");
-        fs::write(&cli, FAKE_BOT_CLI).expect("fake bot cli");
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod bot cli");
+        af_desk_server::test_support::write_fake_cli(&cli, FAKE_BOT_CLI);
         fs::write(
             self.data_dir().join("settings.json"),
             r#"{"models":{"custom":{"codex":["gpt-6.2"]}}}"#,

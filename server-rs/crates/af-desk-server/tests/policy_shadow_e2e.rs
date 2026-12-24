@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -229,10 +228,7 @@ fn write_fake_provider_script(path: &Path) {
 printf '{"type":"result","subtype":"success","result":"ok"}\n'
 exit 0
 "#;
-    fs::write(path, script).expect("write fake provider script");
-    let mut perms = fs::metadata(path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    af_desk_server::test_support::write_fake_cli(path, script);
 }
 
 #[tokio::test]
