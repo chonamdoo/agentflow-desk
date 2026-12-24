@@ -1303,6 +1303,7 @@ impl FactorySupervisor {
             let mut watch_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
+                settings: &settings,
                 project_ref: &project_ref,
                 entry: &entry,
                 worker: &worker,
