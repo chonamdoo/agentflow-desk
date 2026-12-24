@@ -28,6 +28,7 @@ use url::Url;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
+use crate::routes_batch3::channels_ops::{IncomingChannelText, hand_over_channel_text};
 use crate::routes_batch3::outbound_delivery::GATE_CLOSED;
 use crate::routes_batch3::{Batch3Context, Batch3State, messenger_rejection, outbound_delivery};
 use crate::routes_wave0::json_response_opts;
@@ -36,9 +37,11 @@ use crate::vault::{
     ForgottenSecret, PersistenceMode, SecretUndo, ServerVault, VaultError, VaultWarning, Zeroizing,
     scrub_child_command_env,
 };
+use crate::workflow_runtime::channel_text::ChannelHandoff;
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const TELEGRAM_UPDATES_PER_SYNC: usize = 40;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
 
@@ -2072,6 +2075,35 @@ pub async fn handle_connector_oauth_complete(
     ))
 }
 
+fn telegram_account(secrets: &Map<String, Value>) -> Option<String> {
+    let token = secret_str(secrets, "botToken")?;
+    Some(match token.split_once(':') {
+        Some((id, _)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => id.to_string(),
+        _ => sha256_lower_hex(token.as_bytes())[..12].to_string(),
+    })
+}
+
+pub(crate) fn messenger_account(
+    vault: &ServerVault,
+    rec: &ConnectorRuntimeRecord,
+) -> Option<String> {
+    if rec.kind != "telegram" {
+        return None;
+    }
+    telegram_account(&load_connector_secrets(vault, &rec.id)?)
+}
+
+fn telegram_offset(rec: &ConnectorRuntimeRecord, account: Option<&str>) -> Option<i64> {
+    let saved_account = rec.cursor.get("account").and_then(Value::as_str);
+    if saved_account.is_some() && saved_account != account {
+        return None;
+    }
+    rec.cursor
+        .get("offset")
+        .and_then(Value::as_i64)
+        .filter(|offset| *offset > 0)
+}
+
 fn build_sync_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -2109,16 +2141,10 @@ fn build_sync_spec(
         "telegram" => {
             let token = secret_str(secrets, "botToken")
                 .ok_or_else(|| "Missing Telegram botToken in vault".to_string())?;
-            let offset = rec
-                .cursor
-                .get("offset")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let url = if offset > 0 {
-                format!("{base}/bot{token}/getUpdates?limit=20&offset={offset}")
-            } else {
-                format!("{base}/bot{token}/getUpdates?limit=20")
-            };
+            let mut url = format!("{base}/bot{token}/getUpdates?limit={TELEGRAM_UPDATES_PER_SYNC}");
+            if let Some(offset) = telegram_offset(rec, telegram_account(secrets).as_deref()) {
+                url.push_str(&format!("&offset={offset}"));
+            }
             Ok((url, Vec::new()))
         }
         "discord" => {
@@ -2172,17 +2198,120 @@ fn build_sync_spec(
     }
 }
 
+fn allowlist_entries<'a>(allowlist: &'a Value, key: &str) -> Vec<&'a str> {
+    allowlist
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct TelegramHandover {
+    next_offset: Option<i64>,
+    queued: u64,
+    duplicates: u64,
+    skipped: u64,
+    not_saved: Option<&'static str>,
+    waiting: Option<Value>,
+}
+
+fn json_id(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn hand_over_telegram_update(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    update: &Value,
+) -> Result<ChannelHandoff, DbError> {
+    let message = &update["message"];
+    let (Some(text), Some(sender_id), Some(channel_id)) = (
+        message["text"].as_str(),
+        json_id(message.pointer("/from/id")),
+        json_id(message.pointer("/chat/id")),
+    ) else {
+        return Ok(ChannelHandoff::NotRun("not_a_message"));
+    };
+    let Some(sender) = run_db(ctx.db, move |db| {
+        db.find_active_channel_pairing("telegram", &sender_id)
+    })
+    .await?
+    else {
+        return Ok(ChannelHandoff::NotRun("sender_not_paired"));
+    };
+    let message_id = json_id(message.get("message_id"));
+    let incoming = IncomingChannelText {
+        provider: "telegram",
+        connector_id: Some(&rec.id),
+        channel_id: &channel_id,
+        message_id: message_id.as_deref(),
+        sender_name: message.pointer("/from/username").and_then(Value::as_str),
+        text,
+    };
+    hand_over_channel_text(ctx, incoming, sender).await
+}
+
+async fn hand_over_telegram_updates(
+    ctx: &Batch3Context<'_>,
+    rec: &ConnectorRuntimeRecord,
+    body: &Value,
+    offset: Option<i64>,
+) -> TelegramHandover {
+    let mut updates: Vec<(i64, &Value)> = body["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|update| Some((update["update_id"].as_i64()?, update)))
+        .filter(|(id, _)| offset.is_none_or(|from| *id >= from))
+        .collect();
+    updates.sort_by_key(|(id, _)| *id);
+    let mut done = TelegramHandover {
+        next_offset: offset,
+        queued: 0,
+        duplicates: 0,
+        skipped: 0,
+        not_saved: None,
+        waiting: None,
+    };
+    for (update_id, update) in updates {
+        match hand_over_telegram_update(ctx, rec, update).await {
+            Ok(handoff) if !handoff.is_settled() => {
+                done.waiting
+                    .get_or_insert_with(|| handoff.to_json()["reason"].clone());
+                if matches!(handoff, ChannelHandoff::RateLimited(_)) {
+                    break;
+                }
+            }
+            Ok(ChannelHandoff::Queued(_)) => done.queued += 1,
+            Ok(ChannelHandoff::Duplicate) => done.duplicates += 1,
+            Ok(ChannelHandoff::NotSaved(reason)) => {
+                done.skipped += 1;
+                done.not_saved = Some(reason);
+            }
+            Ok(_) => done.skipped += 1,
+            Err(_) => {
+                done.waiting.get_or_insert_with(|| json!("delivery_failed"));
+            }
+        }
+        if done.waiting.is_none() {
+            done.next_offset = Some(update_id + 1);
+        }
+    }
+    done
+}
+
 fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64, Value) {
-    let allowed_senders: Vec<&str> = allowlist
-        .get("allowlistedSenders")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let allowed_channels: Vec<&str> = allowlist
-        .get("allowlistedChannels")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let allowed_senders = allowlist_entries(allowlist, "allowlistedSenders");
+    let allowed_channels = allowlist_entries(allowlist, "allowlistedChannels");
 
     let items: &[Value] = match kind {
         "gmail" => body
@@ -2232,14 +2361,17 @@ fn evaluate_sync_items(kind: &str, body: &Value, allowlist: &Value) -> (u64, u64
             .or_else(|| item.get("id"))
             .and_then(Value::as_str);
 
-        let sender_ok = allowed_senders.is_empty()
-            || sender.is_none()
-            || sender.is_some_and(|s| allowed_senders.contains(&s));
-        let channel_ok = allowed_channels.is_empty()
-            || channel.is_none()
-            || channel.is_some_and(|c| allowed_channels.contains(&c));
+        let sender_id = json_id(item.pointer("/message/from/id"));
+        let chat_id = json_id(item.pointer("/message/chat/id"));
+        let admits = |allowed: &[&str], found: [Option<&str>; 2]| {
+            allowed.is_empty()
+                || found.iter().all(Option::is_none)
+                || found.iter().flatten().any(|id| allowed.contains(id))
+        };
 
-        if sender_ok && channel_ok {
+        if admits(&allowed_senders, [sender, sender_id.as_deref()])
+            && admits(&allowed_channels, [channel, chat_id.as_deref()])
+        {
             fetched += 1;
         } else {
             rejected += 1;
@@ -2288,6 +2420,27 @@ pub async fn handle_connector_sync(
         }
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if rec.kind == "telegram" && rec.state == "paused" {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "fetchedCount": 0,
+                "rejectedCount": 0,
+                "cursor": rec.cursor,
+                "delivery": {
+                    "queued": 0,
+                    "duplicates": 0,
+                    "skipped": 0,
+                    "notSaved": null,
+                    "waiting": "connector_paused",
+                },
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
 
     let vault = resolve_vault(ctx);
     let Some(secrets) = load_connector_secrets(&vault, &rec.id) else {
@@ -2378,6 +2531,7 @@ pub async fn handle_connector_sync(
                 "lastUid": sync.last_uid,
             })),
             event_kind: Some("connector.synced"),
+            keep_paused: true,
             ..Default::default()
         };
         let _ = run_db(ctx.db, move |db| {
@@ -2444,16 +2598,41 @@ pub async fn handle_connector_sync(
         return ctx.err(StatusCode::BAD_GATEWAY, "sync_failed", &redacted);
     }
 
-    let (fetched_count, rejected_count, next_cursor) =
+    let (fetched_count, rejected_count, mut next_cursor) =
         evaluate_sync_items(&rec.kind, &parsed_body, &rec.allowlist);
+    let mut delivery = None;
+    let mut not_saved = None;
+    if rec.kind == "telegram" {
+        let account = telegram_account(&secrets);
+        let offset = telegram_offset(&rec, account.as_deref());
+        let handed = hand_over_telegram_updates(ctx, &rec, &parsed_body, offset).await;
+        if let Some(cursor) = next_cursor.as_object_mut() {
+            cursor.insert("account".to_string(), json!(account));
+            cursor.remove("offset");
+            if let Some(offset) = handed.next_offset {
+                cursor.insert("offset".to_string(), json!(offset));
+            }
+        }
+        not_saved = handed
+            .not_saved
+            .map(|reason| format!("저장할 수 없는 글이 있어 봇에게 넘기지 않았어요 ({reason})"));
+        delivery = Some(json!({
+            "queued": handed.queued,
+            "duplicates": handed.duplicates,
+            "skipped": handed.skipped,
+            "notSaved": handed.not_saved,
+            "waiting": handed.waiting,
+        }));
+    }
     let now_iso = millis_to_iso_utc(now_millis());
     let cid_ok = rec.id.clone();
     let patch = ConnectorRuntimePatch {
         state: Some("connected".to_string()),
-        last_error: Some(None),
+        last_error: Some(not_saved),
         last_inbound_at: Some(now_iso),
         cursor_json: Some(next_cursor.clone()),
         event_kind: Some("connector.synced"),
+        keep_paused: true,
         ..Default::default()
     };
     let _ = run_db(ctx.db, move |db| {
@@ -2461,17 +2640,16 @@ pub async fn handle_connector_sync(
     })
     .await;
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "fetchedCount": fetched_count,
-            "rejectedCount": rejected_count,
-            "cursor": next_cursor,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+    let mut synced = json!({
+        "ok": true,
+        "fetchedCount": fetched_count,
+        "rejectedCount": rejected_count,
+        "cursor": next_cursor,
+    });
+    if let Some(delivery) = delivery {
+        synced["delivery"] = delivery;
+    }
+    json_response_opts(StatusCode::OK, &synced, ctx.csp_host, ctx.skip_csp)
 }
 
 fn parse_preview_input(

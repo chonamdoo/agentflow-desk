@@ -5650,3 +5650,1305 @@ async fn webhook_in_flight_job_survives_periodic_recovery() {
     assert_eq!(status, "claimed");
     h.shutdown().await;
 }
+
+type PollHook = Box<dyn Fn() -> StatusCode + Send>;
+
+struct FakeMessenger {
+    addr: SocketAddr,
+    on_poll: Arc<Mutex<Option<PollHook>>>,
+    updates: Arc<Mutex<Vec<Value>>>,
+    offsets: Arc<Mutex<Vec<i64>>>,
+    sent: Arc<Mutex<Vec<Value>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl FakeMessenger {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake messenger");
+        let addr = listener.local_addr().expect("fake messenger addr");
+        let updates: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let offsets: Arc<Mutex<Vec<i64>>> = Arc::default();
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let on_poll: Arc<Mutex<Option<PollHook>>> = Arc::default();
+        let seen = (
+            Arc::clone(&updates),
+            Arc::clone(&offsets),
+            Arc::clone(&sent),
+            Arc::clone(&on_poll),
+        );
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let (updates, offsets, sent, on_poll) = seen.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let offset = req
+                                    .uri()
+                                    .query()
+                                    .unwrap_or("")
+                                    .split('&')
+                                    .find_map(|pair| pair.strip_prefix("offset="))
+                                    .and_then(|raw| raw.parse::<i64>().ok())
+                                    .unwrap_or(0);
+                                let body = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let mut status = StatusCode::OK;
+                                let reply = if path.ends_with("/getUpdates") {
+                                    offsets.lock().expect("offsets").push(offset);
+                                    if let Some(hook) = on_poll.lock().expect("hook").as_ref() {
+                                        status = hook();
+                                    }
+                                    let pending: Vec<Value> = updates
+                                        .lock()
+                                        .expect("updates")
+                                        .iter()
+                                        .filter(|u| u["update_id"].as_i64().unwrap_or(0) >= offset)
+                                        .cloned()
+                                        .collect();
+                                    json!({ "ok": true, "result": pending })
+                                } else {
+                                    if path.ends_with("/sendMessage") {
+                                        sent.lock().expect("sent").push(
+                                            serde_json::from_slice(&body).expect("send body"),
+                                        );
+                                    }
+                                    json!({ "ok": true, "result": { "message_id": 900 } })
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(reply.to_string())))
+                                        .expect("fake messenger response"),
+                                )
+                            }
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            on_poll,
+            updates,
+            offsets,
+            sent,
+            task,
+        }
+    }
+
+    fn push_text(&self, update_id: i64, sender: i64, message_id: i64, text: &str) {
+        self.updates.lock().expect("updates").push(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": message_id,
+                "from": { "id": sender, "is_bot": false, "username": format!("user{sender}") },
+                "chat": { "id": sender, "type": "private" },
+                "text": text,
+            }
+        }));
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        self.sent.lock().expect("sent").clone()
+    }
+
+    fn last_offset(&self) -> i64 {
+        *self
+            .offsets
+            .lock()
+            .expect("offsets")
+            .last()
+            .expect("polled")
+    }
+}
+
+impl Drop for FakeMessenger {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+const CHANNEL_OWNER: i64 = 7001;
+const CHANNEL_GUEST: i64 = 7002;
+
+async fn put_telegram_connector(h: &Harness, messenger: &FakeMessenger) {
+    put_telegram_token(h, messenger, "synthetic-telegram-token").await;
+}
+
+async fn put_telegram_token(h: &Harness, messenger: &FakeMessenger, token: &str) {
+    h.server
+        .set_connector_egress_override("connector.test.example:80", messenger.addr);
+    let (st, _, conn) = req_json(
+        h.port(),
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "telegram",
+            "kind": "telegram",
+            "label": "Telegram Fake",
+            "transportMode": "polling",
+            "config": { "apiBaseUrl": "http://connector.test.example" },
+            "secrets": { "botToken": token },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "{conn}");
+}
+
+async fn pair_telegram_sender(
+    port: u16,
+    sender: i64,
+    is_owner: bool,
+    scopes: Value,
+    projects: Value,
+) -> String {
+    let mut request = json!({
+        "provider": "telegram",
+        "senderId": sender.to_string(),
+        "displayName": format!("Sender {sender}"),
+        "requestedScopes": scopes,
+    });
+    if !projects.is_null() {
+        request["allowedProjects"] = projects;
+    }
+    let (st, _, pending) = req_json(
+        port,
+        "POST",
+        "/api/channels/pairings/request",
+        Some(request),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pending}");
+    let (st, _, confirmed) = req_json(
+        port,
+        "POST",
+        "/api/channels/pairings/confirm",
+        Some(json!({
+            "pairingId": pending["pairingId"],
+            "confirmationCode": pending["confirmationCode"],
+            "confirmedHuman": true,
+            "isOwner": is_owner,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["record"]["isOwner"], is_owner, "{confirmed}");
+    confirmed["record"]["id"]
+        .as_str()
+        .expect("pairing id")
+        .to_string()
+}
+
+async fn create_channel_bot(port: u16, bot_id: &str, provider: &str) {
+    let mut body = json!({
+        "botId": bot_id,
+        "slug": bot_id,
+        "displayName": bot_id,
+        "role": "assistant",
+        "agentHarness": provider,
+    });
+    if provider == "agy" {
+        body["model"] = json!("gemini-4-neon");
+    }
+    let (st, _, bot) = req_json(port, "POST", "/api/bots", Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+}
+
+async fn bind_channel_bot(port: u16, bot_id: &str, owner_only: bool) {
+    bind_channel_bot_with(port, bot_id, owner_only, json!({})).await;
+}
+
+async fn bind_channel_bot_with(port: u16, bot_id: &str, owner_only: bool, allowlist: Value) {
+    let (st, _, bound) = req_json(
+        port,
+        "PUT",
+        &format!("/api/connectors/bots/{bot_id}/bindings/telegram"),
+        Some(json!({
+            "mode": "send_with_approval",
+            "ownerOnlyChat": owner_only,
+            "allowlist": allowlist,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bound}");
+}
+
+struct ChannelFixture {
+    h: Harness,
+    messenger: FakeMessenger,
+    woken: Arc<Mutex<Vec<WebhookWakeEntry>>>,
+}
+
+impl ChannelFixture {
+    async fn start(label: &str) -> Self {
+        let h = Harness::start_with_dir(temp_data_dir(label), false).await;
+        let messenger = FakeMessenger::start().await;
+        put_telegram_connector(&h, &messenger).await;
+        pair_telegram_sender(
+            h.port(),
+            CHANNEL_OWNER,
+            true,
+            json!(["board:read", "request:start", "run:abort", "action:approve"]),
+            Value::Null,
+        )
+        .await;
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        h.server
+            .set_test_webhook_wake_runner(Some(Arc::new(RecordingWebhookRunner {
+                woken: Arc::clone(&woken),
+            })));
+        Self {
+            h,
+            messenger,
+            woken,
+        }
+    }
+
+    async fn start_with_bot(label: &str) -> Self {
+        let fx = Self::start(label).await;
+        create_channel_bot(fx.h.port(), "bot-channel", "claude").await;
+        bind_channel_bot(fx.h.port(), "bot-channel", true).await;
+        fx
+    }
+
+    async fn inbound(
+        &self,
+        sender: i64,
+        message_id: Option<&str>,
+        text: &str,
+    ) -> (StatusCode, http::HeaderMap, Value) {
+        let mut body = json!({
+            "provider": "telegram",
+            "senderId": sender.to_string(),
+            "channelId": sender.to_string(),
+            "text": text,
+        });
+        if let Some(id) = message_id {
+            body["messageId"] = json!(id);
+        }
+        req_json(self.h.port(), "POST", "/api/channels/inbound", Some(body)).await
+    }
+
+    async fn sync(&self) -> Value {
+        let (st, _, synced) =
+            req_json(self.h.port(), "POST", "/api/connectors/telegram/sync", None).await;
+        assert_eq!(st, StatusCode::OK, "{synced}");
+        synced
+    }
+
+    fn jobs(&self) -> Vec<(String, i64, i64)> {
+        channel_jobs(&self.h.db())
+    }
+
+    async fn wait_runs(&self, expected: usize) {
+        wait_until("channel runs", || {
+            self.woken.lock().expect("woken").len() >= expected
+        })
+        .await;
+        assert_eq!(self.woken.lock().expect("woken").len(), expected);
+    }
+}
+
+fn telegram_state(db: &DeskDb) -> String {
+    db.get_connector_runtime_record("telegram")
+        .expect("read connector")
+        .expect("connector")
+        .state
+}
+
+fn set_telegram_state(db: &DeskDb, state: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE external_connectors SET state = ?1 WHERE id = 'telegram'",
+            [state],
+        )?;
+        Ok(())
+    })
+    .expect("set connector state");
+}
+
+fn channel_jobs(db: &DeskDb) -> Vec<(String, i64, i64)> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT status, taint_level, authority_ceiling FROM webhook_bot_wake_jobs \
+             WHERE delivery_key LIKE 'channel.%' ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("channel jobs")
+}
+
+async fn wait_until(label: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_reply_card(h: &Harness) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (st, _, list) = req_json(h.port(), "GET", "/api/bots/approvals", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let cards = list["cards"].as_array().expect("cards");
+        if let Some(card) = cards.first() {
+            assert_eq!(cards.len(), 1, "{list}");
+            return card.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no reply card; jobs={:?}",
+            h.db()
+                .with_conn(|conn| {
+                    let mut stmt =
+                        conn.prepare("SELECT status, error_code FROM webhook_bot_wake_jobs")?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .expect("job errors")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn approve_and_send_reply(h: &Harness, bot_id: &str, card: &Value) {
+    let approval_id = card["approvalId"].as_str().expect("approvalId").to_string();
+    let (run_id, policy_epoch): (String, i64) = h
+        .db()
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT run_id, policy_epoch FROM bot_approvals WHERE approval_id = ?1",
+                [&approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(af_desk_db::migrate::DbError::from)
+        })
+        .expect("reply approval row");
+    let execute = json!({
+        "approvalId": approval_id,
+        "botId": bot_id,
+        "runId": run_id,
+        "policyEpoch": policy_epoch,
+        "preview": card["sendPreview"],
+    });
+    let (st, _, early) = req_json(
+        h.port(),
+        "POST",
+        "/api/connectors/telegram/send-execute",
+        Some(execute.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{early}");
+    assert_eq!(early["error"]["code"], "approval_not_approved", "{early}");
+    let (st, _, approved) = req_json(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/approvals/{approval_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    let (st, _, sent) = req_json(
+        h.port(),
+        "POST",
+        "/api/connectors/telegram/send-execute",
+        Some(execute.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let _ = req_json(
+        h.port(),
+        "POST",
+        "/api/connectors/telegram/send-execute",
+        Some(execute),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn write_fake_channel_provider(provider: &str, path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = match provider {
+        "claude" => {
+            r#"#!/bin/sh
+printf '{"type":"result","subtype":"success","result":"reply from claude"}\n'
+"#
+        }
+        "codex" => {
+            r#"#!/bin/sh
+printf '{"type":"thread.started","thread_id":"cx-channel-1"}\n'
+printf '{"type":"item.completed","item":{"id":"m-1","type":"agent_message","text":"reply from codex"}}\n'
+"#
+        }
+        "agy" => {
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-channel-1","modes":{"availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"mode","type":"select","options":[{"value":"code"},{"value":"plan"}]}]}}\n' "$id" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"plan","options":[{"value":"code"},{"value":"plan"}]}]}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-channel-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply from agy"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+  esac
+done
+"#
+        }
+        other => panic!("no fake script for {other}"),
+    };
+    fs::write(path, script).expect("write fake provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn channel_text_gets_one_reply_card_and_one_send_for_every_provider() {
+    for provider in ["claude", "codex", "agy"] {
+        let fx = ChannelFixture::start(&format!("ch-reply-{provider}")).await;
+        let p = fx.h.port();
+        fx.h.server.set_test_webhook_wake_runner(None);
+        let fake = fx.h.data_dir.with_extension(format!("fake-{provider}"));
+        write_fake_channel_provider(provider, &fake);
+        fx.h.server.set_test_provider_bin(Some(fake.clone()));
+        create_channel_bot(p, "bot-channel", provider).await;
+        bind_channel_bot(p, "bot-channel", true).await;
+        fx.messenger
+            .push_text(41, CHANNEL_OWNER, 11, "How is it going?");
+
+        if provider == "agy" {
+            let blocked = fx.sync().await;
+            assert_eq!(
+                blocked["delivery"]["waiting"], "provider_unavailable",
+                "{blocked}"
+            );
+            assert!(blocked["cursor"]["offset"].is_null(), "{blocked}");
+            assert!(fx.jobs().is_empty());
+            let (st, _, settings) = req_json(
+                p,
+                "PATCH",
+                "/api/settings",
+                Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{settings}");
+            if !cfg!(target_os = "macos") {
+                let still_blocked = fx.sync().await;
+                assert_eq!(still_blocked["delivery"]["queued"], 0, "{still_blocked}");
+                fx.h.shutdown().await;
+                fs::remove_file(&fake).expect("remove fake provider");
+                continue;
+            }
+        }
+
+        let synced = fx.sync().await;
+        assert_eq!(synced["delivery"]["queued"], 1, "{provider}: {synced}");
+        assert_eq!(synced["cursor"]["offset"], 42, "{provider}: {synced}");
+        let card = wait_for_reply_card(&fx.h).await;
+        assert_eq!(
+            card["sendPreview"]["bodyPreview"],
+            format!("reply from {provider}"),
+            "{card}"
+        );
+        assert_eq!(
+            card["sendPreview"]["recipientsOrTarget"],
+            json!([CHANNEL_OWNER.to_string()]),
+            "{card}"
+        );
+        assert!(
+            fx.messenger.sent().is_empty(),
+            "{provider}: nothing leaves before a person approves"
+        );
+        approve_and_send_reply(&fx.h, "bot-channel", &card).await;
+        assert_eq!(
+            fx.messenger.sent(),
+            vec![json!({
+                "chat_id": CHANNEL_OWNER.to_string(),
+                "text": format!("reply from {provider}"),
+            })],
+            "{provider}"
+        );
+        assert_eq!(fx.jobs().len(), 1, "{provider}");
+        fx.h.shutdown().await;
+        fs::remove_file(&fake).expect("remove fake provider");
+    }
+}
+
+#[tokio::test]
+async fn channel_text_that_cannot_be_saved_says_why_instead_of_vanishing() {
+    let fx = ChannelFixture::start("ch-unsaved").await;
+    let p = fx.h.port();
+    fx.h.server.set_test_webhook_wake_runner(None);
+    let fake = fx.h.data_dir.join("fake-claude");
+    write_fake_channel_provider("claude", &fake);
+    fx.h.server.set_test_provider_bin(Some(fake));
+    create_channel_bot(p, "bot-channel", "claude").await;
+    bind_channel_bot(p, "bot-channel", true).await;
+    let last_error = || {
+        let connector =
+            fx.h.db()
+                .get_connector_runtime_record("telegram")
+                .expect("read connector")
+                .expect("connector");
+        assert_eq!(connector.state, "connected");
+        connector.last_error
+    };
+
+    let key = format!("ghp_{}", "1234567890abcdef1234567890abcdef1234");
+    let refused = [
+        (
+            r#"It said {"ok":true} just now, why?"#.to_string(),
+            "secret_inspection_indeterminate",
+        ),
+        (
+            "{hello there".to_string(),
+            "secret_inspection_indeterminate",
+        ),
+        (format!("my key is {key}"), "secret_detected"),
+    ];
+    for (n, (text, reason)) in (0_i64..).zip(&refused) {
+        let id = (90 + n).to_string();
+        let (st, _, direct) = fx.inbound(CHANNEL_OWNER, Some(&id), text).await;
+        assert_eq!(st, StatusCode::OK, "{direct}");
+        assert_eq!(direct["delivery"]["outcome"], "not_run", "{direct}");
+        assert_eq!(direct["delivery"]["reason"], *reason, "{direct}");
+        fx.messenger.push_text(600 + n, CHANNEL_OWNER, 90 + n, text);
+        let synced = fx.sync().await;
+        assert_eq!(synced["delivery"]["skipped"], 1, "{synced}");
+        assert_eq!(synced["delivery"]["notSaved"], *reason, "{synced}");
+        assert_eq!(synced["cursor"]["offset"], 601 + n, "{synced}");
+        let shown = last_error().expect("the owner is told");
+        assert!(shown.contains(reason), "{shown}");
+        assert!(!shown.contains(text.as_str()), "{shown}");
+    }
+    let too_long = "a".repeat(262_144);
+    for _ in 0..11 {
+        let (st, _, long) = fx.inbound(CHANNEL_OWNER, Some("95"), &too_long).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(long["delivery"]["reason"], "webhook_payload_too_large");
+    }
+    assert!(fx.jobs().is_empty());
+
+    fx.messenger
+        .push_text(603, CHANNEL_OWNER, 96, r#"{"ok":true}"#);
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    assert!(synced["delivery"]["notSaved"].is_null(), "{synced}");
+    assert_eq!(last_error(), None);
+    let card = wait_for_reply_card(&fx.h).await;
+    assert_eq!(
+        card["sendPreview"]["bodyPreview"], "reply from claude",
+        "{card}"
+    );
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_for_an_unseen_provider_waits_instead_of_being_lost() {
+    let fx = ChannelFixture::start_with_bot("ch-unseen").await;
+    fx.h.db()
+        .with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE desk_flags SET value = json_set(value, '$.harness', 'unseen-provider') \
+                 WHERE key = 'bot_provider_pref:bot-channel'",
+                [],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .expect("set unseen provider");
+    fx.messenger.push_text(51, CHANNEL_OWNER, 21, "hello");
+    let synced = fx.sync().await;
+    assert_eq!(
+        synced["delivery"]["waiting"], "provider_unavailable",
+        "{synced}"
+    );
+    assert!(synced["cursor"]["offset"].is_null(), "{synced}");
+    let (st, _, direct) = fx.inbound(CHANNEL_OWNER, Some("21"), "hello").await;
+    assert_eq!(st, StatusCode::OK, "{direct}");
+    assert_eq!(
+        direct["delivery"]["reason"], "provider_unavailable",
+        "{direct}"
+    );
+    assert!(fx.jobs().is_empty());
+
+    fx.messenger.push_text(52, CHANNEL_OWNER, 22, "/board");
+    let behind = fx.sync().await;
+    assert_eq!(behind["delivery"]["queued"], 1, "{behind}");
+    assert_eq!(
+        behind["delivery"]["waiting"], "provider_unavailable",
+        "{behind}"
+    );
+    assert!(behind["cursor"]["offset"].is_null(), "{behind}");
+    let again = fx.sync().await;
+    assert_eq!(again["delivery"]["queued"], 0, "{again}");
+    assert_eq!(again["delivery"]["duplicates"], 1, "{again}");
+    fx.wait_runs(1).await;
+    assert_eq!(fx.jobs().len(), 1);
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_for_a_direct_api_bot_says_it_is_not_supported() {
+    let fx = ChannelFixture::start("ch-direct").await;
+    let db = fx.h.db();
+    db.create_provider_account(&json!({
+        "id": "acc-direct",
+        "providerKind": "openai-responses",
+        "label": "Direct",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.acc-direct.apiKey"
+    }))
+    .expect("direct account");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_bindings \
+             (binding_id, harness, model, auth_mode, vault_ref, account_id) \
+             VALUES ('bind-direct', 'openai-responses', 'm1', 'vault_ref', \
+             'vault:provider.acc-direct.apiKey', 'acc-direct')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("direct binding");
+    db.create_bot(&json!({
+        "botId": "bot-direct",
+        "slug": "bot-direct",
+        "displayName": "bot-direct",
+        "bindingId": "bind-direct",
+    }))
+    .expect("direct bot");
+    bind_channel_bot(fx.h.port(), "bot-direct", true).await;
+    let (st, _, talk) = fx.inbound(CHANNEL_OWNER, Some("23"), "hello").await;
+    assert_eq!(st, StatusCode::OK, "{talk}");
+    assert_eq!(talk["delivery"]["outcome"], "not_run", "{talk}");
+    assert_eq!(
+        talk["delivery"]["reason"], "direct_api_channel_not_supported",
+        "{talk}"
+    );
+    assert!(fx.jobs().is_empty());
+    let (_, _, board) = fx.inbound(CHANNEL_OWNER, Some("24"), "/board").await;
+    assert_eq!(board["delivery"]["outcome"], "queued", "{board}");
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_rejects_strangers_phones_and_people_who_are_not_the_owner() {
+    let fx = ChannelFixture::start_with_bot("ch-reject").await;
+    let p = fx.h.port();
+    let (st, _, stranger) = fx.inbound(9999, Some("1"), "hello").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{stranger}");
+    assert_eq!(stranger["error"]["code"], "sender_not_paired");
+
+    pair_telegram_sender(
+        p,
+        CHANNEL_GUEST,
+        false,
+        json!(["board:read", "action:approve"]),
+        Value::Null,
+    )
+    .await;
+    let (st, _, guest) = fx.inbound(CHANNEL_GUEST, Some("2"), "hello").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{guest}");
+    assert_eq!(guest["error"]["code"], "webhook_sender_forbidden");
+    for key in [
+        "senders",
+        "users",
+        "allowedSenders",
+        "ownerIds",
+        "allowlistedSenders",
+    ] {
+        let listed = json!({ key: [CHANNEL_GUEST.to_string()] });
+        bind_channel_bot_with(p, "bot-channel", true, listed).await;
+        let (st, _, guest) = fx.inbound(CHANNEL_GUEST, Some("3"), "hello").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{key}: {guest}");
+        assert_eq!(
+            guest["error"]["code"], "webhook_sender_forbidden",
+            "{key}: {guest}"
+        );
+    }
+
+    let (st, _, pair) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pair}");
+    let (st, _, phone) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[],
+        Some(
+            json!({
+                "code": pair["code"],
+                "deviceName": "Channel Phone",
+                "host": format!("127.0.0.1:{p}"),
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{phone}");
+    let phone_token = phone["sessionToken"].as_str().expect("phone token");
+    for (path, body) in [
+        (
+            "/api/channels/inbound",
+            json!({
+                "provider": "telegram",
+                "senderId": CHANNEL_OWNER.to_string(),
+                "channelId": CHANNEL_OWNER.to_string(),
+                "text": "hello",
+            }),
+        ),
+        ("/api/connectors/telegram/sync", json!({})),
+    ] {
+        let (st, _, denied) = send_raw(
+            p,
+            "POST",
+            path,
+            Some(phone_token),
+            &[],
+            Some(body.to_string().into_bytes()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {denied}");
+    }
+
+    fx.messenger.push_text(61, 9999, 1, "from a stranger");
+    fx.messenger.push_text(62, CHANNEL_GUEST, 2, "from a guest");
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 0, "{synced}");
+    assert_eq!(synced["delivery"]["skipped"], 2, "{synced}");
+    assert_eq!(synced["cursor"]["offset"], 63, "{synced}");
+    assert!(fx.jobs().is_empty());
+    assert!(fx.woken.lock().expect("woken").is_empty());
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_obeys_the_connector_and_the_bot_allowlists_on_both_paths() {
+    let fx = ChannelFixture::start_with_bot("ch-allowlist").await;
+    let p = fx.h.port();
+    let set_connector_allowlist = async |allowlist: Value| {
+        let (st, _, saved) = req_json(
+            p,
+            "POST",
+            "/api/connectors",
+            Some(json!({ "id": "telegram", "kind": "telegram", "allowlist": allowlist })),
+        )
+        .await;
+        assert!(st.is_success(), "{saved}");
+    };
+    let mut update_id = 400;
+    for rule in [
+        json!({ "allowlistedSenders": ["someone-else"] }),
+        json!({ "allowlistedChannels": ["another-chat"] }),
+    ] {
+        for on_connector in [true, false] {
+            let open = json!({ "allowlistedSenders": [], "allowlistedChannels": [] });
+            let (connector_rule, bot_rule) = if on_connector {
+                (rule.clone(), open)
+            } else {
+                (open, rule.clone())
+            };
+            set_connector_allowlist(connector_rule).await;
+            bind_channel_bot_with(p, "bot-channel", true, bot_rule).await;
+            let (st, _, denied) = fx.inbound(CHANNEL_OWNER, Some("81"), "hello").await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{rule}: {denied}");
+            assert_eq!(denied["error"]["code"], "webhook_sender_forbidden");
+            fx.messenger
+                .push_text(update_id, CHANNEL_OWNER, 81, "hello");
+            let synced = fx.sync().await;
+            assert_eq!(synced["delivery"]["skipped"], 1, "{rule}: {synced}");
+            assert_eq!(
+                synced["rejectedCount"],
+                i32::from(on_connector),
+                "{rule}: {synced}"
+            );
+            update_id += 1;
+        }
+    }
+    assert!(fx.jobs().is_empty());
+
+    bind_channel_bot(p, "bot-channel", true).await;
+    set_connector_allowlist(json!({
+        "allowlistedSenders": [format!("user{CHANNEL_OWNER}")],
+        "allowlistedChannels": [CHANNEL_OWNER.to_string()],
+    }))
+    .await;
+    fx.messenger
+        .push_text(update_id, CHANNEL_OWNER, 82, "hello");
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    assert_eq!(synced["fetchedCount"], 1, "{synced}");
+
+    set_connector_allowlist(json!({
+        "allowlistedSenders": [CHANNEL_OWNER.to_string()],
+        "allowlistedChannels": [],
+    }))
+    .await;
+    fx.messenger
+        .push_text(update_id + 1, CHANNEL_OWNER, 83, "hello");
+    let by_number = fx.sync().await;
+    assert_eq!(by_number["delivery"]["queued"], 1, "{by_number}");
+    assert_eq!(by_number["fetchedCount"], 1, "{by_number}");
+    assert_eq!(by_number["rejectedCount"], 0, "{by_number}");
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_from_a_new_messenger_bot_is_not_taken_for_an_old_one() {
+    let fx = ChannelFixture::start_with_bot("ch-new-token").await;
+    put_telegram_token(&fx.h, &fx.messenger, "111:synthetic-first").await;
+    fx.messenger.push_text(500, CHANNEL_OWNER, 11, "hello");
+    let first = fx.sync().await;
+    assert_eq!(first["delivery"]["queued"], 1, "{first}");
+    assert_eq!(first["cursor"]["offset"], 501, "{first}");
+
+    put_telegram_token(&fx.h, &fx.messenger, "222:synthetic-second").await;
+    fx.messenger.updates.lock().expect("updates").clear();
+    fx.messenger.push_text(7, CHANNEL_OWNER, 11, "hello");
+    let second = fx.sync().await;
+    assert_eq!(fx.messenger.last_offset(), 0);
+    assert_eq!(second["delivery"]["queued"], 1, "{second}");
+    assert_eq!(second["cursor"]["offset"], 8, "{second}");
+
+    put_telegram_token(&fx.h, &fx.messenger, "222:synthetic-rotated").await;
+    let rotated = fx.sync().await;
+    assert_eq!(fx.messenger.last_offset(), 8);
+    assert_eq!(rotated["delivery"]["queued"], 0, "{rotated}");
+    let (_, _, again) = fx.inbound(CHANNEL_OWNER, Some("11"), "hello").await;
+    assert_eq!(again["delivery"]["outcome"], "duplicate", "{again}");
+    fx.wait_runs(2).await;
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_same_channel_message_runs_once_and_never_gains_owner_rights() {
+    let fx = ChannelFixture::start_with_bot("ch-once").await;
+    let (st, _, first) = fx.inbound(CHANNEL_OWNER, Some("31"), "hello").await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_eq!(first["delivery"]["outcome"], "queued", "{first}");
+    assert_eq!(first["delivery"]["bots"], json!(["bot-channel"]), "{first}");
+    let (st, _, again) = fx.inbound(CHANNEL_OWNER, Some("31"), "hello").await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["delivery"]["outcome"], "duplicate", "{again}");
+
+    fx.messenger.push_text(71, CHANNEL_OWNER, 31, "hello");
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["duplicates"], 1, "{synced}");
+    assert_eq!(synced["delivery"]["queued"], 0, "{synced}");
+    fx.wait_runs(1).await;
+
+    let (_, _, same_words) = fx.inbound(CHANNEL_OWNER, Some("32"), "hello").await;
+    assert_eq!(same_words["delivery"]["outcome"], "queued", "{same_words}");
+    let (_, _, no_id) = fx.inbound(CHANNEL_OWNER, None, "without an id").await;
+    assert_eq!(no_id["delivery"]["outcome"], "queued", "{no_id}");
+    let (_, _, no_id_again) = fx.inbound(CHANNEL_OWNER, None, "without an id").await;
+    assert_eq!(
+        no_id_again["delivery"]["outcome"], "duplicate",
+        "{no_id_again}"
+    );
+    fx.messenger
+        .push_text(72, CHANNEL_OWNER, 33, "without an id");
+    let numbered = fx.sync().await;
+    assert_eq!(numbered["delivery"]["queued"], 1, "{numbered}");
+    fx.wait_runs(4).await;
+    for (_, taint, ceiling) in fx.jobs() {
+        assert_eq!(taint, 1);
+        assert!(ceiling <= 1);
+    }
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_text_waits_for_a_stopped_or_missing_bot_without_piling_up_runs() {
+    let fx = ChannelFixture::start("ch-wait").await;
+    let p = fx.h.port();
+    fx.messenger.push_text(81, CHANNEL_OWNER, 41, "hello");
+    for _ in 0..2 {
+        let (st, _, resp) = fx.inbound(CHANNEL_OWNER, Some("41"), "hello").await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["delivery"]["outcome"], "waiting", "{resp}");
+        assert_eq!(resp["delivery"]["reason"], "no_bound_bot", "{resp}");
+        let synced = fx.sync().await;
+        assert_eq!(synced["delivery"]["waiting"], "no_bound_bot", "{synced}");
+        assert!(synced["cursor"]["offset"].is_null(), "{synced}");
+    }
+
+    create_channel_bot(p, "bot-channel", "claude").await;
+    bind_channel_bot(p, "bot-channel", true).await;
+    fx.h.db()
+        .update_bot("bot-channel", &json!({ "state": "paused" }))
+        .expect("pause bot");
+    for _ in 0..2 {
+        let (st, _, resp) = fx.inbound(CHANNEL_OWNER, Some("41"), "hello").await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["delivery"]["reason"], "scope_paused", "{resp}");
+    }
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["waiting"], "scope_paused", "{synced}");
+    fx.h.db()
+        .update_bot("bot-channel", &json!({ "state": "active" }))
+        .expect("resume bot");
+
+    let (st, _, estop) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop}");
+    let (st, _, resp) = fx.inbound(CHANNEL_OWNER, Some("41"), "hello").await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["delivery"]["reason"], "estop_active", "{resp}");
+    assert!(fx.jobs().is_empty());
+    assert!(fx.woken.lock().expect("woken").is_empty());
+    let (st, _, estop) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop}");
+    fx.h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'active' WHERE bot_id = 'bot-channel'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("bot active after estop");
+
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    assert_eq!(synced["cursor"]["offset"], 82, "{synced}");
+    fx.wait_runs(1).await;
+    let empty = fx.sync().await;
+    assert_eq!(fx.messenger.last_offset(), 82);
+    assert_eq!(empty["cursor"]["offset"], 82, "{empty}");
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_paused_connector_stays_paused_and_keeps_its_unread_texts() {
+    let fx = ChannelFixture::start_with_bot("ch-paused").await;
+    set_telegram_state(&fx.h.db(), "paused");
+    fx.messenger.push_text(90, 9999, 50, "from a stranger");
+    fx.messenger.push_text(91, CHANNEL_OWNER, 51, "hello");
+    for _ in 0..2 {
+        let synced = fx.sync().await;
+        assert_eq!(
+            synced["delivery"]["waiting"], "connector_paused",
+            "{synced}"
+        );
+        assert!(synced["cursor"]["offset"].is_null(), "{synced}");
+    }
+    assert!(fx.messenger.offsets.lock().expect("offsets").is_empty());
+    assert_eq!(telegram_state(&fx.h.db()), "paused");
+    assert!(fx.jobs().is_empty());
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_paused_connector_is_not_reopened_by_a_sync_that_was_already_running() {
+    let fx = ChannelFixture::start_with_bot("ch-paused-midway").await;
+    fx.messenger.push_text(92, CHANNEL_OWNER, 52, "hello");
+    for status in [StatusCode::OK, StatusCode::BAD_GATEWAY] {
+        set_telegram_state(&fx.h.db(), "connected");
+        let db = fx.h.db();
+        *fx.messenger.on_poll.lock().expect("hook") = Some(Box::new(move || {
+            set_telegram_state(&db, "paused");
+            status
+        }));
+        let (st, _, synced) =
+            req_json(fx.h.port(), "POST", "/api/connectors/telegram/sync", None).await;
+        if status == StatusCode::OK {
+            assert_eq!(st, StatusCode::OK, "{synced}");
+            assert_eq!(
+                synced["delivery"]["waiting"], "connector_paused",
+                "{synced}"
+            );
+            assert!(synced["cursor"]["offset"].is_null(), "{synced}");
+        } else {
+            assert_eq!(st, StatusCode::BAD_GATEWAY, "{synced}");
+        }
+        assert_eq!(telegram_state(&fx.h.db()), "paused", "{status}");
+        assert!(fx.jobs().is_empty(), "{status}");
+    }
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_rate_limit_is_not_spent_by_repeats_or_by_a_half_delivered_text() {
+    let fx = ChannelFixture::start_with_bot("ch-rate-fair").await;
+    let p = fx.h.port();
+    let (_, _, first) = fx.inbound(CHANNEL_OWNER, None, "hello").await;
+    assert_eq!(first["delivery"]["outcome"], "queued", "{first}");
+    for _ in 0..11 {
+        let (st, _, repeat) = fx.inbound(CHANNEL_OWNER, None, "hello").await;
+        assert_eq!(st, StatusCode::OK, "{repeat}");
+        assert_eq!(repeat["delivery"]["outcome"], "duplicate", "{repeat}");
+    }
+    for n in 1..10 {
+        let (st, _, text) = fx.inbound(CHANNEL_OWNER, None, &format!("text {n}")).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        assert_eq!(text["delivery"]["outcome"], "queued", "{text}");
+    }
+
+    create_channel_bot(p, "bot-second", "claude").await;
+    bind_channel_bot(p, "bot-second", true).await;
+    let (st, _, limited) = fx.inbound(CHANNEL_OWNER, Some("91"), "for both").await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert_eq!(fx.jobs().len(), 10);
+    fx.wait_runs(10).await;
+    assert!(
+        fx.woken
+            .lock()
+            .expect("woken")
+            .iter()
+            .all(|(bot, ..)| bot == "bot-channel")
+    );
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_rate_limit_keeps_the_texts_that_did_not_fit() {
+    let fx = ChannelFixture::start_with_bot("ch-rate").await;
+    for n in 0..11 {
+        fx.messenger
+            .push_text(100 + n, CHANNEL_OWNER, 200 + n, &format!("text {n}"));
+    }
+    let synced = fx.sync().await;
+    assert_eq!(synced["delivery"]["queued"], 10, "{synced}");
+    assert_eq!(
+        synced["delivery"]["waiting"], "webhook_rate_limited",
+        "{synced}"
+    );
+    assert_eq!(synced["cursor"]["offset"], 110, "{synced}");
+    let (st, headers, limited) = fx.inbound(CHANNEL_OWNER, Some("210"), "text 10").await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert_eq!(limited["error"]["code"], "webhook_rate_limited");
+    assert!(headers.contains_key("retry-after"), "{headers:?}");
+    let (st, _, repeated) = fx.inbound(CHANNEL_OWNER, Some("200"), "text 0").await;
+    assert_eq!(st, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated["delivery"]["outcome"], "duplicate", "{repeated}");
+    fx.wait_runs(10).await;
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_before_the_cursor_is_saved_does_not_run_the_text_again() {
+    let root = temp_data_dir("ch-restart");
+    let messenger = FakeMessenger::start().await;
+    messenger.push_text(301, CHANNEL_OWNER, 61, "hello");
+    let h = Harness::start_with_dir(root.clone(), true).await;
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let runner = || {
+        Arc::new(RecordingWebhookRunner {
+            woken: Arc::clone(&woken),
+        })
+    };
+    h.server.set_test_webhook_wake_runner(Some(runner()));
+    put_telegram_connector(&h, &messenger).await;
+    pair_telegram_sender(
+        h.port(),
+        CHANNEL_OWNER,
+        true,
+        json!(["board:read"]),
+        Value::Null,
+    )
+    .await;
+    create_channel_bot(h.port(), "bot-channel", "claude").await;
+    bind_channel_bot(h.port(), "bot-channel", true).await;
+    let (st, _, synced) = req_json(h.port(), "POST", "/api/connectors/telegram/sync", None).await;
+    assert_eq!(st, StatusCode::OK, "{synced}");
+    assert_eq!(synced["delivery"]["queued"], 1, "{synced}");
+    wait_until("first run", || woken.lock().expect("woken").len() == 1).await;
+    h.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE external_connectors SET cursor_json = '{}' WHERE id = 'telegram'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("forget cursor");
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(root.clone(), true).await;
+    h2.server.set_test_webhook_wake_runner(Some(runner()));
+    put_telegram_connector(&h2, &messenger).await;
+    let (st, _, resynced) =
+        req_json(h2.port(), "POST", "/api/connectors/telegram/sync", None).await;
+    assert_eq!(st, StatusCode::OK, "{resynced}");
+    assert_eq!(messenger.last_offset(), 0);
+    assert_eq!(resynced["delivery"]["queued"], 0, "{resynced}");
+    assert_eq!(resynced["delivery"]["duplicates"], 1, "{resynced}");
+    assert_eq!(resynced["cursor"]["offset"], 302, "{resynced}");
+    assert_eq!(channel_jobs(&h2.db()).len(), 1);
+    assert_eq!(woken.lock().expect("woken").len(), 1);
+    h2.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+fn seed_board(h: &Harness) {
+    let root = h.data_dir.join("board-projects");
+    let db = h.db();
+    let projection =
+        af_desk_db::rusqlite::Connection::open(h.data_dir.join("projection.db")).expect("open");
+    projection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT);
+             CREATE TABLE IF NOT EXISTS runs (origin TEXT NOT NULL, project TEXT NOT NULL, run TEXT NOT NULL, card_state TEXT NOT NULL, desired TEXT NOT NULL, row_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS cards (project TEXT NOT NULL, key TEXT NOT NULL, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT);
+             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .expect("projection schema");
+    let now = af_desk_db::millis_to_iso_utc(now_millis());
+    for (id, name, cards) in [
+        (
+            "proj-open",
+            "Open Project",
+            vec!["WORKING", "WORKING", "NEEDS_YOU"],
+        ),
+        ("proj-hidden", "Hidden Project", vec!["BLOCKED"]),
+    ] {
+        let path = root.join(id);
+        fs::create_dir_all(&path).expect("project dir");
+        let path = path.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) \
+                 VALUES (?1, 'folder', ?2, ?1, ?3, 0, ?4, ?4)",
+                af_desk_db::rusqlite::params![id, name, path, now],
+            )?;
+            Ok(())
+        })
+        .expect("desk project");
+        projection
+            .execute(
+                "INSERT INTO projects (id, path, kit_json) VALUES (?1, ?2, NULL)",
+                [id, path.as_str()],
+            )
+            .expect("board project");
+        for (n, state) in cards.iter().enumerate() {
+            projection
+                .execute(
+                    "INSERT INTO cards (project, key, title, card_state) VALUES (?1, ?2, 'PRIVATE CARD TITLE', ?3)",
+                    af_desk_db::rusqlite::params![id, format!("{id}-{n}"), state],
+                )
+                .expect("board card");
+        }
+    }
+}
+
+#[tokio::test]
+async fn board_command_answers_with_allowed_projects_and_other_commands_do_not_run() {
+    let fx = ChannelFixture::start("ch-board").await;
+    let p = fx.h.port();
+    seed_board(&fx.h);
+    fx.h.server.set_test_webhook_wake_runner(None);
+    fx.h.server
+        .set_test_provider_bin(Some(fx.h.data_dir.join("no-model-may-run")));
+    create_channel_bot(p, "bot-channel", "claude").await;
+    bind_channel_bot(p, "bot-channel", true).await;
+    pair_telegram_sender(
+        p,
+        CHANNEL_GUEST,
+        true,
+        json!(["board:read"]),
+        json!(["proj-open"]),
+    )
+    .await;
+
+    for command in ["/start proj-open fix it", "/approve run-1", "/abort run-1"] {
+        let (st, _, resp) = fx.inbound(CHANNEL_OWNER, None, command).await;
+        assert_eq!(st, StatusCode::OK, "{command}: {resp}");
+        assert_eq!(resp["delivery"]["outcome"], "not_run", "{command}: {resp}");
+        assert_eq!(
+            resp["delivery"]["reason"], "command_not_supported",
+            "{command}: {resp}"
+        );
+    }
+    let (st, _, other) = fx
+        .inbound(CHANNEL_GUEST, Some("71"), "/board proj-hidden")
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{other}");
+    assert_eq!(other["error"]["code"], "insufficient_channel_scope");
+    assert!(fx.jobs().is_empty());
+
+    let (st, _, board) = fx
+        .inbound(CHANNEL_GUEST, Some("72"), "/board@my_desk_bot")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{board}");
+    assert_eq!(board["delivery"]["outcome"], "queued", "{board}");
+    let card = wait_for_reply_card(&fx.h).await;
+    assert_eq!(
+        card["sendPreview"]["bodyPreview"], "작업 현황\n- Open Project: 확인 필요 1, 실행 중 2",
+        "{card}"
+    );
+    assert!(fx.messenger.sent().is_empty());
+    approve_and_send_reply(&fx.h, "bot-channel", &card).await;
+    assert_eq!(fx.messenger.sent().len(), 1);
+    assert_eq!(fx.messenger.sent()[0]["chat_id"], CHANNEL_GUEST.to_string());
+    fx.h.shutdown().await;
+}
+
+#[tokio::test]
+async fn board_command_needs_the_board_scope() {
+    let fx = ChannelFixture::start_with_bot("ch-board-scope").await;
+    pair_telegram_sender(
+        fx.h.port(),
+        CHANNEL_GUEST,
+        false,
+        json!(["request:start"]),
+        Value::Null,
+    )
+    .await;
+    let (st, _, denied) = fx.inbound(CHANNEL_GUEST, Some("73"), "/board").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "insufficient_channel_scope");
+    assert!(fx.jobs().is_empty());
+    fx.h.shutdown().await;
+}
