@@ -1091,9 +1091,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 3).await;
 
         let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
-        if provider == "codex" {
-            assert!(turn3.contains("Turn 3 resumed steady"), "{turn3}");
-        }
+        assert!(turn3.contains("Turn 3 resumed steady"), "{turn3}");
         assert!(!turn3.contains("TEMP_RULE_DELETE_ME_551"));
         assert!(
             !turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
@@ -1120,9 +1118,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 4).await;
 
         let turn4 = read_captured_turn_text(provider, &calls_dir.join("call-4.txt"));
-        if provider == "codex" {
-            assert!(turn4.contains("Turn 4 after compact"), "{turn4}");
-        }
+        assert!(turn4.contains("Turn 4 after compact"), "{turn4}");
         assert!(
             !turn4.contains("TEMP_RULE_DELETE_ME_551"),
             "{provider}: deleted instructions must never return after compact: {turn4}"
