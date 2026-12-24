@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,11 +45,8 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
-use crate::providers::drivers::ProviderCli;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
-use crate::readonly_brief_mcp::{
-    BoxBackendFuture, MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget,
-};
+use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
@@ -2837,40 +2833,7 @@ pub async fn start_pm_turn_mcp(
     Some(PmTurnMcp { handle })
 }
 
-/// Per-turn PM role additions shared by every launch path of one turn: the `afdesk_pm` attachment, the shared read budget, and the Linux role scope.
-#[derive(Debug, Clone, Default)]
-pub struct RoleTurnExtras {
-    pub pm_swarm: Option<PmSwarmMcpAttachment>,
-    pub read_budget: Option<SharedReadBudget>,
-    pub role_scope: Option<RoleScopeExec>,
-}
-
-impl RoleTurnExtras {
-    /// Returns the `afdesk_ro` budget that consumes the same per-turn read budget as `afdesk_pm`.
-    pub fn read_only_budget(&self) -> Option<TurnReadOnlyCallBudget> {
-        self.read_budget.clone().map(|shared| {
-            TurnReadOnlyCallBudget::with_shared_reads(MAX_READONLY_CALLS_PER_TURN, shared)
-        })
-    }
-
-    /// Returns the CLI and transport to spawn, wrapped by the role scope when available.
-    pub fn exec_target<'a>(
-        &self,
-        cli: &'a ProviderCli,
-        transport: &'a TurnTransport,
-    ) -> (Cow<'a, ProviderCli>, Cow<'a, TurnTransport>) {
-        match self
-            .role_scope
-            .as_ref()
-            .and_then(|scope| scope.wrap(cli, transport))
-        {
-            Some((wrapped_cli, wrapped_transport)) => {
-                (Cow::Owned(wrapped_cli), Cow::Owned(wrapped_transport))
-            }
-            None => (Cow::Borrowed(cli), Cow::Borrowed(transport)),
-        }
-    }
-}
+pub use crate::role_turn_types::RoleTurnExtras;
 
 #[cfg(test)]
 mod tests {
