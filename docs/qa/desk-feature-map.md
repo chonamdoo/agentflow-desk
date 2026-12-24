@@ -165,6 +165,7 @@
 | 이전 지시 검색 | `testid:recall-owner-toggle` | 발화자가 다른 검색 결과 | 사용자만 보기 전후에 결과의 발화자를 대조한다. |
 | 룸 전달 | `testid:room-delivery-confirm` | 전달 보류 | 해당 룸의 전달 상태를 다시 확인한다. 다른 룸의 상태와 구분한다. |
 | 일괄 승인 | `testid:swarm-batch-refresh`, `testid:swarm-batch-retry-failed` | 성공과 실패가 섞인 시험 요청 | 새로고침 후 실패만 재시도한다. 성공 항목의 처리 횟수가 그대로인지 확인한다. |
+| PM 나눠 하기 작업 목록 | `testid:work-strip`, `testid:work-panel` | `sessions.pmWorkTasks`를 켠 격리 서버, 일을 나눈 PM 대화, 폭 1180px 미만 | 요약 줄을 누르면 작업 목록이 열린다. 요약 줄의 작업 수와 확인 필요 수를 목록과 대조한다. |
 | 분기 세션 | `testid:thread-header-fork-chip` | 원본이 있는 분기 | 링크로 이동한 뒤 원본 세션 ID를 대조한다. |
 
 ## 6. 설정·Tailscale·모바일 기기 연결 (Settings / Pairing)
