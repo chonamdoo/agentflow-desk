@@ -21,5 +21,6 @@ pub mod review_policy_bridge;
 pub mod start_model;
 pub mod start_task;
 pub mod tamper_verdict_gate;
+pub(crate) mod worker_autonomy;
 
 pub(crate) use gc::refuse_unconfirmed_core;

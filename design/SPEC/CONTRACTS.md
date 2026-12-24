@@ -2266,7 +2266,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **단일 함수.** 모든 실행 지점은 시작 직전에 `effective_policy` 하나를 부르고 결과가 허용일 때만 시작한다. 이 함수는 입력만 읽고(시계, 환경변수, 파일을 직접 읽지 않는다) 같은 입력에 같은 결과를 낸다. 블랙박스 노드의 권한 상한(§30.5)과 직접 API 런타임의 시작 주체 조건(§26.7)을 빼면 실행 종류와 시작한 주체(소유자, 봇, 일정, 모바일, MCP)를 조건으로 쓰지 않는다. 실행 지점은 이 함수 밖에서 정지·프로바이더·모델·권한을 따로 판정하지 않는다.
 - **다시 시작.** 한도 재시도, 예약 재개, 재기동 뒤 이어 하기는 새 시작이다. 그때의 입력으로 함수를 다시 부른다.
 - **직접 API 호출마다 판정과 고정 (`P1`, `P3`, `P20`, `#2418`).** 직접 API 턴 한 번이 여러 번의 HTTP 호출이면(최초 호출과 도구 결과를 보내는 모든 후속 호출 포함) 호출마다 시작 직전에 최신 입력(소유자, 고정 공식 HTTPS 호스트·리디렉션 0건·헤더 전용 인증, 계정 상태, `key_generation`, `binding_generation`, `estop_epoch`, E-stop 활성 여부)을 다시 읽어 `effective_policy`를 부르고, 허용 직후 실행 지점에서 봇 누적 정수 비용 예약을 수행한다(§26.6, §30.2 순서 9). 정지·프로바이더 끄기·런타임 표지·허용 목록·소유자 설정·예산이 바뀌어 거부가 되면 해당 호출의 HTTP 전송은 0건이며 턴을 그 거부 코드로 닫는다. 서버는 첫 호출에서 `binding_generation`·`runtime`·`model`·`account_id`·`key_generation`·`estop_epoch`·`rate_revision`을 그 턴과 예약 행에 고정하고, 후속 호출은 고정값 전부를 현재 값과 비교한다. 현재 선택이 설치형으로 바뀐 경우, 키 교체·폐기·동일 ID 재등록, 세대 증가, E-stop 발동 후 해제(`estop_epoch` 불일치)를 포함해 하나라도 다르면 새 선택이 정책을 통과해도 이어 가지 않고 도구 결과를 보내기 전에 턴을 `binding_changed`(409)로 닫고 사용자에게 다시 확인한다. 이미 전송한 호출의 확정 비용은 유지하고 결과 불명 호출은 `UNKNOWN_OUTCOME`으로 보존한다(§26.6).
-- **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
+- **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. Desk가 `af start`에 싣는 작업자 권한 인자는 프로젝트 권한(봇 위임은 봇 등급)과 `settings.autonomy.ownerCap` 중 작은 값으로 만든다. 사람이 직접 시작하지 않은 작업(PM, 봇 위임, 자동화)에는 `settings.autonomy.unattendedCap`도 함께 적용한다(§30.5). 결과가 `supervised` 이하이면 지금의 `supervised` 프로젝트와 똑같이 권한 인자 없이 시작하고, 시작을 거부하지 않는다. 설정을 읽지 못하면 권한 인자 없이 시작한다. 이미 시작한 작업의 인자는 바꾸지 않는다. 그 밖의 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
 인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
 
@@ -2320,9 +2320,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 층 | 규칙 |
 |---|---|
 | 호출 인자 | 요청 권한과 실행 형태의 상한 중 작은 값 |
-| 소유자 | 소유자가 정한 상한(`settings.autonomy.ownerCap`, 기본 `full`) 이하 |
+| 소유자 | 소유자가 정한 상한(`settings.autonomy.ownerCap`, 기본 `full`) 이하. 코딩 작업(`af start`)의 작업자 권한 인자에도 적용한다(§30.1) |
 | 부모 | 부모 실행의 유효 권한 이하 |
-| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, PM 런타임, 웹훅)은 무인 상한(`settings.autonomy.unattendedCap`, 기본 `full`) 이하이고, 승인 질문은 거절로 닫는다 |
+| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, PM 런타임, 웹훅)은 무인 상한(`settings.autonomy.unattendedCap`, 기본 `full`) 이하이고, 승인 질문은 거절로 닫는다. 사람이 직접 시작하지 않은 코딩 작업(PM, 봇 위임, 자동화)의 작업자 권한 인자에도 이 상한을 적용한다(§30.1) |
 | 승격 출처 | 소유자 승인 기록이 없으면 물어보고 실행 이하 |
 | 블랙박스 | 블랙박스 노드는 작업 폴더 자동 편집 이하 |
 
@@ -4297,6 +4297,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2726 끝난 run의 워크트리 정리
 
 `§14`에 `afdesk/11`을 더하고 워크트리 정리 표지(`#2358`) 문장을 바꿨다. 코어가 `af gc --run`을 지원하면 Desk는 run이 끝난 상태일 때만 한 번 부른다. 지원하지 않으면 전과 같이 `503 capability_unavailable`이고 `af gc --apply`로 대신하지 않는다.
+
+### 2026-12-23 · #2854 권한 상한을 코딩 작업에도 적용
+
+`§30.1`의 `af start` 항목과 `§30.5`의 소유자·무인 줄을 고쳤다. 소유자가 `settings.autonomy.ownerCap`이나 `settings.autonomy.unattendedCap`을 낮춰도 코딩 작업자는 프로젝트 권한이나 봇 등급 그대로 시작해서, 상한이 대화에만 걸리고 코딩 작업에는 걸리지 않았다. 이제 Desk가 `af start`에 싣는 작업자 권한 인자를 상한과 견줘 작은 값으로 만든다. 상한을 낮춘 적이 없으면 인자는 바뀌지 않는다. 시작을 새로 거부하지 않고, 이미 시작한 작업은 바꾸지 않는다. 소유자가 2026-12-23에 권한 상한을 코딩 작업에도 적용하기로 승인했고, 승인 범위는 `§30.1` 문장이다. 닿는 패키지: `af-desk-server`(`features/af_cli/worker_autonomy.rs`, `features/af_cli/cli.rs`, `features/af_cli/delegation.rs`, `orchestration/pm_runtime.rs`).
 
 ### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
 
