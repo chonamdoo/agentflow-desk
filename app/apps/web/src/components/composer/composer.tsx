@@ -567,13 +567,13 @@ export function SessionComposer({
       inFlightSendSessionsRef.current.add(targetSessionId);
       const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       setSideChatPending(true);
-      const askedFrom = window.location.pathname;
+      const askedFrom = window.location.pathname + window.location.search;
       void client
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;
           const onThatChat = useLayoutStore.getState().shellSessionId === targetSessionId;
-          if (onThatChat || window.location.pathname === askedFrom)
+          if (onThatChat || window.location.pathname + window.location.search === askedFrom)
             goToSideChat(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {

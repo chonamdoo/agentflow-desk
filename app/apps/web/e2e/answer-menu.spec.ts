@@ -281,6 +281,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await expect(side).toBeVisible();
     };
     await askAsideFrom(`/projects/${project.id}`);
+    await api("PATCH", "/settings", { factory: { enabled: true } });
     await api("PUT", `/projects/${project.id}/vision`, {
       vision: "# Vision\n- Keep seats right\n",
     });
