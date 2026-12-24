@@ -261,7 +261,6 @@ function WorktreeRemovalDialogBody({
               id="worktree-removal-confirm"
               type="checkbox"
               data-testid="worktree-removal-confirm-checkbox"
-              className="size-4 accent-destructive"
               checked={isConfirmed}
               disabled={removal.isPending || targetQuery.isFetching}
               onChange={(event) =>
