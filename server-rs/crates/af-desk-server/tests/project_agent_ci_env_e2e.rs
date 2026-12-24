@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 const TEST_TOKEN: &str = "agent-ci-env-e2e-token-0123456789abcdef";
 const REPLY: &str = "agent ci ok";
 const UNSET: &str = "__UNSET__";
+const BOT_MODEL: &str = "offline-model";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct Harness {
@@ -212,23 +213,32 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
         }
     }
 
-    fn session_replies(&self, session_id: &str) -> usize {
-        DeskDb::open(&self.data_dir.join("agentflow.db"), None)
-            .expect("open db")
-            .list_items(session_id)
+    async fn session_snapshot(&self, session_id: &str) -> Value {
+        let path = format!("/api/sessions/{session_id}/snapshot");
+        let (status, body) = self.call(Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    async fn session_replies(&self, session_id: &str) -> usize {
+        self.session_snapshot(session_id).await["items"]
+            .as_array()
             .expect("items")
             .iter()
-            .filter(|item| item.item.to_string().contains(REPLY))
+            .filter(|item| item.to_string().contains(REPLY))
             .count()
     }
 
     async fn wait_session_replies_past(&self, session_id: &str, before: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while self.session_replies(session_id) <= before {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for a new reply in session {session_id}"
-            );
+        while self.session_replies(session_id).await <= before {
+            if tokio::time::Instant::now() >= deadline {
+                let snapshot = self.session_snapshot(session_id).await;
+                panic!(
+                    "timed out waiting for a new reply in session {session_id}: {snapshot} cli log: {:?}",
+                    self.lines()
+                );
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -265,10 +275,10 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
     async fn wait_replies_past(&self, path: &str, before: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while self.replies(path).await <= before {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for a new reply at {path}"
-            );
+            if tokio::time::Instant::now() >= deadline {
+                let (_, body) = self.call(Method::GET, path, None).await;
+                panic!("timed out waiting for a new reply at {path}: {body}");
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -303,11 +313,15 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
             )
             .await;
         assert!(status.is_success(), "{body}");
-        let db = DeskDb::open(&self.data_dir.join("agentflow.db"), None).expect("open db");
-        assert_eq!(
-            db.get_project(project_id).expect("project").agent_ci_env,
-            on
-        );
+        let (status, snapshot) = self.call(Method::GET, "/api/snapshot", None).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let project = snapshot["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .find(|project| project["id"] == project_id)
+            .expect("project");
+        assert_eq!(project["agentCiEnv"], json!(on));
     }
 
     async fn start_session(
@@ -342,6 +356,18 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
         self.lines()
     }
 
+    fn allow_bot_model(&self) {
+        DeskDb::open(&self.data_dir.join("agentflow.db"), None)
+            .expect("open db")
+            .append_account_to_provider_allowlist(
+                &self.data_dir,
+                "codex",
+                "default",
+                Some(BOT_MODEL),
+            )
+            .expect("allow bot model");
+    }
+
     async fn create_bot(&self, bot_id: &str, project_id: &str) {
         let (status, body) = self
             .call(
@@ -353,7 +379,7 @@ printf '%s\n' '{{"type":"result","result":"{REPLY}","session_id":"claude-s-1"}}'
                     "displayName": bot_id,
                     "role": "engineer",
                     "agentHarness": "codex",
-                    "model": "offline-model",
+                    "model": BOT_MODEL,
                     "projectId": project_id,
                 })),
             )
@@ -495,7 +521,7 @@ async fn project_agent_ci_env_change_waits_for_the_next_run() {
     harness.wait_idle(&session).await;
 
     harness.clear_log();
-    let before = harness.session_replies(&session);
+    let before = harness.session_replies(&session).await;
     let (status, body) = harness
         .call(
             Method::POST,
@@ -516,6 +542,7 @@ async fn project_agent_ci_env_follows_the_bot_and_room_member_project() {
     let harness = Harness::start("bot-room", None).await;
     let kept_on = harness.create_project("ci-on", true).await;
     let turned_off = harness.create_project("ci-off", false).await;
+    harness.allow_bot_model();
     harness.create_bot("bot-ci-off", &turned_off.0).await;
     harness.create_bot("bot-ci-on", &kept_on.0).await;
 
