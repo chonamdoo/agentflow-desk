@@ -1,3 +1,6 @@
+#[path = "support/automation_edit_journey.rs"]
+mod automation_edit_journey;
+
 use crate::{factory_incidents_pane, ui_components};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -877,11 +880,17 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
         .expect("list_project_materials");
     assert_eq!(materials.project_id, "proj-nav-1");
 
-    let actions = client
-        .list_personal_actions()
-        .await
-        .expect("list_personal_actions");
-    assert!(actions.is_empty());
+    let actions_err = client.list_personal_actions().await.unwrap_err();
+    assert!(
+        matches!(
+            &actions_err,
+            desk_protocol::DeskError::HttpStatus { status: 503, message }
+                if message.contains("capability_unavailable")
+                    && message.contains("personal_assist.action")
+                    && message.contains("disabled")
+        ),
+        "expected personal_assist.action to be refused before a connection exists, got {actions_err:?}"
+    );
 
     let dash_err = client
         .get_bot_dashboard("missing-bot-2373")
@@ -1412,8 +1421,9 @@ pub fn run() {
                         pane.session_id.as_ref() == Some(&oldest_archive) && pane.controls_ready()
                     }).unwrap()
                 }).await;
-                verify_wave2_2368_live_server(&client, &oldest_archive).await;
-                verify_wave3_2373_live_server(&client).await;
+                runtime.block_on(verify_wave2_2368_live_server(&client, &oldest_archive));
+                automation_edit_journey::verify(cx, &app_entity, any_win, &client, &runtime).await;
+                runtime.block_on(verify_wave3_2373_live_server(&client));
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
