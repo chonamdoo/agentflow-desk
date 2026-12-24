@@ -11,7 +11,7 @@ import {
   factoryNeedLabel,
   type SessionStatus,
 } from "@codeden/contracts";
-import { stepLabel } from "@/components/factory/meta";
+import { stepLabel, stopReasonText } from "@/components/factory/meta";
 
 /**
  * The Factory view's pipeline (§10.1): every work item of `factory_status` placed on one stage
@@ -360,7 +360,10 @@ function activityOf(
   pr: FactoryPrEntry | null,
   session: SessionInfo | undefined,
 ): string {
-  const outcome = w.stage === "failed" || w.stage === "escalated" ? (w.reason ?? w.note) : null;
+  const outcome =
+    w.stage === "failed" || w.stage === "escalated"
+      ? (stopReasonText(w.stage, w.reason) ?? w.note)
+      : null;
   return (
     outcome ??
     session?.progress ??
@@ -407,7 +410,7 @@ export function viewPipeline(
           originalRef: supersededStop.originalRef,
           label: supersededStop.originalRef
             ? `Superseded by ${supersededStop.originalRef}`
-            : (w.reason ?? w.note ?? "Stopped (superseded)"),
+            : (stopReasonText(w.stage, w.reason) ?? w.note ?? "Stopped (superseded)"),
         });
       }
       continue;

@@ -91,7 +91,7 @@ test("limits saved in the settings change what the factory lets through", async 
     });
     expect(vision.status(), await vision.text()).toBe(200);
 
-    const seed = (number: number, data: Record<string, unknown>) => {
+    const seed = (number: number, data: Record<string, unknown>, workType = "feature") => {
       const db = new DatabaseSync(join(server.home, "agentflow.db"));
       try {
         db.exec("PRAGMA busy_timeout = 5000");
@@ -106,7 +106,7 @@ test("limits saved in the settings change what the factory lets through", async 
             labels: ["af-factory"],
             created_at: Math.floor(Date.now() / 1000),
           },
-          work_type: "feature",
+          work_type: workType,
           trust: "trusted",
           last_request_id: `req-${number}`,
           data,
@@ -213,6 +213,33 @@ test("limits saved in the settings change what the factory lets through", async 
     expect(await savedLimits()).toMatchObject(unshown);
     await save({ "PRs open at most": "3" });
     expect(await savedLimits()).toMatchObject({ ...unshown, maxOpenPrs: 3 });
+
+    seed(
+      75,
+      {
+        stage: "held",
+        reason: "ci_red",
+        previous: {
+          stage: "verifying",
+          substage: "ci",
+          run: "run-75",
+          done_sha: oneFile,
+          pr: {
+            number: 75,
+            url: "https://github.com/codeden-e2e/factory-demo/pull/75",
+            head_sha: oneFile,
+          },
+          gates: null,
+          ci_wait_since: null,
+        },
+      },
+      "chore",
+    );
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    const lane = (name: string) =>
+      page.getByTestId("pipeline-diagram").locator(`[data-lane="${name}"]`);
+    await expect(lane("feature").locator('[data-node="Review feature"]')).toContainText("#71");
+    await expect(lane("other").locator('[data-node="Checks"]')).toContainText("#75Chore");
   } finally {
     await server.stop();
   }

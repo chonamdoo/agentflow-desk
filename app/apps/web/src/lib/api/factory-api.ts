@@ -226,6 +226,20 @@ function adaptSpecApproval(raw: unknown, updatedAt: unknown): SpecApproval | nul
   return parsed.success ? parsed.data : null;
 }
 
+const RUST_STEPS: Record<string, FactoryWorkItem["step"]> = {
+  queued: "queued",
+  building: "implement",
+  verifying: "review",
+  ready: "merge",
+  watching: "merge",
+};
+
+function rustStopReason(data: Record<string, unknown>): string | null {
+  if (data.stage === "failed" && data.aborted_by_human === true) return "aborted_by_human";
+  const code = data.stage === "failed" ? data.code : data.reason;
+  return typeof code === "string" && code.length > 0 ? code : null;
+}
+
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return null;
   const stateObj = isRecord(entry.item) ? entry.item : {};
@@ -271,6 +285,11 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     trustRaw === "admitted" || trustRaw === "untrusted" || trustRaw === "trusted"
       ? trustRaw
       : "trusted";
+  const workType =
+    typeof stateObj.work_type === "string" && stateObj.work_type ? stateObj.work_type : null;
+  const type = WorkType.safeParse(workType);
+  const previous = isRecord(dataObj.previous) ? dataObj.previous : {};
+  const stepStage = rawStage === "held" ? previous.stage : rawStage;
   const parsed = FactoryWorkItem.safeParse({
     id: entry.id,
     title,
@@ -280,11 +299,13 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     score: null,
     sessionId: null,
     stage,
-    step: rawStage === "ready" ? "merge" : undefined,
+    step: typeof stepStage === "string" ? RUST_STEPS[stepStage] : undefined,
+    type: type.success ? type.data : null,
+    workType,
     trust,
     author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
     source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
-    reason: typeof stateObj.reason === "string" ? stateObj.reason : null,
+    reason: typeof stateObj.reason === "string" ? stateObj.reason : rustStopReason(dataObj),
     note: typeof stateObj.note === "string" ? stateObj.note : null,
     specApproval: adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null,
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
@@ -435,7 +456,11 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     : [];
   const backlog = items.filter((w) => w.stage === "candidate" || w.stage === "backlog");
   const inProgress = items.filter(
-    (w) => w.stage === "building" || w.stage === "verifying" || w.stage === "escalated",
+    (w) =>
+      w.stage === "building" ||
+      w.stage === "verifying" ||
+      w.stage === "watching" ||
+      w.stage === "escalated",
   );
   const recent = items.filter(
     (w) =>

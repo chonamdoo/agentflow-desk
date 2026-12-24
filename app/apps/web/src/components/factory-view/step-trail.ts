@@ -1,10 +1,11 @@
 import type { FactoryItemStage, PipelineStep, WorkType } from "@codeden/contracts";
 
 /** The steps of each pipeline, in order (§10.1). */
-const PIPELINE_STEPS: Record<WorkType, PipelineStep[]> = {
+const PIPELINE_STEPS: Record<WorkType | "other", PipelineStep[]> = {
   bug: ["intake", "reproduce", "implement", "review", "merge"],
   feature: ["intake", "analyze", "implement", "review", "merge"],
   docs: ["intake", "implement", "review", "merge"],
+  other: ["intake", "implement", "review", "merge"],
 };
 
 export type StepMark = "done" | "current" | "next";
@@ -29,7 +30,7 @@ export function stepTrail(item: {
   step: PipelineStep;
   stage: FactoryItemStage;
 }): TrailStep[] {
-  const steps = PIPELINE_STEPS[item.type ?? "feature"];
+  const steps = PIPELINE_STEPS[item.type ?? "other"];
   let at: number;
   let note: string | null = null;
   if (item.stage === "merged" || item.step === "done") at = steps.length;

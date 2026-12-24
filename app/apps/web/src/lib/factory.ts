@@ -101,12 +101,16 @@ export const BUSY_REFRESH_MS = 30_000;
  */
 export const IDLE_REFRESH_MS = 5 * 60_000;
 
+export function readyForYouCount(inProgress: FactoryStatus["inProgress"]): number {
+  return inProgress.filter((w) => w.step === "merge" && w.stage === "verifying").length;
+}
+
 /** How often an open factory view refetches its status: fast only while work is in flight. */
 export function statusRefreshMs(status: FactoryStatus | undefined): number {
   const busy =
     !status ||
     status.activeSessions > 0 ||
-    status.inProgress.length > 0 ||
+    status.inProgress.some((w) => w.stage !== "watching") ||
     status.loopState === "discovering";
   return busy ? BUSY_REFRESH_MS : IDLE_REFRESH_MS;
 }
