@@ -2321,9 +2321,17 @@ mod tests {
         fs::create_dir_all(&data_dir).expect("create data_dir");
         let settings_dir = home_path.join(".synthetic");
         let store_dir = home_path.join(".synthetic-store");
-        for dir in [&settings_dir, &store_dir] {
+        let linked_store_dir = root.join("linked-store");
+        for dir in [
+            &settings_dir,
+            &store_dir,
+            &linked_store_dir,
+            &home_path.join(".config"),
+        ] {
             fs::create_dir_all(dir).expect("create home dir");
         }
+        std::os::unix::fs::symlink(&linked_store_dir, home_path.join(".config/synthetic"))
+            .expect("link store dir");
         let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
         let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
             &data_dir,
@@ -2368,7 +2376,11 @@ mod tests {
         };
         assert!(known(&settings_dir));
         assert!(!known(&store_dir));
-        for rejected in [store_dir.clone(), store_dir.join("missing")] {
+        for rejected in [
+            store_dir.clone(),
+            store_dir.join("missing"),
+            linked_store_dir,
+        ] {
             assert_eq!(
                 pin_project_root(&rejected, &scope).err(),
                 Some(MaterialFsError::PermissionDenied),
