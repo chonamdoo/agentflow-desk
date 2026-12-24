@@ -9671,7 +9671,7 @@ impl DeskApp {
                     }
                     CenterMode::Automations => {
                         self.automations_pane.update(cx, |pane, cx| {
-                            pane.reload(cx);
+                            pane.refresh(cx);
                         });
                     }
                     CenterMode::Connections => {
@@ -9859,7 +9859,7 @@ impl DeskApp {
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {
                     self.automations_pane.update(cx, |pane, cx| {
-                        pane.reload(cx);
+                        pane.refresh(cx);
                     });
                 }
                 if self.center_mode == CenterMode::Schedule {

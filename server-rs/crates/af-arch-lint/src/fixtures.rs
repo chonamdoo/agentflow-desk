@@ -4,7 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterInvocation, resolve_contained_path, run_check_adapter, run_graph_adapter,
+    AdapterInvocation, map_concurrently, resolve_contained_path, run_check_adapter,
+    run_graph_adapter,
 };
 use crate::graph::evaluate_graph_rule;
 use crate::schema::{ArchRulesConfig, ArchViolation, RuleConfig, RuleKind};
@@ -35,105 +36,65 @@ pub fn verify_all_rule_fixtures(
     repo_root: &Path,
     config: &ArchRulesConfig,
 ) -> FixtureVerificationReport {
+    let rules: Vec<&RuleConfig> = config
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled && (rule.kind.requires_adapter() || !rule.fixtures.is_empty()))
+        .collect();
+    let outcomes = map_concurrently(&rules, |rule| verify_rule_fixtures(repo_root, rule));
+
     let mut verified_rules = 0usize;
     let mut failures = Vec::new();
-
-    for rule in &config.rules {
-        if !rule.enabled {
-            continue;
-        }
-        if rule.fixtures.is_empty() && !rule.kind.requires_adapter() {
-            continue;
-        }
-        if !rule.fixtures.is_complete() {
-            failures.push(FixtureFailure {
+    for (rule, outcome) in rules.into_iter().zip(outcomes) {
+        match outcome {
+            Ok(()) => verified_rules += 1,
+            Err(message) => failures.push(FixtureFailure {
                 rule_id: rule.id.clone(),
                 code: "invalid_rule_fixture".to_string(),
-                message: "enabled rule requires both fixtures.positive and fixtures.negative"
-                    .to_string(),
-            });
-            continue;
+                message,
+            }),
         }
-
-        let pos_path = match resolve_contained_path(repo_root, &rule.fixtures.positive, None) {
-            Ok(p) => p,
-            Err(err) => {
-                failures.push(FixtureFailure {
-                    rule_id: rule.id.clone(),
-                    code: "invalid_rule_fixture".to_string(),
-                    message: format!("positive fixture invalid: {err}"),
-                });
-                continue;
-            }
-        };
-        let neg_path = match resolve_contained_path(repo_root, &rule.fixtures.negative, None) {
-            Ok(p) => p,
-            Err(err) => {
-                failures.push(FixtureFailure {
-                    rule_id: rule.id.clone(),
-                    code: "invalid_rule_fixture".to_string(),
-                    message: format!("negative fixture invalid: {err}"),
-                });
-                continue;
-            }
-        };
-
-        let pos_violations = match evaluate_rule_on_fixture(repo_root, rule, &pos_path) {
-            Ok(v) => v,
-            Err(err) => {
-                failures.push(FixtureFailure {
-                    rule_id: rule.id.clone(),
-                    code: "invalid_rule_fixture".to_string(),
-                    message: format!("positive fixture execution failed: {err}"),
-                });
-                continue;
-            }
-        };
-        if !pos_violations.is_empty() {
-            failures.push(FixtureFailure {
-                rule_id: rule.id.clone(),
-                code: "invalid_rule_fixture".to_string(),
-                message: format!(
-                    "positive fixture '{}' must produce 0 violations for '{}' (got {})",
-                    rule.fixtures.positive,
-                    rule.id,
-                    pos_violations.len()
-                ),
-            });
-            continue;
-        }
-
-        let neg_violations = match evaluate_rule_on_fixture(repo_root, rule, &neg_path) {
-            Ok(v) => v,
-            Err(err) => {
-                failures.push(FixtureFailure {
-                    rule_id: rule.id.clone(),
-                    code: "invalid_rule_fixture".to_string(),
-                    message: format!("negative fixture execution failed: {err}"),
-                });
-                continue;
-            }
-        };
-        let matched = neg_violations.iter().any(|v| v.rule_id == rule.id);
-        if !matched {
-            failures.push(FixtureFailure {
-                rule_id: rule.id.clone(),
-                code: "invalid_rule_fixture".to_string(),
-                message: format!(
-                    "negative fixture '{}' must produce >= 1 violation matching rule '{}' (got 0)",
-                    rule.fixtures.negative, rule.id
-                ),
-            });
-            continue;
-        }
-
-        verified_rules += 1;
     }
 
     FixtureVerificationReport {
         verified_rules,
         failures,
     }
+}
+
+fn verify_rule_fixtures(repo_root: &Path, rule: &RuleConfig) -> Result<(), String> {
+    if !rule.fixtures.is_complete() {
+        return Err(
+            "enabled rule requires both fixtures.positive and fixtures.negative".to_string(),
+        );
+    }
+
+    let pos_path = resolve_contained_path(repo_root, &rule.fixtures.positive, None)
+        .map_err(|err| format!("positive fixture invalid: {err}"))?;
+    let neg_path = resolve_contained_path(repo_root, &rule.fixtures.negative, None)
+        .map_err(|err| format!("negative fixture invalid: {err}"))?;
+
+    let pos_violations = evaluate_rule_on_fixture(repo_root, rule, &pos_path)
+        .map_err(|err| format!("positive fixture execution failed: {err}"))?;
+    if !pos_violations.is_empty() {
+        return Err(format!(
+            "positive fixture '{}' must produce 0 violations for '{}' (got {})",
+            rule.fixtures.positive,
+            rule.id,
+            pos_violations.len()
+        ));
+    }
+
+    let neg_violations = evaluate_rule_on_fixture(repo_root, rule, &neg_path)
+        .map_err(|err| format!("negative fixture execution failed: {err}"))?;
+    if !neg_violations.iter().any(|v| v.rule_id == rule.id) {
+        return Err(format!(
+            "negative fixture '{}' must produce >= 1 violation matching rule '{}' (got 0)",
+            rule.fixtures.negative, rule.id
+        ));
+    }
+
+    Ok(())
 }
 
 fn evaluate_rule_on_fixture(
