@@ -409,7 +409,7 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       />
     );
   }
-  if (item.error.code === "account_unavailable") {
+  if (item.error.code === "account_unavailable" && retryTurnId) {
     return (
       <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06]">
         <AccountUnavailableNotice sessionId={sessionId} />

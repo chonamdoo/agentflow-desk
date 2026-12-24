@@ -125,6 +125,27 @@ it("shows the same help when a waiting message ends with the same code", async (
   );
 });
 
+it("keeps an older turn's failure as history", async () => {
+  const { client, session } = await chat("claude");
+  renderWithClient(
+    <ErrorCard
+      item={{
+        id: "e1",
+        kind: "error",
+        status: "completed",
+        error: { code: "account_unavailable", message: "server words", retryable: false },
+      }}
+      sessionId={session.id}
+      retryTurnId={null}
+    />,
+    client,
+    { withRouter: true },
+  );
+  expect(await screen.findByText("server words")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "계정 고르기" })).toBeNull();
+});
+
 it("drops the help once the chat uses another account", async () => {
   const { client, session } = await chat("claude");
   client.sendMessage = vi.fn(async () => {

@@ -14,6 +14,7 @@ export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
   const provider = useSession(sessionId)?.provider;
   const accounts = useProviderAccountsList({ refetchOnMount: "always" }).data?.accounts;
   const noneOn =
+    provider !== undefined &&
     accounts !== undefined &&
     !accounts.some(
       ({ account }) =>
