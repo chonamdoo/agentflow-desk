@@ -58,12 +58,15 @@ async fn handle_list_all_approvals(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
     let scope = crate::mobile_project_guard::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
-        db.list_bot_approval_cards(
+        let mut list = db.list_bot_approval_cards(
             bot_filter.as_deref(),
             status_filter.as_deref(),
             true,
             scope.allowed_in(db)?.as_deref(),
-        )
+        )?;
+        list.cards = visible_approvals(db, &scope, list.cards)?;
+        list.approvals = visible_approvals(db, &scope, list.approvals)?;
+        Ok(list)
     })
     .await;
     match res {
