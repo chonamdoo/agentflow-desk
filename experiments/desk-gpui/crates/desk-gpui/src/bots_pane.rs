@@ -1477,7 +1477,12 @@ impl BotBrowserViewState {
         Some(wall.run_id.clone())
     }
 
-    fn settle_wall(&mut self, run_id: Option<&str>, result: Result<(), BrowserWallRefusal>) {
+    fn settle_wall(
+        &mut self,
+        run_id: Option<&str>,
+        result: Result<(), BrowserWallRefusal>,
+        runs: &[BotRunItemView],
+    ) {
         let current = self
             .active_wall
             .as_ref()
@@ -1493,6 +1498,7 @@ impl BotBrowserViewState {
                     run_over: refusal.run_over,
                     ..Default::default()
                 };
+                self.drop_wall_of_finished_run(runs);
             }
         }
     }
@@ -6306,8 +6312,13 @@ impl BotsPane {
         result: Result<(), BrowserWallRefusal>,
         cx: &mut Context<Self>,
     ) {
+        let runs = self
+            .runs_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id) {
-            entry.settle_wall(run_id, result);
+            entry.settle_wall(run_id, result, runs);
         }
         cx.notify();
     }
@@ -22764,6 +22775,7 @@ mod tests {
             state.settle_wall(
                 Some("run-1"),
                 Err(BrowserWallRefusal::retryable("서버가 거절했어요.")),
+                &[],
             );
             assert!(state.active_wall.is_some());
             assert_eq!(
@@ -22778,11 +22790,11 @@ mod tests {
         assert!(state.begin_wall_answer(BrowserWallAnswer::Finish).is_some());
         state.show_wall(wall_event("run-2"));
         assert_eq!(state.wall_card, BrowserWallCardState::default());
-        state.settle_wall(Some("run-1"), Ok(()));
+        state.settle_wall(Some("run-1"), Ok(()), &[]);
         assert!(state.active_wall.is_some());
 
         assert!(state.begin_wall_answer(BrowserWallAnswer::Abort).is_some());
-        state.settle_wall(Some("run-2"), Ok(()));
+        state.settle_wall(Some("run-2"), Ok(()), &[]);
         assert_eq!(state.active_wall, None);
         assert_eq!(state.wall_card, BrowserWallCardState::default());
     }
@@ -22838,6 +22850,7 @@ mod tests {
             Err(BrowserWallRefusal::run_over(
                 "이미 끝났거나 취소한 일이에요.",
             )),
+            &[],
         );
         assert!(state.active_wall.is_some());
         assert_eq!(
@@ -22852,10 +22865,26 @@ mod tests {
         state.settle_wall(
             Some("run-2"),
             Err(BrowserWallRefusal::retryable("서버와 연결이 끊겼어요.")),
+            &[],
         );
         assert!(!state.wall_card.run_over);
         state.drop_wall_of_finished_run(&runs_in("run-2", "DONE"));
         assert!(state.active_wall.is_some());
+        assert!(state.wall_card.run_over);
+        assert_eq!(
+            state.wall_card.error.as_deref(),
+            Some("이미 끝났거나 취소한 일이에요.")
+        );
+
+        state.show_wall(wall_event("run-3"));
+        assert!(state.begin_wall_answer(BrowserWallAnswer::Abort).is_some());
+        let cancelled = runs_in("run-3", "CANCELLED");
+        state.drop_wall_of_finished_run(&cancelled);
+        state.settle_wall(
+            Some("run-3"),
+            Err(BrowserWallRefusal::retryable("서버와 연결이 끊겼어요.")),
+            &cancelled,
+        );
         assert!(state.wall_card.run_over);
         assert_eq!(
             state.wall_card.error.as_deref(),
