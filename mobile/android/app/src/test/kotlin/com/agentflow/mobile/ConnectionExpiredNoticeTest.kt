@@ -322,7 +322,7 @@ class ConnectionExpiredNoticeTest {
 
     @Test
     fun evidenceActionCannotBePressedWhileExpired() {
-        val action = AfActionRef(index = 0, op = "approve", label = "변경 승인")
+        val action = AfActionRef(index = 0, op = "approve", label = "변경 승인", actionKey = "action-1")
         val target = EvidenceTarget(
             runId = "run-1",
             projectId = "proj-1",
