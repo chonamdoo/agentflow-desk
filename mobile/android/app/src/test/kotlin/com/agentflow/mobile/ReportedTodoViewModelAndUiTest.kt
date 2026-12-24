@@ -326,7 +326,7 @@ class ReportedTodoViewModelAndUiTest {
         showScreen(
             todoList = todoList("하는 일" to ReportedTodoStatus.IN_PROGRESS),
             actions = SessionWorkItemsActions(
-                onCreateItem = { title, assignee, constraint -> created += Triple(title, assignee, constraint) },
+                onCreateTodoSheetItem = { title, assignee, constraint -> created += Triple(title, assignee, constraint) },
                 onToggleHistory = { historyToggles += 1 },
             ),
         )

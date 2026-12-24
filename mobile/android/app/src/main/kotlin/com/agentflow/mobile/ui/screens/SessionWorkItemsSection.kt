@@ -61,10 +61,12 @@ internal fun SessionWorkItemsSection(
     LaunchedEffect(sessionId, state.createSuccessSeq) {
         if (state.createSuccessSeq > handledCreateSeq) {
             handledCreateSeq = state.createSuccessSeq
-            draftTitle = ""
-            draftAssignee = ""
-            draftConstraint = ""
-            showComposer = false
+            if (!state.createSuccessFromTodoSheet) {
+                draftTitle = ""
+                draftAssignee = ""
+                draftConstraint = ""
+                showComposer = false
+            }
         }
     }
 
