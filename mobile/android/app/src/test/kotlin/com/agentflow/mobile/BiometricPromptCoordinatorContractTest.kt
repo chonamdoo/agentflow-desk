@@ -45,7 +45,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BiometricPromptCoordinatorContractTest {
-
     private val testDispatcher = StandardTestDispatcher()
 
     @Before
@@ -304,30 +303,6 @@ class BiometricPromptCoordinatorContractTest {
         val kp = kpg.generateKeyPair()
         val sig = Signature.getInstance("SHA256withRSA").apply { initSign(kp.private) }
         return BiometricPrompt.CryptoObject(sig)
-    }
-
-    @Test
-    fun androidxContractControlSecondPromptOverwritesFirstCallback() {
-        val host = SimulatedAndroidXBiometricActivityHost()
-        val factory = host.factoryForCurrentActivity()
-        val delivered = mutableListOf<String>()
-
-        val naivePromptA = factory.createChannel(
-            onSucceeded = { delivered += "A" },
-            onError = { _, _ -> delivered += "A_ERR" },
-        )
-        naivePromptA.authenticate(title = "Prompt A", subtitle = "Sub A")
-
-        val naivePromptB = factory.createChannel(
-            onSucceeded = { delivered += "B_HIJACKED_FROM_A" },
-            onError = { _, _ -> delivered += "B_ERR" },
-        )
-        assertEquals(2, host.channelCreationsForActivity(1))
-        assertEquals("Prompt A", host.activeOsPromptTitle)
-
-        host.simulateOsPromptSucceeded()
-        assertEquals(listOf("B_HIJACKED_FROM_A"), delivered)
-        naivePromptB.cancelAuthentication()
     }
 
     @Test

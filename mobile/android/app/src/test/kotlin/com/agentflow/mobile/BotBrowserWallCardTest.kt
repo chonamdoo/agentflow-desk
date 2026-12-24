@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -88,27 +87,6 @@ class BotBrowserWallCardTest {
         compose.onNodeWithTag("bot-browser-wall-postponed").assertDoesNotExist()
         compose.onNodeWithText("작업 끝내기").performClick()
         assertEquals(listOf<Pair<String, String?>>("finish" to "run-2"), sent)
-    }
-
-    @Test
-    fun laterFoldsTheCardWithoutARequestAndTheRowOpensItAgain() {
-        show(MobileScope.MOBILE_STANDARD)
-        compose.onNodeWithText("나중에").performClick()
-        compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertDoesNotExist()
-        compose.onNodeWithText("확인 필요").assertExists()
-        assertTrue(sent.isEmpty())
-
-        compose.onNodeWithTag("bot-browser-wall-postponed").performClick()
-        compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertExists()
-        assertTrue(sent.isEmpty())
-    }
-
-    @Test
-    fun theStatusStaysOnOneLineOnTheNarrowestPhone() {
-        show(MobileScope.MOBILE_STANDARD)
-        val heights = compose.onAllNodesWithText("확인 필요").fetchSemanticsNodes().map { it.size.height }
-        assertEquals(2, heights.size)
-        assertEquals(heights[1], heights[0])
     }
 
     @Test

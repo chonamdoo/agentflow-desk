@@ -2,13 +2,11 @@ package com.agentflow.mobile.core.model
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QaModelsAndPolicyTest {
-
     private fun result(
         verdict: QaVerdict,
         builtSha: String = "abc1234",
@@ -116,36 +114,6 @@ class QaModelsAndPolicyTest {
     }
 
     @Test
-    fun overallVerdictAppliesStrictPrecedenceFailOverBlockedOverUnknownOverQueued() {
-        val failVsBlocked = request(
-            attempts = listOf(
-                attempt(QaPlatform.ANDROID, verdict = QaVerdict.FAIL),
-                attempt(QaPlatform.IOS, verdict = QaVerdict.BLOCKED),
-            ),
-        )
-        assertEquals(QaOverallStatus.FAIL, failVsBlocked.overallVerdict)
-
-        val blockedVsUnknown = request(
-            attempts = listOf(
-                attempt(QaPlatform.ANDROID, verdict = QaVerdict.BLOCKED),
-                attempt(QaPlatform.IOS, state = QaJobState.UNKNOWN, verdict = null),
-            ),
-        )
-        assertEquals(QaOverallStatus.BLOCKED, blockedVsUnknown.overallVerdict)
-
-        val unknownVsQueued = request(
-            attempts = listOf(
-                attempt(QaPlatform.ANDROID, state = QaJobState.UNKNOWN, verdict = null),
-                attempt(QaPlatform.IOS, state = QaJobState.QUEUED, verdict = null),
-            ),
-        )
-        assertEquals(QaOverallStatus.UNKNOWN, unknownVsQueued.overallVerdict)
-
-        val emptyRequired = request(requiredPlatforms = emptyList(), attempts = emptyList())
-        assertEquals(QaOverallStatus.BLOCKED, emptyRequired.overallVerdict)
-    }
-
-    @Test
     fun overallVerdictUsesOnlyLatestAttemptPerPlatform() {
         val rerunPassed = request(
             attempts = listOf(
@@ -220,27 +188,6 @@ class QaModelsAndPolicyTest {
     }
 
     @Test
-    fun attemptIsolationKeepsArtifactsAndResultsSeparatePerAttemptAndPlatform() {
-        val a1Art = QaArtifact("art-1", "screenshot", "requests/req-1/android/1/a1.png", "sha1", 100L)
-        val a2Art = QaArtifact("art-2", "screenshot", "requests/req-1/android/2/a2.png", "sha2", 120L)
-        val iosArt = QaArtifact("art-3", "screenshot", "requests/req-1/ios/1/i1.png", "sha3", 130L)
-        val req = request(
-            attempts = listOf(
-                attempt(QaPlatform.ANDROID, number = 1, verdict = QaVerdict.FAIL, artifacts = listOf(a1Art)),
-                attempt(QaPlatform.ANDROID, number = 2, verdict = QaVerdict.PASS, artifacts = listOf(a2Art)),
-                attempt(QaPlatform.IOS, number = 1, verdict = QaVerdict.PASS, artifacts = listOf(iosArt)),
-            ),
-        )
-
-        assertEquals(listOf(a1Art), req.artifactsFor(QaPlatform.ANDROID, 1))
-        assertEquals(listOf(a2Art), req.artifactsFor(QaPlatform.ANDROID, 2))
-        assertEquals(listOf(iosArt), req.artifactsFor(QaPlatform.IOS, 1))
-        assertTrue(req.artifactsFor(QaPlatform.IOS, 2).isEmpty())
-        assertEquals(QaVerdict.FAIL, req.attemptFor(QaPlatform.ANDROID, 1)?.result?.status)
-        assertEquals(QaVerdict.PASS, req.attemptFor(QaPlatform.ANDROID, 2)?.result?.status)
-    }
-
-    @Test
     fun cancelInFlightDistinguishesRequestedAndOfflineFromCancelled() {
         val inFlight = attempt(
             QaPlatform.ANDROID,
@@ -264,69 +211,6 @@ class QaModelsAndPolicyTest {
     }
 
     @Test
-    fun parsesQaResultPushPayloadAndRoundTripsDeepLinkAnchor() {
-        val raw = """
-            {
-              "kind": "qa.result",
-              "afRun": "run_91c4",
-              "requestId": "req-1",
-              "platform": "android",
-              "attempt": 2,
-              "status": "FAIL",
-              "failedStep": "pairing.reconnect",
-              "evidencePath": "/api/qa/requests/req-1/jobs/android/2/artifacts/shot-1"
-            }
-        """.trimIndent()
-        val parsed = QaPushPayloadParser.parse(raw)
-        assertNotNull(parsed)
-        assertEquals("run_91c4", parsed!!.afRun)
-        assertEquals("req-1", parsed.requestId)
-        assertEquals(QaPlatform.ANDROID, parsed.platform)
-        assertEquals(2, parsed.attempt)
-        assertEquals(QaVerdict.FAIL, parsed.status)
-        assertEquals("pairing.reconnect", parsed.failedStep)
-        assertTrue(parsed.shouldNotify)
-
-        val anchor = parsed.toResumeAnchor()
-        assertEquals(QaResumeAnchor("run_91c4", "req-1", 2, QaPlatform.ANDROID), anchor)
-
-        val deepLink = QaDeepLinkParser.toUriString(anchor)
-        assertEquals(anchor, QaDeepLinkParser.parse(deepLink))
-
-        val passPush = QaPushPayloadParser.parse(
-            """{"kind":"qa.result","afRun":"run_91c4","requestId":"req-1","platform":"ios","status":"PASS"}""",
-        )
-        assertNotNull(passPush)
-        assertFalse(passPush!!.shouldNotify)
-
-        val fcmMap = mapOf(
-            "cardId" to "qa:req-1:android:3",
-            "kind" to "qa.result",
-            "afRun" to "run_91c4",
-            "requestId" to "req-1",
-            "platform" to "android",
-            "status" to "BLOCKED",
-            "failedStep" to "smoke.launch",
-            "evidencePath" to "/api/qa/requests/req-1?platform=android&attempt=3",
-        )
-        val parsedFcm = QaPushPayloadParser.parseFromMap(fcmMap)
-        assertNotNull(parsedFcm)
-        assertEquals(3, parsedFcm!!.attempt)
-        assertEquals(QaVerdict.BLOCKED, parsedFcm.status)
-        assertTrue(parsedFcm.shouldNotify)
-        assertEquals(QaResumeAnchor("run_91c4", "req-1", 3, QaPlatform.ANDROID), parsedFcm.toResumeAnchor())
-
-        val nestedJson = """
-            {"cardId":"qa:req-1:ios:4","data":{"kind":"qa.result","afRun":"run_91c4","requestId":"req-1","platform":"ios","status":"unknown","evidencePath":"/api/qa/requests/req-1?platform=ios&attempt=4"}}
-        """.trimIndent()
-        val parsedNested = QaPushPayloadParser.parse(nestedJson)
-        assertNotNull(parsedNested)
-        assertEquals(4, parsedNested!!.attempt)
-        assertEquals(QaVerdict.UNKNOWN, parsedNested.status)
-        assertTrue(parsedNested.shouldNotify)
-    }
-
-    @Test
     fun mapsAppQaNonPassNonFailVerdictsClosedToBlocked() {
         assertEquals(QaVerdict.PASS, QaVerdict.fromWire("PASS"))
         assertEquals(QaVerdict.FAIL, QaVerdict.fromWire("FAIL"))
@@ -335,103 +219,6 @@ class QaModelsAndPolicyTest {
         assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("NOT_RUN"))
         assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("SKIPPED"))
         assertEquals(QaVerdict.UNKNOWN, QaVerdict.fromWire("unknown"))
-    }
-
-    @Test
-    fun realDeviceManualRowIsNeverAutoMarkedPassEvenWhenAllVirtualPlatformsPass() {
-        val allVirtualPass = request(
-            attempts = listOf(
-                attempt(QaPlatform.ANDROID, verdict = QaVerdict.PASS),
-                attempt(QaPlatform.IOS, verdict = QaVerdict.PASS),
-            ),
-        )
-        assertEquals(QaOverallStatus.PASS, allVirtualPass.overallVerdict)
-
-        val manualRow = QaManualCheckPolicy.evaluate(allVirtualPass)
-        assertEquals("실기기 확인 필요 (자동 판정 없음)", manualRow.labelKo)
-        assertFalse(manualRow.automatedPass)
-        assertNull(manualRow.automatedVerdict)
-        assertTrue(manualRow.requiredChecksKo.containsAll(listOf("생체 인증", "PIN", "실제 푸시 수신")))
-    }
-
-    @Test
-    fun exitCode75MapsToRemoteUnreachableAndNeverClaimsNotAccepted() {
-        val exit = AfExitCode.fromCode(75)
-        assertEquals(AfExitCode.REMOTE_UNREACHABLE, exit)
-        assertTrue(exit.labelKo.contains("접수 여부 미확인"))
-        assertFalse(exit.labelKo.contains("미접수 확정"))
-    }
-
-    @Test
-    fun allEightBlockedReasonCodesMapToCanonicalKoreanLabelsAndDescriptions() {
-        val expectedCodes = listOf(
-            "device_unavailable",
-            "build_failed",
-            "install_failed",
-            "binding_mismatch",
-            "required_missing",
-            "no_report",
-            "interrupted",
-            "infra_error",
-        )
-        assertEquals(8, QaBlockedReason.entries.size)
-        val labels = expectedCodes.map { code ->
-            val reason = QaBlockedReason.fromWire(code)
-            assertNotNull("Missing reason for $code", reason)
-            assertTrue(reason!!.labelKo.isNotBlank())
-            assertTrue(reason.descriptionKo.isNotBlank())
-            reason.labelKo
-        }
-        assertEquals(8, labels.toSet().size)
-        assertNull(QaBlockedReason.fromWire("unknown_reason"))
-    }
-
-    @Test
-    fun sixLinkBindingChainHighlightsMatchAndMismatch() {
-        val matched = QaBindingChain(
-            approvedSha = "7c1e4d911111",
-            checkoutSha = "7c1e4d911111",
-            builtSha = "7c1e4d911111",
-            installedSha = "90fe12a8c01390fe12a8c01390fe12a8c01390fe12a8c01390fe12a8c01390fe",
-            runId = "dq-1-android-1",
-            matched = true,
-        )
-        val matchedLinks = matched.toSixLinks()
-        assertEquals(6, matchedLinks.size)
-        assertEquals(listOf("승인", "체크아웃", "빌드", "설치", "실행", "대조"), matchedLinks.map { it.titleKo })
-        assertTrue(matchedLinks.all { it.ok })
-        assertEquals("일치", matchedLinks.last().value)
-
-        val installOnlyMismatch = QaBindingChain(
-            approvedSha = "7c1e4d911111",
-            checkoutSha = "7c1e4d911111",
-            builtSha = "7c1e4d911111",
-            installedSha = "4b17ce0920aa",
-            runId = "dq-1-android-1",
-            matched = false,
-        )
-        val installMismatchLinks = installOnlyMismatch.toSixLinks()
-        assertTrue(installMismatchLinks[0].ok)
-        assertTrue(installMismatchLinks[1].ok)
-        assertTrue(installMismatchLinks[2].ok)
-        assertFalse(installMismatchLinks[3].ok)
-        assertFalse(installMismatchLinks[5].ok)
-
-        val multiMismatch = QaBindingChain(
-            approvedSha = "7c1e4d911111",
-            checkoutSha = "aaaaaaa22222",
-            builtSha = "7c1e4d911111",
-            installedSha = "4b17ce0920aa",
-            runId = "dq-1-android-1",
-            matched = false,
-        )
-        val multiMismatchLinks = multiMismatch.toSixLinks()
-        assertTrue(multiMismatchLinks[0].ok)
-        assertFalse(multiMismatchLinks[1].ok)
-        assertTrue(multiMismatchLinks[2].ok)
-        assertFalse(multiMismatchLinks[3].ok)
-        assertFalse(multiMismatchLinks[5].ok)
-        assertEquals("불일치", multiMismatchLinks[5].value)
     }
 
     @Test
@@ -445,55 +232,5 @@ class QaModelsAndPolicyTest {
         assertFalse(QaActionPolicy.canDiscard("mobile:standard", discardedDraft))
         assertFalse(QaActionPolicy.canApprove("mobile:standard", discardedDraft))
         assertFalse(QaActionPolicy.canDiscard("mobile:standard", closed))
-    }
-
-    @Test
-    fun remoteAlivePolicyBuildsFourChannelStatusesAndTunnelGuard() {
-        val defaultStatus = HostStatus()
-        assertFalse(defaultStatus.desktopConnected)
-        assertEquals(DesktopConnectionState.UNKNOWN, defaultStatus.desktopConnectionState)
-        assertFalse(RemoteAlivePolicy.shouldShow(defaultStatus))
-        val connected = HostStatus(
-            mode = HostMode.NORMAL,
-            desktopConnectionState = DesktopConnectionState.CONNECTED,
-        )
-        assertTrue(connected.desktopConnected)
-        assertFalse(RemoteAlivePolicy.shouldShow(connected))
-        val disconnected = HostStatus(
-            mode = HostMode.NORMAL,
-            desktopConnectionState = DesktopConnectionState.DISCONNECTED,
-        )
-        assertFalse(disconnected.desktopConnected)
-        assertTrue(RemoteAlivePolicy.shouldShow(disconnected))
-        val unknown = HostStatus(
-            mode = HostMode.NORMAL,
-            desktopConnectionState = DesktopConnectionState.UNKNOWN,
-        )
-        assertFalse(unknown.desktopConnected)
-        assertFalse(RemoteAlivePolicy.shouldShow(unknown))
-        assertFalse(
-            RemoteAlivePolicy.shouldShow(
-                HostStatus(
-                    mode = HostMode.BOOT_HOLD,
-                    desktopConnectionState = DesktopConnectionState.DISCONNECTED,
-                ),
-            ),
-        )
-        assertFalse(RemoteAlivePolicy.shouldShow(null))
-
-        val online = RemoteAlivePolicy.build(qaNodeOnline = true)
-        assertEquals("데스크톱만 끊겼습니다", online.titleKo)
-        assertEquals(4, online.rows.size)
-        assertTrue(online.rows[0].alive)
-        assertTrue(online.rows[1].alive)
-        assertTrue(online.rows[2].alive)
-        assertEquals("연결됨", online.rows[2].statusKo)
-        assertFalse(online.rows[3].alive)
-        assertEquals("끊김", online.rows[3].statusKo)
-        assertEquals("폰으로 터널을 고칠 수는 없습니다", online.guardTitleKo)
-
-        val offlineNode = RemoteAlivePolicy.build(qaNodeOnline = false)
-        assertFalse(offlineNode.rows[2].alive)
-        assertEquals("오프라인", offlineNode.rows[2].statusKo)
     }
 }

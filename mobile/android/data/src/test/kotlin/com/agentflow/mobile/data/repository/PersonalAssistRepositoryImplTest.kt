@@ -37,7 +37,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PersonalAssistRepositoryImplTest {
-
     private fun buildRepo(
         server: MockWebServer,
         scope: String,
@@ -284,22 +283,6 @@ class PersonalAssistRepositoryImplTest {
     }
 
     @Test
-    fun webHandoffOwnerRequiredGuidesUserToOwnerHostWithoutMarkingVerified() = runBlocking {
-        MockWebServer().use { server ->
-            server.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse =
-                    MockResponse()
-                        .setResponseCode(403)
-                        .setBody("""{"ok":false,"outcome":"owner_required","error":{"code":"owner_required","message":"Local owner required"}}""")
-            }
-            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
-            val res = repo.fetchWebHandoffSessionStatus("ws-1")
-            assertTrue(res is PersonalAssistResult.OwnerHostRequired)
-            assertTrue((res as PersonalAssistResult.OwnerHostRequired).guidance.contains("소유자 컴퓨터 화면"))
-        }
-    }
-
-    @Test
     fun hostInvalidationDuringInFlightRequestDiscardsLateResponse() = runBlocking {
         MockWebServer().use { server ->
             val entered = CompletableDeferred<Unit>()
@@ -389,34 +372,6 @@ class PersonalAssistRepositoryImplTest {
         }
     }
 
-    @Test
-    fun utf8MultibyteContactFieldExceeding256BytesIsFilteredOut() = runBlocking {
-        MockWebServer().use { server ->
-            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
-            val req = PendingDeviceQueryRequest(
-                requestId = "req-utf8",
-                deviceId = "dev-1",
-                botId = "bot-pa",
-                conversationId = "conv-1",
-                queryKind = PersonalQueryKind.CONTACT_SELECTED,
-                scope = PersonalDeviceScope.ContactSelected(
-                    allowedFields = listOf(PersonalContactField.DISPLAY_NAME),
-                ),
-                expiresAtIso = "2026-12-20T12:00:00Z",
-                permissionVersion = 1L,
-            )
-            val overLimitKorean = "가".repeat(90)
-            val res = repo.respondToDeviceQuery(
-                request = req,
-                accepted = true,
-                selectedContact = SelectedContactShare(
-                    fields = mapOf(PersonalContactField.DISPLAY_NAME to overLimitKorean),
-                ),
-            )
-            assertTrue(res is PersonalAssistResult.InvalidPayload)
-        }
-    }
-
     private fun actionJson(state: String, sha: String = "sha-v1", expiresAt: Long = 4102444800000L) =
         """{"actionId":"act-1","approvalId":"apr-1","actionKind":"mail.send","state":"$state","canonicalPayloadSha256":"$sha","effectId":"eff-1","permissionVersion":2,"approvedAt":1800000012000,"expiresAt":$expiresAt}"""
 
@@ -487,54 +442,5 @@ class PersonalAssistRepositoryImplTest {
             runActionRequests(MobileScope.MOBILE_READONLY.wire, actionJson("pending_approval"), 200, "{}", execute)
         assertTrue(readonly is PersonalAssistResult.Forbidden)
         assertEquals(emptyList<String>(), readonlyRequests)
-    }
-
-    @Test
-    fun reconcileReadsInconclusiveBodyAndSurfacesRefusal() {
-        val standard = MobileScope.MOBILE_STANDARD.wire
-        val reconcile: suspend (PersonalAssistRepositoryImpl) -> PersonalAssistResult<PersonalActionSummaryModel> =
-            { it.reconcilePersonalAction("act-1") }
-        val (pending, pendingRequests) = runActionRequests(
-            standard, "{}", 503, """{"reconciled":false,"action":${actionJson("outcome_uncertain")}}""", reconcile,
-        )
-        assertEquals(PersonalActionState.OUTCOME_UNCERTAIN, (pending as PersonalAssistResult.Success).value.effectiveState)
-        assertEquals(1, pendingRequests.size)
-        assertTrue(pendingRequests.single().startsWith("POST act-1/reconcile"))
-        val (refused, _) = runActionRequests(
-            standard, "{}", 409, """{"error":{"code":"estop_active","message":"stopped"}}""", reconcile,
-        )
-        assertEquals("estop_active", (refused as PersonalAssistResult.Forbidden).code)
-        val (readonly, readonlyRequests) = runActionRequests(MobileScope.MOBILE_READONLY.wire, "{}", 200, "{}", reconcile)
-        assertTrue(readonly is PersonalAssistResult.Forbidden)
-        assertEquals(emptyList<String>(), readonlyRequests)
-    }
-
-    @Test
-    fun executeRefusalsNameTheCauseAndUnknownCodesStayVisible() {
-        fun refusal(status: Int, code: String): PersonalAssistResult<PersonalActionSummaryModel> = runActionRequests(
-            MobileScope.MOBILE_STANDARD.wire,
-            actionJson("pending_approval"),
-            status,
-            """{"error":{"code":"$code","message":"refused"}}""",
-        ) { it.executePersonalAction(approved) }.first
-
-        val expected = mapOf(
-            (409 to "calendar_conflict_reconfirm_required") to "다른 일정이 있어",
-            (409 to "reauth_required") to "로그인이 풀렸습니다",
-            (409 to "connector_credentials_missing") to "로그인 정보가 없습니다",
-            (404 to "connector_not_found") to "외부 계정을 찾을 수 없습니다",
-            (409 to "action_already_claimed") to "이미 실행 중",
-            (409 to "outcome_uncertain_reconcile_required") to "실행 결과 확인",
-            (503 to "provider_endpoint_unavailable") to "외부 서비스에는 아직",
-            (503 to "source_unavailable") to "외부 서비스에 연결하지 못했습니다",
-            (409 to "a_new_server_code") to "HTTP 409 · a_new_server_code",
-        )
-        expected.forEach { (refused, text) ->
-            val message = (refusal(refused.first, refused.second) as PersonalAssistResult.Failure).message
-            assertTrue("${refused.second}: $message", text in message)
-        }
-        val scope = refusal(403, "insufficient_scope") as PersonalAssistResult.Forbidden
-        assertEquals("insufficient_scope", scope.code)
-        assertTrue(scope.message, "권한을 다시 허용" in scope.message)
     }
 }

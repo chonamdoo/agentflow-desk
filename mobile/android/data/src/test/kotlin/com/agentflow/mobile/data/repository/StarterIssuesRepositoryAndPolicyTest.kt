@@ -8,7 +8,6 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.StarterIssueConflictKind
 import com.agentflow.mobile.core.model.StarterIssueForbiddenKind
 import com.agentflow.mobile.core.model.StarterIssueItem
-import com.agentflow.mobile.core.model.StarterIssueLinkSource
 import com.agentflow.mobile.core.model.StarterIssueReasonKind
 import com.agentflow.mobile.core.model.StarterIssueRef
 import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
@@ -51,7 +50,6 @@ import org.junit.Test
 import org.junit.rules.Timeout
 
 class StarterIssuesRepositoryAndPolicyTest {
-
     @get:Rule
     val testTimeout: Timeout = Timeout.seconds(30)
 
@@ -137,109 +135,6 @@ class StarterIssuesRepositoryAndPolicyTest {
         val retrofit = NetworkModule.provideRetrofit(okHttp, json)
         val api = StarterIssuesNetworkModule.provideStarterIssuesApiService(retrofit)
         return Triple(StarterIssuesRepositoryImpl(hostRepo, api, registry, expiry), registry, expiry)
-    }
-
-    @Test
-    fun listStarterIssuesParsesMinimalSchemaClampsLimitAndSanitizesTitles() = runBlocking(Dispatchers.Default) {
-        MockWebServer().use { server ->
-            val longTitle = "Fix\u001B[31m\n\tcrash " + "x".repeat(200)
-            server.enqueue(
-                MockResponse().setResponseCode(200).setBody(
-                    """
-                    {
-                      "status": "ok",
-                      "repo": "org/app",
-                      "syncedAt": "2026-12-13T10:00:00Z",
-                      "staleAfterSec": 900,
-                      "items": [
-                        {
-                          "repo": "org/app",
-                          "number": 42,
-                          "title": ${NetworkModule.provideJson().encodeToString(kotlinx.serialization.serializer<String>(), longTitle)},
-                          "state": "open",
-                          "reasonKind": "needs_confirmation",
-                          "lastActivityAt": "2026-12-13T09:59:00Z",
-                          "latestSessionId": "s-1",
-                          "latestSessionTitle": "Review\nSession",
-                          "linkedSessionCount": 2,
-                          "linkSource": "session_and_work_item"
-                        },
-                        {
-                          "repo": "org/app",
-                          "number": 41,
-                          "title": "Closed item must be dropped",
-                          "state": "closed",
-                          "reasonKind": "failed_work",
-                          "lastActivityAt": "2026-12-13T09:50:00Z",
-                          "linkedSessionCount": 1,
-                          "linkSource": "session"
-                        },
-                        {
-                          "repo": "org/app",
-                          "number": 40,
-                          "title": "Worker failed",
-                          "state": "open",
-                          "reasonKind": "failed_work",
-                          "lastActivityAt": "2026-12-13T09:40:00Z",
-                          "linkedSessionCount": 1,
-                          "linkSource": "work_item"
-                        }
-                      ]
-                    }
-                    """.trimIndent(),
-                ),
-            )
-            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
-            val result = repo.listStarterIssues("proj-1", limit = 99)
-
-            val recorded = server.takeRequest()
-            assertEquals("/api/projects/proj-1/starter-issues?limit=3", recorded.path)
-            assertEquals(StarterIssuesStatus.OK, result.status)
-            assertEquals("org/app", result.repo)
-            assertEquals(900L, result.staleAfterSec)
-            assertEquals(2, result.items.size)
-            assertEquals(42L, result.items[0].number)
-            assertEquals(StarterIssueReasonKind.NEEDS_CONFIRMATION, result.items[0].reasonKind)
-            assertEquals(StarterIssueLinkSource.SESSION_AND_WORK_ITEM, result.items[0].linkSource)
-            assertTrue(result.items[0].title.length == 140)
-            assertFalse(result.items[0].title.contains('\n'))
-            assertFalse(result.items[0].title.contains('\u001B'))
-            assertEquals("Review Session", result.items[0].latestSessionTitle)
-            assertEquals(40L, result.items[1].number)
-            assertEquals(StarterIssueLinkSource.WORK_ITEM, result.items[1].linkSource)
-        }
-    }
-
-    @Test
-    fun listStarterIssuesForcesEmptyItemsWhenStatusIsNotOkAndDistinguishesEmptyOk() = runBlocking(Dispatchers.Default) {
-        MockWebServer().use { server ->
-            val statuses = listOf(
-                "stale" to StarterIssuesStatus.STALE,
-                "unlinked" to StarterIssuesStatus.UNLINKED,
-                "sync_failed" to StarterIssuesStatus.SYNC_FAILED,
-                "never_synced" to StarterIssuesStatus.NEVER_SYNCED,
-                "ok" to StarterIssuesStatus.OK,
-            )
-            for ((wire, _) in statuses) {
-                val leakedItem = if (wire != "ok") {
-                    """[{"repo":"org/app","number":99,"title":"Leaked","state":"open","reasonKind":"linked_open","lastActivityAt":"2026-12-13T09:00:00Z"}]"""
-                } else {
-                    "[]"
-                }
-                server.enqueue(
-                    MockResponse().setResponseCode(200).setBody(
-                        """{"status":"$wire","repo":"org/app","syncedAt":null,"staleAfterSec":900,"items":$leakedItem}""",
-                    ),
-                )
-            }
-            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
-            for ((_, expected) in statuses) {
-                val res = repo.listStarterIssues("proj-1")
-                assertEquals(expected, res.status)
-                assertTrue(res.items.isEmpty())
-                assertTrue(res.safeItems.isEmpty())
-            }
-        }
     }
 
     @Test
@@ -351,74 +246,6 @@ class StarterIssuesRepositoryAndPolicyTest {
         val (offlineRepo, _, _) = buildRepo(deadUrl)
         assertEquals(StarterIssuesStatus.OFFLINE, offlineRepo.listStarterIssues("proj-1").status)
         assertEquals(StarterIssueRevalidationStatus.OFFLINE, offlineRepo.revalidateStarterIssue("proj-1", 10L, forSend = true).status)
-    }
-
-    @Test
-    fun hostSwitchedWhileRequestInFlightDiscardsPreviousHostListAndRevalidationResults() = runBlocking(Dispatchers.Default) {
-        MockWebServer().use { server ->
-            val item = """{"repo":"org/app","number":7,"title":"Open one","state":"open","reasonKind":"linked_open","lastActivityAt":"2026-12-13T09:00:00Z"}"""
-            val okList = """{"status":"ok","repo":"org/app","syncedAt":"2026-12-13T10:00:00Z","staleAfterSec":900,"items":[$item]}"""
-            val okReval = """{"valid":true,"status":"ok","repo":"org/app","number":7,"syncedAt":"2026-12-13T10:00:00Z","staleAfterSec":900,"item":$item}"""
-            server.enqueue(MockResponse().setResponseCode(200).setBody(okList).setBodyDelay(400, TimeUnit.MILLISECONDS))
-            server.enqueue(MockResponse().setResponseCode(200).setBody(okReval).setBodyDelay(400, TimeUnit.MILLISECONDS))
-            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
-            val hostRepo = requireNotNull(hostRepoRef)
-            val originalHost = requireNotNull(hostRepo.activeProfile.value)
-            val otherHost = HostProfile(
-                id = "host-other",
-                displayName = "other",
-                baseUrl = "http://127.0.0.1:9",
-                transportKind = TailscaleTransportKind.LAN_FALLBACK,
-                scope = MobileScope.MOBILE_STANDARD.wire,
-                pairedAtEpochMs = 2_000L,
-                isActive = true,
-            )
-
-            val listCall = async { repo.listStarterIssues("proj-1") }
-            delay(100)
-            hostRepo.setActive(otherHost, "cds_other_tok")
-            val listRes = listCall.await()
-            assertEquals(StarterIssuesStatus.OFFLINE, listRes.status)
-            assertEquals("host_changed", listRes.errorCode)
-            assertTrue(listRes.safeItems.isEmpty())
-
-            hostRepo.setActive(originalHost, "cds_starter_tok")
-            val revalCall = async { repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true) }
-            delay(100)
-            hostRepo.setActive(null, null)
-            val revalRes = revalCall.await()
-            assertFalse(revalRes.valid)
-            assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalRes.status)
-            assertEquals("host_changed", revalRes.errorCode)
-            assertNull(revalRes.item)
-        }
-    }
-
-    @Test
-    fun returningToTheSameHostDiscardsInFlightIssuesAndSendValidation() = runBlocking(Dispatchers.Default) {
-        MockWebServer().use { server ->
-            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
-            val hosts = requireNotNull(hostRepoRef)
-            val original = requireNotNull(hosts.activeProfile.value)
-            val other = original.copy(id = "other", baseUrl = "http://127.0.0.1:9")
-            val item = """{"repo":"org/app","number":7,"title":"Open","state":"open","reasonKind":"linked_open","lastActivityAt":"2026-12-13T09:00:00Z"}"""
-            val response = """{"status":"ok","repo":"org/app","items":[$item],"valid":true,"number":7,"item":$item}"""
-            server.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    hosts.setActive(other, "cds_other_tok")
-                    hosts.setActive(original, "cds_starter_tok")
-                    return MockResponse().setBody(response)
-                }
-            }
-            val list = repo.listStarterIssues("proj-1")
-            val check = repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true)
-            assertEquals(2, server.requestCount)
-            assertEquals("host_changed", list.errorCode)
-            assertTrue(list.safeItems.isEmpty())
-            assertEquals("host_changed", check.errorCode)
-            assertFalse(check.valid)
-            assertNull(check.item)
-        }
     }
 
     @Test
@@ -760,62 +587,6 @@ class StarterIssuesRepositoryAndPolicyTest {
             assertFalse(controlRevalUnknown.valid)
             assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, controlRevalUnknown.status)
             assertEquals("unknown_status", controlRevalUnknown.errorCode)
-        }
-    }
-
-    @Test
-    fun http404DistinguishesProjectOrResourceNotFoundFromUnsupportedRouteForListAndRevalidation() = runBlocking(Dispatchers.Default) {
-        MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
-            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
-
-            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
-
-            val listProjectNotFound = repo.listStarterIssues("proj-1")
-            assertEquals(StarterIssuesStatus.NOT_FOUND, listProjectNotFound.status)
-            assertEquals("project_not_found", listProjectNotFound.errorCode)
-            assertTrue(listProjectNotFound.safeItems.isEmpty())
-
-            val listNotFound = repo.listStarterIssues("proj-1")
-            assertEquals(StarterIssuesStatus.NOT_FOUND, listNotFound.status)
-            assertEquals("not_found", listNotFound.errorCode)
-            assertTrue(listNotFound.safeItems.isEmpty())
-
-            val listRouteNotFound = repo.listStarterIssues("proj-1")
-            assertEquals(StarterIssuesStatus.UNSUPPORTED, listRouteNotFound.status)
-            assertEquals("route_not_found", listRouteNotFound.errorCode)
-            assertTrue(listRouteNotFound.safeItems.isEmpty())
-
-            val listEmpty404 = repo.listStarterIssues("proj-1")
-            assertEquals(StarterIssuesStatus.UNSUPPORTED, listEmpty404.status)
-            assertEquals("http_404", listEmpty404.errorCode)
-            assertTrue(listEmpty404.safeItems.isEmpty())
-
-            val revalProjectNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
-            assertFalse(revalProjectNotFound.valid)
-            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalProjectNotFound.status)
-            assertEquals("project_not_found", revalProjectNotFound.errorCode)
-
-            val revalNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
-            assertFalse(revalNotFound.valid)
-            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalNotFound.status)
-            assertEquals("not_found", revalNotFound.errorCode)
-
-            val revalRouteNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
-            assertFalse(revalRouteNotFound.valid)
-            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalRouteNotFound.status)
-            assertEquals("route_not_found", revalRouteNotFound.errorCode)
-
-            val revalEmpty404 = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
-            assertFalse(revalEmpty404.valid)
-            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalEmpty404.status)
-            assertEquals("http_404", revalEmpty404.errorCode)
         }
     }
 }

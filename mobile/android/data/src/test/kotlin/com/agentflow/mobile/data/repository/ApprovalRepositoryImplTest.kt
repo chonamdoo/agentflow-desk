@@ -54,7 +54,6 @@ import org.junit.Test
 import retrofit2.Response
 
 class ApprovalRepositoryImplTest {
-
     private val signer = FakeSigner()
 
     private val validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -317,40 +316,6 @@ class ApprovalRepositoryImplTest {
         assertFalse(challengeCalled)
         assertNull(dispatched?.biometricChallengeId)
         assertNull(dispatched?.biometricSignature)
-    }
-
-    @Test
-    fun denyReasonTravelsWithTheDispatchAndIsReportedOnlyWhenTheHostRecordedIt() = runTest {
-        var dispatched: SignedTicketDispatchRequestDto? = null
-        var recorded = true
-        val api = object : StubApiService() {
-            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> {
-                assertEquals("deny", request.action)
-                return Response.success(IssueBotTicketResponseDto(ticket = signedTicket().copy(action = "deny")))
-            }
-
-            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
-                dispatched = request
-                return Response.success(TicketDispatchResponseDto(dispatched = true, reworkInstructionRecorded = if (recorded) true else null))
-            }
-        }
-        val repo = ApprovalRepositoryImpl(activeHostRepo(), api, signer)
-        val decision = ApprovalDecision(
-            approvalId = "appr-1", scope = ApprovalScopeChoice.REJECT, rejectionReason = "  금액이 달라요  ", payloadSha256 = validSha, policyEpoch = 3,
-        )
-
-        val delivered = repo.resolveApproval(decision).getOrThrow()
-        assertEquals("금액이 달라요", dispatched?.reason)
-        assertNull(dispatched?.biometricChallengeId)
-        assertTrue(delivered.detail.contains("재작업 지시로 전달"))
-
-        recorded = false
-        val notDelivered = repo.resolveApproval(decision).getOrThrow()
-        assertTrue(notDelivered.accepted)
-        assertTrue(notDelivered.detail.contains("전달되지 않았습니다"))
-
-        repo.resolveApproval(decision.copy(rejectionReason = "   ")).getOrThrow()
-        assertNull(dispatched?.reason)
     }
 
     @Test

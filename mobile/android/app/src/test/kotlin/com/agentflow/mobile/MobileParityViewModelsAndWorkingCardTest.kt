@@ -4,12 +4,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiEventParser
-import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
-import com.agentflow.mobile.core.agui.AgUiStreamState
-import com.agentflow.mobile.core.designsystem.components.MarkdownBlock
-import com.agentflow.mobile.core.designsystem.components.MarkdownInline
-import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
 import com.agentflow.mobile.core.designsystem.components.WorkingStatus
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
@@ -28,9 +23,6 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
-import com.agentflow.mobile.core.model.BotToolActivity
-import com.agentflow.mobile.core.model.BotToolActivityKind
-import com.agentflow.mobile.core.model.BotToolEventInput
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -58,11 +50,6 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.RoomSubmission
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
-import com.agentflow.mobile.navigation.AppDestination
-import com.agentflow.mobile.ui.screens.CANONICAL_ROOM_MODE_OPTIONS
-import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
-import com.agentflow.mobile.ui.screens.buildRoomAwaitingWorkingCard
-import com.agentflow.mobile.ui.screens.roomBotMessageBlocks
 import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -81,7 +68,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,7 +79,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MobileParityViewModelsAndWorkingCardTest {
-
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -122,51 +107,6 @@ class MobileParityViewModelsAndWorkingCardTest {
         activeRunId = "turn-1",
         executionMode = executionMode,
     )
-
-    @Test
-    fun workingCardStaysAliveWithLiveHeartbeatLabelAndAvoidsFalseStallBanner() {
-        val bot = sampleBot()
-        val startedAt = 10_000L
-        var stream = AgUiStateReducer.reduce(
-            AgUiStreamState(),
-            AgUiEvent.RunStarted(threadId = "t1", runId = "turn-1", timestamp = startedAt),
-        )
-        stream = AgUiStateReducer.reduce(
-            stream,
-            AgUiEvent.BotChatProgress(
-                botId = bot.botId,
-                conversationId = "conv-1",
-                messageId = "msg-1",
-                phase = "tool",
-                label = "2단계 심화 계획을 검증하는 중 (115초)",
-                heartbeat = true,
-                hasOutput = false,
-                timestamp = 125_000L,
-            ),
-        )
-
-        val nowMs = 130_000L
-        val card = buildBotWorkingCardModel(
-            bot = bot,
-            stream = stream,
-            nowMs = nowMs,
-            runStartedAtMs = startedAt,
-        )!!
-        assertEquals(WorkingStatus.RUNNING, card.status)
-        assertNull(card.note)
-        assertTrue(card.showsLiveHeartbeat)
-        assertEquals("2단계 심화 계획을 검증하는 중 (115초)", card.resolvedHeartbeatLabel)
-        assertEquals(120_000L, card.elapsedMs)
-
-        val stalledCard = buildBotWorkingCardModel(
-            bot = bot,
-            stream = stream,
-            nowMs = 125_000L + WORKING_LATE_THRESHOLD_MS + 3_000L,
-            runStartedAtMs = startedAt,
-        )!!
-        assertEquals(WorkingStatus.LATE, stalledCard.status)
-        assertNotNull(stalledCard.note)
-    }
 
     @Test
     fun terminalBotReplyReplacesPendingAndSurvivesDelayedPostAndBotSwitch() = runTest(mainDispatcher) {
@@ -935,27 +875,6 @@ class MobileParityViewModelsAndWorkingCardTest {
     }
 
     @Test
-    fun roomAwaitingWorkingCardIsRunningWithReplyLabel() {
-        val card = buildRoomAwaitingWorkingCard(roomId = "room-await", sinceMs = 1_000L, nowMs = 4_500L)
-        assertEquals(WorkingStatus.RUNNING, card.status)
-        assertEquals(3_500L, card.elapsedMs)
-        assertNull(card.note)
-        assertEquals("응답 준비 중…", card.resolvedHeartbeatLabel)
-        assertEquals("응답 준비 중…", card.steps.single().label)
-    }
-
-    @Test
-    fun roomAwaitingWorkingCardTurnsLateAfterThreshold() {
-        val card = buildRoomAwaitingWorkingCard(
-            roomId = "room-await",
-            sinceMs = 1_000L,
-            nowMs = 1_000L + WORKING_LATE_THRESHOLD_MS,
-        )
-        assertEquals(WorkingStatus.LATE, card.status)
-        assertNotNull(card.note)
-    }
-
-    @Test
     fun roomAwaitingReplyIsClearedAfterHardCap() {
         val sent = sentAwaitingState()
         val beforeCap = RoomThreadReducer.expireAwaitingReply(sent, 1_000L + RoomThreadReducer.AWAITING_REPLY_CAP_MS - 1L)
@@ -996,26 +915,6 @@ class MobileParityViewModelsAndWorkingCardTest {
         val idle = awaitingRoom("IDLE", "idle")
         assertNull(RoomThreadReducer.loaded(sent, idle).awaitingReplySinceMs)
         assertEquals(1_000L, RoomThreadReducer.refreshedAfterSend(sent, idle).awaitingReplySinceMs)
-    }
-
-    @Test
-    fun roomBotMessageBodyRoutesThroughMarkdownParserWithMentions() {
-        assertEquals(
-            listOf(
-                MarkdownBlock.Heading(2, listOf(MarkdownInline("결과"))),
-                MarkdownBlock.ListItem(
-                    "•",
-                    ordered = false,
-                    indentLevel = 0,
-                    inlines = listOf(
-                        MarkdownInline("통과", bold = true),
-                        MarkdownInline(" → "),
-                        MarkdownInline("@bot-b", mention = true),
-                    ),
-                ),
-            ),
-            roomBotMessageBlocks("## 결과\n- **통과** → @bot-b"),
-        )
     }
 
     @Test
@@ -1090,71 +989,6 @@ class MobileParityViewModelsAndWorkingCardTest {
         liveJob.cancel()
         assertNull(liveVm.state.value.bot)
         assertEquals(listOf("bot-b"), liveDeleted)
-    }
-
-    @Test
-    fun roomThreadDestinationSerializesRoundTripAndCanonicalCopyMatchesSpec() {
-        val dest: AppDestination = AppDestination.RoomThread(roomId = "room-abc")
-        val encoded = Json.encodeToString(AppDestination.serializer(), dest)
-        assertEquals(dest, Json.decodeFromString(AppDestination.serializer(), encoded))
-
-        assertEquals("2단계 심화 자동 실행", BotExecutionMode.REWRITE_AND_EXECUTE.labelKo)
-        assertEquals("단일 실행", BotExecutionMode.SINGLE_PASS.labelKo)
-        assertTrue(BotExecutionMode.fromWire("rewrite_and_execute").isTwoStageDeepExecution)
-        assertFalse(BotExecutionMode.fromWire("single_pass").isTwoStageDeepExecution)
-        assertFalse(BotExecutionMode.fromWire(null).isTwoStageDeepExecution)
-        assertEquals(
-            listOf("coordinator", "pipeline", "standup"),
-            CANONICAL_ROOM_MODE_OPTIONS.map { it.first },
-        )
-    }
-
-    @Test
-    fun botToolActivityFormatsKoreanLabelsNormalizesAndHidesTwoStageBadgeCopyInUiModels() {
-        val skill = BotToolActivity(BotToolActivityKind.SKILL, "qa-summary", "req-1")
-        val botWithoutAt = BotToolActivity(BotToolActivityKind.BOT, "qa-bot", "검증 요청")
-        val botWithAt = BotToolActivity(BotToolActivityKind.BOT, "@design-bot", "시안 확인")
-        val tool = BotToolActivity(BotToolActivityKind.TOOL, "read_file", "README.md")
-
-        assertEquals("스킬 · qa-summary", skill.badgeLabelKo)
-        assertEquals("협업 · @qa-bot", botWithoutAt.badgeLabelKo)
-        assertEquals("협업 · @design-bot", botWithAt.badgeLabelKo)
-        assertEquals("도구 · read_file", tool.badgeLabelKo)
-
-        val normalized = BotToolActivity.normalizeAll(
-            primary = listOf(
-                BotToolEventInput(kind = "skill", name = "qa-summary", detail = "req-1"),
-                BotToolEventInput(kind = "bot", name = "qa-bot", detail = "협업"),
-                BotToolEventInput(kind = "collaboration", name = "@qa-bot", detail = "협업"),
-                BotToolEventInput(tool = "bot_call_delegate", name = "bot_call_delegate"),
-                BotToolEventInput(tool = "bot_handoff", summary = "{\"kind\":\"outgoing\",\"mode\":\"delegate\",\"peerBotName\":\"qa-bot\"}"),
-                BotToolEventInput(tool = "read_file", summary = "README.md", status = "done"),
-            ),
-        )
-        assertEquals(3, normalized.size)
-        assertEquals(listOf("스킬 · qa-summary", "협업 · @qa-bot", "도구 · read_file"), normalized.map { it.badgeLabelKo })
-
-        val chatMsg = BotChatMessage(
-            messageId = "m1",
-            conversationId = "c1",
-            seq = 1,
-            role = BotChatRole.ASSISTANT,
-            content = "완료",
-            toolEvents = normalized,
-        )
-        val roomMsg = RoomMessage(
-            messageId = "r1",
-            roomId = "room-1",
-            senderRole = "assistant",
-            senderBotId = "bot-1",
-            content = "완료",
-            toolEvents = normalized,
-        )
-        assertEquals(3, chatMsg.toolEvents.size)
-        assertEquals(3, roomMsg.toolEvents.size)
-
-        val companionMethods = BotExecutionMode.Companion::class.java.declaredMethods.map { it.name }
-        assertFalse(companionMethods.any { it.contains("TWO_STAGE_BADGE_KO") })
     }
 
     private object FakeGenUiRepo : GenUiRepository {

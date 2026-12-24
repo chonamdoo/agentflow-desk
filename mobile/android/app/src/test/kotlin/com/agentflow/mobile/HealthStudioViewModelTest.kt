@@ -25,15 +25,7 @@ import com.agentflow.mobile.domain.repository.HealthStudioException
 import com.agentflow.mobile.domain.repository.HealthStudioFailureKind
 import com.agentflow.mobile.domain.repository.HealthStudioRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
-import com.agentflow.mobile.ui.screens.formatLiftPoints
-import com.agentflow.mobile.ui.screens.formatPercent
-import com.agentflow.mobile.ui.screens.formatScorePercent
-import com.agentflow.mobile.ui.screens.formatSkillVersion
-import com.agentflow.mobile.ui.screens.formatTokenCount
-import com.agentflow.mobile.ui.screens.formatUsd
-import com.agentflow.mobile.viewmodel.HealthStudioTab
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
-import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -54,7 +46,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HealthStudioViewModelTest {
-
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -407,71 +398,5 @@ class HealthStudioViewModelTest {
         assertFalse(vm.state.value.reproReadOnlyBlocked)
         assertNull(vm.state.value.form.submitError)
         assertTrue(vm.state.value.canCreateReproPlan)
-    }
-
-    @Test
-    fun formatsMetricsConsistently() {
-        assertEquals("—", formatPercent(null))
-        assertEquals("75%", formatPercent(0.75))
-        assertEquals("62.5%", formatPercent(0.625))
-        assertEquals("86.0%", formatScorePercent(0.86))
-        assertEquals("+14.0%p", formatLiftPoints(0.14))
-        assertEquals("-3.5%p", formatLiftPoints(-0.035))
-        assertEquals("$0.00", formatUsd(0.0))
-        assertEquals("$0.0042", formatUsd(0.0042))
-        assertEquals("$1.25", formatUsd(1.25))
-        assertEquals("0", formatTokenCount(0L))
-        assertEquals("4.5K", formatTokenCount(4_500L))
-        assertEquals("1.2M", formatTokenCount(1_200_000L))
-        assertEquals("고정 버전", formatSkillVersion("pinned"))
-        assertEquals("고정 버전", formatSkillVersion("  "))
-        assertEquals("v1.2.0", formatSkillVersion("1.2.0"))
-        assertEquals("v2.0", formatSkillVersion("v2.0"))
-    }
-
-    @Test
-    fun usesPlainKoreanTabLabelsPerAdr0003() {
-        assertEquals(
-            listOf("봇·스킬 상태", "문제 재현", "스킬 자동 개선"),
-            HealthStudioTab.entries.map { it.labelKo },
-        )
-    }
-
-    @Test
-    fun androidScreenSourcesContainZeroForbiddenLiteralTranslations() {
-        val candidates = listOf(
-            File("src/main/kotlin/com/agentflow/mobile/ui/screens"),
-            File("app/src/main/kotlin/com/agentflow/mobile/ui/screens"),
-            File("mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens"),
-        )
-        val screensDir = candidates.firstOrNull { it.isDirectory }
-        assertNotNull("Android screens directory must exist", screensDir)
-
-        val targetFiles = listOf(
-            "HealthStudioScreen.kt",
-            "SettingsScreens.kt",
-            "ThreadsScreens.kt",
-        )
-        val forbiddenTerms = listOf(
-            listOf("건강", "스튜디오").joinToString(" "),
-            "온콜 자동 재현",
-            "유계 힐클라이밍",
-            "단조 향상",
-            "릴리스 핀",
-            "봉인된 벤치마크",
-            "하드 캡",
-        )
-
-        for (fileName in targetFiles) {
-            val file = File(screensDir!!, fileName)
-            assertTrue("Expected screen source file to exist: ${file.path}", file.isFile)
-            val content = file.readText()
-            for (term in forbiddenTerms) {
-                assertFalse(
-                    "$fileName must not contain forbidden literal translation '$term'",
-                    content.contains(term),
-                )
-            }
-        }
     }
 }

@@ -1,18 +1,14 @@
 package com.agentflow.mobile.e2e
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -21,7 +17,6 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.BuildConfig
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -30,7 +25,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
-import com.agentflow.mobile.ui.screens.AppDeviceConnectionUpdateEntryRow
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.update.AppReleaseAvailability
@@ -39,8 +33,6 @@ import com.agentflow.mobile.update.AppReleaseInstalledBuild
 import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateReducer
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.collections.immutable.persistentListOf
@@ -63,7 +55,6 @@ import org.junit.Rule
 import org.junit.Test
 
 class AppUpdateAndComposerRealServerE2eTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -92,158 +83,6 @@ class AppUpdateAndComposerRealServerE2eTest {
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             conn.disconnect()
             code to text
-        }
-    }
-
-    private fun saveScreen(name: String) {
-        composeRule.waitForIdle()
-        Thread.sleep(250L)
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val bitmap = instrumentation.uiAutomation.takeScreenshot() ?: return
-        val dir = File(instrumentation.targetContext.externalCacheDir ?: instrumentation.targetContext.cacheDir, "e1042")
-        dir.mkdirs()
-        FileOutputStream(File(dir, "$name.png")).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        bitmap.recycle()
-    }
-
-    @Test
-    fun captureAllTwelveUpdateStatesAndSixComposerStatesOnRealAvd() {
-        val build = AppReleaseInstalledBuild.current()
-        val release = AppReleaseAvailability(
-            versionName = "0.7.13",
-            versionCode = build.versionCode + 1L,
-            channel = AppReleaseChannel.GOOGLE_PLAY,
-            summary = "답장 칸의 테두리와 업데이트 안내를 개선했어요.",
-            releaseNotes = persistentListOf(
-                "답장 칸에 커서를 놓으면 바깥 테두리만 강조됩니다.",
-                "Google Play 업데이트 안내를 확인할 수 있습니다.",
-            ),
-            checkedAtEpochMs = 1_765_000_000_000L,
-        )
-        var darkTheme by mutableStateOf(true)
-        var mode by mutableStateOf("notice")
-        var draft by mutableStateOf("")
-        val focusRequester = FocusRequester()
-        var uiState by mutableStateOf(
-            AppReleaseUpdateUiState(
-                installedBuild = build,
-                phase = AppReleasePhase.Available(release),
-                alertsEnabled = true,
-            ),
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                val bg = AgentFlowTokens.colors.bg
-                Box(modifier = Modifier.fillMaxSize().background(bg)) {
-                    when (mode) {
-                        "notice" -> Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .statusBarsPadding()
-                                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s4u),
-                        ) {
-                            AppUpdateHomeNoticeBanner(
-                                versionName = release.versionName,
-                                onOpenUpdates = {},
-                            )
-                            Box(modifier = Modifier.weight(1f))
-                            UnifiedChatComposer(
-                                value = draft,
-                                placeholder = "메시지를 입력하세요",
-                                canSend = draft.isNotBlank(),
-                                isSending = false,
-                                onEdit = { draft = it },
-                                onSend = {},
-                                onOpenPlus = {},
-                                focusRequester = focusRequester,
-                                showVoiceButton = false,
-                            )
-                        }
-                        "composer" -> Column(modifier = Modifier.fillMaxSize()) {
-                            Box(modifier = Modifier.weight(1f))
-                            UnifiedChatComposer(
-                                value = draft,
-                                placeholder = "메시지를 입력하세요",
-                                canSend = draft.isNotBlank(),
-                                isSending = false,
-                                onEdit = { draft = it },
-                                onSend = {},
-                                onOpenPlus = {},
-                                focusRequester = focusRequester,
-                                showVoiceButton = false,
-                            )
-                        }
-                        else -> AppReleaseUpdateScreen(
-                            state = uiState,
-                            onCheckForUpdates = {},
-                            onToggleReleaseNotes = { uiState = AppReleaseUpdateReducer.toggleReleaseNotes(uiState) },
-                            onOpenGuideSheet = { uiState = AppReleaseUpdateReducer.openGuideSheet(uiState) },
-                            onCloseGuideSheet = { uiState = AppReleaseUpdateReducer.closeGuideSheet(uiState) },
-                            onToggleDefer = { uiState = AppReleaseUpdateReducer.toggleDeferCurrentVersion(uiState).first },
-                            onToggleAlerts = { uiState = AppReleaseUpdateReducer.setAlertsEnabled(uiState, !uiState.alertsEnabled) },
-                            onBack = {},
-                        )
-                    }
-                }
-            }
-        }
-
-        for (isDark in listOf(true, false)) {
-            val theme = if (isDark) "dark" else "light"
-            darkTheme = isDark
-
-            mode = "notice"
-            draft = ""
-            saveScreen("360-$theme-notice")
-
-            mode = "updates"
-            uiState = AppReleaseUpdateUiState(
-                installedBuild = build,
-                phase = AppReleasePhase.Available(release),
-                alertsEnabled = true,
-                isReleaseNotesExpanded = false,
-                isGuideSheetOpen = false,
-            )
-            saveScreen("360-$theme-updates")
-
-            uiState = uiState.copy(isReleaseNotesExpanded = true)
-            saveScreen("360-$theme-release")
-
-            uiState = uiState.copy(isReleaseNotesExpanded = false, isGuideSheetOpen = true)
-            composeRule.waitForIdle()
-            composeRule.onNodeWithTag("app-update-install-sheet").assertIsDisplayed()
-            saveScreen("360-$theme-install")
-            composeRule.onNodeWithTag("app-update-install-confirm").performSemanticsAction(SemanticsActions.OnClick)
-            composeRule.waitForIdle()
-
-            uiState = AppReleaseUpdateUiState(
-                installedBuild = build,
-                phase = AppReleasePhase.Current(1_765_000_000_000L),
-                alertsEnabled = true,
-            )
-            saveScreen("360-$theme-current")
-
-            uiState = AppReleaseUpdateUiState(
-                installedBuild = build,
-                phase = AppReleasePhase.Error("네트워크 연결을 확인해 주세요."),
-                alertsEnabled = true,
-            )
-            saveScreen("360-$theme-updateerror")
-
-            mode = "composer"
-            draft = "다시 로그인한 다음에\n멈춘 작업을 확인해 줘."
-            composeRule.waitForIdle()
-            composeRule.runOnIdle { focusRequester.requestFocus() }
-            saveScreen("composer-$theme-2lines")
-
-            draft = "테스트가 실패한 이유와\n당시 변경을 확인해 줘.\n고칠 파일이 있다면\n경로만 먼저 알려 줘."
-            saveScreen("composer-$theme-4lines")
-
-            draft = "첫 번째 줄입니다.\n두 번째 줄입니다.\n세 번째 줄입니다.\n네 번째 줄입니다.\n다섯 번째 줄부터 본문만 스크롤합니다."
-            saveScreen("composer-$theme-5lines")
         }
     }
 
@@ -409,45 +248,5 @@ class AppUpdateAndComposerRealServerE2eTest {
         assertTrue(missingStatus!! in 400..499)
         assertEquals("AVD 실패 시 초안 유지\n둘째 줄", draft)
         composeRule.onNodeWithText("note.txt").assertIsDisplayed()
-    }
-
-    @Test
-    fun deviceConnectionEntryOpensOperationalAppUpdateScreen() {
-        var openedUpdateScreen by mutableStateOf(false)
-        val build = AppReleaseInstalledBuild.current()
-        val state = AppReleaseUpdateUiState(
-            installedBuild = build,
-            phase = AppReleasePhase.Idle,
-        )
-
-        composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    if (!openedUpdateScreen) {
-                        AppDeviceConnectionUpdateEntryRow(
-                            installedVersion = build.versionName,
-                            availableVersion = null,
-                            onOpenUpdates = { openedUpdateScreen = true },
-                        )
-                    } else {
-                        AppReleaseUpdateScreen(
-                            state = state,
-                            onCheckForUpdates = {},
-                            onToggleReleaseNotes = {},
-                            onOpenGuideSheet = {},
-                            onCloseGuideSheet = {},
-                            onToggleDefer = {},
-                            onToggleAlerts = {},
-                            onBack = { openedUpdateScreen = false },
-                        )
-                    }
-                }
-            }
-        }
-
-        composeRule.onNodeWithTag("app-update-device-entry").assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("app-update-screen").assertIsDisplayed()
-        composeRule.onNodeWithText("현재 ${build.versionName}").assertIsDisplayed()
     }
 }

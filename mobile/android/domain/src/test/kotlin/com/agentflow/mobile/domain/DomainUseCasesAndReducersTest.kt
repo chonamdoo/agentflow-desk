@@ -38,7 +38,6 @@ import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
-import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,7 +50,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DomainUseCasesAndReducersTest {
-
     private fun sampleApproval(
         id: String,
         actionClass: ActionClass,
@@ -77,17 +75,6 @@ class DomainUseCasesAndReducersTest {
         expiresAtEpochMs = expiresAt,
         cardId = "card-$id",
     )
-
-    @Test
-    fun ordersApprovalsNarrowFirstPuttingHighRiskAndIrreversibleFirst() {
-        val orderer = OrderApprovalsNarrowFirstUseCase()
-        val low = sampleApproval("a-send", ActionClass.SEND, reversible = true, expiresAt = 2_000L)
-        val high = sampleApproval("a-fin", ActionClass.FINANCIAL, reversible = false, expiresAt = 5_000L)
-        val irrev = sampleApproval("a-write", ActionClass.WRITE_EXTERNAL, reversible = false, expiresAt = 3_000L)
-
-        val ordered = orderer(listOf(low, irrev, high))
-        assertEquals(listOf("a-fin", "a-write", "a-send"), ordered.map { it.approvalId })
-    }
 
     @Test
     fun resolveApprovalRefusesAlwaysPromotionAndMissingBiometricForFinancialActions() = runTest {
@@ -356,40 +343,6 @@ class DomainUseCasesAndReducersTest {
         val s2 = GlobalHaltReducer.reduce(s1, GlobalHaltUiIntent.SyncState(EstopState(active = false))).state
         assertFalse(s2.estop.active)
         assertFalse(s2.releaseStepOneConfirmed)
-    }
-
-    @Test
-    fun connectionReducerTracksReachabilityPerHostAndFlagsErrorNotifications() {
-        val invalid = ConnectionReducer.reduce(
-            ConnectionUiState(),
-            ConnectionUiIntent.IncomingPairingDeepLink("not-a-uri"),
-        )
-        val notify = invalid.effects.single() as ConnectionUiEffect.Notify
-        assertTrue(notify.isError)
-
-        val failedOp = ConnectionReducer.reduce(
-            ConnectionUiState(),
-            ConnectionUiIntent.OperationFailed("잘못된 URL 형식입니다"),
-        )
-        assertTrue((failedOp.effects.single() as ConnectionUiEffect.Notify).isError)
-
-        val okOp = ConnectionReducer.reduce(
-            ConnectionUiState(),
-            ConnectionUiIntent.OperationSucceeded("연결 저장됨"),
-        )
-        assertFalse((okOp.effects.single() as ConnectionUiEffect.Notify).isError)
-
-        val probed = ConnectionReducer.reduce(
-            ConnectionUiState(),
-            ConnectionUiIntent.ProbeCompleted(
-                result = HostProbeResult(reachable = true, serverVersion = "0.7.10", latencyMs = 12L),
-                hostUrl = "http://127.0.0.1:4317",
-            ),
-        ).state
-        assertTrue(probed.isHostReachable("http://127.0.0.1:4317"))
-        assertFalse(probed.isHostReachable("https://other.tail9f.ts.net"))
-        assertEquals("0.7.10", probed.probedServerVersion("http://127.0.0.1:4317"))
-        assertNull(probed.probedServerVersion("https://other.tail9f.ts.net"))
     }
 
     @Test

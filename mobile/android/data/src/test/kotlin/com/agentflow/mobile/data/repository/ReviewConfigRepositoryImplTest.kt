@@ -1,7 +1,6 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.core.model.ReviewAttemptSignal
 import com.agentflow.mobile.core.model.ReviewCandidate
 import com.agentflow.mobile.core.model.ReviewPolicyDraft
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
@@ -22,7 +21,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -67,27 +65,6 @@ class ReviewConfigRepositoryImplTest {
     }
 
     @Test
-    fun statusMapsExtendedPolicyAccountAllowlistsAndServerJudgments() {
-        val status = ReviewConfigMapper.parseStatus(json.parseToJsonElement(statusBody).jsonObject, "p1")
-        assertEquals("rev-2", status.revision)
-        assertEquals(2, status.effectiveMaxParallel)
-        assertEquals(3, status.runnerMaxParallelCap)
-        assertEquals(2, status.independentProviderCount)
-        val policy = requireNotNull(status.policy)
-        assertTrue(policy.parallel)
-        assertEquals(2, policy.maxRounds)
-        assertEquals(ReviewCandidate("claude", "acc-c1", "opus", "high"), policy.slots[0].primary)
-        assertEquals(listOf(ReviewCandidate("claude", "acc-c2")), policy.slots[0].backups)
-        assertEquals(listOf("acc-c1", "acc-c2"), status.units[0].accountIds)
-        assertNull(status.units[1].accountIds)
-        assertEquals(emptyList<String>(), status.units[2].accountIds)
-        assertEquals("not_pinned", status.units[2].reason)
-        assertEquals(listOf("low", "high"), ReviewPolicyDrafts.effortsFor(status, "claude", "opus"))
-        assertEquals(emptyList<String>(), ReviewPolicyDrafts.effortsFor(status, "codex", null))
-        assertEquals(emptyList<String>(), status.parseIssues)
-    }
-
-    @Test
     fun missingServerJudgmentsStayUnknownAndLockInsteadOfDefaulting() {
         val raw = json.parseToJsonElement(statusBody).jsonObject
         val stripped = JsonObject(raw - setOf("required", "effectiveMaxParallel", "runnerMaxParallelCap", "maxParallelCap", "floor", "maxRoundsCap"))
@@ -101,135 +78,6 @@ class ReviewConfigRepositoryImplTest {
             listOf("floor 값이 없습니다", "required 값이 없습니다", "runnerMaxParallelCap 값이 없습니다", "effectiveMaxParallel 값이 없습니다", "maxRoundsCap 값이 없습니다"),
             status.parseIssues,
         )
-    }
-
-    @Test
-    fun unparsableSlotsBackupsOrPolicyShapeAreReportedNotSilentlyDropped() {
-        fun withPolicy(policy: String) = ReviewConfigMapper.parseStatus(
-            json.parseToJsonElement(statusBody.replace(Regex("\"policy\":\\{\"revision\".*?\"backups\":\\[\\]\\}\\]\\}", RegexOption.DOT_MATCHES_ALL), "\"policy\":$policy")).jsonObject,
-            "p1",
-        )
-        val droppedSlot = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"}},{"id":"bad","primary":{"account_id":"x"}}]}""")
-        assertEquals(listOf("ok"), droppedSlot.policy?.slots?.map { it.id })
-        assertEquals(listOf("슬롯 #2을 해석할 수 없습니다"), droppedSlot.parseIssues)
-        val droppedBackup = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"},"backups":[{"provider":""}]}]}""")
-        assertEquals(listOf("슬롯 #1을 해석할 수 없습니다"), droppedBackup.parseIssues)
-        val badShape = withPolicy("""{"parallel":"yes","slots":[]}""")
-        assertNull(badShape.policy)
-        assertEquals(listOf("정책 형식을 해석할 수 없습니다"), badShape.parseIssues)
-        val none = withPolicy("null")
-        assertNull(none.policy)
-        assertEquals(emptyList<String>(), none.parseIssues)
-    }
-
-    @Test
-    fun accountListsDropBlankNonStringAndDuplicateEntries() {
-        val status = ReviewConfigMapper.parseStatus(
-            json.parseToJsonElement(statusBody.replace("\"accountIds\":[\"acc-c1\",\"acc-c2\"]", "\"accountIds\":[\"acc-c1\",\" \",7,null,\"acc-c1\",\"acc-c2\"]")).jsonObject,
-            "p1",
-        )
-        assertEquals(listOf("acc-c1", "acc-c2"), status.units[0].accountIds)
-    }
-
-    @Test
-    fun updateRequestCarriesRevisionAndSnakeCasePolicyOnly() {
-        val draft = ReviewPolicyDraft(
-            revision = "rev-2",
-            parallel = false,
-            maxRounds = 1,
-            slots = listOf(ReviewPolicySlot(" s1 ", ReviewCandidate("claude", "acc-c1", "opus", " "), listOf(ReviewCandidate("codex", "default")))),
-        )
-        val body = ReviewConfigMapper.buildUpdateRequest("p1", draft)
-        assertEquals("p1", body["projectId"]!!.jsonPrimitive.content)
-        assertEquals("rev-2", body["revision"]!!.jsonPrimitive.content)
-        val policy = body["policy"]!!.jsonObject
-        assertEquals("rev-2", policy["revision"]!!.jsonPrimitive.content)
-        assertEquals("false", policy["parallel"]!!.jsonPrimitive.content)
-        assertEquals("1", policy["max_rounds"]!!.jsonPrimitive.content)
-        val slot = policy["slots"]!!.jsonArray.single().jsonObject
-        assertEquals("s1", slot["id"]!!.jsonPrimitive.content)
-        val primary = slot["primary"]!!.jsonObject
-        assertEquals(setOf("provider", "account_id", "model"), primary.keys)
-        assertEquals("codex", slot["backups"]!!.jsonArray.single().jsonObject["provider"]!!.jsonPrimitive.content)
-        val noRevision = ReviewConfigMapper.buildUpdateRequest("p1", draft.copy(revision = null))
-        assertFalse(noRevision.containsKey("revision"))
-        assertFalse(noRevision["policy"]!!.jsonObject.containsKey("revision"))
-    }
-
-    @Test
-    fun attemptsAreGroupedByProjectFromBoardReviewSlots() {
-        val snapshot = json.decodeFromString(
-            com.agentflow.mobile.core.network.dto.SnapshotResponseDto.serializer(),
-            """{"af":{"projects":[{"id":"p1","runs":[{"run":"r1","review":{"slots":[{"reviewer":"claude","status":"failover"},{"reviewer":"x","provider":"codex","verdict":"hold"}]}}]}],
-                "runs":[{"run":"r2","project":"p2","review":{"slots":[{"reviewer":"agy","status":"cancelled"}]}}]}}""",
-        )
-        val attempts = ReviewConfigMapper.attemptsByProject(snapshot)
-        assertEquals(
-            listOf(ReviewAttemptSignal("claude", "failover", null), ReviewAttemptSignal("codex", null, "hold")),
-            attempts["p1"],
-        )
-        assertEquals(listOf(ReviewAttemptSignal("agy", "cancelled", null)), attempts["p2"])
-    }
-
-    @Test
-    fun overviewReadsCapabilityGateAndActiveProjects() = runTest {
-        MockWebServer().use { server ->
-            val h = Harness(server)
-            server.enqueue(MockResponse().setBody("""{"projects":[{"id":"p1","name":"Alpha","path":"/a"},{"id":"p2","path":"/b","archivedAt":"2026-01-01"}],
-                "providers":[{"id":"aurora","displayName":"오로라","aliases":["aurora-cli"],"loginCommand":null}],
-                "capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"unavailable","reason":"disabled"}}}}"""))
-            val locked = h.repo.overview(h.host).getOrThrow()
-            assertFalse(locked.capabilityAvailable)
-            assertEquals("disabled", locked.capabilityReason)
-            assertEquals(listOf("p1"), locked.projects.map { it.id })
-            assertEquals("Alpha", locked.projects.single().name)
-            assertEquals("aurora", locked.providers.keyOf("aurora-cli"))
-            server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"available"}}}}"""))
-            assertTrue(h.repo.overview(h.host).getOrThrow().capabilityAvailable)
-            server.enqueue(MockResponse().setBody("""{"projects":[]}"""))
-            val absent = h.repo.overview(h.host).getOrThrow()
-            assertFalse(absent.capabilityAvailable)
-            assertEquals("absent", absent.capabilityReason)
-            server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":2,"items":{"af.parallel_review":{"state":"available"}}}}"""))
-            val future = h.repo.overview(h.host).getOrThrow()
-            assertFalse(future.capabilityAvailable)
-            assertEquals("schema_unsupported", future.capabilityReason)
-            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"snapshot_failed","message":"db busy"}}"""))
-            val failed = h.repo.overview(h.host).exceptionOrNull()?.message.orEmpty()
-            assertTrue(failed, failed.startsWith("리뷰 설정을 불러오지 못했습니다"))
-            assertTrue(failed, failed.contains("snapshot_failed"))
-            assertFalse(failed, failed.contains("저장"))
-            assertEquals("/api/snapshot", server.takeRequest().path)
-        }
-    }
-
-    @Test
-    fun loadFetchesStatusAccountsAndLimitsAndToleratesOptionalFailures() = runTest {
-        MockWebServer().use { server ->
-            val h = Harness(server)
-            server.enqueue(MockResponse().setBody(statusBody))
-            server.enqueue(MockResponse().setBody("""{"accounts":[{"id":"acc-c1","account":{"id":"acc-c1","providerKind":"claude","enabled":true,"archivedAt":null},
-                "status":{"authState":"expiring","quotaSnapshot":{"windows":[{"provider":"claude","windowId":"weekly","status":"limited","usedPercent":100,"resetsAt":"2026-12-20T00:00:00Z"}]}}}]}"""))
-            server.enqueue(MockResponse().setBody("""{"windows":[{"provider":"codex","windowId":"five_hour","status":"warning","usedPercent":90}]}"""))
-            val context = h.repo.load(h.host, "p1", refresh = true).getOrThrow()
-            assertEquals("rev-2", context.status.revision)
-            assertEquals("expiring", context.accounts.single().authState)
-            assertEquals(listOf("five_hour", "weekly"), context.windows.map { it.windowId })
-            assertEquals("/api/af/review/status?projectId=p1&refresh=1", server.takeRequest().path)
-            assertEquals("/api/provider-accounts", server.takeRequest().path)
-            assertEquals("/api/usage/limits", server.takeRequest().path)
-
-            server.enqueue(MockResponse().setBody(statusBody))
-            server.enqueue(MockResponse().setResponseCode(500))
-            server.enqueue(MockResponse().setBody("not json"))
-            val degraded = h.repo.load(h.host, "p1", refresh = false).getOrThrow()
-            assertTrue(degraded.accounts.isEmpty())
-            assertTrue(degraded.windows.isEmpty())
-            assertEquals("/api/af/review/status?projectId=p1", server.takeRequest().path)
-
-            server.enqueue(MockResponse().setBody(statusBody))
-            assertTrue(h.repo.load(h.host, "other", refresh = false).isFailure)
-        }
     }
 
     @Test

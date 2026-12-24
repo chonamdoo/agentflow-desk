@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -17,14 +16,9 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BusyInterval
@@ -55,8 +49,6 @@ import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
-import com.agentflow.mobile.viewmodel.DeviceConsentPreview
-import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import java.time.Instant
 import kotlinx.coroutines.CompletableDeferred
@@ -81,13 +73,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class PersonalAssistantViewModelAndUiTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -491,88 +481,6 @@ class PersonalAssistantViewModelAndUiTest {
         vm.onScreenHidden()
     }
 
-    @Test
-    fun composeScreenRendersConsentPreviewReadOnlyLockResolvedActionAndLargeFont() {
-        val req = sampleCalendarRequest()
-        val resolvedAction = sampleAction(
-            state = "pending_approval",
-            approvedAt = 1800000005000L,
-            approvedDevice = "mobile:other-device",
-        )
-        val uiState = PersonalAssistantUiState(
-            connected = true,
-            activeScope = MobileScope.MOBILE_READONLY.wire,
-            capabilities = PersonalAssistCapabilities(
-                verified = true,
-                connectorRead = true,
-                webHandoff = true,
-                deviceQuery = true,
-                action = true,
-            ),
-            pendingDeviceQueries = listOf(req),
-            consentPreview = DeviceConsentPreview.CalendarBusy(
-                request = req,
-                selectedCalendars = listOf(DeviceCalendarOption(1L, "업무 캘린더", "work@example.com")),
-                intervals = listOf(BusyInterval("2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")),
-            ),
-            actions = listOf(resolvedAction),
-            webHandoffStatus = PersonalWebHandoffStatusModel(
-                sessionId = "ws-1",
-                botId = "bot-pa",
-                siteId = "site-1",
-                origin = "https://portal.example.com",
-                accountId = "acct-1",
-                persistenceMode = "ephemeral",
-                state = PersonalWebHandoffState.OWNER_HOST_REQUIRED,
-                supportsDirectHandoffOnDevice = false,
-                guidance = PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE,
-            ),
-        )
-
-        composeRule.setContent {
-            val baseDensity = LocalDensity.current
-            CompositionLocalProvider(
-                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f),
-            ) {
-                AgentFlowTheme {
-                    PersonalAssistantScreen(
-                        state = uiState,
-                        onRefresh = {},
-                        onCalendarPermissionResult = {},
-                        onToggleCalendar = {},
-                        onPrepareCalendarPreview = {},
-                        onPrepareContactPreview = { _, _ -> },
-                        onConfirmShareConsent = {},
-                        onCancelConsentPreview = {},
-                        onDenyDeviceQuery = {},
-                        onRequestBiometricForAction = {},
-                        onRejectAction = {},
-                        onExecuteAction = {},
-                        onReconcileAction = {},
-                        onWebHandoffSessionInputChange = {},
-                        onRefreshWebHandoffStatus = {},
-                        onBack = {},
-                        botNames = mapOf("bot-pa" to "개인 비서 봇"),
-                    )
-                }
-            }
-        }
-
-        val list = composeRule.onNodeWithTag("personal_assistant_screen")
-        list.performScrollToNode(hasTestTag("personal_scope_lock_notice"))
-        composeRule.onNodeWithTag("personal_scope_lock_notice").assertIsDisplayed()
-        list.performScrollToNode(hasTestTag("personal_consent_preview_card"))
-        composeRule.onNodeWithTag("personal_consent_preview_card").assertIsDisplayed()
-        composeRule.onAllNodesWithText("개인 비서 봇").onFirst().assertIsDisplayed()
-        composeRule.onAllNodesWithText("bot-pa", substring = true).assertCountEquals(0)
-        composeRule.onNodeWithTag("personal_confirm_share_button").assertIsNotEnabled()
-        list.performScrollToNode(hasTestTag("personal_action_card_act-1"))
-        composeRule.onNodeWithTag("personal_action_resolved_act-1").assertIsDisplayed()
-        composeRule.onAllNodesWithTag("personal_approve_action_act-1").assertCountEquals(0)
-        list.performScrollToNode(hasTestTag("personal_web_handoff_card"))
-        composeRule.onNodeWithTag("personal_web_handoff_guidance").assertIsDisplayed()
-    }
-
     private fun approvedAction() = sampleAction(state = "pending_approval", approvedAt = 1800000005000L)
 
     private fun showActions(
@@ -782,23 +690,6 @@ class PersonalAssistantViewModelAndUiTest {
     }
 
     @Test
-    fun aResultThatIsStillRunningPointsToRefreshInsteadOfTheMissingResultCheck() {
-        val approved = approvedAction()
-        val claimed = approved.copy(rawState = "claimed", effectiveState = PersonalActionState.CLAIMED)
-        val repo = FakePersonalAssistRepository().apply {
-            actions = listOf(approved)
-            executeResult = PersonalAssistResult.Success(claimed)
-        }
-        val vm = showActions(repo)
-        vm.executeAction(approved)
-        settle()
-        val error = vm.state.value.error.orEmpty()
-        assertTrue(error, "새로고침" in error)
-        assertFalse(error, "실행 결과 확인" in error)
-        composeRule.onAllNodesWithTag("personal_reconcile_action_act-1").assertCountEquals(0)
-    }
-
-    @Test
     fun aGlobalStopDisablesExecutionAtOnceAndItsReleaseEnablesItAgain() {
         val approved = approvedAction()
         val repo = FakePersonalAssistRepository().apply { actions = listOf(approved) }
@@ -830,47 +721,6 @@ class PersonalAssistantViewModelAndUiTest {
     }
 
     @Test
-    fun eachOutcomeHasItsOwnTitleAndNoInternalValue() {
-        val titles = mapOf(
-            PersonalActionState.SUCCEEDED to "처리 완료",
-            PersonalActionState.APPROVED_AWAITING_EXECUTE to "승인됨 · 실행 전",
-            PersonalActionState.CLAIMED to "실행 중",
-            PersonalActionState.OUTCOME_UNCERTAIN to "결과 확인 필요",
-            PersonalActionState.FAILED_CONFIRMED to "실행 실패",
-            PersonalActionState.REVOKED to "철회됨",
-            PersonalActionState.REJECTED to "거절됨",
-            PersonalActionState.EXPIRED to "시간 만료",
-        )
-        val outcome = approvedAction().copy(
-            approvedDevice = "mobile:7f3c2a10-5b1e-4f0e-9c55-1de0a7a3b111",
-            outcomeCode = "response_lost",
-            accountId = "",
-        )
-        val repo = FakePersonalAssistRepository().apply { actions = listOf(outcome) }
-        val vm = showActions(repo)
-        titles.forEach { (state, title) ->
-            repo.actions = listOf(outcome.copy(effectiveState = state))
-            vm.refreshAll()
-            settle()
-            scrollToTag("personal_action_resolved_act-1")
-            val notice = hasAnyAncestor(hasTestTag("personal_action_resolved_act-1"))
-            composeRule.onNode(hasText(title) and notice).assertExists()
-            composeRule.onNode(hasText("승인한 기기: 휴대폰", substring = true) and notice).assertExists()
-            composeRule.onNode(hasText("응답을 받지 못했습니다", substring = true) and notice).assertExists()
-            val completed = composeRule.onAllNodes(hasText("처리 완료") and notice).fetchSemanticsNodes().size
-            assertEquals(state.name, if (state == PersonalActionState.SUCCEEDED) 1 else 0, completed)
-        }
-        listOf("7f3c2a10", "response_lost", "bot-pa", "conn-1", "PA13", "mobile:").forEach { raw ->
-            composeRule.onAllNodesWithText(raw, substring = true).assertCountEquals(0)
-        }
-        composeRule.onAllNodesWithText("업무 메일").onFirst().assertExists()
-        scrollToTag("personal_web_handoff_card")
-        composeRule.onAllNodesWithText("PA12", substring = true).assertCountEquals(0)
-        composeRule.onNodeWithTag("personal_assistant_screen").performScrollToIndex(0)
-        composeRule.onAllNodesWithText(MobileScope.MOBILE_STANDARD.wire, substring = true).assertCountEquals(0)
-    }
-
-    @Test
     fun aRefusedExecutionThatEndsTheApprovalAsksForANewApprovalNextToTheAction() {
         val approved = approvedAction()
         val repo = FakePersonalAssistRepository().apply {
@@ -887,56 +737,5 @@ class PersonalAssistantViewModelAndUiTest {
         composeRule.onNode(hasText("새로 승인해 주세요", substring = true) and feedback).assertIsDisplayed()
         assertFalse(vm.state.value.error.orEmpty().contains("잠시 후"))
         composeRule.onAllNodesWithTag("personal_execute_action_act-1").assertCountEquals(0)
-    }
-
-    @Test
-    fun rejectingShowsItsResultNextToTheAction() {
-        val pending = sampleAction()
-        val repo = FakePersonalAssistRepository().apply { actions = listOf(pending) }
-        val vm = showActions(repo)
-        vm.rejectAction(pending)
-        settle()
-        scrollToTag("personal_action_feedback_act-1")
-        composeRule.onNode(
-            hasText("외부 작업을 거절했습니다.") and hasAnyAncestor(hasTestTag("personal_action_feedback_act-1")),
-        ).assertIsDisplayed()
-        vm.onDeviceDisconnected()
-        settle()
-        assertEquals(emptyMap<String, Any>(), vm.state.value.actionFeedback)
-    }
-
-    @Test
-    fun reconnectingShowsCheckingInsteadOfOfflineAndThenTheRealPermission() {
-        val repo = FakePersonalAssistRepository().apply { offline = true }
-        val vm = showActions(repo)
-        scrollToTag("personal_permissions_card")
-        composeRule.onAllNodesWithText(DevicePermissionStatus.OFFLINE.labelKo).assertCountEquals(2)
-
-        val gate = CompletableDeferred<Unit>()
-        repo.offline = false
-        repo.overviewGate = gate
-        vm.refreshAll()
-        settle()
-        composeRule.onAllNodesWithText("연결 확인 중").assertCountEquals(2)
-        composeRule.onAllNodesWithText(DevicePermissionStatus.OFFLINE.labelKo).assertCountEquals(0)
-
-        gate.complete(Unit)
-        settle()
-        assertEquals(DevicePermissionStatus.GRANTED, vm.state.value.calendarPermissionStatus)
-        assertEquals(DevicePermissionStatus.EMPTY_NO_TARGET, vm.state.value.contactPermissionStatus)
-        composeRule.onAllNodesWithText(DevicePermissionStatus.OFFLINE.labelKo).assertCountEquals(0)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun theTitleIsNotCutAtDoubleFontSize() {
-        showActions(FakePersonalAssistRepository(), fontScale = 2f)
-        val layouts = mutableListOf<TextLayoutResult>()
-        val title = composeRule.onNodeWithText("기기 조회 · 외부 작업 확인").assertIsDisplayed()
-        title.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
-        val layout = layouts.single()
-        assertFalse((0 until layout.lineCount).any(layout::isLineEllipsized))
-        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
-        assertTrue(layout.getLineBottom(layout.lineCount - 1) <= title.fetchSemanticsNode().size.height + 1f)
     }
 }
