@@ -4633,16 +4633,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
 
             let root = std::env::temp_dir().join(format!("af-limit-slot-{}", Uuid::new_v4()));
-            std::fs::create_dir_all(&root).expect("desk dir");
-            let hold = root.join("hold");
+            let data_dir = root.join("data");
+            let work_dir = root.join("work");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            std::fs::create_dir_all(&work_dir).expect("work dir");
+            std::fs::write(
+                data_dir.join("settings.json"),
+                json!({ "providers": { "agyReadOnlySandbox": true } }).to_string(),
+            )
+            .expect("settings");
+            let hold = work_dir.join("hold");
             std::fs::write(&hold, "").expect("hold");
-            let cli = root.join("held-cli");
+            let cli = work_dir.join("held-cli");
             std::fs::write(
                 &cli,
                 format!(
                     "#!/bin/sh\ncase \"${{1:-}}\" in\n  --version|-v) echo '9.9.9'; exit 0 ;;\n  \
                      auth|login) printf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; \
-                     exit 0 ;;\nesac\nwhile [ -f '{}' ]; do sleep 0.02; done\nexit 1\n",
+                     exit 0 ;;\nesac\nwhile [ -f '{}' ]; do sleep 0.02; done\n\
+                     echo 'held until released' >&2\nexit 1\n",
                     hold.display()
                 ),
             )
@@ -4651,7 +4660,7 @@ mod tests {
                 .expect("chmod fake cli");
 
             let (db, work) = work_desk(&vec![provider; work_sessions]);
-            let cwd = root.display().to_string();
+            let cwd = work_dir.display().to_string();
             db.with_conn(|conn| {
                 conn.execute("UPDATE projects SET path = ?1", [&cwd])?;
                 conn.execute("UPDATE sessions SET cwd = ?1, model = NULL", [&cwd])?;
@@ -4668,7 +4677,7 @@ mod tests {
                     db,
                     state: Arc::new(state),
                     realtime: Arc::new(Batch4State::default()),
-                    data_dir: root.clone(),
+                    data_dir,
                 },
                 root,
                 work,
@@ -4680,7 +4689,7 @@ mod tests {
                 .runtime
                 .db
                 .create_session(
-                    &json!({ "provider": provider, "cwd": self.root.display().to_string() }),
+                    &json!({ "provider": provider, "cwd": self.root.join("work").display().to_string() }),
                     UsageInitiatorKind::Owner,
                 )
                 .expect("chat")
@@ -4828,8 +4837,36 @@ mod tests {
                 desk.resume_once().await;
                 tokio::time::sleep(AFTER_RETRY).await;
             }
+            for session in [&first, &second] {
+                let resumed = desk.runtime.db.list_turns(session).expect("turns");
+                for turn in resumed.iter().skip(1) {
+                    assert_eq!(turn.status, "running", "{provider}: {:?}", turn.error);
+                }
+            }
             let turns = desk.turns(&first) + desk.turns(&second);
             assert_eq!(turns, 3, "{provider}: one slot, one start");
+
+            std::fs::remove_file(desk.root.join("work/hold")).expect("release");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let ended = loop {
+                let turn = [&first, &second]
+                    .into_iter()
+                    .find_map(|session| {
+                        let turns = desk.runtime.db.list_turns(session).expect("turns");
+                        turns.into_iter().nth(1)
+                    })
+                    .expect("resumed turn");
+                if turn.status != "running" {
+                    break turn;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{provider}: the resumed turn never ended"
+                );
+                tokio::time::sleep(AFTER_RETRY).await;
+            };
+            let error = format!("{:?}", ended.error);
+            assert!(error.contains("held until released"), "{provider}: {error}");
         }
     }
 
