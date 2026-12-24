@@ -11,7 +11,7 @@ import {
   VAULT_REF_RE,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiRequestError,
   type BotRouteStepRecord,
@@ -20,6 +20,8 @@ import {
   useClient,
 } from "@/lib/api";
 import { type MessageKey, type MessageParams, useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import { bindingHarnessChoices, bindingHarnessLabel } from "./bot-binding-harness";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -356,6 +358,11 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const client = useClient();
   const { lang, t } = useI18n();
   const copy = getBotRoutingCopy(lang);
+  const providers = useOptionalSnapshotData((s) => s.providers, undefined);
+  const harnessChoices = useMemo(
+    () => bindingHarnessChoices(BINDING_HARNESS_OPTIONS, providers),
+    [providers],
+  );
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadedBotId, setLoadedBotId] = useState<string | null>(null);
@@ -458,7 +465,10 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     if (isHttpApiHarness(nextHarness) && authMode === "host_cli_login") {
       setAuthMode("vault_ref");
     } else if (!supportsEndpointHarness(nextHarness)) {
-      setAuthMode("host_cli_login");
+      setAuthMode(
+        harnessChoices.find((choice) => choice.harness === nextHarness)?.authMode ??
+          "host_cli_login",
+      );
       setEndpoint("");
       setVaultRef("");
     }
@@ -702,7 +712,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                   >
                     <span className="truncate font-semibold text-foreground">{item.bindingId}</span>
                     <span className="truncate text-muted-foreground">
-                      {item.harness} · {item.model}
+                      {bindingHarnessLabel(harnessChoices, item.harness)} · {item.model}
                     </span>
                   </button>
                 </li>
@@ -729,16 +739,16 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                 <span>{t("bots.routing.harness")}</span>
                 <select
                   value={harness}
-                  onChange={(event) => handleHarnessChange(event.target.value as HarnessId)}
+                  onChange={(event) => handleHarnessChange(event.target.value)}
                   data-testid="binding-harness-select"
                   className={AF_INPUT_CLASS}
                 >
-                  {!BINDING_HARNESS_OPTIONS.includes(harness) ? (
+                  {!harnessChoices.some((choice) => choice.harness === harness) ? (
                     <option value={harness}>{harness}</option>
                   ) : null}
-                  {BINDING_HARNESS_OPTIONS.map((option) => (
-                    <option key={option} value={option}>
-                      {option}
+                  {harnessChoices.map((choice) => (
+                    <option key={choice.harness} value={choice.harness}>
+                      {choice.label}
                     </option>
                   ))}
                 </select>
@@ -993,7 +1003,8 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                       <option value="">{t("bots.routing.selectBinding")}</option>
                       {bindings.map((binding) => (
                         <option key={binding.bindingId} value={binding.bindingId}>
-                          {binding.bindingId} ({binding.harness})
+                          {binding.bindingId} (
+                          {bindingHarnessLabel(harnessChoices, binding.harness)})
                         </option>
                       ))}
                     </select>

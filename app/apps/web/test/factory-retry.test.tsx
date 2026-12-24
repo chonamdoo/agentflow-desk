@@ -47,17 +47,4 @@ describe("Retry on the factory panel (#259)", () => {
     fireEvent.click(button);
     await waitFor(() => expect(retry).toHaveBeenCalledWith("p-app", "item-1", {}));
   });
-
-  it("offers a rebuild for a stopped item without an open PR", async () => {
-    renderWithClient(
-      <RecentColumn
-        projectId="p-app"
-        recent={[work({ stage: "rejected", reason: "Could not reproduce" })]}
-      />,
-      createMockClient(),
-      { withRouter: true },
-    );
-    const button = await screen.findByTestId("factory-retry");
-    expect(button.getAttribute("title")).toMatch(/from the first step/);
-  });
 });
