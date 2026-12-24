@@ -276,11 +276,7 @@ async fn authorize_resource(
             message: "This session is not permitted to access this conversation.".to_string(),
         }
     } else if !is_read && is_session_git_path(req.path) {
-        Refusal {
-            status: StatusCode::FORBIDDEN,
-            code: "project_forbidden",
-            message: "This session is not permitted to access this project.".to_string(),
-        }
+        Refusal::project_forbidden()
     } else {
         resource.not_found()
     };

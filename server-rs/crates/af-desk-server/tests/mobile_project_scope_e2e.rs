@@ -3863,6 +3863,112 @@ async fn only_an_unrestricted_connection_can_make_a_new_project() {
     fx.stop().await;
 }
 
+#[tokio::test]
+async fn a_binding_preview_names_only_bots_from_the_phone_projects() {
+    async fn ask(
+        port: u16,
+        token: &str,
+        method: &str,
+        binding: &str,
+    ) -> (StatusCode, Value, String) {
+        let suffix = if method == "POST" { "/preview" } else { "" };
+        let path = format!("/api/bots/provider-bindings/{binding}{suffix}");
+        let change = json!({"harness": "codex", "model": "model-after"});
+        send_json(port, token, method, &path, Some(&change)).await
+    }
+    let fx = start_scope_fixture("binding-preview").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    for binding in ["bind-shared", "bind-routed", "bind-archived", "bind-own"] {
+        db.upsert_provider_binding(
+            binding,
+            &json!({"harness": "codex", "model": "model-before"}),
+        )
+        .expect("create binding");
+    }
+    let bots = [
+        ("bot-preview-alpha", "proj-alpha", "bind-shared"),
+        ("bot-preview-bravosecret", "proj-bravosecret", "bind-shared"),
+        (
+            "bot-archived-bravosecret",
+            "proj-bravosecret",
+            "bind-archived",
+        ),
+        ("bot-own-alpha", "proj-alpha", "bind-own"),
+    ];
+    for (bot, project, binding) in bots {
+        db.create_bot_with_actor(
+            &json!({"botId": bot, "slug": bot, "displayName": bot, "projectId": project, "bindingId": binding}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET state = 'archived' WHERE bot_id = 'bot-archived-bravosecret'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_route_steps (bot_id, seq, step_key, slot, binding_id, created_at, updated_at) \
+             VALUES ('bot-preview-bravosecret', 1, 'turn', 'bot_turn', 'bind-routed', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed archived bot and route step");
+    let stored = || {
+        (
+            db.list_provider_bindings().expect("bindings"),
+            bots.map(|(bot, _, _)| db.get_bot(bot).expect("bot")),
+        )
+    };
+    let named = |rows: &Value| -> Vec<String> {
+        rows.as_array()
+            .expect("answer changes")
+            .iter()
+            .filter_map(|row| row["botId"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    let before = stored();
+    for binding in [
+        "bind-shared",
+        "bind-shared%20",
+        "bind-routed",
+        "bind-archived",
+    ] {
+        for method in ["PUT", "POST"] {
+            let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", method, binding).await;
+            let context = format!("{method} {binding}: {raw}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{context}");
+            assert_eq!(answer["error"]["code"], "project_forbidden", "{context}");
+            assert!(
+                !raw.contains("bravosecret") && !raw.contains("bot-"),
+                "{context}"
+            );
+        }
+    }
+    assert_eq!(stored(), before);
+
+    let (status, answer, raw) = ask(fx.port, "cds_2616_unrestricted", "POST", "bind-shared").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        named(&answer["answerChanges"]),
+        ["bot-preview-alpha", "bot-preview-bravosecret"],
+        "{raw}"
+    );
+
+    for (binding, bots_on_it) in [("bind-own", vec!["bot-own-alpha"]), ("bind-new", vec![])] {
+        let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", "POST", binding).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(named(&answer["answerChanges"]), bots_on_it, "{raw}");
+        let (status, answer, raw) = ask(fx.port, "cds_2616_alpha_std", "PUT", binding).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(answer["model"], "model-after", "{raw}");
+        assert_eq!(answer["affectedBots"], json!(bots_on_it), "{raw}");
+    }
+    fx.stop().await;
+}
+
 async fn assert_a_project_named_like_the_path_word_keeps_the_refusal(
     word: &str,
     body: impl Fn(&Path) -> Value,
