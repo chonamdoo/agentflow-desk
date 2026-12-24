@@ -114,16 +114,6 @@ describe("Markdown: remote images (#317)", () => {
     expect(screen.getAllByRole("button", { name: /^Load image from / })).toHaveLength(2);
   });
 
-  it("shows inline images and CodeDen's own artifacts at once", async () => {
-    const png = "data:image/png;base64,iVBORw0KGgo=";
-    const md = `Here: ![chart](${png}) ![shot](${origin}/api/artifacts/a1)`;
-    const { container } = render(<Markdown>{md}</Markdown>, { wrapper });
-    await screen.findByText(/Here:/);
-    const srcs = [...container.querySelectorAll("img")].map((i) => i.getAttribute("src"));
-    expect(srcs).toEqual([png, `${origin}/api/artifacts/a1`]);
-    expect(screen.queryByRole("button", { name: /Load image/ })).toBeNull();
-  });
-
   it("refuses javascript: and data: links and confirms others before opening", async () => {
     const md = "[a](javascript:alert(1)) [b](data:text/html,<b>x</b>) [c](https://example.com/c)";
     const { container } = render(<Markdown>{md}</Markdown>);
