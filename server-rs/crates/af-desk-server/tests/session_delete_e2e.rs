@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -274,6 +275,7 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     );
     options.lock_home = Some(root.join("home"));
     options.migrations_dir = Some(af_desk_db::test_support::migrations_dir());
+    wait_until_server_releases_database(&root).await;
     restore_backup_offline(options).expect("offline restore");
     assert_content_hidden(&root, "s-gone");
 
@@ -615,5 +617,196 @@ async fn older_room_delete_does_not_hold_up_a_conversation_delete() {
     db.run_history_purge_batch(50).expect("room purge batch");
     assert_eq!(unfinished_deletes(&root, "room-old"), 0);
     let _ = shutdown.send(true);
+    let _ = fs::remove_dir_all(root);
+}
+
+async fn start_after_first_purge_round(root: &Path) -> RunningServer {
+    let db = maintenance_db(root);
+    seed_conversation(root, "s-before");
+    db.delete_session("s-before").expect("accept delete");
+    drop(db);
+    let server = start(root).await;
+    delete_finishes(root, "s-before").await;
+    server
+}
+
+async fn wait_until_server_releases_database(root: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let released = {
+            let conn = database(root);
+            conn.execute_batch("PRAGMA busy_timeout = 0;")
+                .expect("set busy timeout");
+            conn.query_row("PRAGMA journal_mode = DELETE", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .is_ok_and(|mode| mode == "delete")
+                && conn.execute_batch("PRAGMA journal_mode = WAL;").is_ok()
+        };
+        if released {
+            return;
+        }
+        assert!(Instant::now() < deadline, "server kept the database open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn said_rows(id: &str) -> String {
+    format!(
+        "INSERT INTO items
+             (session_id, id, thread_id, turn_id, position, kind, status, data, created_at,
+              updated_at)
+             VALUES
+             ('{id}', 'item-said', 'main', 'turn-1', 1, 'user_message', 'completed',
+              '{{\"input\":{{\"origin\":\"owner\",\"text\":\"SEARCHWORD said in {id}\"}}}}',
+              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('{id}', 'item-raw', 'main', 'turn-1', 2, 'user_message', 'completed',
+              '{{\"text\":\"SEARCHWORD unindexed in {id}\"}}',
+              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO item_search (session_id, item_id, text)
+             VALUES ('{id}', 'item-said', 'SEARCHWORD said in {id}');"
+    )
+}
+
+fn owned(pairs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    pairs
+        .iter()
+        .map(|(session, item)| ((*session).to_owned(), (*item).to_owned()))
+        .collect()
+}
+
+async fn search_hits(port: u16, query: &str) -> BTreeSet<(String, String)> {
+    let path = format!("/api/search/transcripts?{query}");
+    let (status, body) = http(port, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    body["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| {
+            (
+                hit["sessionId"].as_str().expect("sessionId").to_owned(),
+                hit["itemId"].as_str().expect("itemId").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn accepted_delete_is_not_searchable_before_the_purge_runs() {
+    let root = temp_root("search");
+    fs::write(
+        root.join("data").join("settings.json"),
+        r#"{"sessions":{"conversationQuote":true}}"#,
+    )
+    .expect("settings");
+    let server = start_after_first_purge_round(&root).await;
+    for id in ["s-gone", "s-kept"] {
+        seed_conversation(&root, id);
+        database(&root)
+            .execute_batch(&said_rows(id))
+            .expect("add searchable messages");
+    }
+    let everything = owned(&[
+        ("s-gone", "item-said"),
+        ("s-gone", "item-raw"),
+        ("s-kept", "item-said"),
+        ("s-kept", "item-raw"),
+    ]);
+    assert_eq!(search_hits(server.port(), "q=SEARCHWORD").await, everything);
+    assert_eq!(
+        search_hits(server.port(), "q=SEARCHWORD&speaker=owner").await,
+        owned(&[("s-gone", "item-said"), ("s-kept", "item-said")])
+    );
+
+    let (status, deleted) = http(server.port(), Method::DELETE, "/api/sessions/s-gone", None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    let kept = owned(&[("s-kept", "item-said"), ("s-kept", "item-raw")]);
+    assert_eq!(search_hits(server.port(), "q=SEARCHWORD").await, kept);
+    assert_eq!(
+        search_hits(server.port(), "q=SEARCHWORD&includeArchived=true").await,
+        kept
+    );
+    assert_eq!(
+        search_hits(server.port(), "q=SEARCHWORD&speaker=owner").await,
+        owned(&[("s-kept", "item-said")])
+    );
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM items WHERE session_id = 's-gone'"
+        ),
+        3
+    );
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn accepted_delete_hides_recorded_file_changes_before_the_purge_runs() {
+    let root = temp_root("diff");
+    let server = start_after_first_purge_round(&root).await;
+    for id in ["s-gone", "s-kept"] {
+        seed_conversation(&root, id);
+        database(&root)
+            .execute_batch(&format!(
+                "INSERT INTO items
+                     (session_id, id, thread_id, turn_id, position, kind, status, data,
+                      created_at, updated_at)
+                     VALUES ('{id}', 'item-patch', 'main', 'turn-1', 1, 'assistant_message',
+                             'completed',
+                             '{{\"fileEvidence\":{{\"files\":[{{\"path\":\"a.rs\",\"state\":\"applied\",\"action\":\"edit\",\"patch\":\"@@ -1 +1 @@\\n+PATCH-{id}\"}}]}}}}',
+                             '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');"
+            ))
+            .expect("add file evidence");
+    }
+    let scopes = [
+        json!({ "kind": "session" }),
+        json!({ "kind": "turn", "turnId": "turn-1" }),
+    ];
+    for scope in &scopes {
+        let (status, body) = http(
+            server.port(),
+            Method::POST,
+            "/api/sessions/s-gone/diff",
+            Some(scope.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.to_string().contains("PATCH-s-gone"), "{body}");
+    }
+
+    let (status, deleted) = http(server.port(), Method::DELETE, "/api/sessions/s-gone", None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    for scope in &scopes {
+        let (status, body) = http(
+            server.port(),
+            Method::POST,
+            "/api/sessions/s-gone/diff",
+            Some(scope.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!body.to_string().contains("PATCH-s-gone"), "{body}");
+        let (status, body) = http(
+            server.port(),
+            Method::POST,
+            "/api/sessions/s-kept/diff",
+            Some(scope.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.to_string().contains("PATCH-s-kept"), "{body}");
+    }
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM items WHERE session_id = 's-gone'"
+        ),
+        2
+    );
+    server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }

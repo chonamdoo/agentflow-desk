@@ -795,7 +795,7 @@ impl DeskDb {
     ) -> Result<Option<Value>, DbError> {
         self.with_conn(|conn| {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND s.deleted_at IS NULL AND
                      (?2 IS NULL OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id = s.id AND t.id = ?2)))",
                 params![session_id, turn_id],
                 |row| row.get(0),
@@ -1441,8 +1441,10 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses =
-                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
+            let mut clauses = vec![
+                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
+                "s.deleted_at IS NULL".to_string(),
+            ];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
