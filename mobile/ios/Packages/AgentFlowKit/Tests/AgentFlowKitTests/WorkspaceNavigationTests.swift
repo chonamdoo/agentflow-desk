@@ -211,6 +211,23 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertTrue(ProjectPage.tools.allSatisfy { $0.tab == .overview })
     }
 
+    func testAssignedBotIsTheNewestCreatedPmAsTheServerOrdersThem() throws {
+        let data = Data(#"""
+        {"projects":[{"id":"a","name":"A","path":"/a"},{"id":"t","name":"T","path":"/t"},{"id":"u","name":"U","path":"/u"}],"sessions":[
+        {"id":"old","projectId":"a","role":"pm","createdAt":"2026-12-01T00:00:00+00:00","updatedAt":"2026-12-23T00:00:00+00:00"},
+        {"id":"new","projectId":"a","role":"pm","provider":"unlisted-local-model","createdAt":"2026-12-02T00:00:00+00:00","updatedAt":"2026-12-02T00:00:00+00:00"},
+        {"id":"archived","projectId":"a","role":"pm","createdAt":"2026-12-03T00:00:00+00:00","archivedAt":"2026-12-04T00:00:00+00:00"},
+        {"id":"tie-1","projectId":"t","role":"pm","createdAt":"2026-12-01T00:00:00+00:00","updatedAt":"2026-12-23T00:00:00+00:00"},
+        {"id":"tie-2","projectId":"t","role":"pm","createdAt":"2026-12-01T00:00:00+00:00","updatedAt":"2026-12-02T00:00:00+00:00"},
+        {"id":"z-first","projectId":"u","role":"pm","createdAt":"2026-12-01T00:00:00.000001+00:00","updatedAt":"2026-12-23T00:00:00+00:00"},
+        {"id":"a-second","projectId":"u","role":"pm","createdAt":"2026-12-01T00:00:00.000002+00:00","updatedAt":"2026-12-02T00:00:00+00:00"}
+        ]}
+        """#.utf8)
+        let projects = DtoMapper.mapRegisteredProjects(try JSONDecoder().decode(SnapshotResponseDTO.self, from: data))
+        let chosen = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.visibleManager(fallback: nil)?.id) })
+        XCTAssertEqual(chosen, ["a": "new", "t": "tie-2", "u": "a-second"])
+    }
+
     func testPinnedRecentAndArchivedFromServerDoNotOverlap() throws {
         let data = Data(#"""
         {"projects":[{"id":"x","name":"보관","path":"/x","archivedAt":"2026-12-12"},{"id":"a","name":"고정","path":"/a","pinned":true},{"id":"b","name":"일반","path":"/b"},{"id":"c","name":"최근","path":"/c"}],"sessions":[{"id":"s0","projectId":"b","title":"삭제됨","archivedAt":"2026-12-12"},{"id":"s1","projectId":"c","title":"결제","updatedAt":"2026-12-12T00:00:00Z"}]}
@@ -222,6 +239,91 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(groups.other.map(\.id), ["b"])
         XCTAssertNil(groups.activeSessions["s0"])
         XCTAssertEqual(groups.activeSessions["s1"]?.projectId, "c")
+    }
+
+    func testSnapshotDecodesProvidersWithNewDescriptorFieldsAndUnknownFields() throws {
+        let data = Data(#"""
+        {
+          "seq": 42,
+          "serverVersion": "0.2.0",
+          "generatedAt": "2026-12-22T00:00:00Z",
+          "capabilities": {
+            "schema": 1,
+            "items": {
+              "providers.agy_read_only": { "state": "unavailable", "reason": "disabled" }
+            }
+          },
+          "providers": [
+            {
+              "id": "claude",
+              "displayName": "Claude",
+              "aliases": ["claude-code"],
+              "enabled": true,
+              "limitScope": "account_and_model",
+              "usageMode": "per_turn_delta",
+              "usageTokens": {
+                "inputIncludesCacheWrites": false,
+                "reasoningOutsideOutput": false
+              },
+              "minUsageIntervalSecs": 60,
+              "capabilities": {
+                "interactiveQuestion": true,
+                "subagentStop": true,
+                "historyHide": false,
+                "hooks": true,
+                "skillSwitches": true,
+                "visualDecision": "every_model"
+              },
+              "futureDescriptorFlag": true
+            },
+            {
+              "id": "never-seen-provider",
+              "displayName": "Never Seen",
+              "aliases": [],
+              "enabled": true,
+              "limitScope": "account",
+              "usageMode": "per_turn_delta",
+              "usageTokens": {
+                "inputIncludesCacheWrites": false,
+                "reasoningOutsideOutput": false
+              },
+              "minUsageIntervalSecs": 60,
+              "capabilities": {
+                "interactiveQuestion": false,
+                "subagentStop": false,
+                "historyHide": false,
+                "hooks": false,
+                "skillSwitches": false,
+                "visualDecision": "unsupported"
+              }
+            }
+          ],
+          "runner": {
+            "state": "connected",
+            "providers": [
+              {
+                "id": "never-seen-provider",
+                "models": [
+                  {
+                    "id": "m-1",
+                    "label": "M1",
+                    "contextWindow": 1000000,
+                    "family": "custom",
+                    "visualDecision": false,
+                    "futureModelTrait": "ignored"
+                  }
+                ]
+              }
+            ]
+          },
+          "projects": [
+            { "id": "p-1", "name": "알파", "path": "/tmp/alpha" }
+          ]
+        }
+        """#.utf8)
+        let snapshot = try JSONDecoder().decode(SnapshotResponseDTO.self, from: data)
+        XCTAssertEqual(snapshot.capabilities?.schema, 1)
+        XCTAssertEqual(snapshot.projects?.map(\.id), ["p-1"])
     }
 
     func testSwitchingTargetDuringSendCannotRedirectOrDuplicateFirstTurn() {

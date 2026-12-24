@@ -117,6 +117,7 @@ impl DerivedHarness {
         let root_str = self.root.display();
         let script = format!(
             r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s\n' "$@" >> "{root_str}/provider-args"
 last=""
@@ -1499,6 +1500,7 @@ fn install_fake_agy_acp_cli(harness: &DerivedHarness) {
     let root_str = harness.root.display();
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf '%s\n' "$@" >> "{root_str}/agy-calls"
 if [ "${{1:-}}" = "acp" ]; then
@@ -3282,6 +3284,434 @@ async fn handoff_brief_uses_utility_model_summary_and_falls_back_when_disabled()
         timeout_text.contains("Its last reply:"),
         "timeout must fall back to last reply quote: {timeout_text}"
     );
+
+    harness.shutdown().await;
+}
+
+fn install_utility_cli(harness: &DerivedHarness) {
+    let bin_path = harness
+        .bin_dir
+        .join(SupportedProvider::Claude.descriptor().binary_name);
+    let root = harness.root.display();
+    let script = format!(
+        r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+case "$*" in
+  *"utility job 'sessionTitles'"*)
+    code=0
+    [ ! -f "{root}/title-fails" ] || code=1
+    echo sessionTitles >> "{root}/utility-calls"
+    [ "$code" = 0 ] || exit "$code"
+    while [ -f "{root}/title-waits" ]; do /bin/sleep 0.05; done
+    printf '%s\n' '{{"type":"result","result":"- Fix the login button\nsecond line","session_id":"utility-2","usage":{{"input_tokens":5,"output_tokens":5}}}}'
+    exit 0
+    ;;
+  *"utility job 'followups'"*)
+    code=0
+    [ ! -f "{root}/utility-fails" ] || code=1
+    echo followups >> "{root}/utility-calls"
+    [ "$code" = 0 ] || exit "$code"
+    printf '%s\n' '{{"type":"result","result":"- Add one more test\n- Update the guide","session_id":"utility-1","usage":{{"input_tokens":5,"output_tokens":5}}}}'
+    exit 0
+    ;;
+  *"--input-format stream-json"*) IFS= read -r _ ;;
+esac
+printf '%s\n' '{{"type":"result","result":"turn reply","session_id":"claude-s-1","usage":{{"input_tokens":5,"output_tokens":5}}}}'
+"#
+    );
+    fs::write(&bin_path, script).expect("write utility cli");
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod utility cli");
+}
+
+fn utility_calls(harness: &DerivedHarness, job: &str) -> usize {
+    fs::read_to_string(harness.root.join("utility-calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == job)
+        .count()
+}
+
+async fn patch_settings_ok(harness: &DerivedHarness, patch: Value) {
+    let (st, body) = harness
+        .call(Method::PATCH, "/api/settings", Some(patch))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+fn claude_only() -> Value {
+    json!({ "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] })
+}
+
+fn save_unknown_utility_provider(data_dir: &Path) {
+    let path = data_dir.join("settings.json");
+    let raw = fs::read(&path).expect("read settings");
+    let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
+    settings["utilityModel"]["provider"] = json!("future-cli");
+    settings["providers"]["allowlist"] = Value::Null;
+    fs::write(
+        &path,
+        serde_json::to_vec(&settings).expect("encode settings"),
+    )
+    .expect("write settings");
+}
+
+async fn wait_for_session_detail(
+    harness: &DerivedHarness,
+    session_id: &str,
+    what: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, detail) = harness
+            .call(
+                Method::GET,
+                &format!("/api/sessions/{session_id}/snapshot"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        if ready(&detail) {
+            return detail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn completed_turns(detail: &Value) -> usize {
+    detail["turns"].as_array().map_or(0, |turns| {
+        turns
+            .iter()
+            .filter(|turn| turn["status"] == "completed")
+            .count()
+    })
+}
+
+fn followup_items(detail: &Value) -> Vec<Value> {
+    detail["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|record| record["item"]["kind"] == "followups")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn send_and_wait(harness: &DerivedHarness, session_id: &str, turns: usize) -> String {
+    let (st, sent) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": format!("Step {turns}") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    wait_for_session_detail(harness, session_id, "the turn to complete", |detail| {
+        completed_turns(detail) == turns && detail["session"]["status"] == "idle"
+    })
+    .await;
+    sent["turnId"].as_str().expect("turn id").to_string()
+}
+
+#[tokio::test]
+async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_or_unknown() {
+    let harness = DerivedHarness::start("utility-followups").await;
+    install_utility_cli(&harness);
+    init_git_repo(&harness.repo_dir);
+
+    let utility = |followups: bool| {
+        json!({
+            "provider": "claude",
+            "model": "haiku-4.5",
+            "jobs": { "followups": followups }
+        })
+    };
+    patch_settings_ok(
+        &harness,
+        json!({
+            "providers": claude_only(),
+            "utilityModel": utility(false)
+        }),
+    )
+    .await;
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "purpose": "Utility follow-ups",
+                "cwd": harness.repo_dir,
+                "input": { "text": "Step 1" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("session id").to_string();
+    wait_for_session_detail(&harness, &sid, "the first turn", |detail| {
+        completed_turns(detail) == 1 && detail["session"]["status"] == "idle"
+    })
+    .await;
+
+    patch_settings_ok(
+        &harness,
+        json!({ "utilityModel": utility(true), "followups": { "enabled": false } }),
+    )
+    .await;
+    send_and_wait(&harness, &sid, 2).await;
+    settle_post_turn_jobs().await;
+
+    patch_settings_ok(&harness, json!({ "followups": { "enabled": true } })).await;
+    let (st, refused) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "utilityModel": { "provider": "future-cli" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"]["code"], "unknown_provider");
+    save_unknown_utility_provider(&harness.data_dir);
+    send_and_wait(&harness, &sid, 3).await;
+    settle_post_turn_jobs().await;
+    assert_eq!(utility_calls(&harness, "followups"), 0);
+
+    patch_settings_ok(
+        &harness,
+        json!({ "providers": claude_only(), "utilityModel": utility(true) }),
+    )
+    .await;
+    fs::write(harness.root.join("utility-fails"), "").expect("make the utility cli fail");
+    send_and_wait(&harness, &sid, 4).await;
+    wait_for_session_detail(&harness, &sid, "the failed utility call", |_| {
+        utility_calls(&harness, "followups") == 1
+    })
+    .await;
+
+    fs::remove_file(harness.root.join("utility-fails")).expect("let the utility cli work");
+    let last_turn = send_and_wait(&harness, &sid, 5).await;
+    let detail = wait_for_session_detail(&harness, &sid, "the follow-ups", |detail| {
+        !followup_items(detail).is_empty()
+    })
+    .await;
+    let items = followup_items(&detail);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["turnId"], last_turn);
+    assert_eq!(items[0]["item"]["source"], "utility");
+    assert_eq!(
+        items[0]["item"]["suggestions"],
+        json!([{ "prompt": "Add one more test" }, { "prompt": "Update the guide" }])
+    );
+    assert_eq!(utility_calls(&harness, "followups"), 2);
+    assert_eq!(completed_turns(&detail), 5);
+
+    harness.shutdown().await;
+}
+
+async fn settle_post_turn_jobs() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+async fn start_titled_by_first_line(
+    harness: &DerivedHarness,
+    project_id: &Value,
+    first_line: &str,
+    title: Option<&str>,
+) -> String {
+    let mut body = json!({
+        "projectId": project_id,
+        "role": "agent",
+        "provider": "claude",
+        "model": "haiku-4.5",
+        "cwd": harness.repo_dir,
+        "input": { "text": format!("{first_line}\nMore detail") }
+    });
+    if let Some(title) = title {
+        body["title"] = json!(title);
+    }
+    let (st, created) = harness
+        .call(Method::POST, "/api/sessions", Some(body))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["session"]["title"],
+        title.unwrap_or(first_line),
+        "{created}"
+    );
+    created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string()
+}
+
+#[tokio::test]
+async fn session_title_from_the_first_line_is_replaced_once_and_only_by_the_utility_cli() {
+    let harness = DerivedHarness::start("utility-titles").await;
+    install_utility_cli(&harness);
+    init_git_repo(&harness.repo_dir);
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": harness.repo_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = &proj["project"]["id"];
+    let utility = |titles: bool| {
+        json!({
+            "provider": "claude",
+            "model": "haiku-4.5",
+            "jobs": { "followups": true, "sessionTitles": titles }
+        })
+    };
+    let first_turn_done =
+        |detail: &Value| completed_turns(detail) == 1 && detail["session"]["status"] == "idle";
+    let has_followups = |detail: &Value| !followup_items(detail).is_empty();
+    let mut kept: Vec<(String, &str)> = Vec::new();
+
+    patch_settings_ok(&harness, json!({ "providers": claude_only() })).await;
+    let auto = start_titled_by_first_line(&harness, pid, "Local only", None).await;
+    wait_for_session_detail(&harness, &auto, "the local-only turn", first_turn_done).await;
+    settle_post_turn_jobs().await;
+    kept.push((auto, "Local only"));
+
+    patch_settings_ok(
+        &harness,
+        json!({
+            "providers": claude_only(),
+            "utilityModel": utility(true)
+        }),
+    )
+    .await;
+    save_unknown_utility_provider(&harness.data_dir);
+    let unknown = start_titled_by_first_line(&harness, pid, "Unknown provider", None).await;
+    wait_for_session_detail(
+        &harness,
+        &unknown,
+        "the unknown provider turn",
+        first_turn_done,
+    )
+    .await;
+    settle_post_turn_jobs().await;
+    kept.push((unknown, "Unknown provider"));
+
+    patch_settings_ok(
+        &harness,
+        json!({ "providers": claude_only(), "utilityModel": utility(false) }),
+    )
+    .await;
+    let off = start_titled_by_first_line(&harness, pid, "Switched off", None).await;
+    wait_for_session_detail(&harness, &off, "follow-ups with titles off", has_followups).await;
+    kept.push((off, "Switched off"));
+
+    patch_settings_ok(&harness, json!({ "utilityModel": utility(true) })).await;
+    let named =
+        start_titled_by_first_line(&harness, pid, "Named at the start", Some("My own name")).await;
+    wait_for_session_detail(
+        &harness,
+        &named,
+        "follow-ups of the named one",
+        has_followups,
+    )
+    .await;
+    kept.push((named, "My own name"));
+    assert_eq!(utility_calls(&harness, "sessionTitles"), 0);
+
+    fs::write(harness.root.join("title-fails"), "").expect("make the title cli fail");
+    let failed = start_titled_by_first_line(&harness, pid, "Title call fails", None).await;
+    wait_for_session_detail(
+        &harness,
+        &failed,
+        "follow-ups after the failure",
+        has_followups,
+    )
+    .await;
+    kept.push((failed, "Title call fails"));
+    assert_eq!(utility_calls(&harness, "sessionTitles"), 1);
+    fs::remove_file(harness.root.join("title-fails")).expect("let the title cli work");
+
+    fs::write(harness.root.join("title-waits"), "").expect("hold the title cli");
+    let renamed = start_titled_by_first_line(&harness, pid, "Renamed meanwhile", None).await;
+    wait_for_session_detail(&harness, &renamed, "the held title call", |_| {
+        utility_calls(&harness, "sessionTitles") == 2
+    })
+    .await;
+    let (st, patched) = harness
+        .call(
+            Method::PATCH,
+            &format!("/api/sessions/{renamed}"),
+            Some(json!({ "title": "Owner rename" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    fs::remove_file(harness.root.join("title-waits")).expect("release the title cli");
+    wait_for_session_detail(
+        &harness,
+        &renamed,
+        "follow-ups after the rename",
+        has_followups,
+    )
+    .await;
+    kept.push((renamed, "Owner rename"));
+
+    let (st, created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "model": "haiku-4.5",
+                "cwd": harness.repo_dir
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let works = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    send_and_wait(&harness, &works, 1).await;
+    wait_for_session_detail(&harness, &works, "the utility title", |detail| {
+        detail["session"]["title"] == "Fix the login button" && has_followups(detail)
+    })
+    .await;
+    assert_eq!(utility_calls(&harness, "sessionTitles"), 3);
+    send_and_wait(&harness, &works, 2).await;
+    wait_for_session_detail(&harness, &works, "the second follow-ups", |detail| {
+        followup_items(detail).len() == 2
+    })
+    .await;
+    assert_eq!(utility_calls(&harness, "sessionTitles"), 3);
+    kept.push((works, "Fix the login button"));
+
+    for (sid, title) in kept {
+        let (st, detail) = harness
+            .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{detail}");
+        assert_eq!(detail["session"]["title"], title, "{detail}");
+    }
 
     harness.shutdown().await;
 }

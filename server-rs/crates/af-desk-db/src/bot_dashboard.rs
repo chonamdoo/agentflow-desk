@@ -8,11 +8,14 @@ use crate::read_bots::get_bot_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 use crate::write_bots::canonical_json_string;
 
+mod decisions;
+
+use decisions::{DecisionsRequest, decisions_version, stored_decisions};
+
 const DEFAULT_STALE_AFTER_SEC: i64 = 900;
 const MAX_STALE_AFTER_SEC: i64 = 86_400 * 30;
 const MAX_MILESTONES: usize = 50;
 const MAX_METRICS: usize = 64;
-const MAX_DECISIONS: usize = 64;
 const MAX_EVIDENCE_LINKS: usize = 16;
 const MAX_EVENT_KEYS: usize = 512;
 const STARTER_QUESTION_COUNT: usize = 3;
@@ -675,6 +678,7 @@ impl DeskDb {
                     "confirmedVersion": 0,
                     "metrics": [],
                     "decisionItems": [],
+                    "decisionsVersion": decisions_version(None),
                     "pendingApprovalsCount": pending_approvals,
                     "staleAfterSec": DEFAULT_STALE_AFTER_SEC,
                     "freshness": "unknown",
@@ -695,6 +699,7 @@ impl DeskDb {
                     "canRestore": true,
                     "starterQuestions": starters,
                     "confirmedVersion": stored.confirmed_version,
+                    "decisionsVersion": decisions_version(Some(&stored.decision_items_json)),
                     "dashboard": Value::Null,
                     "codingComplete": false,
                 }));
@@ -722,8 +727,7 @@ impl DeskDb {
                 .iter()
                 .map(|m| evaluate_metric_freshness(m, stored.stale_after_sec, now_ms))
                 .collect();
-            let raw_decisions: Value =
-                serde_json::from_str(&stored.decision_items_json).unwrap_or_else(|_| json!([]));
+            let raw_decisions = Value::Array(stored_decisions(Some(&stored.decision_items_json)));
             let decisions = revalidate_evidence_links_in_items(conn, &canonical_id, raw_decisions);
             let (freshness, stale) = compute_dashboard_freshness(
                 &metrics,
@@ -751,6 +755,7 @@ impl DeskDb {
                 "confirmedBy": stored.confirmed_by,
                 "metrics": metrics,
                 "decisionItems": decisions,
+                "decisionsVersion": decisions_version(Some(&stored.decision_items_json)),
                 "pendingApprovalsCount": pending_approvals,
                 "staleAfterSec": stored.stale_after_sec,
                 "lastDataUpdatedAt": stored.last_data_updated_at,
@@ -1362,13 +1367,7 @@ impl DeskDb {
         body: &Value,
         actor_kind: &str,
     ) -> Result<Value, DbError> {
-        let items = body
-            .get("decisionItems")
-            .and_then(Value::as_array)
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_decisions_payload",
-                message: "Expected decisionItems array".to_string(),
-            })?;
+        let request = DecisionsRequest::parse(body)?;
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1377,56 +1376,10 @@ impl DeskDb {
                 check_not_revoked(existing.as_ref())?;
                 check_not_deleted(existing.as_ref())?;
 
-                let mut normalized = Vec::new();
-                for (idx, item) in items.iter().take(MAX_DECISIONS).enumerate() {
-                    let title = item
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_text(s, 160))
-                        .unwrap_or_default();
-                    if title.is_empty() {
-                        return Err(DbError::InvalidInput {
-                            code: "invalid_decision_title",
-                            message: format!("Decision item at index {idx} requires non-empty title"),
-                        });
-                    }
-                    let item_id = item
-                        .get("itemId")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_text(s, 64))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("dec-{}", idx + 1));
-                    let reason = item
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_text(s, 300))
-                        .unwrap_or_default();
-                    let status = item
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "open".to_string());
-                    if !matches!(status.as_str(), "open" | "resolved" | "dismissed") {
-                        return Err(DbError::InvalidInput {
-                            code: "invalid_decision_status",
-                            message: format!("Unsupported decision status '{status}'"),
-                        });
-                    }
-                    if status != "open" {
-                        ensure_owner_actor(actor_kind)?;
-                    }
-                    let evidence_links =
-                        parse_evidence_links(tx, &canonical_id, item.get("evidenceLinks"))?;
-                    normalized.push(json!({
-                        "itemId": item_id,
-                        "title": title,
-                        "reason": reason,
-                        "status": status,
-                        "evidenceLinks": evidence_links,
-                        "updatedAt": now,
-                    }));
-                }
+                let stored_json = existing.as_ref().map(|r| r.decision_items_json.as_str());
+                request.check_version(stored_json)?;
+                let normalized =
+                    request.normalize(tx, &canonical_id, actor_kind, stored_json, now)?;
 
                 let decisions_str = serde_json::to_string(&normalized)?;
                 if existing.is_some() {
@@ -1455,6 +1408,7 @@ impl DeskDb {
                 Ok(json!({
                     "botId": canonical_id,
                     "decisionItems": normalized,
+                    "decisionsVersion": decisions_version(Some(&decisions_str)),
                 }))
             })
         })

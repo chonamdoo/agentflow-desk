@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,9 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
-    STANDARD_PROVIDER_HOME_ENV_VARS, collect_protected_login_dirs_from_env, fold_path_case,
-    is_forbidden_config_filename, is_protected_write_target, normalize_slash_path,
-    path_equals_or_under_folded,
+    fold_path_case, is_protected_write_target, normalize_slash_path, path_equals_or_under_folded,
+    resolve_path_for_policy_strict, usual_path_spelling,
 };
 use af_skill_bundle::SkillBundleError;
 use af_skill_bundle::fs_no_follow::{
@@ -25,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::policy_shadow::{LoginGuard, is_forbidden_config_filename};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, Batch2State, SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -306,21 +305,22 @@ struct ReadMaterialSnapshot {
 
 struct ProtectedScope {
     data_dir_folded: String,
-    protected_login_dirs: Vec<String>,
+    login_guard: LoginGuard,
     protected_dir_ids: BTreeSet<DirIdentity>,
 }
 
 impl ProtectedScope {
     fn for_data_dir(data_dir: &Path) -> Self {
-        let resolved_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let home = std::env::var("HOME").ok();
+        Self::for_data_dir_and_home(data_dir, home.as_deref())
+    }
+
+    fn for_data_dir_and_home(data_dir: &Path, home: Option<&str>) -> Self {
+        let resolved_data =
+            resolve_path_for_policy_strict(data_dir).unwrap_or_else(|| data_dir.to_path_buf());
         let data_dir_folded =
             fold_path_case(&normalize_slash_path(&resolved_data.to_string_lossy()));
-        let home = std::env::var("HOME").ok();
-        let protected_login_dirs = collect_protected_login_dirs_from_env(
-            Some(&resolved_data),
-            home.as_deref(),
-            STANDARD_PROVIDER_HOME_ENV_VARS,
-        );
+        let login_guard = LoginGuard::for_home(&resolved_data, home);
         let mut protected_dir_ids = BTreeSet::new();
         for candidate in [
             data_dir.to_path_buf(),
@@ -332,25 +332,29 @@ impl ProtectedScope {
                 protected_dir_ids.insert(id);
             }
         }
-        for dir in &protected_login_dirs {
+        for dir in &login_guard.resolved_dirs {
             if let Some(id) = dir_identity_for_existing_path(Path::new(dir)) {
                 protected_dir_ids.insert(id);
             }
         }
         Self {
             data_dir_folded,
-            protected_login_dirs,
+            login_guard,
             protected_dir_ids,
         }
     }
 
     fn is_abs_target_protected(&self, canon_target: &Path) -> bool {
-        let target_norm = normalize_slash_path(&canon_target.to_string_lossy());
+        let Some(usual_target) = usual_path_spelling(canon_target) else {
+            return true;
+        };
+        let target_norm = normalize_slash_path(&usual_target.to_string_lossy());
         let target_folded = fold_path_case(&target_norm);
         if path_equals_or_under_folded(&target_folded, &self.data_dir_folded) {
             return true;
         }
-        is_protected_write_target(&target_norm, &self.protected_login_dirs)
+        self.login_guard.blocks_by_name(canon_target)
+            || is_protected_write_target(&target_norm, &self.login_guard.resolved_dirs)
     }
 
     fn is_dir_identity_protected(&self, id: DirIdentity) -> bool {
@@ -536,6 +540,9 @@ fn pin_project_root(
     project_root: &Path,
     scope: &ProtectedScope,
 ) -> Result<(PinnedDirHandle, PathBuf), MaterialFsError> {
+    if scope.login_guard.blocks_by_name(project_root) {
+        return Err(MaterialFsError::PermissionDenied);
+    }
     let (handle, canon_root) =
         PinnedDirHandle::open_trusted_root_with_visitor(project_root, |_ancestor_path, dir_id| {
             if scope.is_dir_identity_protected(dir_id) {
@@ -1095,19 +1102,21 @@ fn enforce_project_materials_access(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access this project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access this project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
         if for_send && verified.scope == SCOPE_MOBILE_READONLY {
             return Err(Box::new(json_error_opts(
@@ -1750,19 +1759,21 @@ pub async fn verify_material_ref_for_send(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == &material_ref.project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access the referenced material's project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(&material_ref.project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access the referenced material's project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
     }
 
@@ -2288,6 +2299,141 @@ mod tests {
             Some(MaterialFsError::PermissionDenied)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_scope_blocks_every_registered_provider_settings_dir_under_home() {
+        for name in crate::providers::registered_descriptors()
+            .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
+        {
+            assert!(super::is_forbidden_material_rel_path(name), "{name}");
+            assert!(!super::is_forbidden_material_rel_path(&format!(
+                "docs/{name}.md"
+            )));
+        }
+        let root = std::env::temp_dir().join(format!(
+            "af-material-provider-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let home_path = root.join("home");
+        fs::create_dir_all(&data_dir).expect("create data_dir");
+        let settings_dir = home_path.join(".synthetic");
+        let store_dir = home_path.join(".synthetic-store");
+        let linked_store_dir = root.join("linked-store");
+        for dir in [
+            &settings_dir,
+            &store_dir,
+            &linked_store_dir,
+            &home_path.join(".config"),
+        ] {
+            fs::create_dir_all(dir).expect("create home dir");
+        }
+        std::os::unix::fs::symlink(&linked_store_dir, home_path.join(".config/synthetic"))
+            .expect("link store dir");
+        let scope = ProtectedScope::for_data_dir_and_home(&data_dir, home_path.to_str());
+        let login_dirs = crate::policy_shadow::collect_protected_login_dirs_with_home(
+            &data_dir,
+            home_path.to_str(),
+        );
+        let resolved_home = fs::canonicalize(&home_path).expect("canonicalize home");
+        for descriptor in crate::providers::registered_descriptors() {
+            for dir in descriptor.private_home_dirs() {
+                let resolved_root =
+                    super::normalize_slash_path(&resolved_home.join(dir).to_string_lossy());
+                let login = login_dirs
+                    .iter()
+                    .find(|login| {
+                        **login == resolved_root || login.starts_with(&format!("{resolved_root}/"))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} missing protected login dir under {resolved_root}: {login_dirs:?}",
+                            descriptor.id
+                        )
+                    });
+                let sample = std::path::PathBuf::from(login).join("token.json");
+                assert!(
+                    scope.is_abs_target_protected(&sample),
+                    "{} should be protected: {}",
+                    descriptor.id,
+                    sample.display()
+                );
+                let sibling =
+                    std::path::PathBuf::from(format!("{resolved_root}-notes")).join("readme.md");
+                assert!(
+                    !scope.is_abs_target_protected(&sibling),
+                    "{} sibling should stay allowed: {}",
+                    descriptor.id,
+                    sibling.display()
+                );
+            }
+        }
+        let known = |dir: &std::path::Path| {
+            super::dir_identity_for_existing_path(dir)
+                .is_some_and(|id| scope.is_dir_identity_protected(id))
+        };
+        assert!(known(&settings_dir));
+        assert!(!known(&store_dir));
+        for rejected in [
+            store_dir.clone(),
+            store_dir.join("missing"),
+            linked_store_dir,
+        ] {
+            assert_eq!(
+                pin_project_root(&rejected, &scope).err(),
+                Some(MaterialFsError::PermissionDenied),
+                "{}",
+                rejected.display()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            fs::create_dir_all(resolved_home.join("notes")).expect("create notes dir");
+            let resolved_data = fs::canonicalize(&data_dir).expect("canonicalize data_dir");
+            let spelled_data = format!("/System/Volumes/Data{}", resolved_data.display());
+            let spelled_scope = ProtectedScope::for_data_dir_and_home(
+                std::path::Path::new(&spelled_data),
+                home_path.to_str(),
+            );
+            for data_scope in [&scope, &spelled_scope] {
+                for target in [
+                    resolved_data.join("a.md"),
+                    format!("{spelled_data}/a.md").into(),
+                ] {
+                    assert!(
+                        data_scope.is_abs_target_protected(&target),
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
+            for (dir, protected) in [
+                (".synthetic", true),
+                (".synthetic-store", true),
+                ("notes", false),
+            ] {
+                let usual = resolved_home.join(dir);
+                let on_data_volume =
+                    std::path::PathBuf::from(format!("/System/Volumes/Data{}", usual.display()));
+                assert_eq!(
+                    pin_project_root(&on_data_volume, &scope).err(),
+                    protected.then_some(MaterialFsError::PermissionDenied),
+                    "{dir}"
+                );
+                for prefix in ["/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+                    let target =
+                        std::path::PathBuf::from(format!("{prefix}{}/a.md", usual.display()));
+                    assert_eq!(
+                        scope.is_abs_target_protected(&target),
+                        protected,
+                        "{}",
+                        target.display()
+                    );
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

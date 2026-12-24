@@ -4,7 +4,6 @@ import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.ApprovalAmount
 import com.agentflow.mobile.core.model.ApprovalSummary
-import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -56,6 +55,7 @@ import com.agentflow.mobile.core.model.SessionQuestionOption
 import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.model.SubagentControlPolicy
 import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.ReportedTodoJsonParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaArtifact
@@ -514,7 +514,7 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     waitingKind = kind,
                     retryAtEpochMs = retryAt,
-                    kindTag = run.actions.firstOrNull()?.let { PrimaryUiLabels.actionOpLabelKo(it.op, it.label ?: it.decision) },
+                    kindTag = run.actions.firstOrNull()?.let(WorkActionMapper::label),
                     source = "작업",
                     projectId = project.id,
                     runId = run.run,
@@ -953,13 +953,7 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     sessionId = sessions.firstOrNull { (it.afRun ?: it.afRunCamel) == run.run }?.id,
                     headSha = headSha,
-                    actions = run.actions.mapIndexedNotNull { index, action ->
-                        if (action.op.isBlank()) {
-                            null
-                        } else {
-                            AfActionRef(index, action.op, PrimaryUiLabels.actionOpLabelKo(action.op, action.label ?: action.decision))
-                        }
-                    },
+                    actions = WorkActionMapper.map(run.actions),
                     parallelReview = ParallelReviewMapper.mapRunReview(
                         runId = run.run,
                         projectId = project.id,
@@ -967,6 +961,7 @@ object DeskMappers {
                         dto = run.review,
                         parallelReviewAvailable = parallelReviewAvailable,
                     ),
+                    stopReason = AttachStopReasonMapper.find(af, project.id, run.run),
                 )
             }
         }
@@ -1100,10 +1095,16 @@ object DeskMappers {
         val validatedSubagents = SubagentControlPolicy
             .validateControls(session.sessionId, subagentsById.values.toList())
             .toImmutableList()
+        val reportedTodo = sortedItems.asReversed().firstNotNullOfOrNull { entry ->
+            (entry.item as? JsonObject)
+                ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
+                ?.let(ReportedTodoJsonParser::parse)
+        }
         return ProjectSessionDetail(
             session = session,
             messages = messages,
             subagents = validatedSubagents,
+            reportedTodo = reportedTodo,
         )
     }
 
