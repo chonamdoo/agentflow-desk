@@ -1097,11 +1097,22 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
 }
 
 fn with_file_header(path: &str, change: &str, patch: String) -> String {
-    if patch.starts_with("diff --git ") {
-        return patch;
+    let (mut offset, mut old_header, mut plain_header) = (0, None, None);
+    for line in patch
+        .split_inclusive('\n')
+        .take_while(|line| !line.starts_with("@@"))
+    {
+        if line.starts_with("diff --git ") {
+            return patch;
+        }
+        if line.starts_with("+++ ") {
+            plain_header = plain_header.or(old_header);
+        }
+        old_header = line.starts_with("--- ").then_some(offset);
+        offset += line.len();
     }
     let mut out = format!("diff --git a/{path} b/{path}\n");
-    if !(patch.starts_with("--- ") && patch.contains("\n+++ ")) {
+    if plain_header.is_none() {
         let old = if change == "add" {
             "/dev/null".to_string()
         } else {
@@ -1114,10 +1125,11 @@ fn with_file_header(path: &str, change: &str, patch: String) -> String {
         };
         out.push_str(&format!("--- {old}\n+++ {new}\n"));
     }
-    if patch.is_empty() {
+    let body = &patch[plain_header.unwrap_or(0)..];
+    if body.is_empty() {
         out.pop();
     }
-    out.push_str(&patch);
+    out.push_str(body);
     out
 }
 
@@ -2937,6 +2949,13 @@ mod applied_diff_header_tests {
     fn recorded_patches_are_served_as_exactly_one_file_diff() {
         let hunk = "@@ -1 +1 @@\n-a\n+b\n";
         let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank = format!("\n{git}");
+        let index = format!("Index: x\n===\n{git}");
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank_plain = format!("\n{plain}");
+        let mail_plain =
+            format!("From 0123 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{plain}");
+        let mut wrong = Vec::new();
         for (action, path, patch, expected) in [
             (
                 "edit",
@@ -2972,19 +2991,21 @@ mod applied_diff_header_tests {
                     .to_string(),
             ),
             ("edit", "x", Some(git), git.to_string()),
-            (
-                "edit",
-                "x",
-                Some("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"),
-                git.to_string(),
-            ),
+            ("edit", "x", Some(plain), git.to_string()),
+            ("edit", "x", Some(&blank), blank.clone()),
+            ("edit", "x", Some(&index), index.clone()),
+            ("edit", "x", Some(&blank_plain), git.to_string()),
+            ("edit", "x", Some(&mail_plain), git.to_string()),
         ] {
             let mut record = json!({"path": path, "action": action, "state": "applied"});
             if let Some(patch) = patch {
                 record["patch"] = json!(patch);
             }
             let file = applied_diff_file(&record).expect("applied record");
-            assert_eq!(file["patch"], expected, "{action} {path}");
+            if file["patch"] != expected {
+                wrong.push((patch.map(str::to_owned), file["patch"].clone()));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
