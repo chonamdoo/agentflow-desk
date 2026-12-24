@@ -802,6 +802,7 @@ mod tests {
             let db_path = dir.join("agentflow.db");
             let migrations = af_desk_db::test_support::migrations_dir();
             let db = Arc::new(DeskDb::open(&db_path, Some(&migrations)).expect("db"));
+            let writer = DeskDb::open(&db_path, Some(&migrations)).expect("writer");
             let (session, _) = db
                 .create_session(
                     &json!({ "cwd": dir.display().to_string() }),
@@ -826,7 +827,6 @@ mod tests {
                     TurnOrigin::Host,
                 )
                 .expect("turn");
-            let writer = DeskDb::open(&db_path, Some(&migrations)).expect("writer");
             let sid = session.id.clone();
             let pending = finish_turn_while_threads_are_read(
                 &db,
