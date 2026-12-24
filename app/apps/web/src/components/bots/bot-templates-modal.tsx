@@ -518,10 +518,10 @@ export function BotTemplatesModal({
                         {myBot.routines.map((rt) => (
                           <ToneBadge
                             key={rt.routineId}
-                            tone={rt.precheckStatus === "paused" ? "idle" : "done"}
-                            glyph={rt.precheckStatus === "paused" ? "paused" : "done"}
+                            tone={rt.paused ? "idle" : "done"}
+                            glyph={rt.paused ? "paused" : "done"}
                           >
-                            {rt.name} · {rt.precheckStatus === "paused" ? "꺼짐" : "켜짐"}
+                            {rt.name} · {rt.paused ? "꺼짐" : "켜짐"}
                           </ToneBadge>
                         ))}
                       </div>

@@ -668,7 +668,7 @@ M7에서도 바뀌지 않는 것: 상태를 바꾸는 것은 af 동사뿐이다.
 
 이 표가 모델의 공정성 가정 F1(고장은 멈춘다)·F2(후속 호출이 한 번 온다)와 같다. 모델은 F2가 성립하지 않는 설정을 따로 돌려 반례가 나오는 것을 보인다(밖이라는 것의 확인). 안의 결함은 설계의 결함이고 전부 고친다. 밖의 경우는 "보이고, 명령 한 번으로 끝난다"가 수락 기준이다(`SPEC/M0.md` M0-9, X28 (c)).
 
-`model/src/bin/abort_model.rs`. 외부 의존성 없는 Rust 전수 탐색이다(`ADR-0019`는 저장소의 추적 `.py`를 0건으로 둔다). TLC는 이 환경에 없다. 실행은 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`이고, 걸리는 시간은 Rust 판으로 다시 재지 않았다 [미확인]. 출력은 `model/output.txt`다.
+`model/src/bin/abort_model.rs`. 외부 의존성 없는 Rust 전수 탐색이다(`ADR-0019`는 제품 Python을 금지하고, 추적 `.py`는 §2.1 허용 목록의 개발·시험용만 둔다). TLC는 이 환경에 없다. 실행은 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`이고, 걸리는 시간은 Rust 판으로 다시 재지 않았다 [미확인]. 출력은 `model/output.txt`다.
 
 **7판에서 모델에 넣은 것.** 6.1판의 두 리뷰가 "모델이 단순화한 바로 그 지점에서 명세가 깨진다"고 짚었다. 그 지점을 전부 모델에 넣고 변이로 남겼다.
 

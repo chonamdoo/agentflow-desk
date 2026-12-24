@@ -773,6 +773,9 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     await page.getByTestId("issue-detail-open-2001").click();
     await expect(page.getByTestId("issue-detail-dialog")).toBeVisible();
     await expect(page.getByTestId("issue-details")).toHaveAttribute("data-issue-number", "2001");
+    await expect(
+      page.getByTestId("issue-details").getByText("열림", { exact: true }),
+    ).toBeVisible();
     await closeDialogCleanly(page, "issue-detail-dialog");
     await page.getByTestId("github-search-clear").click();
     await expect(page.getByTestId("github-issue-row")).toHaveCount(50);
@@ -1046,8 +1049,8 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
       })
       .toEqual({ tab: "work", archived: null });
 
-    await page.getByTestId("sidebar-home").click();
-    await expect(page).toHaveURL(new RegExp(`^${origin}/?$`));
+    await page.getByTestId("sidebar-inbox").click();
+    await expect(page).toHaveURL(new RegExp(`^${origin}/inbox$`));
 
     await page.goBack();
     await expect(page.getByTestId("project-work-view")).toBeVisible({ timeout: 15_000 });
@@ -1266,6 +1269,13 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const afBeforeCount = readAfCalls().length;
     const ghBeforeCount = readGhCalls().length;
 
+    const withoutRun = await request.get(`${server.url}/api/snapshot`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    const body = await withoutRun.body();
+    await page.route("**/api/snapshot", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body }),
+    );
     seedAfBoard();
     await waitForProjection(true);
     await expect(page.getByTestId("af-run-detail-missing")).toBeVisible();
@@ -1276,6 +1286,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const retryResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
+    await page.unroute("**/api/snapshot");
     await page.getByTestId("af-run-detail-retry").click();
     expect((await retryResp).status()).toBe(200);
     expect(snapshotGets.length).toBeGreaterThan(beforeRetry);

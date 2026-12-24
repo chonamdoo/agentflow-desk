@@ -53,18 +53,18 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ProviderDirectory
 
-internal fun formatProviderDisplayName(provider: String, providerLabel: String? = null): String {
+internal fun formatProviderDisplayName(
+    provider: String,
+    providerLabel: String? = null,
+    providers: ProviderDirectory = ProviderDirectory(),
+): String {
     val fromServer = providerLabel?.trim()?.takeIf { it.isNotEmpty() }
     if (fromServer != null) {
         return fromServer
     }
-    return when (provider.trim().lowercase()) {
-        "claude", "claude-code" -> "Claude"
-        "codex" -> "Codex"
-        "agy", "antigravity" -> "Antigravity"
-        else -> provider.trim().ifEmpty { "기타" }
-    }
+    return if (provider.isBlank()) "기타" else providers.nameOf(provider)
 }
 
 internal fun formatEffortLabelKo(effort: String?): String =
@@ -91,14 +91,14 @@ internal fun formatEffortCaptionKo(effort: String?): String =
 
 internal fun groupModelsByProvider(
     models: List<ChatModelOption>,
+    providers: ProviderDirectory = ProviderDirectory(),
 ): List<Pair<String, List<ChatModelOption>>> {
-    val providerOrder = mapOf("claude" to 0, "codex" to 1, "agy" to 2)
     return models
         .groupBy { it.provider.trim().lowercase() }
         .entries
         .sortedWith(
             compareBy<Map.Entry<String, List<ChatModelOption>>> {
-                providerOrder[it.key] ?: Int.MAX_VALUE
+                providers.orderOf(it.key)
             }.thenBy { it.key },
         )
         .map { (provider, items) -> provider to items }
@@ -157,6 +157,7 @@ internal fun ChatModelPicker(
     showEffortChip: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
+    val providers = LocalProviderDirectory.current
     var open by remember(threadId) { mutableStateOf(false) }
     var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
     var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
@@ -168,7 +169,7 @@ internal fun ChatModelPicker(
         val displayLabel = if (!showEffortChip && selected != null && maxWidth < 180.dp) {
             val effortSuffix = selected.effort?.takeIf { it.isNotBlank() }?.let { " · ${formatEffortLabelKo(it)}" }
             val withoutEffort = if (effortSuffix != null) labelText.removeSuffix(effortSuffix).ifBlank { labelText } else labelText
-            val providerPrefix = "${formatProviderDisplayName(selected.provider, selected.providerLabel)} "
+            val providerPrefix = "${formatProviderDisplayName(selected.provider, selected.providerLabel, providers)} "
             if (withoutEffort.startsWith(providerPrefix, ignoreCase = true)) {
                 val remainder = withoutEffort.substring(providerPrefix.length).trim()
                 val versionBody = remainder.trimStart('v', 'V')
@@ -235,7 +236,7 @@ internal fun ChatModelPicker(
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 val currentResult = result
                 val choices = currentResult?.getOrNull().orEmpty()
-                val groupedChoices = remember(choices) { groupModelsByProvider(choices) }
+                val groupedChoices = remember(choices, providers) { groupModelsByProvider(choices, providers) }
                 val activeOption = remember(selected, choices) {
                     if (selected == null) {
                         null
@@ -346,6 +347,7 @@ internal fun ChatModelPicker(
                                 val groupTitle = formatProviderDisplayName(
                                     provider = provider,
                                     providerLabel = providerModels.firstOrNull()?.providerLabel,
+                                    providers = providers,
                                 )
                                 item(key = "header-$provider") {
                                     ProviderSectionHeader(
@@ -362,6 +364,7 @@ internal fun ChatModelPicker(
                                     val providerName = formatProviderDisplayName(
                                         provider = option.provider,
                                         providerLabel = option.providerLabel,
+                                        providers = providers,
                                     )
                                     val caption = when {
                                         isSelected && !selected?.effort.isNullOrBlank() ->
