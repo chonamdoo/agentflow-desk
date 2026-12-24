@@ -219,9 +219,8 @@ With no provider available at all, the review waits, and the item says until whe
 
 ### Retry
 
-New commits don't restart the checks after red CI or a protected area. Use **Retry**.
+New commits don't restart the checks after red CI or a protected area. The web screen shows no **Retry** button for an item that stopped because CI or a merge check failed.
 
-- **Retry** on a stopped item with an open pull request runs the merge checks again, then CI.
 - **Rebuild** starts over from the first step; the old pull request is closed once the new one is open. Without an open pull request, Retry rebuilds.
 - **Dismiss** marks failed work without a pull request as rejected.
 
