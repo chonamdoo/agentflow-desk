@@ -61,6 +61,8 @@ use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
 use crate::turn_files::FileEvidence;
 
+#[cfg(test)]
+pub(crate) use crate::cli_output::validate_codex_startup_timeouts;
 pub use crate::cli_output::{
     CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
@@ -69,12 +71,9 @@ pub(crate) use crate::cli_output::{
     MIN_PROGRESS_HEARTBEAT_INTERVAL, classify_cli_turn_error, codex_startup_timeout_duration,
     collect_rate_limits_from_value, effective_permission_policy, effective_tool_profile_for_policy,
     extract_claude_or_agy_tool_events, extract_codex_item_tool_event,
-    extract_preformatted_activity_events, format_auth_required_message,
-    format_context_full_message, format_unsupported_model_message, format_usage_limit_message,
+    extract_preformatted_activity_events, format_auth_required_message, format_usage_limit_message,
     inactivity_timeout_duration, parse_generic_rate_limits, push_activity_event,
-    summarize_tool_input, text_indicates_auth_error, text_indicates_context_full,
-    text_indicates_rate_limit, text_indicates_unsupported_model, upsert_rate_limit_entry,
-    validate_codex_startup_timeouts,
+    summarize_tool_input, text_indicates_rate_limit, upsert_rate_limit_entry,
 };
 pub use crate::cli_turn_types::{
     CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
@@ -244,7 +243,7 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
-    pub turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+    pub turn_wake: Option<crate::turn_wake::TurnWake>,
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -7847,7 +7846,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
+        crate::turn_git_checkpoint::ensure_baseline_git_checkpoint(
             &db,
             &realtime,
             &session,
@@ -9686,14 +9685,14 @@ pub fn spawn_session_turn_with_provenance(
                                 session.project_id.clone(),
                                 session.worktree_path.clone(),
                             );
-                            crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
-                            &db,
-                            &realtime,
-                            &session,
-                            Path::new(&preferred_cwd),
-                            Some(&turn_id),
-                        )
-                        .await;
+                            crate::turn_git_checkpoint::capture_git_checkpoint_for_turn(
+                                &db,
+                                &realtime,
+                                &session,
+                                Path::new(&preferred_cwd),
+                                Some(&turn_id),
+                            )
+                            .await;
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),
@@ -10035,7 +10034,7 @@ fn is_eligible_for_usage_limit_retry(
 struct UsageLimitRetry<'a> {
     failed_turn_id: &'a str,
     resets_at: Option<&'a str>,
-    turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+    turn_wake: Option<crate::turn_wake::TurnWake>,
     provenance: crate::policy_shadow::TurnProvenance,
 }
 

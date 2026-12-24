@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::agy_sandbox_support::agy_pm_sandbox_effective_support;
+#[cfg(test)]
+pub(crate) use crate::agy_sandbox_support::agy_pm_sandbox_support_for_opt_in_with;
 pub use crate::agy_sandbox_support::{
     AGY_PM_SANDBOX_OPT_IN_ENV, AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason,
     MACOS_SANDBOX_EXEC_BIN, agy_pm_sandbox_effective_support_with, agy_pm_sandbox_support_for_desk,
@@ -15,8 +17,7 @@ pub use crate::agy_sandbox_support::{
     probe_agy_pm_sandbox_support_with,
 };
 pub(crate) use crate::agy_sandbox_support::{
-    agy_pm_sandbox_support_for_opt_in, agy_pm_sandbox_support_for_opt_in_with,
-    agy_pm_sandbox_support_for_settings,
+    agy_pm_sandbox_support_for_opt_in, agy_pm_sandbox_support_for_settings,
 };
 
 pub const AGY_PM_SANDBOX_UNAVAILABLE_CODE: &str = "agy_pm_sandbox_unavailable";

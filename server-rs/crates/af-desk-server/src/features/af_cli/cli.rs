@@ -27,33 +27,36 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
+#[cfg(test)]
+use crate::af_exec::append_af_call_audit_with_limit;
 pub(crate) use crate::af_exec::resolve_af_launch_for_probe;
 pub use crate::af_exec::{
-    AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, default_af_timeout,
+    AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, ScopeExecRole, default_af_timeout,
     default_xdg_af_state_root_if_locked_from, invoke_af_with_env, is_publish_af_call,
     resolve_af_executable, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
+    role_scope_exec_argv,
 };
 use crate::af_exec::{
-    AfLaunch, append_af_call_audit, append_af_call_audit_with_limit,
-    default_xdg_af_state_root_if_locked, is_secret_start_refusal, read_effective_af_env,
-    read_env_var_opt, redact_error_message, resolve_af_launch,
+    AfLaunch, append_af_call_audit, default_xdg_af_state_root_if_locked, is_secret_start_refusal,
+    read_effective_af_env, read_env_var_opt, redact_error_message, resolve_af_launch,
     resolve_explicit_state_root_with_env, run_af_with_launch, verify_locked_executable,
 };
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{parse_json_body_opts, parse_json_body_or_empty_obj_opts};
 use crate::mobile_project_scope::ForeignOwners;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
+use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
 fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+    let body = match parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -145,7 +148,7 @@ pub async fn handle(
     }
 
     if path == "/af/diagnostics/toggle" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -165,7 +168,7 @@ pub async fn handle(
     }
 
     if path == "/af/diagnostics/render" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -190,7 +193,7 @@ pub async fn handle(
     }
 
     if path == "/af/diagnostics/compare" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -250,7 +253,7 @@ pub async fn handle(
                 | "tracking"
         )
     {
-        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        let body = match parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -268,7 +271,7 @@ pub async fn handle(
         && !op.is_empty()
         && !op.contains('/')
     {
-        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        let body = match parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -3434,64 +3437,6 @@ pub async fn desk_host_id_with_state_root(
     Some(id)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScopeExecRole {
-    Worker,
-    Pm,
-    Orchestrator,
-}
-
-impl ScopeExecRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Worker => "worker",
-            Self::Pm => "pm",
-            Self::Orchestrator => "orchestrator",
-        }
-    }
-}
-
-pub fn role_scope_exec_argv(
-    role: ScopeExecRole,
-    project: &str,
-    status_file: Option<&Path>,
-    argv: &[String],
-) -> Option<Vec<String>> {
-    if role == ScopeExecRole::Worker {
-        return None;
-    }
-    let bad_value =
-        |v: &str| v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control);
-    if bad_value(project) {
-        return None;
-    }
-    if status_file.is_some_and(|f| bad_value(&f.display().to_string())) {
-        return None;
-    }
-    let program = argv.first()?;
-    if program.trim().is_empty() || program.starts_with('-') {
-        return None;
-    }
-    let mut out: Vec<String> = [
-        "scope",
-        "exec",
-        "--role",
-        role.as_str(),
-        "--project",
-        project,
-    ]
-    .into_iter()
-    .map(ToString::to_string)
-    .collect();
-    if let Some(status_file) = status_file {
-        out.push("--status-file".to_string());
-        out.push(status_file.display().to_string());
-    }
-    out.push("--".to_string());
-    out.extend(argv.iter().cloned());
-    Some(out)
-}
-
 pub fn scope_exec_argv(
     run: &str,
     task: Option<&str>,
@@ -5846,7 +5791,7 @@ mod tests {
         }
 
         std::fs::remove_file(&active).expect("simulate crash right after rotation rename");
-        super::AF_CALLS_LOG_STATE
+        crate::af_exec::AF_CALLS_LOG_STATE
             .get()
             .expect("audit cache initialized")
             .lock()
@@ -5901,7 +5846,7 @@ mod tests {
         );
         assert_eq!(
             super::default_af_timeout(super::AfCallKind::Read, &ok.0),
-            super::AF_READ_TIMEOUT
+            crate::af_exec::AF_READ_TIMEOUT
         );
 
         for bad in [

@@ -27,21 +27,21 @@ use tokio::task::JoinHandle;
 #[cfg(test)]
 use uuid::Uuid;
 
+use crate::af_exec::{AfCallKind, AfInvokeOptions};
 pub use crate::mcp_http::{
     BoxBackendFuture, READONLY_BRIEF_TOKEN_ENV_VAR, ReadOnlyMcpCallRecord, SourceStatus,
     TempMcpConfigFile,
 };
 pub(crate) use crate::mcp_http::{
-    LATEST_PROTOCOL_VERSION, MAX_CONCURRENT_CONNECTIONS, MAX_REQUEST_BODY_BYTES, MCP_PATH,
-    McpResponse, PROTOCOL_VERSIONS, accept_connections, handle_mcp_request, is_loopback_host,
-    status_response,
+    LATEST_PROTOCOL_VERSION, MCP_PATH, McpResponse, PROTOCOL_VERSIONS, accept_connections,
+    handle_mcp_request, status_response,
 };
 use crate::orchestration::pm_mcp::SharedReadBudget;
 use crate::providers::{
     ReadOnlyMcpAttachment, SkillTransport, SupportedProvider, TurnExecutionEvidenceSink,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
+use crate::routes_batch2::af_cli::invoke_af_with_options;
 use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
 
 /// Canonical MCP server name for the per-turn read-only project brief server.

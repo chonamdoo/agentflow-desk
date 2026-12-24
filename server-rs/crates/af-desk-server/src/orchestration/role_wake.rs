@@ -9,14 +9,7 @@ use crate::routes_batch1::run_db;
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
 
-/// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnWake {
-    pub grant: WakeGrant,
-    pub user_turn_id: String,
-}
-
-pub use crate::turn_wake::{RoleTarget, WakeProvenance};
+pub use crate::turn_wake::{RoleTarget, TurnWake, WakeGrant, WakeProvenance};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeOrigin<'a> {
@@ -28,70 +21,6 @@ pub enum WakeOrigin<'a> {
     SharedTurn {
         binding_id: &'a str,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WakeGrant {
-    home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
-    target: RoleTarget,
-    provenance: WakeProvenance,
-    estop_epoch: i64,
-    binding_id: Option<String>,
-    pending_consume: Option<String>,
-    turn_index: i64,
-    may_start_sessions: bool,
-}
-
-impl WakeGrant {
-    pub fn target(&self) -> &RoleTarget {
-        &self.target
-    }
-
-    pub fn provenance(&self) -> WakeProvenance {
-        self.provenance
-    }
-
-    pub fn estop_epoch(&self) -> i64 {
-        self.estop_epoch
-    }
-
-    pub fn binding_id(&self) -> Option<&str> {
-        self.binding_id.as_deref()
-    }
-
-    pub fn turn_index(&self) -> i64 {
-        self.turn_index
-    }
-
-    pub fn may_start_sessions(&self) -> bool {
-        self.may_start_sessions
-    }
-
-    pub fn user_turn_id<'a>(&'a self, local_turn: &'a str) -> &'a str {
-        self.home_relay
-            .as_ref()
-            .map_or(local_turn, |relay| &relay.home_turn)
-    }
-
-    pub fn turn_guard(&self) -> RoleTurnGuard {
-        RoleTurnGuard {
-            home_relay: self.home_relay.clone(),
-            estop_epoch: self.estop_epoch,
-            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({
-            "role": self.target.role(),
-            "projectId": self.target.project_id(),
-            "provenance": self.provenance.as_str(),
-            "estopEpoch": self.estop_epoch,
-            "bindingId": self.binding_id,
-            "turnIndex": self.turn_index,
-            "mayStartSessions": self.may_start_sessions,
-        })
-    }
 }
 
 fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Result<i64, DbError> {

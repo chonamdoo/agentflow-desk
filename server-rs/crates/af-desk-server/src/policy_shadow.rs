@@ -2266,7 +2266,7 @@ fn resolve_unattended_automation_stop_flags_inner(
             .unwrap_or(true),
         None => match db.get_automation(&auto_id) {
             Ok(auto) => {
-                match crate::automation_engine::resolve_effective_project_id(db, &auto, None) {
+                match crate::automation_scope::resolve_effective_project_id(db, &auto, None) {
                     Some(pid) => db
                         .is_automation_project_paused(&auto_id, &pid)
                         .unwrap_or(true),

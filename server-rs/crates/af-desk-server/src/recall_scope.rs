@@ -1,8 +1,38 @@
 use af_desk_db::{DbError, DeskDb};
+use bytes::Bytes;
 use http::StatusCode;
+use http_body_util::Full;
+use hyper::Response;
 
-use crate::conversation_recall::RecallError;
+use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, unavailable_response};
 use crate::features::read_api::registry::Registry;
+use crate::routes_wave0::json_error_opts;
+
+#[derive(Debug, Clone)]
+pub struct RecallError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub capability: Option<(Capability, Reason)>,
+}
+
+impl RecallError {
+    pub fn capability(capability: Capability, reason: Reason) -> Self {
+        Self {
+            status: crate::capability::reason_status(reason),
+            code: CAPABILITY_UNAVAILABLE_CODE,
+            message: "This feature is turned off.".to_string(),
+            capability: Some((capability, reason)),
+        }
+    }
+
+    pub fn into_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+        if let Some((capability, reason)) = self.capability {
+            return unavailable_response(capability, reason, csp_host, skip_csp);
+        }
+        json_error_opts(self.status, self.code, &self.message, csp_host, skip_csp)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecallProjectScope {

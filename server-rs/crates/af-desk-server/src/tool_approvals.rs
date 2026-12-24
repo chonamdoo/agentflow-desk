@@ -21,8 +21,9 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::db_error_response_opts;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
@@ -1526,7 +1527,6 @@ pub async fn handle_route(
     trimmed: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     if *method == Method::GET && trimmed == "/tool-approvals" {
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
@@ -1561,7 +1561,7 @@ pub async fn handle_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
         });
     }
 
@@ -1618,7 +1618,7 @@ pub async fn handle_route(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
             });
         }
         if *method == Method::POST
@@ -1648,7 +1648,6 @@ async fn handle_decision(
     approval_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
@@ -1702,7 +1701,7 @@ async fn handle_decision(
                 &format!("Tool approval {approval_id} not found"),
             );
         }
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
     if let Some(sid) = expected_session_id
         && existing.session_id != sid
@@ -1767,7 +1766,7 @@ async fn handle_decision(
     .await
     {
         Ok(updated) => updated,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;

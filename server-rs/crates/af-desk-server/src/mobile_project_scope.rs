@@ -1864,7 +1864,7 @@ pub(crate) fn keep_automation_in_scope(
     automation: &mut Value,
 ) -> Result<(), DbError> {
     if !scope.is_restricted()
-        || !crate::automation_engine::runs_in_every_project(&automation["target"])
+        || !crate::automation_scope::runs_in_every_project(&automation["target"])
     {
         return Ok(());
     }

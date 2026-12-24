@@ -18,18 +18,19 @@ use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
 
-const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 const AF_CALLS_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-struct AfAuditLogState {
+pub(crate) struct AfAuditLogState {
     last_seq: u64,
     last_len: u64,
 }
 
-static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
+pub(crate) static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfCallKind {
@@ -858,4 +859,62 @@ pub(crate) fn redact_error_message(
         Some(cred) => cred.redact(&message),
         None => message,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeExecRole {
+    Worker,
+    Pm,
+    Orchestrator,
+}
+
+impl ScopeExecRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Pm => "pm",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+}
+
+pub fn role_scope_exec_argv(
+    role: ScopeExecRole,
+    project: &str,
+    status_file: Option<&Path>,
+    argv: &[String],
+) -> Option<Vec<String>> {
+    if role == ScopeExecRole::Worker {
+        return None;
+    }
+    let bad_value =
+        |v: &str| v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control);
+    if bad_value(project) {
+        return None;
+    }
+    if status_file.is_some_and(|f| bad_value(&f.display().to_string())) {
+        return None;
+    }
+    let program = argv.first()?;
+    if program.trim().is_empty() || program.starts_with('-') {
+        return None;
+    }
+    let mut out: Vec<String> = [
+        "scope",
+        "exec",
+        "--role",
+        role.as_str(),
+        "--project",
+        project,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    if let Some(status_file) = status_file {
+        out.push("--status-file".to_string());
+        out.push(status_file.display().to_string());
+    }
+    out.push("--".to_string());
+    out.extend(argv.iter().cloned());
+    Some(out)
 }

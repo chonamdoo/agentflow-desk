@@ -4205,7 +4205,12 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
     ProbeCtx::new(Some(&*state.computer_use))
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(state.qa_browser.as_deref())
-        .with_live_browser(state.live_browser.as_deref())
+        .with_live_browser_available(
+            state
+                .live_browser
+                .as_deref()
+                .is_some_and(LiveBrowserManager::has_browser_binary),
+        )
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )

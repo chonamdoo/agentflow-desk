@@ -20,10 +20,12 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+#[cfg(all(unix, test))]
+pub(crate) use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
-pub(crate) use crate::process_group::{ProcessGroupGuard, reap_child_process_group};
 #[cfg(unix)]
-pub(crate) use crate::process_group::{is_process_group_alive, reap_process_group_async};
+pub(crate) use crate::process_group::reap_process_group_async;
+pub(crate) use crate::process_group::{ProcessGroupGuard, reap_child_process_group};
 #[cfg(unix)]
 use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;

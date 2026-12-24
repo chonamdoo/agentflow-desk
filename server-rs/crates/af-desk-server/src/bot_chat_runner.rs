@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 
 use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
+use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
 use crate::providers::claude::ingest_claude_value;
@@ -41,7 +42,6 @@ use crate::providers::{
     ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
-use crate::room_runner::ROOM_RESPONSE_GUIDANCE;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 #[cfg(any(test, feature = "test-support"))]
@@ -55,7 +55,9 @@ use crate::session_runner::{
     resolve_agy_env_for_session,
 };
 use crate::turn_files::FileEvidence;
-use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed_cwd};
+#[cfg(test)]
+use crate::workspace_isolation::classify_executed_cwd;
+use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
@@ -2443,8 +2445,8 @@ pub fn build_bot_pass_invocation(
 #[cfg(test)]
 use crate::bot_shared::is_supported_isolated_provider;
 pub(crate) use crate::bot_shared::{
-    ResolvedAccountRuntimeEnv, resolve_account_runtime_env,
-    resolve_account_runtime_env_with_generation, resolve_vault_secret_str,
+    resolve_account_runtime_env, resolve_account_runtime_env_with_generation,
+    resolve_vault_secret_str,
 };
 
 struct BotCliSpec<'a> {

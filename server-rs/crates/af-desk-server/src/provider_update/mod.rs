@@ -36,10 +36,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, default_xdg_af_state_root_if_locked_from, invoke_af_with_env,
-    invoke_af_with_options, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
+use crate::af_exec::{
+    AfCallKind, AfInvokeError, AfInvokeOptions, default_xdg_af_state_root_if_locked_from,
+    invoke_af_with_env, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
 };
+use crate::features::af_cli::cli::invoke_af_with_options;
 pub use crate::provider_update::lookup::{
     DEFAULT_LOOKUP_FAILURE_BACKOFF_BASE_MS, DEFAULT_LOOKUP_FAILURE_BACKOFF_MAX_MS,
     DEFAULT_LOOKUP_SUCCESS_TTL_MS, LatestVersionSnapshot, LookupCacheConfig, LookupCacheKey,
@@ -3119,7 +3120,7 @@ async fn probe_update_version_checked(bin: &Path, probe_env: &SetupProbeEnv) -> 
 fn resolve_af_installed_state(
     data_dir: &Path,
     probe_env: &SetupProbeEnv,
-) -> Result<PathBuf, crate::features::af_cli::cli::AfInvokeError> {
+) -> Result<PathBuf, AfInvokeError> {
     if !probe_env.use_enriched_home_dirs {
         let home_str = probe_env.home.to_string_lossy();
         let fallback_sr = if fs::symlink_metadata(data_dir.join("tools.lock.json")).is_err() {

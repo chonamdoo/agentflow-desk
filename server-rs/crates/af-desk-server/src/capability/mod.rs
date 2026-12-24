@@ -24,7 +24,6 @@ use hyper::Response;
 #[cfg(any(test, feature = "test-support"))]
 use serde_json::Value;
 
-use crate::features::browser_live::LiveBrowserManager;
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
@@ -146,7 +145,7 @@ pub struct ProbeCtx<'a> {
     settings: Option<&'a serde_json::Value>,
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
-    live_browser: Option<&'a LiveBrowserManager>,
+    live_browser_available: bool,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
@@ -164,7 +163,7 @@ impl<'a> ProbeCtx<'a> {
             settings: None,
             computer_use,
             qa_browser: None,
-            live_browser: None,
+            live_browser_available: false,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
             personal_connector_read: None,
@@ -202,9 +201,9 @@ impl<'a> ProbeCtx<'a> {
         Self { qa_browser, ..self }
     }
 
-    pub(crate) fn with_live_browser(self, live_browser: Option<&'a LiveBrowserManager>) -> Self {
+    pub(crate) fn with_live_browser_available(self, available: bool) -> Self {
         Self {
-            live_browser,
+            live_browser_available: available,
             ..self
         }
     }
@@ -312,10 +311,7 @@ fn missing_dependency(_: &ProbeCtx<'_>) -> State {
 }
 
 fn live_browser_available(probe: &ProbeCtx<'_>) -> State {
-    if probe
-        .live_browser
-        .is_some_and(LiveBrowserManager::has_browser_binary)
-    {
+    if probe.live_browser_available {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)

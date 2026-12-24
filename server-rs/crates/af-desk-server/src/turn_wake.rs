@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use crate::features::af_cli::cli::{
-    ScopeExecRole, resolve_af_executable_with_default_xdg, role_scope_exec_argv,
-};
+use af_desk_db::pm_swarm::RoleTurnGuard;
+use serde_json::{Value, json};
+
+use crate::af_exec::{ScopeExecRole, resolve_af_executable_with_default_xdg, role_scope_exec_argv};
 use crate::providers::TurnTransport;
 use crate::providers::drivers::ProviderCli;
 
@@ -55,6 +56,76 @@ impl WakeProvenance {
             Self::TransitionNotice => "transition_notice",
             Self::Relay => "relay",
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnWake {
+    pub grant: WakeGrant,
+    pub user_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeGrant {
+    pub(crate) home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
+    pub(crate) target: RoleTarget,
+    pub(crate) provenance: WakeProvenance,
+    pub(crate) estop_epoch: i64,
+    pub(crate) binding_id: Option<String>,
+    pub(crate) pending_consume: Option<String>,
+    pub(crate) turn_index: i64,
+    pub(crate) may_start_sessions: bool,
+}
+
+impl WakeGrant {
+    pub fn target(&self) -> &RoleTarget {
+        &self.target
+    }
+
+    pub fn provenance(&self) -> WakeProvenance {
+        self.provenance
+    }
+
+    pub fn estop_epoch(&self) -> i64 {
+        self.estop_epoch
+    }
+
+    pub fn binding_id(&self) -> Option<&str> {
+        self.binding_id.as_deref()
+    }
+
+    pub fn turn_index(&self) -> i64 {
+        self.turn_index
+    }
+
+    pub fn may_start_sessions(&self) -> bool {
+        self.may_start_sessions
+    }
+
+    pub fn user_turn_id<'a>(&'a self, local_turn: &'a str) -> &'a str {
+        self.home_relay
+            .as_ref()
+            .map_or(local_turn, |relay| &relay.home_turn)
+    }
+
+    pub fn turn_guard(&self) -> RoleTurnGuard {
+        RoleTurnGuard {
+            home_relay: self.home_relay.clone(),
+            estop_epoch: self.estop_epoch,
+            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "role": self.target.role(),
+            "projectId": self.target.project_id(),
+            "provenance": self.provenance.as_str(),
+            "estopEpoch": self.estop_epoch,
+            "bindingId": self.binding_id,
+            "turnIndex": self.turn_index,
+            "mayStartSessions": self.may_start_sessions,
+        })
     }
 }
 
