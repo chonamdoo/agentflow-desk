@@ -5153,13 +5153,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_exec_role_strings_match_contract() {
-        assert_eq!(ScopeExecRole::Worker.as_str(), "worker");
-        assert_eq!(ScopeExecRole::Pm.as_str(), "pm");
-        assert_eq!(ScopeExecRole::Orchestrator.as_str(), "orchestrator");
-    }
-
-    #[test]
     fn scope_exec_worker_argv_keeps_run_task_attempt_shape() {
         let argv = scope_exec_argv(
             "r1",

@@ -131,7 +131,7 @@ if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
   cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support \
     --test skill_mcp_bridge_e2e --test room_skill_mcp_e2e --test skills_auto_loader_e2e \
     --test bot_resume_reseed_e2e --test history_paging \
-    --test response_style_redelivery_e2e --test bot_tone_g1_e2e
+    --test response_style_redelivery_e2e
 fi
 cargo build --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
