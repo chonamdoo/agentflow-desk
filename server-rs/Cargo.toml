@@ -15,6 +15,7 @@ members = [
     "crates/af-tamper-verdict",
     "crates/af-skills-mcp",
     "crates/af-skills-sync",
+    "crates/af-desk-core",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -49,6 +50,10 @@ strip = "symbols"
 panic = "unwind"
 
 [profile.release.package.af-desk-server]
+opt-level = "z"
+strip = "symbols"
+
+[profile.release.package.af-desk-core]
 opt-level = "z"
 strip = "symbols"
 

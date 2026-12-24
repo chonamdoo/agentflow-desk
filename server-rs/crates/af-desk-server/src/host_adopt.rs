@@ -1752,7 +1752,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-pub(crate) fn sanitize_and_verify_restored_desk_db(
+pub fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,

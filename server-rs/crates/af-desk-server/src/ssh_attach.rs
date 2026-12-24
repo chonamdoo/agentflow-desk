@@ -525,7 +525,7 @@ impl SshAttachManager {
         matched
     }
 
-    pub(crate) fn session_subscription(
+    pub fn session_subscription(
         &self,
         session_id: &str,
     ) -> Option<crate::auth::SessionSubscription> {
