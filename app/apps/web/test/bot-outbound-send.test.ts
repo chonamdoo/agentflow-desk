@@ -33,6 +33,14 @@ const refusal = (status: number, code: string, message = code): Answer => ({
   status,
   body: { error: { code, message } },
 });
+const reported = (
+  state: string,
+  message: string,
+  status = 502,
+  code = "delivery_failed",
+): Answer => ({ status, body: { error: { code, message }, delivery: { state } } });
+const handled = (state: string) =>
+  reported(state, "already handled", 409, "approval_already_consumed");
 const accepted: Record<string, Answer> = {
   [ISSUE]: { status: 201, body: { ok: true, ticket: { ticketId: "t1", mac: "m" } } },
   [DISPATCH]: { body: { ok: true, status: "approved" } },
@@ -100,6 +108,15 @@ describe("approving a message a bot wants to send", () => {
     [refusal(404, "connector_not_found"), "rejected"],
     [refusal(502, "delivery_failed", "Upstream returned HTTP 403"), "rejected"],
     [refusal(502, "delivery_failed", "slack API rejected credentials: x"), "rejected"],
+    [refusal(502, "delivery_failed", "slack API error: channel_not_found"), "unconfirmed"],
+    [reported("not_sent", "slack API error: channel_not_found"), "rejected"],
+    [reported("not_sent", "slack API rejected the login: invalid_auth"), "rejected"],
+    [reported("not_sent", "threads could not prepare the post"), "rejected"],
+    [reported("unknown", "Upstream returned HTTP 408"), "unconfirmed"],
+    [reported("partly_sent", "Upstream returned HTTP 403"), "unconfirmed"],
+    [handled("not_sent"), "rejected"],
+    [handled("unknown"), "unconfirmed"],
+    [handled("sent"), "closed"],
     [refusal(502, "delivery_failed", "Upstream returned HTTP 504"), "unconfirmed"],
     [refusal(502, "delivery_failed"), "unconfirmed"],
     [refusal(502, "upstream_resolve_failed"), "rejected"],

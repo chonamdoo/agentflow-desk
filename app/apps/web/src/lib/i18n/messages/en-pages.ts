@@ -143,6 +143,19 @@ export const enPages = {
   "role.swarmMissingTask":
     "This older plan has no task description. Reject it and request a new plan.",
   "role.swarmReview": "Review proposed workers",
+  "role.swarmWorkflow": "Workflow: {label}",
+  "role.swarmWorkflowReport": "Ends with a report",
+  "role.swarmWorkflowPr": "Ends with a PR",
+  "role.swarmWorkflowChanged":
+    "The workflow was changed or removed after this plan was made, so nothing was started. Ask the PM for a new plan.",
+  "role.swarmWorkflowNotShown":
+    "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
+  "role.swarmWorkflowNotFound":
+    "The workflow in this plan could not be found. Ask the PM for a new plan.",
+  "role.swarmWorkflowInvalid":
+    "The workflow in this plan cannot be used right now. Check the details, then ask the PM for a new plan.",
+  "role.swarmWorkflowNeedsManaged":
+    "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
   "role.swarmApprove": "Approve and start",
   "role.swarmReject": "Reject",
   "role.swarmLoadError": "Could not load proposed workers",
@@ -1020,6 +1033,38 @@ export const enPages = {
   "setup.claudeSupportRetry": "Retry",
   "setup.claudeSupportInstallNow": "Install now",
   "bots.roomAudienceLabel": "Visible to: {members}",
+  "bots.helpers.title": "Helpers",
+  "bots.helpers.loading": "Loading helper settings…",
+  "bots.helpers.loadFailed": "Could not load helper settings.",
+  "bots.helpers.saveFailed": "Could not save helper settings.",
+  "bots.helpers.split": "Split work with helpers",
+  "bots.helpers.offHint": "The bot works alone.",
+  "bots.helpers.onHint":
+    "The bot hands off parts of the work when needed. This uses more of your limits.",
+  "bots.helpers.auto": "Auto",
+  "bots.helpers.manual": "Choose",
+  "bots.helpers.off": "Off",
+  "bots.helpers.atOnce": "At once",
+  "bots.helpers.count": "{n}",
+  "bots.helpers.accountDefaultModel": "Account default model",
+  "bots.helpers.add": "Choose a helper",
+  "bots.helpers.remove": "Remove helper {n}",
+  "bots.helpers.manualEmpty": "Choose a helper to split work.",
+  "bots.helpers.autoChosen": "Work goes to the {n} helpers listed under Choose.",
+  "bots.helpers.autoReady": "Work is split across {n} of your registered accounts.",
+  "bots.helpers.autoShort":
+    "Auto needs at least 2 active accounts in Settings that support automatic splitting. You have {n}. Choose works with fewer.",
+  "bots.helpers.accountGone": "This account or provider is off or removed, so no work goes to it",
+  "bots.helpers.changedElsewhere":
+    "These settings changed somewhere else, so they were loaded again. Check them and choose again.",
+  "bots.helpers.ownerOnly":
+    "Other people can message this bot in a connected channel. Limit the channel to yourself, then save again.",
+  "bots.helpers.corrupt": "The saved helper settings can't be read. Reset them to choose again.",
+  "bots.helpers.pickAgain": "Pick another model.",
+  "bots.helpers.providerUnverified":
+    "This screen cannot check this provider. The saved setting stays as it is",
+  "bots.helpers.accountsFailed": "Could not load your accounts.",
+  "bots.helpers.reset": "Reset",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",
   "bots.routing.loadError": "Could not load routing configuration",

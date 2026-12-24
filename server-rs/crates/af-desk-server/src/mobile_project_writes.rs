@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use af_desk_db::{BotOwned, DbError, DeskDb};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use serde_json::Value;
 
 use crate::approved_recall::RecallProjectScope;
@@ -13,6 +13,7 @@ use crate::mobile_project_scope::{
     Binding, OwnerKind, automation_binding, automation_run_binding, bot_in_scope, found,
     inbox_item_in_scope, project_binding, session_in_scope,
 };
+use crate::phone_send::is_send_execute;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
@@ -406,10 +407,11 @@ fn field_checked_by_handler(path: &str, body: &Value) -> Option<&'static str> {
 }
 
 fn handler_checks_named_owners(path: &str) -> bool {
-    ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
-        .into_iter()
-        .filter_map(|prefix| path.strip_prefix(prefix))
-        .any(|rest| rest.is_empty() || rest.starts_with('/'))
+    is_send_execute(&Method::POST, path)
+        || ["/api/af", "/api/recall", "/api/qa", "/api/inbox"]
+            .into_iter()
+            .filter_map(|prefix| path.strip_prefix(prefix))
+            .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub(crate) fn foreign_write_refusal(
@@ -523,6 +525,8 @@ mod tests {
             ("/api/recall/memories", true),
             ("/api/qa/requests", true),
             ("/api/inbox/ack", true),
+            ("/api/connectors/slack-1/send-execute", true),
+            ("/api/connectors/slack-1/send-request", false),
             ("/api/afterwards", false),
             ("/api/sessions", false),
             ("/api/projects/order", false),
