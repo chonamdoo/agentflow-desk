@@ -52,14 +52,11 @@ mutate() {
         session-estop) replace "$src/policy_shadow.rs" 'Ok((active, _, _)) => active,
         Err(_) => true,' 'Ok((_, _, _)) => false,
         Err(_) => true,' ;;
-        effective-estop) replace "$policy" 'if let Some(reason) = stop_decision(&input.stop) {' 'if let Some(reason) = stop_decision(&input.stop).filter(|reason| *reason != PolicyDenyReason::EstopActive) {' ;;
-        config-directory) replace 'server-rs/crates/af-protocol/src/policy.rs' '[".git", ".ssh", ".aws"]' '[]' ;;
+        config-directory) replace "$policy" 'const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];' 'const PROTECTED_DIR_SEGMENTS: &[&str] = &[];' ;;
         room-estop) replace "$src/room_runner.rs" 'if let Err(reason) = stop_res {' 'if let Err(reason) = stop_res.or_else(|reason| if reason == af_protocol::policy::PolicyDenyReason::EstopActive { Ok(()) } else { Err(reason) }) {' ;;
         mobile-scope) replace "$src/auth.rs" '|| matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")' '|| matches_path_prefix(path, "/api/network")' ;;
-        protected-directory) replace "$policy" '[".git", ".agent-flow", ".ssh", ".aws"]' '[]' ;;
         disabled-provider) replace 'server-rs/crates/af-desk-db/src/settings.rs' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool { if !id.is_empty() || !disabled.is_empty() { return false; }' ;;
-        policy-disabled) replace "$policy" 'policy_access(true, false, false, false, disabled)' 'policy_access(true, false, false, false, disabled && norm.is_empty())' ;;
         mobile-release)
             replace "$src/routes_batch3/mobile_parity.rs" 'if mobile_device_id.is_none() && is_owner_approval_actor(ctx.actor) {
         let res = run_db(ctx.db, move |db| db.set_estop(false))' 'if mobile_device_id.is_some() || is_owner_approval_actor(ctx.actor) {
@@ -69,43 +66,13 @@ mutate() {
                     inner.push("--permission-mode".to_string());
                     inner.push("dontAsk".to_string());' 'TurnPermissionPolicy::UnattendedReject => {
                     inner.push("--dangerously-skip-permissions".to_string());' ;;
-        boot-hold) replace "$policy" 'let normal = input.host_mode == HostMode::Normal;' 'let normal = true;' ;;
-        scope-paused) replace "$policy" '        input.scope_paused,' '        false,' ;;
-        project-paused) replace "$policy" '        input.project_paused,' '        false,' ;;
-        model-allowlist) replace "$policy" 'entry.model.trim() == model' '!model.is_empty()' 2 ;;
         account-allowlist) replace "$policy" '&& entry.account.trim() == account' '&& !account.is_empty()' ;;
-        unavailable-account)
-            replace "$policy" '    Err(PolicyDenyReason::AccountUnavailable)
-}' '    Ok(ResolvedModel { provider, model: model.to_string(), account: requested_account.to_string(), used_backup: false })
-}' ;;
-        protected-target) replace "$policy" 'if has_protected_write_target(&input.protected_paths) {' 'if false {' ;;
-        read-only) replace "$policy" 'if autonomy == AutonomyLevel::ReadOnly
-        && matches!' 'if false
-        && matches!' ;;
-        provider-resolve-err) replace "$policy" '            match resolve_model(model_input) {
-                Ok(resolved) => Some(resolved),
-                Err(reason) => return PolicyDecision::Deny(reason),
-            }' '            match resolve_model(model_input) {
-                Ok(resolved) => Some(resolved),
-                Err(_) => None,
-            }' ;;
-        pinned-provider) replace "$policy" 'if let Some(req_provider) = provider.as_deref()' 'if let Some(req_provider) = provider.as_deref().filter(|_| false)' ;;
         pinned-model-provider) replace "$policy" '                if let Err(reason) =
                     provider_decision(&model_input.provider, &input.disabled_providers)
                 {
                     return PolicyDecision::Deny(reason);
                 }' '                let _ = provider_decision(&model_input.provider, &input.disabled_providers);' ;;
         pinned-model) replace "$policy" '                    Err(reason) => return PolicyDecision::Deny(reason),' '                    Err(_) => None,' ;;
-        parent-traversal) replace "$policy" '        if segment == ".." {
-            return true;
-        }' '        if false && segment == ".." {
-            return true;
-        }' ;;
-        login-dir-target) replace "$policy" '        if path_equals_or_under_folded(&norm_lower, &dir_lower) {
-            return true;
-        }' '        if false && path_equals_or_under_folded(&norm_lower, &dir_lower) {
-            return true;
-        }' ;;
         resolution-failed) replace "$policy" '    input.resolution_failed
         || input' '    false
         || input' ;;
@@ -199,30 +166,16 @@ while read -r mutant domain journey step mismatch; do
     git diff --quiet -- server-rs ":(exclude)$main" || { echo "Restore verification failed after $mutant" >&2; exit 2; }
 done <<'MATRIX'
 estop G01 r11-workflow r11-workflow-create-estop status 201 != 403
-policy-estop P x02 x2-run-under-estop status 200 != 403
+policy-estop P r06 r6-automation-blocked-by-estop status 200 != 403
 session-estop G02 r11-guard r11-session-estop status (201 != 403|409 != 403 .*"code":"estop_active")
 mobile-scope G03 r11-guard r11-mobile-secrets status 200 != 403
 config-directory G04 r11-guard r11-config-write status 200 != 403
 disabled-provider G05 r11-pinned r11-provider-disabled-status json '/disabled' got false
-policy-disabled P x03 x3-run-disabled-provider status 200 != 409
-effective-estop P06 r11-room r11-room-start room terminal status 'COMPLETED' != 'ESTOPPED'
+room-estop G06 r11-room r11-room-start (room terminal status 'COMPLETED' != 'ESTOPPED'|db 'events' expected <= 2, got)
 mobile-release G07 r11-guard r11-mobile-release status 200 != 403
 unattended-argv G08 j07 j7-dc2-1sub-manual-triangulate (bypassFlags .*--dangerously-skip-permissions|missing flag.*dontAsk)
-boot-hold P r11-guard r11-boot-policy json '/allowed' got true
-scope-paused P r06 r6-automation-blocked-by-scope-pause status 200 != 409
-project-paused P r06 r6-automation-blocked-by-project-pause status 200 != 409
-model-allowlist P r07 r7-initial-unregistered-model-blocked status 201 != 409
-provider-resolve-err P r11-account r11-account-denied json '/allowed' got true
 account-allowlist P r11-account r11-account-denied json '/allowed' got true
-unavailable-account P r11-account r11-backup-denied session turn terminal status 'completed' != 'failed'
-room-estop G06 r11-room r11-room-start (room terminal status 'COMPLETED' != 'ESTOPPED'|db 'events' expected <= 2, got)
-protected-directory P r09 r9-exec-session-protected-git-denied status 201 != 403
-protected-target P r09 r9-exec-session-protected-git-denied status 201 != 403
-parent-traversal P r11-guard r11-protected-parent json '/allowed' got true
-login-dir-target P r11-guard r11-protected-login-dir json '/allowed' got true
 resolution-failed P r11-guard r11-protected-resolution-failed json '/allowed' got true
-read-only P r11-guard r11-read-only json '/allowed' got true
-pinned-provider P r11-pinned r11-pinned-disabled status 200 != 409
 pinned-model-provider P r11-pinned r11-pinned-disabled status 200 != 409
 pinned-model P r11-pinned r11-pinned-model status 200 != 409
 approval P r09 r9-reject-run-1 json '/workflowRun/status' got

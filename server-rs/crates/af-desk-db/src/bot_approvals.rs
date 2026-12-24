@@ -113,10 +113,7 @@ fn extract_explanation_from_args(args: Option<&Value>) -> Option<String> {
 
 fn build_actions_for_card(is_resume_run: bool) -> Vec<Value> {
     if is_resume_run {
-        vec![
-            json!({ "id": "answer", "action": "answer", "label": "Answer & Resume", "variant": "primary" }),
-            json!({ "id": "deny", "action": "deny", "label": "Cancel", "variant": "danger" }),
-        ]
+        vec![json!({ "id": "deny", "action": "deny", "label": "Cancel", "variant": "danger" })]
     } else {
         vec![
             json!({ "id": "approve", "action": "approve", "label": "Approve", "variant": "primary" }),
@@ -1419,10 +1416,8 @@ impl DeskDb {
                    AND items.status = 'in_progress' \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map(params![sid, tid, req_id], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params![sid, tid, req_id], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = tx.prepare(
                 "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
@@ -1441,10 +1436,8 @@ impl DeskDb {
                    AND items.status = 'in_progress' \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map(params![sid, tid], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params![sid, tid], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
@@ -1482,10 +1475,8 @@ impl DeskDb {
                    ) \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map([], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map([], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;

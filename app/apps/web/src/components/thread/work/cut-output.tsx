@@ -1,12 +1,14 @@
 import { type ToolOutputResponse, utf8ByteLength } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
+import { hidesWholeOutput } from "./tool-summary";
 
 /**
  * What the "output was cut" bar says. `shownBytes` is the transcript's copy and `liveBytes` all
@@ -40,6 +42,7 @@ export interface ShownOutput {
   text: string;
   /** The bar saying the output was cut, with Show full output; null when nothing was cut. */
   notice: ReactNode;
+  reason: ReactElement | null;
 }
 
 interface Target {
@@ -53,7 +56,7 @@ interface Target {
  * to the item it was made for: a result or a request still in flight for another item is never
  * shown. A load while the command still runs is a snapshot until "Back to live output".
  */
-export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
+function useCutOutput(sessionId: string, entry: WorkEntry): Pick<ShownOutput, "text" | "notice"> {
   const client = useClient();
   const load = useMutation({
     mutationFn: (t: Target) => client.getToolOutput(t.sessionId, t.itemId),
@@ -104,6 +107,26 @@ export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput
           )}
         </Button>
       </div>
+    ),
+  };
+}
+
+export function useShownOutput(sessionId: string, entry: WorkEntry): ShownOutput {
+  const { t } = useI18n();
+  const { text, notice } = useCutOutput(sessionId, entry);
+  const error = entry.kind === "tool_call" ? entry.error?.message : undefined;
+  if (!hidesWholeOutput(text, error)) return { text, notice, reason: null };
+  const reason = (
+    <p className="font-sans text-2xs text-muted-foreground">{t("thread.work.outputHidden")}</p>
+  );
+  return {
+    text: "",
+    reason,
+    notice: (
+      <>
+        {reason}
+        {notice}
+      </>
     ),
   };
 }

@@ -2,12 +2,12 @@ import { type APIRequestContext, expect, type Locator, type Page, test } from "@
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const UNAVAILABLE_COPY =
-  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
+  "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. 읽기 전용을 지원하는 프로바이더를 고르세요.";
 const READ_ONLY_MISMATCH_COPY = "이 봇의 1:1 대화는 설정과 달리 읽기 전용으로 동작합니다.";
 const REPO_TREE_COPY =
   "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
 const UNAVAILABLE_REPO_TREE_COPY =
-  "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. Claude나 Codex로 바꾸세요.";
+  "프로젝트 저장소에 연결된 봇은 1:1 대화를 읽기 전용으로만 실행하는데, 이 프로바이더는 읽기 전용 실행을 지원하지 않아 시작할 수 없습니다. 읽기 전용을 지원하는 프로바이더로 바꾸세요.";
 
 let server: E2eServer;
 
@@ -70,6 +70,16 @@ async function openPermissions(page: Page, botId: string): Promise<Locator> {
   return selector;
 }
 
+async function withReadOnlyProviders(page: Page, notice: string): Promise<string> {
+  const res = await page.request.get(`${server.url}/api/snapshot`, { headers: auth() });
+  const { providers } = (await res.json()) as {
+    providers: { displayName: string; enabled: boolean; capabilities: { readOnly: boolean } }[];
+  };
+  const names = providers.filter((p) => p.enabled && p.capabilities.readOnly);
+  expect(names.length).toBeGreaterThan(0);
+  return `${notice} 지원하는 프로바이더: ${names.map((p) => p.displayName).join(", ")}`;
+}
+
 async function box(locator: Locator) {
   const b = await locator.boundingBox();
   if (!b) throw new Error("no bounding box");
@@ -88,7 +98,9 @@ test("an AGY read-only bot shows the unavailable notice and a Claude read-only b
   const claudeId = await createBot(page, "Scope Claude Ro", "claude", "read_only");
 
   await openPermissions(page, agyId);
-  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_COPY);
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(
+    await withReadOnlyProviders(page, UNAVAILABLE_COPY),
+  );
   await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
 
   await openPermissions(page, claudeId);
@@ -128,7 +140,9 @@ test("the scope after a permission change comes from the update response", async
   expect(switched.status()).toBe(200);
 
   await page.getByTestId("bot-write-mode-read_only").click();
-  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_COPY);
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(
+    await withReadOnlyProviders(page, UNAVAILABLE_COPY),
+  );
   await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
 });
 
@@ -165,7 +179,9 @@ test("an AGY workspace-write bot linked to a project repository shows the repo-t
   const botId = await createBot(page, "Scope Repo Agy", "agy", "workspace_write", { projectId });
   await openPermissions(page, botId);
   await expect(page.getByTestId("bot-write-scope-effective")).toContainText("사용할 수 없음");
-  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_REPO_TREE_COPY);
+  await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(
+    await withReadOnlyProviders(page, UNAVAILABLE_REPO_TREE_COPY),
+  );
 });
 
 interface Appearance {
