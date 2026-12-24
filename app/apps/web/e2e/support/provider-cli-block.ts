@@ -1,51 +1,56 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join, sep } from "node:path";
 
-export interface ProviderCli {
-  id: string;
-  binaryName: string;
+export interface ProviderClis {
+  ids: string[];
+  binaryNames: string[];
 }
 
-const REGISTERED = /^supported_providers!\s*\{([^}]*)\}/m;
-const DESCRIBED = /ProviderDescriptor\s*\{\s*id: "([^"]+)",[^{}]*?binary_name: "([^"]+)"/g;
+const ADAPTERS = /^supported_providers!\s*\{([^}]*)\}/m;
+const BINARY_NAME = /binary_name: "([^"]+)"/g;
+const REGISTRY_ID = /=>\s*ProviderRegistration\s*\{\s*id: "([^"]+)"/g;
 
-export function serverProviderClis(providersDir: string): ProviderCli[] {
-  const sources = readdirSync(providersDir)
+function captures(source: string, pattern: RegExp): string[] {
+  return Array.from(source.matchAll(pattern), (match) => match[1] as string);
+}
+
+export function serverProviderClis(cratesDir: string): ProviderClis {
+  const adapterDir = join(cratesDir, "af-desk-server/src/providers");
+  const adapters = readdirSync(adapterDir)
     .filter((name) => name.endsWith(".rs"))
-    .map((name) => readFileSync(join(providersDir, name), "utf8"));
-  const registered = sources.flatMap(
-    (source) => REGISTERED.exec(source)?.[1]?.match(/=>/g) ?? [],
+    .map((name) => readFileSync(join(adapterDir, name), "utf8"));
+  const registered = adapters.flatMap(
+    (source) => ADAPTERS.exec(source)?.[1]?.match(/=>/g) ?? [],
   ).length;
-  const clis = sources.flatMap((source) =>
-    Array.from(source.matchAll(DESCRIBED), ([, id, binaryName]) => ({
-      id: id as string,
-      binaryName: binaryName as string,
-    })),
+  const binaryNames = adapters.flatMap((source) => captures(source, BINARY_NAME));
+  const ids = captures(
+    readFileSync(join(cratesDir, "af-policy/src/providers.rs"), "utf8"),
+    REGISTRY_ID,
   );
-  if (registered === 0 || clis.length !== registered) {
+  if (registered === 0 || binaryNames.length !== registered || ids.length !== registered) {
     throw new Error(
-      `Cannot read the provider CLI names in ${providersDir}: ${registered} registered, ${clis.length} read`,
+      `Cannot read the provider CLIs in ${cratesDir}: ${registered} adapters, ${binaryNames.length} CLI names, ${ids.length} ids`,
     );
   }
-  return clis;
+  return { ids, binaryNames };
 }
 
 export function blockProviderClis(
   runDir: string,
   env: NodeJS.ProcessEnv,
-  clis: ProviderCli[],
+  { ids, binaryNames }: ProviderClis,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const dir = join(runDir, "blocked-provider-cli");
   mkdirSync(dir, { recursive: true });
   if (platform === "win32") {
     const blocked = { ...env };
-    for (const { id } of clis) {
+    for (const id of ids) {
       blocked[`AFDESK_TEST_DISCOVERY_BIN_${id.toUpperCase()}`] ??= join(dir, "absent");
     }
     return blocked;
   }
-  for (const { binaryName } of clis) {
+  for (const binaryName of binaryNames) {
     writeFileSync(join(dir, binaryName), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   }
   const entries = (env.PATH ?? "").split(delimiter).filter((entry) => entry && entry !== dir);

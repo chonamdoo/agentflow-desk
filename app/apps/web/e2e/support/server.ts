@@ -124,7 +124,7 @@ exec ${script} "$@"
   const env = blockProviderClis(
     base,
     opts.env ? opts.env(base, baseEnv) : baseEnv,
-    serverProviderClis(join(repoRoot, "server-rs/crates/af-desk-server/src/providers")),
+    serverProviderClis(join(repoRoot, "server-rs/crates")),
   );
   const repo = makeTempRepo(base, seamBin ? env : undefined);
   async function boot(port: string) {
