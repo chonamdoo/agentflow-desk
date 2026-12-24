@@ -646,6 +646,74 @@ async fn direct_api_bound_bot_routes_report_provider_disabled_before_the_flag() 
     srv.shutdown();
 }
 
+#[tokio::test]
+async fn a_bot_is_told_why_a_direct_api_binding_could_not_answer() {
+    for (settings, code) in [
+        (None, "capability_unavailable"),
+        (
+            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+            "provider_disabled",
+        ),
+    ] {
+        let srv = TestServer::start("answer-reason", |data_dir| {
+            seed_selection(data_dir, settings)
+                .close()
+                .expect("close seed db");
+        })
+        .await;
+        for (clear_bot_model, provider, blocked) in [
+            (true, "openai-responses", code),
+            (false, "codex", "binding_selection_conflict"),
+        ] {
+            let (status, told) = srv
+                .send(
+                    "POST",
+                    "/api/bots/b-installed/binding/preview",
+                    Some(&json!({
+                        "bindingId": "bind-direct",
+                        "expectedBindingGeneration": 1,
+                        "clearBotModel": clear_bot_model,
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{told}");
+            let change = &told["answerChanges"][0];
+            assert_eq!(change["before"]["provider"], "codex", "{told}");
+            assert_eq!(change["after"]["provider"], provider, "{told}");
+            assert_eq!(change["blocked"]["code"], blocked, "{told}");
+        }
+        for (bot_id, expected) in [
+            ("b-empty-direct", code),
+            ("b-direct-pref", code),
+            ("b-installed-pref", "binding_selection_conflict"),
+        ] {
+            let (status, stored) = srv.send("GET", &format!("/api/bots/{bot_id}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{stored}");
+            assert_eq!(
+                stored["bot"]["answeredBy"]["error"]["code"], expected,
+                "{bot_id}: {stored}"
+            );
+        }
+        srv.state.direct_api.set_test_runtime_enabled(
+            af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+            true,
+        );
+        srv.state.direct_api.set_test_vault_accessible(Some(true));
+        let (status, stored) = srv.send("GET", "/api/bots/b-empty-direct", None).await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        let expected = if code == "capability_unavailable" {
+            "direct_api_host_not_allowed"
+        } else {
+            code
+        };
+        assert_eq!(
+            stored["bot"]["answeredBy"]["error"]["code"], expected,
+            "the view must follow the runtime the server really has: {stored}"
+        );
+        srv.shutdown();
+    }
+}
+
 use af_desk_db::{DirectApiCallId, DirectApiCallLedger, DirectApiCallStatus, DirectApiTokenRates};
 use af_desk_server::direct_api::{
     DirectApiRuntime, LoopbackDirectApiTransport, LoopbackTransportBuilder,
