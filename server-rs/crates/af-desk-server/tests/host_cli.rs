@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use af_desk_db::DeskDb;
+use af_desk_db::test_support::{
+    FUTURE_MIGRATION, db_file_bytes, migrations_dir, newer_migrations_dir, seed_crashed_newer_db,
+};
+use af_desk_db::write_bots::AppendMemoryNoteInput;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::host_adopt::{AdoptGlobalHold, HostAdoptError, HostAdoptErrorCode};
 use af_desk_server::host_cli::{CliDeps, HostctlAction, execute};
@@ -1031,4 +1036,167 @@ async fn af_desk_host_binary_end_to_end() {
     assert_eq!(issue_json["code"], "afd_bin_code_42");
     assert_eq!(issue_json["instanceId"], "inst-bin-e2e");
     assert_eq!(issue_json["version"], "0.7.10");
+}
+
+async fn check_db(home: &Path, extra: &[String]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_af-desk-host"))
+        .args(["host", "check-db", "--home", &p(home)])
+        .args(extra)
+        .output()
+        .await
+        .expect("run af-desk-host host check-db")
+}
+
+#[tokio::test]
+async fn check_db_refuses_a_database_that_a_newer_release_changed_and_leaves_it_alone() {
+    let dir = TempDir::new("check-db");
+    let home = dir.path.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let db_path = home.join("agentflow.db");
+    let known = [s("--migrations-dir"), p(&migrations_dir())];
+
+    let missing_db = check_db(&home, &known).await;
+    assert_eq!(missing_db.status.code(), Some(1));
+    assert!(!db_path.exists(), "a check must not create the database");
+
+    let newer = seed_crashed_newer_db(&dir.path, &db_path);
+    let before = db_file_bytes(&db_path);
+    let refused = check_db(&home, &known).await;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(i32::from(af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS)),
+        "{stderr}"
+    );
+    assert!(stderr.contains(FUTURE_MIGRATION), "{stderr}");
+    assert!(
+        before == db_file_bytes(&db_path),
+        "the refused database changed"
+    );
+
+    let accepted = check_db(&home, &[s("--migrations-dir"), p(&newer)]).await;
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    let missing_dir = check_db(
+        &home,
+        &[s("--migrations-dir"), p(&dir.path.join("no-such-folder"))],
+    )
+    .await;
+    assert_eq!(missing_dir.status.code(), Some(1));
+
+    let no_flag = check_db(&home, &[]).await;
+    assert_eq!(no_flag.status.code(), Some(2));
+}
+
+async fn release_tool(args: &[&str]) -> String {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deploy/vm/afdesk-release.py");
+    let done = Command::new("python3")
+        .arg("-I")
+        .arg(&tool)
+        .args(args)
+        .output()
+        .await
+        .expect("run afdesk-release.py");
+    assert!(
+        done.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    String::from_utf8_lossy(&done.stdout).trim().to_string()
+}
+
+fn append_note(db: &DeskDb, note_id: &str) {
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-release",
+        note_id,
+        title: note_id,
+        body: note_id,
+        pinned: false,
+        priority: 5,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append note");
+}
+
+#[tokio::test]
+async fn restoring_the_deploy_backup_over_a_newer_schema_keeps_forgotten_notes_forgotten() {
+    let dir = TempDir::new("restore-newer-schema");
+    let home = dir.path.join("home");
+    fs::create_dir_all(home.join("backups")).expect("backups");
+    let db_path = home.join("agentflow.db");
+    let backup = home.join("backups").join("predeploy.db");
+
+    let old = DeskDb::open(&db_path, Some(&migrations_dir())).expect("old release opens");
+    old.upsert_provider_binding(
+        "bind-release",
+        &json!({"harness": "codex", "model": "gpt-5", "authMode": "host_cli_login"}),
+    )
+    .expect("binding");
+    old.create_bot(&json!({
+        "botId": "bot-release",
+        "slug": "bot-release",
+        "displayName": "Release",
+        "kind": "assistant",
+        "role": "Helper",
+        "bindingId": "bind-release"
+    }))
+    .expect("bot");
+    append_note(&old, "note-forgotten-later");
+    append_note(&old, "note-kept");
+    old.close().expect("stop old release");
+    drop(old);
+
+    let before = release_tool(&["db-fingerprint", "--db", &p(&db_path)]).await;
+    release_tool(&["db-backup", "--db", &p(&db_path), "--to", &p(&backup)]).await;
+
+    let newer_dir = newer_migrations_dir(&dir.path);
+    let newer = DeskDb::open(&db_path, Some(&newer_dir)).expect("new release opens");
+    newer
+        .with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE bot_memory_tombstones ADD COLUMN future_reason TEXT;")?;
+            Ok(())
+        })
+        .expect("new release changes the tombstone table");
+    newer
+        .forget_bot_memory_note("bot-release", "note-forgotten-later", 1)
+        .expect("forget after the deploy");
+    newer.close().expect("stop new release");
+    drop(newer);
+    let changed = release_tool(&["db-fingerprint", "--db", &p(&db_path)]).await;
+    assert_ne!(before, changed);
+
+    let restored = Command::new(env!("CARGO_BIN_EXE_af-desk-host"))
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .args([
+            "host",
+            "restore",
+            "--backup",
+            &p(&backup),
+            "--home",
+            &p(&home),
+            "--json",
+        ])
+        .output()
+        .await
+        .expect("run af-desk-host host restore");
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let after = release_tool(&["db-fingerprint", "--db", &p(&db_path)]).await;
+    assert_eq!(before, after, "the restored schema must equal the backup");
+
+    let old = DeskDb::open(&db_path, Some(&migrations_dir())).expect("old release reopens");
+    let notes = old
+        .list_bot_memory_notes("bot-release", true)
+        .expect("list notes");
+    let ids: Vec<&str> = notes.iter().filter_map(|n| n["noteId"].as_str()).collect();
+    assert_eq!(ids, ["note-kept"]);
 }

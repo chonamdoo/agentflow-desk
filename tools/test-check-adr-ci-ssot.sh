@@ -479,6 +479,8 @@ node -e '
 ' "$TMP_DIR/server-meta.json" "$TMP_DIR/gpui-meta.json" "$TMP_DIR/model-meta.json"
 
 DEV_PYTHON_FILES=(
+  deploy/vm/afdesk-release.py
+  deploy/vm/test-release.py
   native/computer-use-macos/IntegrationTests/background_button.py
   native/computer-use-macos/IntegrationTests/replay_background.py
   tools/dev-check.py
@@ -494,6 +496,7 @@ build_sandbox() {
   local dev_py
   rm -rf "$box"
   mkdir -p \
+    "$box/deploy/vm" \
     "$box/native/computer-use-macos/IntegrationTests" \
     "$box/tools" \
     "$box/bin" \

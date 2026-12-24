@@ -435,6 +435,8 @@ STAGE10_CARGO_TEST_SPECS=(
 )
 
 STAGE10_DEV_PYTHON_FILES=(
+  "deploy/vm/afdesk-release.py"
+  "deploy/vm/test-release.py"
   "native/computer-use-macos/IntegrationTests/background_button.py"
   "native/computer-use-macos/IntegrationTests/replay_background.py"
   "tools/dev-check.py"
