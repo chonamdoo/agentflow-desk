@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { providerBin } from "./support/account-probe";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 const policies = ["claude", "codex", "agy"].flatMap((provider) =>
   [false, true].map((autoSwitchOnLimit) => ({ provider, autoSwitchOnLimit })),
@@ -14,8 +14,11 @@ for (const { provider, autoSwitchOnLimit } of policies) {
     const log = testInfo.outputPath("profiles.txt");
     writeFileSync(log, "");
     const calls = () => readFileSync(log, "utf8").trim().split("\n");
-    const server = await startE2eServer({
-      env: (base, env) => ({ ...env, AFDESK_TEST_PROVIDER_BIN: providerBin(base, provider, log) }),
+    const server = await startProxiedServer({
+      env: (base, env) => ({
+        ...env,
+        AFDESK_TEST_PROVIDER_BIN: providerBin(base, provider, log),
+      }),
     });
     try {
       const api = async (method: string, path: string, data?: unknown) => {
@@ -97,7 +100,7 @@ for (const { provider, autoSwitchOnLimit } of policies) {
       });
       expect(scope).toBe("mobile:readonly");
       expect(typeof sessionToken).toBe("string");
-      expect(boundHost).toBe(`127.0.0.1:${new URL(server.url).port}`);
+      expect(boundHost).toBe(`127.0.0.1:${new URL(server.directUrl).port}`);
       const restricted = () =>
         fetch(`http://${boundHost}/api${path}/switch-account`, {
           method: "POST",
@@ -114,12 +117,13 @@ for (const { provider, autoSwitchOnLimit } of policies) {
       const select = page.getByLabel("프로바이더 계정 선택");
       await trigger.click();
       await expect(select).toHaveValue(second);
-      const url = `${server.url}/api${path}/switch-account`;
-      await page.route(
-        url,
-        async (route) => {
+      const switchPath = `/api${path}/switch-account`;
+      const url = `${server.url}${switchPath}`;
+      server.onPageRequest(
+        switchPath,
+        async () => {
           await api("PATCH", `/provider-accounts/${first}`, { enabled: false });
-          await route.continue();
+          return undefined;
         },
         { times: 1 },
       );
@@ -182,13 +186,12 @@ for (const { provider, autoSwitchOnLimit } of policies) {
       await expect(select).toHaveValue(second);
       const switchApplied = Promise.withResolvers<number>();
       const releaseSwitch = Promise.withResolvers<void>();
-      await page.route(
-        url,
-        async (route) => {
-          const response = await route.fetch();
-          switchApplied.resolve(response.status());
+      server.onPageRequest(
+        switchPath,
+        async (ctx) => {
+          switchApplied.resolve((await ctx.forward()).status);
           await releaseSwitch.promise;
-          await route.fulfill({ response });
+          return undefined;
         },
         { times: 1 },
       );
@@ -222,11 +225,11 @@ for (const { provider, autoSwitchOnLimit } of policies) {
       await page.keyboard.press("Escape");
       expect(calls()).toEqual([first]);
       const releaseSend = Promise.withResolvers<void>();
-      await page.route(
-        `${server.url}/api${path}/messages`,
-        async (route) => {
+      server.onPageRequest(
+        `/api${path}/messages`,
+        async () => {
           await releaseSend.promise;
-          await route.continue();
+          return undefined;
         },
         { times: 1 },
       );

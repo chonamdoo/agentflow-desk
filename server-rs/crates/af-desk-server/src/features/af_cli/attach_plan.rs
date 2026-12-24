@@ -711,13 +711,13 @@ pub fn plan_attach(
                 continue;
             }
 
-            let provider_raw = run_row
-                .provider
-                .as_deref()
-                .or(card.provider.as_deref())
-                .unwrap_or("claude");
-            let provider = match SupportedProvider::from_id(provider_raw) {
-                Ok(p) if p.descriptor().capabilities.af_coding_delegation => p,
+            let recorded = run_row.provider.as_deref().or(card.provider.as_deref());
+            let worker = match recorded {
+                Some(raw) => SupportedProvider::from_id(raw).ok(),
+                None => SupportedProvider::unrecorded_worker(),
+            };
+            let provider = match worker {
+                Some(p) if p.descriptor().capabilities.af_coding_delegation => p,
                 _ => {
                     decisions.push(skip(AttachSkipReason::UnsupportedProvider));
                     continue;
@@ -846,6 +846,31 @@ mod tests {
             }
             other => panic!("expected two Attach decisions, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_without_a_recorded_provider_is_attached_by_the_one_declared_worker() {
+        let mut local = LocalAttachState::default();
+        local.existing_worktrees.insert("/wt/r1".to_string());
+        let mut run = sample_run("r1", Some(HOST_A), "", &["--permission-mode", "auto"]);
+        run.provider = None;
+        let board = BoardSnapshot {
+            projects: vec![BoardProject {
+                id: "proj-a".to_string(),
+                path: Some("/a".to_string()),
+                cards: vec![sample_card("card:a", "IDLE", Some(HOST_A), Some("r1"))],
+                runs: vec![run],
+                requests: vec![],
+            }],
+        };
+        let plan = plan_attach(&board, HOST_A, &local, 1_000);
+        let [AttachDecision::Attach(target)] = plan.as_slice() else {
+            panic!("expected one Attach decision, got {plan:?}");
+        };
+        assert_eq!(
+            Some(target.provider),
+            SupportedProvider::unrecorded_worker()
+        );
     }
 
     #[test]

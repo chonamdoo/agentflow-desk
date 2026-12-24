@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import {
-  BotWorkspace,
-  type BotRosterItem,
   type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
   formatOwnerCardKindKo,
   formatOwnerCardSettledSummaryKo,
   formatOwnerCardStatusKo,
@@ -69,9 +69,9 @@ describe("Web Group Room wire contract parity", () => {
     expect(resolveRoomChainMeta({ activeChainStatus: "completed" }).label).toBe("완료");
     expect(resolveRoomChainMeta({ activeChainStatus: "archived" }).label).toBe("보관됨");
     expect(resolveRoomChainMeta({ activeChainStatus: "halted" }).label).toBe("중단됨");
-    expect(
-      resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_LOOP" }).label,
-    ).toBe("반복 중단");
+    expect(resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_LOOP" }).label).toBe(
+      "반복 중단",
+    );
     expect(
       resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_BUDGET" }).label,
     ).toBe("예산 중단");
@@ -155,7 +155,9 @@ describe("Web Group Room wire contract parity", () => {
         <ClientProvider client={createMockClient()}>
           <BotWorkspace
             bots={SAMPLE_BOTS}
-            rooms={[{ roomId: "r", name: "대화", memberCount: 2, activeChainStatus: "idle", state }]}
+            rooms={[
+              { roomId: "r", name: "대화", memberCount: 2, activeChainStatus: "idle", state },
+            ]}
             needsYouCards={[]}
             studios={[]}
             afProjects={[]}
@@ -171,7 +173,9 @@ describe("Web Group Room wire contract parity", () => {
       fireEvent.submit(screen.getByTestId("room-composer-form"));
       expect(onSendRoomMessage).not.toHaveBeenCalled();
       expect(screen.queryByTestId("room-composer-resume-btn")).toBeNull();
-      expect((screen.getByTestId("room-composer-submit-btn") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId("room-composer-submit-btn") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
       expect((input as HTMLTextAreaElement).value).toBe("보관할 초안");
     },
   );
@@ -257,9 +261,15 @@ describe("Web Group Room wire contract parity", () => {
     expect(screen.getByTestId("room-owner-cards")).toBeTruthy();
     expect(screen.getByTestId("room-owner-card-card-ask-1").textContent).toContain("대기 중");
     expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("실행됨");
-    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain("문서 저장 완료");
-    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).not.toContain("artifact_42");
-    expect(screen.getByTestId("room-owner-card-card-prop-dismissed").textContent).toContain("취소됨");
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).toContain(
+      "문서 저장 완료",
+    );
+    expect(screen.getByTestId("room-owner-card-card-prop-done").textContent).not.toContain(
+      "artifact_42",
+    );
+    expect(screen.getByTestId("room-owner-card-card-prop-dismissed").textContent).toContain(
+      "취소됨",
+    );
     expect(screen.getByTestId("room-owner-card-card-prop-expired").textContent).toContain("만료됨");
   });
 });
