@@ -1833,242 +1833,276 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
         ),
     ];
 
-    for (idx, (control, expected_code, max_minimal_len)) in controls.into_iter().enumerate() {
-        let guard = GuardControl::ObserveFault(control);
-        let initial = run_sequence_against_real_server(
-            &full_sequence,
-            Surface::Web,
-            &build_a,
-            true,
-            guard,
-            &paths,
-        )
-        .await;
-        let RunOutcome::Mismatch(mismatch) = initial else {
-            panic!("negative control {control:?} must fail, got {initial:?}");
-        };
-        assert_eq!(mismatch.code, expected_code, "{control:?}");
-        assert!(
-            !mismatch.server_version.is_empty() && mismatch.server_version != "unknown",
-            "mismatch must carry real /api/health server_version: {:?}",
-            mismatch.server_version
-        );
+    let run_lane = |first: usize| {
+        let (paths, paths_b, build_a, build_b) = (&paths, &paths_b, &build_a, &build_b);
+        let (full_sequence, signing_key, artifacts, controls) =
+            (&full_sequence, &signing_key, &artifacts, &controls);
+        async move {
+            let mut checked = Vec::new();
+            for (idx, (control, expected_code, max_minimal_len)) in
+                controls.iter().copied().enumerate().skip(first).step_by(3)
+            {
+                let guard = GuardControl::ObserveFault(control);
+                let initial = run_sequence_against_real_server(
+                    &full_sequence,
+                    Surface::Web,
+                    &build_a,
+                    true,
+                    guard,
+                    &paths,
+                )
+                .await;
+                let RunOutcome::Mismatch(mismatch) = initial else {
+                    panic!("negative control {control:?} must fail, got {initial:?}");
+                };
+                assert_eq!(mismatch.code, expected_code, "{control:?}");
+                assert!(
+                    !mismatch.server_version.is_empty() && mismatch.server_version != "unknown",
+                    "mismatch must carry real /api/health server_version: {:?}",
+                    mismatch.server_version
+                );
 
-        let shrunk = shrink_sequence(&full_sequence, *mismatch, |cand| {
-            let build = build_a.clone();
-            let paths = paths.clone();
-            async move {
-                run_sequence_against_real_server(&cand, Surface::Web, &build, true, guard, &paths)
-                    .await
-            }
-        })
-        .await;
-        assert_eq!(shrunk.original.len(), full_sequence.len());
-        assert!(
-            shrunk.minimal.len() <= max_minimal_len,
-            "{control:?} shrunk to {} steps: {:?}",
-            shrunk.minimal.len(),
-            shrunk.minimal
-        );
-        assert!(
-            !shrunk.minimal_mismatch.accessibility_elements.is_empty()
-                && shrunk
-                    .minimal_mismatch
-                    .accessibility_elements
-                    .iter()
-                    .all(is_synthetic_contract_descriptor),
-            "{control:?} server-API-only run must mark accessibility elements synthetic"
-        );
-        if control == ObservationFault::MutatedRestartStateDiverged {
-            assert!(
-                shrunk.minimal_mismatch.restart_result.is_some(),
-                "restart divergence must retain restart_result"
-            );
-        }
-
-        let cfg = GeneratorConfig {
-            seed: 0x900 + idx as u64,
-            surface: Surface::Web,
-            provider: ModelProvider::Claude,
-            length: full_sequence.len(),
-            build: build_a.clone(),
-            class_b_off: true,
-        };
-        let provenance = ExecutionProvenance {
-            authority: EvidenceAuthority::ClassARunner,
-            client_kind: ClientExecutionKind::ServerApiContractOnly,
-            server_version: shrunk.minimal_mismatch.server_version.clone(),
-            server_bin_sha256: build_a.server.server_bin_sha256.clone(),
-            runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
-            key_id: None,
-        };
-        let artifact =
-            CounterexampleArtifact::from_shrink_signed(&cfg, &shrunk, provenance, &signing_key)
-                .expect("artifact");
-        assert!(!artifact.surface_ui_evidence_verified);
-        assert!(!artifact.client_ui_evidence_complete);
-        assert_eq!(
-            artifact.pending_platform_issues,
-            PENDING_PLATFORM_ISSUES
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<Vec<_>>()
-        );
-        let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
-
-        let replayed_still_fails = replay_counterexample_with_options(
-            &saved_path,
-            &build_a,
-            &paths,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::SameBuildOnly,
-                class_b_off: true,
-                guard,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect("replay under same fault");
-        assert!(
-            matches!(
-                replayed_still_fails,
-                ReplayVerdict::Reproduced {
-                    same_server_binary: true,
-                    same_run_metadata: true,
-                    keyed_hmac_verified: true,
-                    ref observed_mismatch,
-                    ..
-                } if observed_mismatch.code == expected_code
-            ),
-            "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
-        );
-        replayed_still_fails
-            .verify_current_run_mac(&signing_key)
-            .expect("Reproduced verdict current_run_mac must verify");
-
-        let replayed_same_build_flaky = replay_counterexample_with_options(
-            &saved_path,
-            &build_a,
-            &paths,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::SameBuildOnly,
-                class_b_off: true,
-                guard: GuardControl::Enforced,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect("same-build pass replay");
-        assert!(
-            matches!(
-                replayed_same_build_flaky,
-                ReplayVerdict::FlakyPass {
-                    same_server_binary: true,
-                    same_run_metadata: true,
-                    keyed_hmac_verified: true,
-                    ..
+                let shrunk = shrink_sequence(&full_sequence, *mismatch, |cand| {
+                    let build = build_a.clone();
+                    let paths = paths.clone();
+                    async move {
+                        run_sequence_against_real_server(
+                            &cand,
+                            Surface::Web,
+                            &build,
+                            true,
+                            guard,
+                            &paths,
+                        )
+                        .await
+                    }
+                })
+                .await;
+                assert_eq!(shrunk.original.len(), full_sequence.len());
+                assert!(
+                    shrunk.minimal.len() <= max_minimal_len,
+                    "{control:?} shrunk to {} steps: {:?}",
+                    shrunk.minimal.len(),
+                    shrunk.minimal
+                );
+                assert!(
+                    !shrunk.minimal_mismatch.accessibility_elements.is_empty()
+                        && shrunk
+                            .minimal_mismatch
+                            .accessibility_elements
+                            .iter()
+                            .all(is_synthetic_contract_descriptor),
+                    "{control:?} server-API-only run must mark accessibility elements synthetic"
+                );
+                if control == ObservationFault::MutatedRestartStateDiverged {
+                    assert!(
+                        shrunk.minimal_mismatch.restart_result.is_some(),
+                        "restart divergence must retain restart_result"
+                    );
                 }
-            ),
-            "passing on identical binary must classify as FlakyPass for {control:?}: {replayed_same_build_flaky:?}"
-        );
-        replayed_same_build_flaky
-            .verify_current_run_mac(&signing_key)
-            .expect("FlakyPass verdict current_run_mac must verify");
 
-        let replayed_cross_build_fixed = replay_counterexample_with_options(
-            &saved_path,
-            &build_b,
-            &paths_b,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
-                class_b_off: true,
-                guard: GuardControl::Enforced,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect("cross-build fix verification replay");
-        assert!(
-            matches!(
-                replayed_cross_build_fixed,
-                ReplayVerdict::FixedPass {
+                let cfg = GeneratorConfig {
+                    seed: 0x900 + idx as u64,
+                    surface: Surface::Web,
+                    provider: ModelProvider::Claude,
+                    length: full_sequence.len(),
+                    build: build_a.clone(),
+                    class_b_off: true,
+                };
+                let provenance = ExecutionProvenance {
                     authority: EvidenceAuthority::ClassARunner,
-                    same_server_binary: false,
-                    keyed_hmac_verified: true,
-                    confirmation_runs_passed,
-                    ref current_run_mac,
-                    ..
-                } if confirmation_runs_passed == FIX_CONFIRMATION_RUNS && current_run_mac.len() == 64
-            ),
-            "consistent pass on distinct server binary must classify as FixedPass for {control:?}: {replayed_cross_build_fixed:?}"
-        );
-        replayed_cross_build_fixed
-            .verify_current_run_mac(&signing_key)
-            .expect("FixedPass verdict current_run_mac must verify");
+                    client_kind: ClientExecutionKind::ServerApiContractOnly,
+                    server_version: shrunk.minimal_mismatch.server_version.clone(),
+                    server_bin_sha256: build_a.server.server_bin_sha256.clone(),
+                    runner_bin_sha256: build_a.run_metadata.runner_bin_sha256.clone(),
+                    key_id: None,
+                };
+                let artifact = CounterexampleArtifact::from_shrink_signed(
+                    &cfg,
+                    &shrunk,
+                    provenance,
+                    &signing_key,
+                )
+                .expect("artifact");
+                assert!(!artifact.surface_ui_evidence_verified);
+                assert!(!artifact.client_ui_evidence_complete);
+                assert_eq!(
+                    artifact.pending_platform_issues,
+                    PENDING_PLATFORM_ISSUES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect::<Vec<_>>()
+                );
+                let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
 
-        let class_b_mismatch = replay_counterexample_with_options(
-            &saved_path,
-            &build_a,
-            &paths,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::SameBuildOnly,
-                class_b_off: false,
-                guard: GuardControl::Enforced,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect_err("class_b_off mismatch must be rejected");
-        assert_eq!(class_b_mismatch.code(), ERR_CLASS_B_MODE_MISMATCH);
+                let replayed_still_fails = replay_counterexample_with_options(
+                    &saved_path,
+                    &build_a,
+                    &paths,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::SameBuildOnly,
+                        class_b_off: true,
+                        guard,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect("replay under same fault");
+                assert!(
+                    matches!(
+                        replayed_still_fails,
+                        ReplayVerdict::Reproduced {
+                            same_server_binary: true,
+                            same_run_metadata: true,
+                            keyed_hmac_verified: true,
+                            ref observed_mismatch,
+                            ..
+                        } if observed_mismatch.code == expected_code
+                    ),
+                    "replaying minimal counterexample must classify as Reproduced({expected_code}): {replayed_still_fails:?}"
+                );
+                replayed_still_fails
+                    .verify_current_run_mac(&signing_key)
+                    .expect("Reproduced verdict current_run_mac must verify");
 
-        let wrong_build = replay_counterexample_with_options(
-            &saved_path,
-            &build_b,
-            &paths_b,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::SameBuildOnly,
-                class_b_off: true,
-                guard: GuardControl::Enforced,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect_err("different server binary sha must be rejected under SameBuildOnly");
-        assert_eq!(wrong_build.code(), ERR_SERVER_BINARY_MISMATCH);
+                let replayed_same_build_flaky = replay_counterexample_with_options(
+                    &saved_path,
+                    &build_a,
+                    &paths,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::SameBuildOnly,
+                        class_b_off: true,
+                        guard: GuardControl::Enforced,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect("same-build pass replay");
+                assert!(
+                    matches!(
+                        replayed_same_build_flaky,
+                        ReplayVerdict::FlakyPass {
+                            same_server_binary: true,
+                            same_run_metadata: true,
+                            keyed_hmac_verified: true,
+                            ..
+                        }
+                    ),
+                    "passing on identical binary must classify as FlakyPass for {control:?}: {replayed_same_build_flaky:?}"
+                );
+                replayed_same_build_flaky
+                    .verify_current_run_mac(&signing_key)
+                    .expect("FlakyPass verdict current_run_mac must verify");
 
-        let mut forged_build = build_a.clone();
-        forged_build.server.server_bin_sha256 = other_build_sha(&build_a.server.server_bin_sha256);
-        let forged_err = replay_counterexample_with_options(
-            &saved_path,
-            &forged_build,
-            &paths,
-            ReplayExecutionOptions {
-                policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
-                class_b_off: true,
-                guard: GuardControl::Enforced,
-                signing_key: Some(&signing_key),
-            },
-        )
-        .await
-        .expect_err("forged in-memory server_bin_sha256 must be rejected before execution");
-        assert_eq!(forged_err.code(), ERR_SERVER_BINARY_IDENTITY_MISMATCH);
+                let replayed_cross_build_fixed = replay_counterexample_with_options(
+                    &saved_path,
+                    &build_b,
+                    &paths_b,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                        class_b_off: true,
+                        guard: GuardControl::Enforced,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect("cross-build fix verification replay");
+                assert!(
+                    matches!(
+                        replayed_cross_build_fixed,
+                        ReplayVerdict::FixedPass {
+                            authority: EvidenceAuthority::ClassARunner,
+                            same_server_binary: false,
+                            keyed_hmac_verified: true,
+                            confirmation_runs_passed,
+                            ref current_run_mac,
+                            ..
+                        } if confirmation_runs_passed == FIX_CONFIRMATION_RUNS && current_run_mac.len() == 64
+                    ),
+                    "consistent pass on distinct server binary must classify as FixedPass for {control:?}: {replayed_cross_build_fixed:?}"
+                );
+                replayed_cross_build_fixed
+                    .verify_current_run_mac(&signing_key)
+                    .expect("FixedPass verdict current_run_mac must verify");
 
-        let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
-        let on_codex = with_provider(&on_gpui, ModelProvider::Codex);
-        let cross_surface = run_sequence_against_real_server(
-            &on_codex,
-            Surface::Gpui,
-            &build_a,
-            true,
-            guard,
-            &paths,
-        )
-        .await;
-        assert!(
-            matches!(cross_surface, RunOutcome::Mismatch(ref m) if m.code == expected_code),
-            "cross-surface replay on GPUI/Codex must catch {expected_code}: {cross_surface:?}"
-        );
-    }
+                let class_b_mismatch = replay_counterexample_with_options(
+                    &saved_path,
+                    &build_a,
+                    &paths,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::SameBuildOnly,
+                        class_b_off: false,
+                        guard: GuardControl::Enforced,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect_err("class_b_off mismatch must be rejected");
+                assert_eq!(class_b_mismatch.code(), ERR_CLASS_B_MODE_MISMATCH);
+
+                let wrong_build = replay_counterexample_with_options(
+                    &saved_path,
+                    &build_b,
+                    &paths_b,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::SameBuildOnly,
+                        class_b_off: true,
+                        guard: GuardControl::Enforced,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect_err("different server binary sha must be rejected under SameBuildOnly");
+                assert_eq!(wrong_build.code(), ERR_SERVER_BINARY_MISMATCH);
+
+                let mut forged_build = build_a.clone();
+                forged_build.server.server_bin_sha256 =
+                    other_build_sha(&build_a.server.server_bin_sha256);
+                let forged_err = replay_counterexample_with_options(
+                    &saved_path,
+                    &forged_build,
+                    &paths,
+                    ReplayExecutionOptions {
+                        policy: ReplayBuildPolicy::AllowCrossBuildFixVerification,
+                        class_b_off: true,
+                        guard: GuardControl::Enforced,
+                        signing_key: Some(&signing_key),
+                    },
+                )
+                .await
+                .expect_err("forged in-memory server_bin_sha256 must be rejected before execution");
+                assert_eq!(forged_err.code(), ERR_SERVER_BINARY_IDENTITY_MISMATCH);
+
+                let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
+                let on_codex = with_provider(&on_gpui, ModelProvider::Codex);
+                let cross_surface = run_sequence_against_real_server(
+                    &on_codex,
+                    Surface::Gpui,
+                    &build_a,
+                    true,
+                    guard,
+                    &paths,
+                )
+                .await;
+                assert!(
+                    matches!(cross_surface, RunOutcome::Mismatch(ref m) if m.code == expected_code),
+                    "cross-surface replay on GPUI/Codex must catch {expected_code}: {cross_surface:?}"
+                );
+                checked.push(expected_code);
+            }
+            checked
+        }
+    };
+    let (lane_a, lane_b, lane_c) = tokio::join!(
+        Box::pin(run_lane(0)),
+        Box::pin(run_lane(1)),
+        Box::pin(run_lane(2))
+    );
+    assert_eq!(
+        [lane_a, lane_b, lane_c].concat().len(),
+        controls.len(),
+        "every negative control must run"
+    );
 
     let drift_seq = vec![
         JourneyCommand::CreateBot {
