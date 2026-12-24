@@ -343,10 +343,12 @@ mod auto_mode_fallback {
         }
         replaced.then(|| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: spawn.input.clone(),
                 args,
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
                 login_guard: spawn.login_guard,
+                settings_at: spawn.settings_at,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1085,6 +1087,14 @@ impl ProviderAdapter for ClaudeAdapter {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
             reports_compaction: true,
+            session_self_read_root_files: &[
+                "CLAUDE.md",
+                ".claude/CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENTS.md",
+                ".claude/AGENTS.md",
+            ],
+            bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
@@ -1106,7 +1116,7 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(|args, run| {
-            crate::providers::claude_isolation::deny_login_dirs(args, run.dirs)
+            crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
@@ -1461,9 +1471,6 @@ impl ClaudeAdapter {
             && request.permission.policy() == TurnPermissionPolicy::Supervised
             && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
-        if !supervised_stdio {
-            args.push(framed_prompt.clone());
-        }
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -1473,19 +1480,22 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan.as_ref() {
+        let settings = match isolation_plan.as_ref() {
+            Some(plan) => Some(plan.settings_json.clone()),
+            None => supervised_stdio.then(|| {
+                serde_json::json!({
+                    "permissions": {
+                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                    }
+                })
+                .to_string()
+            }),
+        };
+        let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
-            args.push(plan.settings_json.clone());
-        } else if supervised_stdio {
-            let ask_settings = serde_json::json!({
-                "permissions": {
-                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                }
-            })
-            .to_string();
-            args.push("--settings".to_string());
-            args.push(ask_settings);
-        }
+            args.push(settings);
+            args.len() - 1
+        });
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1823,6 +1833,7 @@ impl ClaudeAdapter {
         }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: (!supervised_stdio).then_some(framed_prompt),
                 args,
                 env,
                 env_remove,
@@ -1831,6 +1842,7 @@ impl ClaudeAdapter {
                     request.isolation,
                     isolation_plan.is_some(),
                 ),
+                settings_at,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2708,15 +2720,16 @@ mod tests {
     fn sample_claude_auto_transport() -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some("hello".to_string()),
                 args: vec![
                     "-p".to_string(),
-                    "hello".to_string(),
                     "--permission-mode".to_string(),
                     "auto".to_string(),
                 ],
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,
@@ -3242,7 +3255,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+    fn claude_prompt_is_delivered_once_by_stdin() {
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
@@ -3357,8 +3370,9 @@ mod tests {
                         "{label}"
                     );
                 } else {
-                    assert_eq!(argv_deliveries, 1, "{label}: {args:?}");
-                    assert_eq!(args[1], framed, "{label}: {args:?}");
+                    assert_eq!(argv_deliveries, 0, "{label}: {args:?}");
+                    assert_eq!(spawn.input.as_ref(), Some(&framed), "{label}: {args:?}");
+                    assert_eq!(args[1], "--output-format", "{label}: {args:?}");
                     assert!(interactive_control.is_none(), "{label}");
                     assert!(
                         !args
@@ -3415,6 +3429,7 @@ mod tests {
         use crate::providers::{CliMemory, ProcessSpec, SupportedProvider, TurnTransport};
         let transport = |args: &[&str]| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: None,
                 args: args.iter().map(ToString::to_string).collect(),
                 env: std::collections::BTreeMap::from([(
                     "CLAUDE_CONFIG_DIR".to_string(),
@@ -3422,6 +3437,7 @@ mod tests {
                 )]),
                 env_remove: vec!["CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string()],
                 login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: super::StreamDialect::ClaudeStreamJson,
             startup_timeout: super::StartupTimeout::Standard,
