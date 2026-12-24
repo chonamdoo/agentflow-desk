@@ -246,7 +246,7 @@ function DeviceRow({
           {device.scope === "desktop:attach" && (
             <span
               data-testid="ssh-attach-badge"
-              className="shrink-0 rounded-full bg-[var(--s2)] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line)]"
+              className="shrink-0 rounded-full bg-[var(--s2)] px-2 py-0 text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line)]"
             >
               desktop:attach
             </span>
@@ -489,7 +489,7 @@ function TailscaleMobileSection({
         <span>기기 연결 해제는 모바일 기기 세션만 끊으며 호스트 CLI 로그인은 유지됩니다.</span>
       </div>
       {devices.length === 0 ? (
-        <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
+        <p className="px-4 pb-3.5 text-[length:var(--t-ui)] text-muted-foreground">
           {t("settings.network.tsNoPairedDevices")}
         </p>
       ) : (
@@ -501,7 +501,10 @@ function TailscaleMobileSection({
           >
             <Smartphone className="size-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13.5px] font-medium" title={device.label}>
+              <div
+                className="truncate text-[length:var(--t-body)] font-medium"
+                title={device.label}
+              >
                 {device.label || deviceName(device.label)}
               </div>
               <div className="truncate text-2xs text-muted-foreground">
