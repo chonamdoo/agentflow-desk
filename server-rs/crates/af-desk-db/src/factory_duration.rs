@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use af_factory_core::{ItemEvent, ItemState, StageData, next as next_factory_item_state};
+use af_factory_core::{
+    ItemEvent, ItemState, StageData, WatchResult, next as next_factory_item_state,
+};
 use chrono::DateTime;
 use serde::Serialize;
 use serde_json::Value;
@@ -116,6 +118,19 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
                 "merged"
             }
         }
+        ItemEvent::WatchStarted { .. }
+        | ItemEvent::HealthChecked { .. }
+        | ItemEvent::WatchNeedsHuman { .. }
+        | ItemEvent::RevertIntended
+        | ItemEvent::RevertCalled
+        | ItemEvent::RevertNotCreated { .. }
+        | ItemEvent::RevertLookupMissed
+        | ItemEvent::RevertLinked { .. }
+        | ItemEvent::RevertCompared { .. } => "watching",
+        ItemEvent::WatchDecided { outcome, .. } => match outcome.result {
+            WatchResult::Watching | WatchResult::Failed => "watching",
+            WatchResult::Passed | WatchResult::Unknown => "merged",
+        },
         ItemEvent::WatchingCompleted => "merged",
         ItemEvent::RevertedObserved { .. } => "reverted",
         ItemEvent::PrClosedObserved | ItemEvent::IssueClosedObserved | ItemEvent::Dismiss => {

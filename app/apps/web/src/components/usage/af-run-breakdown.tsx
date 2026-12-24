@@ -7,10 +7,23 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { nullableCostText, tokens } from "./format";
 
 export type AfRunGroupBy = "af_run" | "af_task";
+
+const RUN_STATE_KEYS = new Map<string, MessageKey>([
+  ["live", "status.afRun.live"],
+  ["paused", "status.afRun.paused"],
+  ["held", "status.afRun.held"],
+  ["aborted", "status.afRun.aborted"],
+]);
+
+function runStateKey(row: AfRunUsageRow): MessageKey {
+  if (row.completed) return "status.run.completed";
+  return RUN_STATE_KEYS.get(row.runState ?? "") ?? "status.afRun.unfinished";
+}
 
 function SummaryStat({
   label,
@@ -37,6 +50,7 @@ function SummaryStat({
 }
 
 function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
+  const { t } = useI18n();
   if (rows.length === 0) {
     return (
       <p className="py-6 text-center text-xs text-muted-foreground">
@@ -68,11 +82,11 @@ function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
             <TableCell>
               <span
                 className={cn(
-                  "chip px-2 py-px text-3xs font-medium",
+                  "chip px-2 py-0 text-3xs font-medium",
                   row.completed ? "text-[var(--done)]" : "text-fg3",
                 )}
               >
-                {row.completed ? "Completed" : (row.runState ?? "In progress")}
+                {t(runStateKey(row))}
               </span>
             </TableCell>
             <TableCell className="num text-fg2">{tokens(row.totalTokens)}</TableCell>
@@ -89,6 +103,7 @@ function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
 }
 
 function TaskRows({ rows }: { rows: AfTaskUsageRow[] }) {
+  const { t } = useI18n();
   if (rows.length === 0) {
     return (
       <p className="py-6 text-center text-xs text-muted-foreground">
@@ -123,11 +138,11 @@ function TaskRows({ rows }: { rows: AfTaskUsageRow[] }) {
             <TableCell>
               <span
                 className={cn(
-                  "chip px-2 py-px text-3xs font-medium",
+                  "chip px-2 py-0 text-3xs font-medium",
                   row.completed ? "text-[var(--done)]" : "text-fg3",
                 )}
               >
-                {row.completed ? "Completed" : "In progress"}
+                {t(row.completed ? "status.run.completed" : "status.afRun.unfinished")}
               </span>
             </TableCell>
             <TableCell className="num text-fg2">
