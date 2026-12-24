@@ -805,7 +805,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     for (const [index, [github, code, reason]] of (
       [
         [{ head: movedSha, confirmed: false }, 2, "sha_mismatch"],
-        [{ head: prSha, confirmed: false }, 4, "merge_unconfirmed"],
+        [{ head: prSha, confirmed: false }, 4, "병합됐는지 확인하지 못했어요"],
       ] as const
     ).entries()) {
       writeFileSync(join(server.afStateDir, "github-pr.json"), JSON.stringify(github));
