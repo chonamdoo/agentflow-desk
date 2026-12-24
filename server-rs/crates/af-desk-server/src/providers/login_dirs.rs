@@ -196,6 +196,7 @@ impl LoginDirs {
 
 pub struct LoginDenyRun<'a> {
     pub dirs: &'a LoginDirs,
+    pub settings_at: Option<usize>,
     pub env: &'a BTreeMap<String, String>,
     pub env_remove: &'a [String],
     pub inherits_env: bool,
@@ -560,6 +561,7 @@ done
                         let dirs = LoginDirs::for_turn(&stage.at("data"), &spec.env);
                         let run = LoginDenyRun {
                             dirs: &dirs,
+                            settings_at: spec.settings_at,
                             env: &spec.env,
                             env_remove: &spec.env_remove,
                             inherits_env: false,
@@ -916,7 +918,9 @@ done
                         .map(|path| path.display().to_string()),
                 );
                 args.extend(unparsable.clone());
+                let settings_at = Some(args.len() - 1);
                 let spec = ProcessSpec {
+                    settings_at,
                     args,
                     env: BTreeMap::from([(
                         "SYNTHETIC_HOME".to_string(),

@@ -347,6 +347,7 @@ mod auto_mode_fallback {
                 env: spawn.env.clone(),
                 env_remove: spawn.env_remove.clone(),
                 login_guard: spawn.login_guard,
+                settings_at: spawn.settings_at,
             },
             dialect: *dialect,
             startup_timeout: *startup_timeout,
@@ -1106,7 +1107,7 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(|args, run| {
-            crate::providers::claude_isolation::deny_login_dirs(args, run.dirs)
+            crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
@@ -1409,19 +1410,22 @@ impl ClaudeAdapter {
             IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(plan) = isolation_plan.as_ref() {
+        let settings = match isolation_plan.as_ref() {
+            Some(plan) => Some(plan.settings_json.clone()),
+            None => supervised_stdio.then(|| {
+                serde_json::json!({
+                    "permissions": {
+                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
+                    }
+                })
+                .to_string()
+            }),
+        };
+        let settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
-            args.push(plan.settings_json.clone());
-        } else if supervised_stdio {
-            let ask_settings = serde_json::json!({
-                "permissions": {
-                    "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                }
-            })
-            .to_string();
-            args.push("--settings".to_string());
-            args.push(ask_settings);
-        }
+            args.push(settings);
+            args.len() - 1
+        });
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1767,6 +1771,7 @@ impl ClaudeAdapter {
                     request.isolation,
                     isolation_plan.is_some(),
                 ),
+                settings_at,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2653,6 +2658,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: StartupTimeout::Standard,

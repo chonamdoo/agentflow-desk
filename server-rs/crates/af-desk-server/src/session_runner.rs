@@ -5990,6 +5990,7 @@ mod file_stream_tests {
                 env: Default::default(),
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
+                settings_at: None,
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,

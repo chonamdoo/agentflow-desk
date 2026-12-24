@@ -2002,6 +2002,7 @@ struct TurnState<F> {
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
     login_dirs: Option<LoginDirs>,
+    child_home: Option<PathBuf>,
     has_attachments: bool,
     has_web_url: bool,
     routing: Option<RoutingAttachment>,
@@ -2061,6 +2062,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cwd: None,
             readable_dirs: Vec::new(),
             login_dirs: None,
+            child_home: None,
             has_attachments: false,
             has_web_url: false,
             routing: None,
@@ -2328,12 +2330,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(login_dirs) = &self.login_dirs else {
             return false;
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         names_closed_login_dir(
             login_dirs,
             params.get("toolCall").unwrap_or(&Value::Null),
             self.cwd.as_deref().unwrap_or(Path::new("/")),
-            home.as_deref(),
+            self.child_home.as_deref(),
         )
     }
 
@@ -4402,6 +4403,14 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
     )
 }
 
+fn child_home(command: &Command, clear_inherited_env: bool) -> Option<PathBuf> {
+    match command.as_std().get_envs().find(|(key, _)| *key == "HOME") {
+        Some((_, value)) => value.map(PathBuf::from),
+        None if clear_inherited_env => None,
+        None => std::env::var_os("HOME").map(PathBuf::from),
+    }
+}
+
 fn review_login_dirs(data_dir: &Path, profile: Option<&Path>) -> LoginDirs {
     let dirs = LoginDirs::for_data_dir(data_dir);
     match profile {
@@ -4810,6 +4819,7 @@ where
     {
         command.process_group(0);
     }
+    let child_home = child_home(&command, request.clear_inherited_env);
     let mut child = match request.launch_gate {
         Some(launch) => launch(command).await?,
         None => command.spawn().map_err(|err| {
@@ -4855,6 +4865,7 @@ where
         .and_then(|host| host.data_dir.as_deref())
         .filter(|_| needs_server_review_home(request.plan.permission_policy))
         .map(|data_dir| review_login_dirs(data_dir, profile.as_deref()));
+    state.child_home = child_home;
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
@@ -8596,6 +8607,7 @@ done
                     env: BTreeMap::new(),
                     env_remove: Vec::new(),
                     login_guard: Default::default(),
+                    settings_at: None,
                 },
                 plan: Box::new(turn_plan),
             },

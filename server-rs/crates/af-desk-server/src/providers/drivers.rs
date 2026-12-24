@@ -381,6 +381,7 @@ impl ProviderCli {
             let dirs = LoginDirs::for_turn(data_dir, &spec.env);
             let run = LoginDenyRun {
                 dirs: &dirs,
+                settings_at: spec.settings_at,
                 env: &spec.env,
                 env_remove: &spec.env_remove,
                 inherits_env: !self.clear_inherited_env,
@@ -3647,6 +3648,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -3882,6 +3884,7 @@ done
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let output = run_one_shot(
             &cli,
@@ -4222,6 +4225,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             env: spec_env,
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -4427,6 +4431,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         }
     }
 

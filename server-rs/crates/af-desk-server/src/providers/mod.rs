@@ -2610,6 +2610,7 @@ pub struct ProcessSpec {
     pub env: BTreeMap<String, String>,
     pub env_remove: Vec<String>,
     pub login_guard: login_dirs::LoginDirGuard,
+    pub settings_at: Option<usize>,
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.

@@ -163,6 +163,7 @@ fn launch_without_tools(provider: SupportedProvider, request: &TurnRequest<'_>) 
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: LoginDirGuard::for_turn(provider, request.isolation, true),
+            settings_at: None,
         },
         dialect: StreamDialect::ClaudeStreamJson,
         startup_timeout: StartupTimeout::Standard,
