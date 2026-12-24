@@ -22,6 +22,7 @@ use crate::routes_batch3::qa_evidence_contract::{
     qa_evidence_record_from_submission, read_stored_qa_evidence, wire_name,
 };
 use crate::routes_wave0::json_response_opts;
+use crate::worktree_retirement::resolve_git_path;
 
 pub async fn handle(
     method: &Method,
@@ -814,7 +815,7 @@ const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
-    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+    if crate::policy_shadow::is_forbidden_config_filename(rel_path)
         || af_policy::is_protected_write_target(rel_path, &[])
     {
         return true;
@@ -823,14 +824,13 @@ fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
         if seg.is_empty() {
             continue;
         }
-        if af_protocol::policy::is_forbidden_config_filename(seg) {
+        if crate::policy_shadow::is_forbidden_config_filename(seg) {
             return true;
         }
         let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
-        ) {
+        if matches!(lower.as_str(), ".ssh" | ".gnupg" | ".aws")
+            || crate::swarm_scope_core::PROTECTED_ROOT_DIRS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -1411,6 +1411,111 @@ async fn historical_diff(
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
 }
 
+struct ProjectFolder {
+    root: PathBuf,
+    allowed: bool,
+}
+
+fn closest_folder<'a>(folders: &'a [ProjectFolder], path: &Path) -> Option<&'a ProjectFolder> {
+    folders
+        .iter()
+        .filter(|folder| path.starts_with(&folder.root))
+        .max_by_key(|folder| (folder.root.components().count(), folder.allowed))
+}
+
+async fn belongs_to_allowed_project(
+    workdir: &Path,
+    projects: Vec<(PathBuf, bool)>,
+) -> std::io::Result<bool> {
+    let mut folders = Vec::new();
+    for (path, allowed) in projects {
+        if path.is_absolute()
+            && let Ok(root) = tokio::fs::canonicalize(&path).await
+            && root.is_dir()
+        {
+            folders.push(ProjectFolder { root, allowed });
+        }
+    }
+    let container = closest_folder(&folders, workdir);
+    let Some(repository) = resolve_git_path(workdir, "--git-common-dir").await? else {
+        return Ok(container.is_some_and(|folder| folder.allowed));
+    };
+    if let Some(folder) = container {
+        let work_tree = resolve_git_path(workdir, "--show-toplevel").await?;
+        if work_tree.is_some()
+            && work_tree == resolve_git_path(&folder.root, "--show-toplevel").await?
+        {
+            return Ok(folder.allowed);
+        }
+    }
+    let mut is_registered = false;
+    let mut parents = Vec::new();
+    for folder in &folders {
+        let Some(found) = resolve_git_path(&folder.root, "--git-common-dir").await? else {
+            continue;
+        };
+        if found == repository {
+            if folder.allowed {
+                return Ok(true);
+            }
+            is_registered = true;
+        } else if repository.starts_with(&found) {
+            parents.push(folder);
+        }
+    }
+    if is_registered {
+        return Ok(false);
+    }
+    let owner = container
+        .filter(|folder| parents.iter().any(|parent| parent.root == folder.root))
+        .or_else(|| parents.into_iter().max_by_key(|parent| parent.allowed))
+        .or_else(|| closest_folder(&folders, &repository));
+    Ok(owner.is_some_and(|folder| folder.allowed))
+}
+
+async fn refuse_phone_outside_folder(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    workdir: &Path,
+) -> Option<Response<Full<Bytes>>> {
+    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        return None;
+    }
+    let scope = match ctx.as_batch1().recall_scope {
+        Ok(RecallProjectScope::Unrestricted) => return None,
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
+    let id = project_id.to_string();
+    let projects = match run_db(ctx.db, move |db| {
+        let session_project = db.get_project(&id)?;
+        let active_projects = db.list_projects(false)?;
+        let is_allowed = scope.project_filter(db)?;
+        Ok(std::iter::once(session_project)
+            .chain(active_projects)
+            .map(|project| (PathBuf::from(&project.path), is_allowed(&project.id)))
+            .collect::<Vec<_>>())
+    })
+    .await
+    {
+        Ok(found) => found,
+        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+    };
+    match belongs_to_allowed_project(workdir, projects).await {
+        Ok(true) => None,
+        Ok(false) => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "This session works outside the projects this device may change.",
+        )),
+        Err(err) => Some(ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "git_repository_check_failed",
+            &err.to_string(),
+        )),
+    }
+}
+
 async fn handle_workbench(
     method: &Method,
     path: &str,
@@ -1426,15 +1531,28 @@ async fn handle_workbench(
         return Some(historical_diff(ctx, sid, body).await);
     }
     let session_id = sid.to_string();
-    let session = match run_db(ctx.db, move |db| {
-        db.ensure_session_worktree_available(&session_id)?;
-        db.get_session(&session_id)
-    })
-    .await
-    {
+    let session = match run_db(ctx.db, move |db| db.get_session(&session_id)).await {
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
+    let changes_repository = *method == Method::POST && matches!(sub, "git/commit" | "git/push");
+    if changes_repository
+        && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+            session.project_id.as_deref().unwrap_or_default(),
+            &ctx.as_batch2(),
+        )
+        .await
+    {
+        return Some(refusal);
+    }
+    let session_id = session.id.clone();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.ensure_session_worktree_available(&session_id)
+    })
+    .await
+    {
+        return Some(db_error_response(err, &b1));
+    }
     let raw_workdir =
         match crate::session_runner::resolve_effective_session_cwd(ctx.db, ctx.data_dir, &session)
             .await
@@ -1458,6 +1576,16 @@ async fn handle_workbench(
             "Session working directory does not exist",
         ));
     };
+    if changes_repository
+        && let Some(refusal) = refuse_phone_outside_folder(
+            ctx,
+            session.project_id.as_deref().unwrap_or_default(),
+            &workdir,
+        )
+        .await
+    {
+        return Some(refusal);
+    }
     match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
         Ok(out) if out.status.success() => {}
         _ => {
@@ -1882,6 +2010,57 @@ async fn workbench_git_commit(
     }
 }
 
+type GitRefusal = (StatusCode, &'static str, String);
+
+fn git_push_failed(detail: String) -> GitRefusal {
+    (StatusCode::INTERNAL_SERVER_ERROR, "git_push_failed", detail)
+}
+
+async fn require_registered_remote(workdir: &Path, remote: &str) -> Result<(), GitRefusal> {
+    let listed = run_git_readonly(workdir, &["remote", "-v"])
+        .await
+        .map_err(git_push_failed)?;
+    if !listed.status.success() {
+        return Err(git_push_failed(
+            String::from_utf8_lossy(&listed.stderr).into_owned(),
+        ));
+    }
+    let registered = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" (push)")?.split_once('\t'))
+        .any(|(name, address)| name == remote || address == remote);
+    if registered {
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "unregistered_remote",
+        "Push only to a remote registered in this repository".to_string(),
+    ))
+}
+
+async fn current_branch(workdir: &Path) -> Result<String, GitRefusal> {
+    let head = run_git_readonly(workdir, &["symbolic-ref", "--quiet", "HEAD"])
+        .await
+        .map_err(git_push_failed)?;
+    if !matches!(head.status.code(), Some(0 | 1)) {
+        return Err(git_push_failed(
+            String::from_utf8_lossy(&head.stderr).into_owned(),
+        ));
+    }
+    String::from_utf8_lossy(&head.stdout)
+        .trim()
+        .strip_prefix("refs/heads/")
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "detached_head",
+                "Check out a branch before pushing".to_string(),
+            )
+        })
+}
+
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -1905,7 +2084,7 @@ async fn workbench_git_push(
             "Invalid remote name",
         );
     }
-    let branch = body
+    let mut branch = body
         .get("branch")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1935,6 +2114,7 @@ async fn workbench_git_push(
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
+    let from_phone = ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
@@ -1947,6 +2127,14 @@ async fn workbench_git_push(
             .await
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+            }
+            if from_phone {
+                require_registered_remote(&workdir, &remote).await?;
+                if branch.is_none() {
+                    let current = current_branch(&workdir).await?;
+                    args.push(format!("refs/heads/{current}:refs/heads/{current}"));
+                    branch = Some(current);
+                }
             }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git(&workdir, &arg_refs).await {
@@ -2167,23 +2355,27 @@ async fn handle_harness_qa_evidence(
     let q = parse_query_map(ctx.raw_query);
 
     if path == "/harness-progress" && *method == Method::GET {
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let project_filter = q.get("projectId").filter(|s| !s.is_empty()).cloned();
         let provider_filter = q.get("provider").filter(|s| !s.is_empty()).cloned();
-        let res = run_db(ctx.db, |db| db.list_harness_progress()).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut runs = db.list_harness_progress(scope.allowed_in(db)?.as_deref())?;
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut runs)?;
+            let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+            runs.retain(|run| {
+                let project_id = run.get("projectId").and_then(Value::as_str);
+                project_filter
+                    .as_deref()
+                    .is_none_or(|wanted| scope.allows_requested(Some(wanted), project_id, &aliases))
+                    && provider_filter
+                        .as_deref()
+                        .is_none_or(|p| run.get("provider").and_then(Value::as_str) == Some(p))
+            });
+            Ok(runs)
+        })
+        .await;
         return Some(match res {
-            Ok(runs) => {
-                let filtered: Vec<Value> = runs
-                    .into_iter()
-                    .filter(|r| {
-                        let pid_ok = project_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("projectId").and_then(Value::as_str) == Some(p));
-                        let prov_ok = provider_filter
-                            .as_deref()
-                            .is_none_or(|p| r.get("provider").and_then(Value::as_str) == Some(p));
-                        pid_ok && prov_ok
-                    })
-                    .collect();
+            Ok(filtered) => {
                 let count = filtered.len();
                 json_response_opts(
                     StatusCode::OK,
@@ -2209,7 +2401,16 @@ async fn handle_harness_qa_evidence(
             return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "Invalid runId"));
         }
         let rid = run_id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_harness_progress(&rid)).await;
+        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let res = run_db(ctx.db, move |db| {
+            let mut found = vec![db.get_harness_progress(&rid, scope.allowed_in(db)?.as_deref())?];
+            crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut found)?;
+            found.pop().ok_or_else(|| DbError::NotFound {
+                code: "harness_progress_not_found",
+                message: format!("Harness progress not found for run {rid}"),
+            })
+        })
+        .await;
         return Some(match res {
             Ok(snapshot) => {
                 json_response_opts(StatusCode::OK, &snapshot, ctx.csp_host, ctx.skip_csp)
@@ -2235,11 +2436,15 @@ async fn handle_harness_qa_evidence(
             let rid = query.run_id.clone().map(SegmentId::into_string);
             let lyr = query.layer.as_ref().map(wire_name);
             let res = run_db(ctx.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
                 db.list_qa_evidence(
-                    pid.as_deref(),
+                    pid.as_deref().filter(|_| !scope.is_restricted()),
                     rid.as_deref(),
                     lyr.as_deref(),
-                    scope.project_filter(db)?,
+                    |project_id| {
+                        !scope.is_restricted()
+                            || scope.allows_requested(pid.as_deref(), Some(project_id), &aliases)
+                    },
                 )
             })
             .await;
@@ -2444,6 +2649,37 @@ async fn handle_harness_qa_evidence(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sensitive_untracked_path_tests {
+    use super::is_sensitive_untracked_git_status_path;
+    use crate::providers::registered_descriptors;
+
+    #[test]
+    fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {
+        for descriptor in registered_descriptors() {
+            for name in descriptor.credential_file_names() {
+                assert!(is_sensitive_untracked_git_status_path(name), "{name}");
+                assert!(!is_sensitive_untracked_git_status_path(&format!(
+                    "src/{name}.md"
+                )));
+            }
+            for dir in descriptor.settings_dirs() {
+                for hidden in [
+                    format!("{dir}/notes.md"),
+                    format!("sub/{}/notes.md", dir.to_ascii_uppercase()),
+                ] {
+                    assert!(is_sensitive_untracked_git_status_path(&hidden), "{hidden}");
+                }
+                let visible = format!("src/{}/notes.md", dir.trim_start_matches('.'));
+                assert!(
+                    !is_sensitive_untracked_git_status_path(&visible),
+                    "{visible}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

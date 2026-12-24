@@ -59,6 +59,9 @@ class HostConnectionRepositoryImplTest {
         }
 
         override suspend fun readToken(profileId: String): String? = tokens[profileId]
+        override suspend fun forgetUnlistedTokens() {
+            tokens.keys.retainAll(mutableProfiles.value.map { it.id }.toSet())
+        }
     }
 
     private class FakeVpnMonitor : VpnTransportMonitor {

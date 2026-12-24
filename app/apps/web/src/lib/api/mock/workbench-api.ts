@@ -85,6 +85,9 @@ type WorkbenchApi = Pick<
   | "remoteImageUrl"
   | "listProviderBindings"
   | "upsertProviderBinding"
+  | "previewProviderBinding"
+  | "previewBotBinding"
+  | "switchBotBinding"
   | "listBotRouteSteps"
   | "setBotRouteSteps"
 >;
@@ -254,14 +257,16 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     auth: mockAuthApi(),
     loginCommand: (tool) => {
       if (tool === "codex") codexFixed = true;
-      const command = {
+      const commands: Readonly<Record<string, string>> = {
         claude: "claude auth login",
         codex: "codex login",
         agy: "agy acp --login",
         opencode: "opencode auth login",
         cursor: "agent login",
         gh: "gh auth login",
-      }[tool];
+      };
+      const command = commands[tool];
+      if (!command) return Promise.reject(new Error("Unknown tool"));
       const [bin = tool, ...args] = command.split(" ");
       return delay({ tool, command: bin, args });
     },
@@ -366,6 +371,9 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       providerBindings.set(bindingId, stored);
       return delay(stored, 40);
     },
+    previewProviderBinding: () => delay([], 40),
+    previewBotBinding: () => delay([], 40),
+    switchBotBinding: () => delay(undefined, 40),
     listBotRouteSteps: (botId, routineKey) =>
       delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),
     async setBotRouteSteps(botId, body) {

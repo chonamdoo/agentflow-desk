@@ -48,6 +48,7 @@ fn seed_bot_with_binding(db: &DeskDb, bot_id: &str) {
         "kind": "specialist",
         "role": "research",
         "autonomyLevel": 1,
+        "agentHarness": "claude",
         "bindingId": "bind-a"
     }))
     .expect("create bot");
@@ -1020,4 +1021,134 @@ fn direct_bot_memory_enforces_structured_dedup_scope_and_config_preservation() {
     assert!(!after_forget.rendered_text.contains("OWN54"));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn registered_storable_binding_harnesses_succeed_and_non_storable_aliases_fail_closed() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-reg",
+        "slug": "bot-reg",
+        "displayName": "Registry Bot"
+    }))
+    .expect("create bot");
+
+    for provider in af_protocol::providers::ProviderId::ALL {
+        let registration = provider.registration();
+        let harness = registration.bot_binding_harness;
+        let binding_id = format!("bind-reg-{harness}");
+        db.upsert_provider_binding(
+            &binding_id,
+            &json!({
+                "harness": harness,
+                "model": "model-1",
+                "authMode": "none"
+            }),
+        )
+        .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET binding_id = ?1 WHERE bot_id = 'bot-reg'",
+                [&binding_id],
+            )?;
+            Ok(())
+        })
+        .expect("attach storable binding");
+        let prepared = db
+            .prepare_bot_turn_context("bot-reg", &json!({ "turnKey": format!("t-{harness}") }))
+            .unwrap_or_else(|err| panic!("registered harness {harness} failed: {err:?}"));
+        assert_eq!(prepared["binding"]["harness"], harness);
+        for candidate in std::iter::once(&registration.id).chain(registration.aliases) {
+            if registration.bot_binding_harness == *candidate {
+                continue;
+            }
+            let err = db
+                .upsert_provider_binding(
+                    "bind-non-storable",
+                    &json!({
+                        "harness": candidate,
+                        "model": "model-1",
+                        "authMode": "none"
+                    }),
+                )
+                .expect_err("non-storable alias or id must fail with unsupported_harness");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "unsupported_harness",
+                        ..
+                    }
+                ),
+                "{candidate} returned unexpected error: {err:?}"
+            );
+        }
+    }
+
+    for (harness, endpoint, adapter) in [
+        ("gemini", None, None),
+        ("grok", None, None),
+        ("ollama", Some("http://127.0.0.1:9003"), None),
+        ("lmstudio", Some("http://127.0.0.1:9003"), None),
+        ("acp", Some("http://127.0.0.1:9003"), None),
+        ("openai-compat", Some("http://127.0.0.1:9001"), None),
+        (
+            "http-media",
+            Some("http://127.0.0.1:9002"),
+            Some("fake-media"),
+        ),
+    ] {
+        let binding_id = format!("bind-local-{harness}");
+        db.upsert_provider_binding(
+            &binding_id,
+            &json!({
+                "harness": harness,
+                "model": "model-1",
+                "authMode": "none",
+                "endpoint": endpoint,
+                "adapter": adapter
+            }),
+        )
+        .unwrap_or_else(|err| panic!("storable harness {harness} failed: {err:?}"));
+        let stored: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT harness FROM provider_bindings WHERE binding_id = ?1",
+                    [&binding_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("stored harness");
+        assert_eq!(stored, harness);
+    }
+
+    for rejected in [
+        "claude",
+        "antigravity",
+        "never-registered",
+        "opencode",
+        "omp",
+        "pi",
+    ] {
+        let err = db
+            .upsert_provider_binding(
+                "bind-rejected-alias",
+                &json!({
+                    "harness": rejected,
+                    "model": "model-1",
+                    "authMode": "none"
+                }),
+            )
+            .expect_err("non-storable binding harness must fail closed");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "unsupported_harness",
+                    ..
+                }
+            ),
+            "{rejected} returned unexpected error: {err:?}"
+        );
+    }
 }

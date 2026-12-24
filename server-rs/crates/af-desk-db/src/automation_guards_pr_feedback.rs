@@ -14,6 +14,8 @@ pub const AUTOMATION_ADMISSION_RESERVED: &str = "reserved";
 pub const AUTOMATION_ADMISSION_RELEASED: &str = "released";
 pub const MAX_PR_FEEDBACK_NOTIFICATIONS_PER_PR: i64 = 3;
 
+type PromotedRunRow = (String, String, String, Option<String>, Option<String>);
+
 const MS_PER_UTC_DAY: i64 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -651,7 +653,7 @@ impl AutomationGuardAdmissionStore for DeskDb {
                 let mut effective_project_id = project_id.map(ToString::to_string);
                 let mut effective_session_id = session_id.map(ToString::to_string);
                 if let Some(pid) = promote_run_id {
-                    let row: Option<(String, String, String, Option<String>, Option<String>)> = tx
+                    let row: Option<PromotedRunRow> = tx
                         .query_row(
                             "SELECT automation_id, status, admission_state, project_id, session_id
                              FROM automation_runs

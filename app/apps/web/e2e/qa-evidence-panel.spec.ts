@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type QaEvidenceRecord, QaEvidenceSubmitRequest } from "@codeden/contracts";
 import { expect, type Locator, test } from "@playwright/test";
-import { type E2eServer, startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
+import type { E2eServer } from "./support/server";
 
 const RUN_ID = "run-qa-evidence-1";
 const LONG_PACKAGE = `com.example.${"verylongunbrokenpackagesegment".repeat(4)}.desk`;
@@ -106,7 +107,7 @@ async function expectInsidePanel(panel: Locator, label: string) {
 test("task QA tab shows manual evidence from the real server as observations, not approvals", async ({
   page,
 }, testInfo) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startProxiedServer({ useAfStub: true });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const setup = await page.request.post(`${server.url}/api/setup/complete`, {
@@ -254,16 +255,16 @@ test("task QA tab shows manual evidence from the real server as observations, no
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await page.route("**/api/qa-evidence?*", async (route) => {
+    const stopHolding = server.onPageRequest("/api/qa-evidence", async () => {
       await held;
-      await route.continue();
+      return undefined;
     });
     await reenter();
     await expect(runPanel.getByTestId("qa-manual-evidence-loading")).toBeVisible();
     await expect(panel).toHaveCount(0);
     release();
     await expect(panel.getByTestId("qa-layer-filter-all")).toContainText("전체 (4)");
-    await page.unroute("**/api/qa-evidence?*");
+    stopHolding();
 
     const card = (evidenceId: string) => panel.getByTestId(`qa-evidence-card-${evidenceId}`);
     await expect(panel.getByTestId("qa-non-approval-disclaimer")).toContainText(

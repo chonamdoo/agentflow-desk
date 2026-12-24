@@ -10,6 +10,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::bot_answer_source::{
+    AnswersBeforeWrite, BindingWriteMode, BotAnswerChange, BotBindingSwitch,
+    ensure_attached_binding_can_answer_on_conn,
+};
+use crate::bot_capability_switches::{apply_capability_list_on_tx, parse_capability_list};
 use crate::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
     BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC, GuardMode,
@@ -280,6 +285,16 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
         });
     }
     Ok(())
+}
+
+pub const COMPUTER_USE_ACTION_ID_PREFIX: &str = "cu-act-";
+pub const QA_MOBILE_ACTION_ID_PREFIX: &str = "qa-act-";
+
+fn bot_consumes_approval_itself(action_id: &str, action_class: &str) -> bool {
+    action_class == ActionClass::AfDelegate.as_str()
+        || [COMPUTER_USE_ACTION_ID_PREFIX, QA_MOBILE_ACTION_ID_PREFIX]
+            .iter()
+            .any(|prefix| action_id.starts_with(prefix))
 }
 
 pub struct ConsumeBotApprovalInput<'a> {
@@ -1537,8 +1552,10 @@ impl<'a> BotChatSettingsPatch<'a> {
                 });
             }
         };
+        if let Some(text) = instructions {
+            check_secret_verdict(inspect_chat_markdown_for_persistence(text))?;
+        }
         for value in [
-            instructions,
             tool_profile.flatten(),
             project_id.flatten(),
             harness.flatten(),
@@ -1806,7 +1823,7 @@ fn normalize_channel_binding_allowlist(
     Ok(Value::Object(obj))
 }
 
-fn ensure_bot_channel_bindings_allow_auth_on_conn(
+pub(crate) fn ensure_bot_channel_bindings_allow_auth_on_conn(
     conn: &Connection,
     data_dir: Option<&Path>,
     bot_id: &str,
@@ -1924,6 +1941,7 @@ pub(crate) fn persist_provider_binding_on_tx(
             .map(|(linked_bot_id, _)| linked_bot_id)
             .collect();
         for affected_bot_id in sorted_ids {
+            ensure_attached_binding_can_answer_on_conn(tx, &affected_bot_id)?;
             tx.execute(
                 "UPDATE bots SET binding_generation = binding_generation + 1, \
                  policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
@@ -2356,6 +2374,7 @@ pub(crate) fn create_bot_on_tx(
         params![bot_id, initial_mem_gen, now],
     )?;
     settings.persist(tx, &bot_id, now)?;
+    ensure_attached_binding_can_answer_on_conn(tx, &bot_id)?;
     crate::write::set_policy_flag_on_tx(
         tx,
         &format!("bot_write_mode_actor:{bot_id}"),
@@ -2841,6 +2860,45 @@ pub(crate) fn approve_bot_approval_only_on_tx(
     }))
 }
 
+fn approve_bot_retry_on_tx(
+    tx: &Connection,
+    input: &ConsumeBotApprovalInput<'_>,
+) -> Result<Value, DbError> {
+    if input
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return Err(DbError::Forbidden {
+            code: "email_approval_channel_forbidden",
+            message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let approved = approve_bot_approval_only_on_tx(
+        tx,
+        input.bot_id,
+        input.approval_id,
+        input.actor,
+        now_millis(),
+    )?;
+    let bound = [
+        ("runId", input.run_id),
+        ("actionId", input.step_id),
+        ("payloadSha256", input.expected_payload_sha256),
+    ]
+    .iter()
+    .all(|(key, expected)| expected.is_none_or(|value| approved[*key] == value))
+        && input
+            .expected_policy_epoch
+            .is_none_or(|epoch| approved["policyEpoch"] == epoch);
+    if !bound {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed_or_mismatched",
+            message: format!("Approval {} does not match the request", input.approval_id),
+        });
+    }
+    Ok(approved)
+}
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -2893,6 +2951,7 @@ impl DeskDb {
                 )?;
                 let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
+                    crate::limit_resume::stop_limit_resumes_on_estop_on_conn(tx)?;
                     tx.execute(
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],
@@ -2987,8 +3046,16 @@ impl DeskDb {
     }
 
     pub fn create_bot_with_actor(&self, input: &Value, actor: &str) -> Result<Value, DbError> {
-        let bot_id =
-            self.with_conn(|conn| with_write_tx(conn, |tx| create_bot_on_tx(tx, input, actor)))?;
+        let capabilities = parse_capability_list(input)?;
+        let bot_id = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let bot_id = create_bot_on_tx(tx, input, actor)?;
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bot_id, list)?;
+                }
+                Ok(bot_id)
+            })
+        })?;
         self.get_bot(&bot_id)
     }
 
@@ -3004,6 +3071,7 @@ impl DeskDb {
         is_owner: bool,
     ) -> Result<Value, DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
+        let capabilities = parse_capability_list(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
         let avatar_seed_patch = parse_optional_clean_patch_text(
             patch,
@@ -3137,6 +3205,9 @@ impl DeskDb {
                 {
                     validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
                 }
+                if let Some(list) = &capabilities {
+                    apply_capability_list_on_tx(tx, &bid, list)?;
+                }
                 if wants_workspace_write {
                     let flag_locked: bool = tx
                         .query_row(
@@ -3182,6 +3253,15 @@ impl DeskDb {
                     )?;
                 }
                 settings.persist(tx, &bid, now)?;
+                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
+                if binding_switch.is_some()
+                    || (reactivating && state != "archived")
+                    || settings.harness.is_some()
+                    || settings.model.is_some()
+                    || settings.account_id.is_some()
+                {
+                    ensure_attached_binding_can_answer_on_conn(tx, &bid)?;
+                }
                 let touches_write_mode =
                     patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
                 let touches_exec_scope = touches_write_mode
@@ -3202,7 +3282,6 @@ impl DeskDb {
                         now,
                     )?;
                 }
-                let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
                 if binding_switch.is_some()
                     || (state != "archived"
                         && (reactivating
@@ -3717,6 +3796,16 @@ impl DeskDb {
                         },
                     )?;
                 }
+                if target_state == "FAILED"
+                    && let Some(routine_id) = row.routine_id.as_deref()
+                {
+                    crate::routine_failure_notice::notify_on_conn(
+                        tx,
+                        &row.bot_id,
+                        routine_id,
+                        sanitized_error.as_deref(),
+                    )?;
+                }
                 Ok(json!({
                     "runId": run_id,
                     "botId": row.bot_id,
@@ -3804,7 +3893,7 @@ impl DeskDb {
                 if input.decision != "deny" {
                     reject_unsigned_high_risk_approval_on_tx(tx, input.bot_id, input.approval_id)?;
                 }
-                Self::consume_bot_approval_on_tx(tx, &input, None, false)
+                Self::decide_bot_approval_on_tx(tx, &input, None)
             })?
         })
     }
@@ -3816,9 +3905,32 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                Self::consume_bot_approval_on_tx(tx, &input, intent_spec.as_ref(), false)
+                Self::decide_bot_approval_on_tx(tx, &input, intent_spec.as_ref())
             })?
         })
+    }
+
+    fn decide_bot_approval_on_tx(
+        tx: &Connection,
+        input: &ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<&RecordToolIntentInput<'_>>,
+    ) -> Result<Result<Value, DbError>, DbError> {
+        let approval: Option<(String, String)> = tx
+            .query_row(
+                "SELECT action_id, action_class FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                [input.approval_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if intent_spec.is_none()
+            && input.decision == "approve"
+            && approval.is_some_and(|(action_id, action_class)| {
+                bot_consumes_approval_itself(&action_id, &action_class)
+            })
+        {
+            return approve_bot_retry_on_tx(tx, input).map(Ok);
+        }
+        Self::consume_bot_approval_on_tx(tx, input, intent_spec, false)
     }
 
     pub(crate) fn consume_bot_approval_on_tx(
@@ -6144,6 +6256,17 @@ impl DeskDb {
         body: &Value,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
+        self.write_provider_binding(binding_id, body, write_mode_actor, BindingWriteMode::Save)
+            .map(|(binding, _)| binding)
+    }
+
+    pub fn write_provider_binding(
+        &self,
+        binding_id: &str,
+        body: &Value,
+        write_mode_actor: Option<&str>,
+        mode: BindingWriteMode,
+    ) -> Result<(Value, Vec<BotAnswerChange>), DbError> {
         let bid = binding_id.trim();
         if bid.is_empty() {
             return Err(DbError::InvalidInput {
@@ -6164,19 +6287,7 @@ impl DeskDb {
                 message: format!("Harness '{harness}' bindings cannot be stored yet"),
             });
         }
-        if !matches!(
-            harness.as_str(),
-            "claude-code"
-                | "codex"
-                | "agy"
-                | "gemini"
-                | "grok"
-                | "ollama"
-                | "lmstudio"
-                | "acp"
-                | "openai-compat"
-                | "http-media"
-        ) {
+        if !crate::bot_turn_context::is_supported_binding_harness(&harness) {
             return Err(DbError::InvalidInput {
                 code: "unsupported_harness",
                 message: format!("Harness '{harness}' is not supported"),
@@ -6316,7 +6427,8 @@ impl DeskDb {
 
         let now = now_millis();
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+            mode.run(conn, |tx| {
+                let answers = AnswersBeforeWrite::of_bots_on_binding(tx, bid)?;
                 if let Some(ref aid) = account_id {
                     let exists: Option<i64> = tx
                         .query_row(
@@ -6357,7 +6469,7 @@ impl DeskDb {
                     )
                     .optional()?
                     .flatten();
-                Ok(json!({
+                let binding = json!({
                     "bindingId": bid,
                     "harness": harness,
                     "model": model,
@@ -6367,7 +6479,8 @@ impl DeskDb {
                     "adapter": adapter,
                     "accountId": final_account_id,
                     "affectedBots": bumped_bots
-                }))
+                });
+                Ok((binding, answers.changes(tx)?))
             })
         })
     }
@@ -6389,37 +6502,17 @@ impl DeskDb {
         expected_binding_generation: i64,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
-        let target_binding =
-            validate_binding_switch_input(new_binding_id, expected_binding_generation)?;
-        let bot = self.get_bot(bot_id)?;
-        let bid = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
-        let now = now_millis();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                switch_bot_binding_on_tx(
-                    tx,
-                    &bid,
-                    target_binding,
-                    expected_binding_generation,
-                    now,
-                )?;
-                ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
-                if let Some(actor) = write_mode_actor {
-                    crate::write::set_policy_flag_on_tx(
-                        tx,
-                        &format!("bot_write_mode_actor:{bid}"),
-                        actor,
-                        now,
-                    )?;
-                }
-                Ok(())
-            })
-        })?;
-        self.get_bot(&bid)
+        self.write_bot_binding_switch(
+            &BotBindingSwitch {
+                bot_id,
+                binding_id: new_binding_id,
+                expected_binding_generation,
+                clear_bot_model: false,
+                write_mode_actor,
+            },
+            BindingWriteMode::Save,
+        )?;
+        self.get_bot(bot_id)
     }
 
     pub fn upsert_exec_host(&self, body: &Value) -> Result<Value, DbError> {
@@ -7392,6 +7485,7 @@ impl DeskDb {
                     "DELETE FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2",
                     params![bid, resolved_id],
                 )?;
+                crate::routine_failure_notice::start_over_on_conn(tx, &bid, &resolved_id)?;
                 tx.execute(
                     "DELETE FROM trigger_routine_state WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL)",
                     params![resolved_id, bid],
@@ -7546,6 +7640,12 @@ impl DeskDb {
                                 paused: None,
                                 estop: None,
                             },
+                        )?;
+                        crate::routine_failure_notice::notify_on_conn(
+                            tx,
+                            &bot_id,
+                            &routine_id,
+                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
                         )?;
                     }
                 }
@@ -9935,6 +10035,8 @@ fn load_duplicate_bot_chat_turn_on_conn(
     })))
 }
 
+type PendingActionRow = (String, String, String, String, i64, String, i64, i64);
+
 fn load_and_verify_pending_action_on_tx(
     tx: &rusqlite::Connection,
     approval_id: &str,
@@ -9942,7 +10044,7 @@ fn load_and_verify_pending_action_on_tx(
     expected_payload_sha256: &str,
     expected_policy_epoch: i64,
 ) -> Result<Option<(String, String)>, DbError> {
-    let row: Option<(String, String, String, String, i64, String, i64, i64)> = tx
+    let row: Option<PendingActionRow> = tx
         .query_row(
             "SELECT tool_name, args_json, action_class, payload_sha256, policy_epoch, \
                     target_kind, created_at, updated_at \
@@ -10263,7 +10365,7 @@ fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn load_routine_cursor_meta_on_conn(
+pub(crate) fn load_routine_cursor_meta_on_conn(
     conn: &Connection,
     bot_id: &str,
     routine_id: &str,
@@ -10601,7 +10703,7 @@ fn promote_queued_run_on_conn(
     Ok(true)
 }
 
-fn validate_binding_switch_input(
+pub(crate) fn validate_binding_switch_input(
     new_binding_id: &str,
     expected_binding_generation: i64,
 ) -> Result<&str, DbError> {
@@ -10622,7 +10724,7 @@ fn validate_binding_switch_input(
     Ok(target_binding)
 }
 
-fn switch_bot_binding_on_tx(
+pub(crate) fn switch_bot_binding_on_tx(
     tx: &Connection,
     bid: &str,
     target_binding: &str,
@@ -13176,6 +13278,86 @@ mod bot_name_dedup_tests {
                 .as_i64()
                 .expect("revoked page updatedAt")
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_instructions_keep_json_examples_and_still_reject_secrets_and_broken_json() {
+        let (dir, db) = open_temp_db();
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let saved = "출력 예시: {\"ok\": true}\n{\"ok\": true}\n그리고 짧게 답해요.";
+
+        let bot = db
+            .create_bot(&json!({ "displayName": "예시 봇", "instructionsMd": saved }))
+            .expect("create with JSON examples followed by text");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let stored = || {
+            db.get_bot_instructions_md(&bot_id)
+                .expect("read instructions")
+        };
+        assert_eq!(stored().as_deref(), Some(saved));
+
+        let updated = "{\"count\": 1} 뒤에 설명이 있어요.";
+        db.update_bot(&bot_id, &json!({ "instructionsMd": updated }))
+            .expect("update with a JSON example followed by text");
+        assert_eq!(stored().as_deref(), Some(updated));
+        let bots_before = db.list_bots().expect("list bots").len();
+
+        for (instructions, expected) in [
+            (
+                format!("예시: {{\"note\": \"{token}\"}} 뒤의 글"),
+                "secret_detected",
+            ),
+            (
+                r#"예시: {"token": "test-only-value"} 뒤의 글"#.to_string(),
+                "secret_detected",
+            ),
+            (
+                format!("예시: {{\"ok\": true}}\n토큰: {token}"),
+                "secret_detected",
+            ),
+            (
+                format!("{{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {token}"),
+                "secret_detected",
+            ),
+            (
+                r#"{"ok": true} Bearer test_only_credential"#.to_string(),
+                "secret_detected",
+            ),
+            (
+                r#"예시: {"ok": true} 뒤 {"next": "unfinished"#.to_string(),
+                "secret_inspection_indeterminate",
+            ),
+            (
+                r#"{"next": "unfinished"#.to_string(),
+                "secret_inspection_indeterminate",
+            ),
+        ] {
+            let input = json!({ "displayName": "거절 봇", "instructionsMd": instructions });
+            for result in [db.create_bot(&input), db.update_bot(&bot_id, &input)] {
+                match result {
+                    Err(crate::DbError::InvalidInput { code, .. }) => {
+                        assert_eq!(code, expected, "{instructions}");
+                    }
+                    other => panic!("{instructions} must be rejected, got {other:?}"),
+                }
+            }
+        }
+
+        for field in ["projectId", "model"] {
+            let input = json!({ "displayName": "다른 칸", (field): updated });
+            match db.create_bot(&input) {
+                Err(crate::DbError::InvalidInput { code, .. }) => {
+                    assert_eq!(code, "secret_inspection_indeterminate", "{field}");
+                }
+                other => panic!("{field} keeps the plain text check, got {other:?}"),
+            }
+        }
+
+        assert_eq!(stored().as_deref(), Some(updated));
+        assert_eq!(db.list_bots().expect("list bots").len(), bots_before);
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
