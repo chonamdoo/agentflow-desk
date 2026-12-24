@@ -59,13 +59,17 @@ impl Run {
                    "max_node_invocations": null, "provider_retry": {"max": 3, "backoff_s": [1]},
                    "verify": {"rerun_on_fail": 0}, "changed_paths_max": 10}),
         );
+        let mut pin = json!({"id": graph.id, "version": graph.version, "digest_source": "d",
+            "digest_expanded": graph::expand(graph).digest(),
+            "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
+            "loader_format": "1", "source": null, "eval_status": "candidate",
+            "selected_by": "explicit"});
+        if graph::builtin(&graph.id, graph.version).is_none() {
+            pin["definition"] = graph.to_value();
+        }
         run.push(
             "bundle.pinned",
-            json!({"graph": {"id": graph.id, "version": graph.version, "digest_source": "d",
-                             "digest_expanded": graph::expand(graph).digest(),
-                             "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
-                             "loader_format": "1", "source": null, "eval_status": "candidate",
-                             "selected_by": "explicit"},
+            json!({"graph": pin,
                    "team": null, "skills": {}, "skills_placements": {},
                    "profile": {"stacks": [{"id": "default", "profile": "p", "digest": "d", "root": ".",
                                            "provision_root": ".", "depends_on": [], "gates_always": false,
@@ -178,6 +182,15 @@ impl Run {
         );
     }
 
+    fn commit(&mut self) {
+        let id = self.next_id();
+        self.push(
+            "attempt.reserved",
+            json!({"task": "t1", "attempt": 1, "nonce": id, "cause": "initial"}),
+        );
+        self.tree(&format!("c{id}"));
+    }
+
     fn decision(&self) -> Decision {
         self.state.decide()
     }
@@ -204,6 +217,7 @@ impl Run {
             match self.decision() {
                 Decision::Advance { .. } => path.push(self.take().to_path),
                 Decision::Verify { sha, .. } => self.verify(&sha),
+                Decision::Spawn => self.commit(),
                 Decision::Review => {
                     let sha = self.sha.clone();
                     self.approvals(&sha);
@@ -248,6 +262,50 @@ impl Run {
         run.enter("done", "done");
         run
     }
+}
+
+#[test]
+fn a_custom_flow_with_a_side_repair_step_reaches_done() {
+    let mut g = graph::bugfix_stage1();
+    g.id = "custom".into();
+    for n in g.nodes.iter_mut().filter(|n| n.name == "plan") {
+        n.params.remove("max_tasks");
+    }
+    let mut fix = g.nodes.iter().find(|n| n.name == "work").unwrap().clone();
+    fix.name = "fix".into();
+    fix.collector = false;
+    fix.rounds_max = None;
+    g.nodes.push(fix);
+    for e in g.edges.iter_mut() {
+        if e.from == "test_first" && e.key == "missing" {
+            e.to = "fix".into();
+        }
+    }
+    g.edges.push(graph::Edge {
+        from: "fix".into(),
+        key: "exited".into(),
+        to: "verify".into(),
+    });
+    assert_eq!(graph::validate_custom(&graph::expand(&g), None), Vec::new());
+
+    let mut run = Run::start(&g, 3);
+    run.tree("s1");
+    let id = run.enter("test_first", "test_first");
+    run.test_first(&id, "s0");
+    assert_eq!(run.take().to_path, "fix");
+    assert_eq!(
+        run.settle(),
+        vec![
+            "verify",
+            "review",
+            "test_first",
+            "verify",
+            "review",
+            "spec_check",
+            "done"
+        ]
+    );
+    assert_eq!(run.decision(), Decision::Done);
 }
 
 fn advance(node: &str, key: &str, to: &str) -> Decision {

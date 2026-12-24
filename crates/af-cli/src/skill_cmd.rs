@@ -498,10 +498,10 @@ pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (Str
             .map_err(|r| (r.message, 2))
             .and_then(|v| serde_json::from_value(v).map_err(|e| (format!("policy: {e}"), 1)))?;
     let loaded =
-        crate::compose::load(&comp.id, comp.version, comp.bytes, &limits).map_err(|e| (e, 2))?;
+        crate::compose::load(&comp.id, comp.version, &comp.bytes, &limits).map_err(|e| (e, 2))?;
     Ok(Target {
         key: format!("{}@{}", comp.id, comp.version),
-        digest_source: af_core::ledger::sha256_hex(comp.bytes),
+        digest_source: af_core::ledger::sha256_hex(&comp.bytes),
         loaded,
         limits,
     })

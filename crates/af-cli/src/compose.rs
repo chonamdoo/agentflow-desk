@@ -1,11 +1,13 @@
-//! Loading a kit composition for `start` and `decl check composition`
-//! (design §10.4·§10.5, V19; §20.2 PR 11).
+//! Loading a composition for `start` and `decl check composition`
+//! (design §10.4·§10.5, V19; §20.2 PR 11; ADR-0007 `afdesk/5`).
 //!
 //! The YAML goes through the strict declaration loader (#300), then the
 //! graph model ([`af_core::graph::from_value`], V01·V02), the loader's
-//! expansion and the stage-1 validator (V03–V10·V12·V14·V20·V21). A
-//! stage-1 bundle loads only a built-in graph, and the asset must be that
-//! graph exactly (V19) — the interpreter runs the built-in data.
+//! expansion and the stage-1 validator (V03–V10·V12·V14·V20·V21). Built-in
+//! runs pin only the kit data (V19); `afdesk/5` custom compositions pin
+//! their validated canonical definition in `bundle.pinned.graph.definition`.
+
+use std::path::{Component, Path, PathBuf};
 
 use af_core::graph::{self, Expanded, Finding};
 use af_core::policy::Limits;
@@ -13,11 +15,21 @@ use af_decl::schema::Cx;
 use af_decl::yaml;
 use serde_json::{Value, json};
 
+pub const MAX_CUSTOM_COMPOSITION_BYTES: usize = 256 * 1024;
+const MAX_CUSTOM_PROMPT_BYTES: usize = 1024 * 1024;
+
 /// A loaded, validated composition.
 pub struct Loaded {
     pub expanded: Expanded,
-    /// `(prompt_ref, bytes)` of every node prompt, from the kit assets.
-    pub prompts: Vec<(String, &'static [u8])>,
+    /// `(prompt_ref, bytes)` of every node prompt, from the kit assets or custom composition.
+    pub prompts: Vec<(String, Vec<u8>)>,
+}
+
+/// Validation failure when loading a custom v2 YAML composition (`afdesk/5`).
+#[derive(Debug)]
+pub struct CustomLoadError {
+    pub message: String,
+    pub findings: Vec<Finding>,
 }
 
 /// The findings of `bytes` as a composition (empty: valid). `limits` adds
@@ -118,10 +130,232 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
             let Some(body) = af_install::asset_bytes(&path) else {
                 return Err(format!("{label}: prompt {reference} is not embedded"));
             };
-            prompts.push((reference.to_owned(), body));
+            prompts.push((reference.to_owned(), body.to_vec()));
         }
     }
     Ok(Loaded { expanded, prompts })
+}
+
+fn safe_relative_prompt_path(reference: &str) -> Option<PathBuf> {
+    if !graph::is_safe_custom_prompt_ref(reference) {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(reference).components() {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        out.push(part);
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn resolve_custom_prompt(
+    reference: &str,
+    label: &str,
+    leader: &Path,
+    comp_dir_rel: &Path,
+) -> Result<Vec<u8>, CustomLoadError> {
+    let err = |message: String| CustomLoadError {
+        message,
+        findings: Vec::new(),
+    };
+    let Some(rel) = safe_relative_prompt_path(reference) else {
+        return Err(err(format!(
+            "{label}: prompt_ref {reference:?} must be a safe non-reserved relative path"
+        )));
+    };
+    let mut candidates = Vec::new();
+    let hidden = rel
+        .iter()
+        .any(|part| part.as_encoded_bytes().starts_with(b"."));
+    if !comp_dir_rel.as_os_str().is_empty() || !hidden {
+        candidates.push(comp_dir_rel.join(&rel));
+    }
+    let default_dir = Path::new(".agent-flow/compositions").join(&rel);
+    if !candidates.contains(&default_dir) {
+        candidates.push(default_dir);
+    }
+    let mut loaded: Option<Vec<u8>> = None;
+    for candidate in &candidates {
+        match crate::decl::read_optional_under_capped(leader, candidate, MAX_CUSTOM_PROMPT_BYTES) {
+            Ok(Some(source)) => {
+                loaded = Some(source.bytes);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(err(format!("{label}: prompt_ref {reference:?}: {e}"))),
+        }
+    }
+    if loaded.is_none() && reference.starts_with("prompts/") {
+        let embedded = format!("compositions/core-stage1/{reference}");
+        if let Some(body) = af_install::asset_bytes(&embedded) {
+            loaded = Some(body.to_vec());
+        }
+    }
+    let Some(body) = loaded else {
+        return Err(err(format!(
+            "{label}: prompt_ref {reference:?} not found under composition directory or kit prompts"
+        )));
+    };
+    if body.len() > MAX_CUSTOM_PROMPT_BYTES {
+        return Err(err(format!(
+            "{label}: prompt_ref {reference:?} exceeds {} bytes",
+            MAX_CUSTOM_PROMPT_BYTES
+        )));
+    }
+    if let Some(problem) = crate::skillset::text_problem(&body) {
+        return Err(err(format!(
+            "{label}: prompt_ref {reference:?} is not plain UTF-8 text: {problem}"
+        )));
+    }
+    Ok(body)
+}
+
+fn secret_finding_in_value(value: &Value) -> Option<String> {
+    let mut strings = Vec::new();
+    af_core::secret::walk_json_strings("composition", value, &mut strings);
+    strings
+        .into_iter()
+        .find(|(_, text)| af_core::secret::secret_shaped(text).is_some())
+        .map(|(path, _)| path)
+}
+
+/// Parse and statically validate a custom v2 YAML 1.2 composition (`afdesk/5`)
+/// without reading prompt files from disk. Rejects secret-shaped declaration
+/// strings/keys without echoing values, unsupported fields, built-in ID
+/// collisions, and all `V01`–`V18`/`V20`–`V21` violations.
+pub fn check_custom(
+    bytes: &[u8],
+    label: &str,
+    limits: Option<&Limits>,
+) -> Result<Expanded, CustomLoadError> {
+    if bytes.len() > MAX_CUSTOM_COMPOSITION_BYTES {
+        return Err(CustomLoadError {
+            message: format!(
+                "{label}: exceeds maximum size of {} bytes",
+                MAX_CUSTOM_COMPOSITION_BYTES
+            ),
+            findings: Vec::new(),
+        });
+    }
+    let mut cx = Cx::new();
+    let src = cx.add(label);
+    let node = yaml::load(bytes, label, src).map_err(|e| CustomLoadError {
+        message: if af_core::secret::secret_shaped(&e.to_string()).is_some() {
+            format!("{label}: YAML parse error (details withheld: secret-shaped content)")
+        } else {
+            e.to_string()
+        },
+        findings: Vec::new(),
+    })?;
+    let json_val = node.to_json();
+    if let Some(field) = secret_finding_in_value(&json_val) {
+        return Err(CustomLoadError {
+            message: format!(
+                "{label}: {field} is secret-shaped (value not shown); a composition never carries a credential"
+            ),
+            findings: Vec::new(),
+        });
+    }
+    let mut top_findings = graph::check_custom_top_keys(&json_val);
+    let g = match graph::from_value(&json_val) {
+        Ok(g) => g,
+        Err(mut findings) => {
+            top_findings.append(&mut findings);
+            let codes: Vec<&str> = top_findings.iter().map(|f| f.code.as_str()).collect();
+            return Err(CustomLoadError {
+                message: format!(
+                    "{label} failed static validation ({}): {}",
+                    codes.join(", "),
+                    top_findings[0].message
+                ),
+                findings: top_findings,
+            });
+        }
+    };
+    let expanded = graph::expand(&g);
+    let mut findings = top_findings;
+    findings.extend(graph::validate_custom(&expanded, limits));
+    if !findings.is_empty() {
+        let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        return Err(CustomLoadError {
+            message: format!(
+                "{label} failed static validation ({}): {}",
+                codes.join(", "),
+                findings[0].message
+            ),
+            findings,
+        });
+    }
+    Ok(expanded)
+}
+
+fn is_kit_graph(exp: &Expanded) -> bool {
+    let (id, version) = (exp.graph.id.as_str(), exp.graph.version);
+    graph::builtin(id, version)
+        .or_else(|| graph::builtin_subgraph(id, version))
+        .is_some_and(|g| graph::expand(&g) == *exp)
+}
+
+pub fn check_declared(
+    bytes: &[u8],
+    label: &str,
+    limits: Option<&Limits>,
+) -> Result<(Expanded, Vec<Finding>), String> {
+    let checked = check(bytes, label, limits);
+    if let Ok((exp, _)) = &checked
+        && is_kit_graph(exp)
+    {
+        return checked;
+    }
+    match check_custom(bytes, label, limits) {
+        Ok(exp) => Ok((exp, Vec::new())),
+        Err(e) if e.findings.is_empty() => Err(e.message),
+        Err(e) => match checked {
+            Ok((exp, _)) => Ok((exp, e.findings)),
+            Err(_) => Err(e.message),
+        },
+    }
+}
+
+/// Resolve and validate prompt files for an already-validated custom composition.
+pub fn load_custom_prompts(
+    expanded: Expanded,
+    label: &str,
+    leader: &Path,
+    comp_dir_rel: &Path,
+) -> Result<Loaded, CustomLoadError> {
+    let mut prompts: Vec<(String, Vec<u8>)> = Vec::new();
+    let nodes = expanded
+        .graph
+        .nodes
+        .iter()
+        .chain(expanded.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()));
+    for node in nodes {
+        let Some(reference) = node.param_str("prompt_ref") else {
+            continue;
+        };
+        if prompts.iter().any(|(existing, _)| existing == reference) {
+            continue;
+        }
+        let body = resolve_custom_prompt(reference, label, leader, comp_dir_rel)?;
+        prompts.push((reference.to_owned(), body));
+    }
+    Ok(Loaded { expanded, prompts })
+}
+
+/// Load and statically validate a custom v2 YAML 1.2 composition (`afdesk/5`).
+/// Enforces `V01`–`V18` and `V20`–`V21` (`V07`, `V12`, `V14`, `V21`) while relaxing only `V19`.
+pub fn load_custom(
+    bytes: &[u8],
+    label: &str,
+    leader: &Path,
+    comp_dir_rel: &Path,
+    limits: &Limits,
+) -> Result<Loaded, CustomLoadError> {
+    let expanded = check_custom(bytes, label, Some(limits))?;
+    load_custom_prompts(expanded, label, leader, comp_dir_rel)
 }
 
 /// V25·V26 for the attach overlay: every attached node path names a node
@@ -399,5 +633,382 @@ mod tests {
                 .any(|f| f.message.contains(crate::judge_rules::RESERVED_KEY)),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn load_custom_validates_v2_yaml_and_rejects_v07_v12_v14_v21() {
+        let root = std::env::temp_dir().join(format!("af-compose-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let comp_dir = root.join(".agent-flow").join("compositions");
+        std::fs::create_dir_all(comp_dir.join("prompts")).unwrap();
+        std::fs::write(comp_dir.join("prompts/design.md"), "# Design phase\n").unwrap();
+        let limits = af_decl::policy::kit_defaults();
+
+        let valid = r#"id: two-phase
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  design:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/design.md}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: design}
+  design:     {exited: work}
+  work:       {exited: verify}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
+"#;
+        let loaded = load_custom(
+            valid.as_bytes(),
+            ".agent-flow/compositions/two-phase.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .expect("valid custom v2 composition loads");
+        assert_eq!(loaded.expanded.graph.id, "two-phase");
+        assert_eq!(loaded.prompts.len(), 2);
+        assert!(
+            loaded
+                .prompts
+                .iter()
+                .any(|(r, b)| r == "prompts/design.md" && b == b"# Design phase\n")
+        );
+        assert!(loaded.prompts.iter().any(|(r, _)| r == "prompts/work.md"));
+
+        let fwd_cycle = valid.replace(
+            "review:     {approve: spec_check, request-changes: work}",
+            "review:     {approve: work, request-changes: work}",
+        );
+        let err = load_custom(
+            fwd_cycle.as_bytes(),
+            "cycle.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("V07 forward cycle must fail");
+        assert!(
+            err.findings.iter().any(|f| f.code == "V07"),
+            "{:?}",
+            err.findings
+        );
+
+        let ci_watch = valid.replace(
+            "  spec_check: {kind: spec_check, phase: verifying}\n",
+            "  spec_check: {kind: spec_check, phase: verifying}\n  watch:      {kind: ci_watch, phase: verifying}\n",
+        );
+        let err = load_custom(
+            ci_watch.as_bytes(),
+            "ci.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("V12 ci_watch must fail");
+        assert!(
+            err.findings.iter().any(|f| f.code == "V12"),
+            "{:?}",
+            err.findings
+        );
+
+        let bad_rounds = valid.replace("rounds_max: 2", "rounds_max: 11");
+        let err = load_custom(
+            bad_rounds.as_bytes(),
+            "rounds.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("V14 rounds_max > 10 must fail");
+        assert!(
+            err.findings.iter().any(|f| f.code == "V14"),
+            "{:?}",
+            err.findings
+        );
+
+        let reserved = valid.replace("prompts/design.md", crate::judge_rules::RESERVED_KEY);
+        let err = load_custom(
+            reserved.as_bytes(),
+            "reserved.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("V21 reserved prompt_ref must fail");
+        assert!(
+            err.findings.iter().any(|f| f.code == "V21"),
+            "{:?}",
+            err.findings
+        );
+
+        let traversal = valid.replace("prompts/design.md", "../outside.md");
+        assert!(
+            load_custom(
+                traversal.as_bytes(),
+                "traversal.yaml",
+                &root,
+                Path::new(".agent-flow/compositions"),
+                &limits,
+            )
+            .is_err()
+        );
+
+        let builtin_spoof = valid.replace("id: two-phase", "id: core-stage1");
+        let err = load_custom(
+            builtin_spoof.as_bytes(),
+            "spoof.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("built-in ID spoof must fail");
+        assert!(err.findings.iter().any(|f| f.code == "V01"), "{err:?}");
+
+        let fake_secret = format!(
+            "{}{}{}",
+            "sk-ant-", "api03-", "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        );
+        let secret_yaml = valid.replace("phase: executing", &format!("phase: {fake_secret}"));
+        let err = load_custom(
+            secret_yaml.as_bytes(),
+            "secret.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("secret-shaped phase must fail");
+        assert!(!err.message.contains(&fake_secret), "{err:?}");
+
+        for colliding in [
+            "composition.yaml",
+            "Composition.yaml",
+            "skills/foo.md",
+            "profile-default.json",
+        ] {
+            let bad = valid.replace("prompts/design.md", colliding);
+            assert!(
+                load_custom(
+                    bad.as_bytes(),
+                    "collide.yaml",
+                    &root,
+                    Path::new(".agent-flow/compositions"),
+                    &limits,
+                )
+                .is_err(),
+                "{colliding} must be rejected"
+            );
+        }
+
+        let with_requires_profile = format!("requires_profile: {{gates: [test]}}\n{valid}");
+        assert!(
+            load_custom(
+                with_requires_profile.as_bytes(),
+                "req-prof.yaml",
+                &root,
+                Path::new(".agent-flow/compositions"),
+                &limits,
+            )
+            .is_err()
+        );
+
+        let with_node_skills = valid.replace(
+            "prompt_ref: prompts/design.md}",
+            "prompt_ref: prompts/design.md, skills: [foo]}",
+        );
+        assert!(
+            load_custom(
+                with_node_skills.as_bytes(),
+                "skills.yaml",
+                &root,
+                Path::new(".agent-flow/compositions"),
+                &limits,
+            )
+            .is_err()
+        );
+
+        let with_node_requires = valid.replace(
+            "prompt_ref: prompts/design.md}",
+            "prompt_ref: prompts/design.md, requires: []}",
+        );
+        assert!(
+            load_custom(
+                with_node_requires.as_bytes(),
+                "requires.yaml",
+                &root,
+                Path::new(".agent-flow/compositions"),
+                &limits,
+            )
+            .is_err()
+        );
+
+        let mut high_limits = limits.clone();
+        high_limits.review_rounds_max = 11;
+        let policy_rounds = valid.replace("rounds_max: 2", "rounds_max: policy.review_rounds_max");
+        let err = load_custom(
+            policy_rounds.as_bytes(),
+            "policy-rounds.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &high_limits,
+        )
+        .err()
+        .expect("policy rounds_max > 10 must fail V14");
+        assert!(err.findings.iter().any(|f| f.code == "V14"), "{err:?}");
+
+        let verify_err_rework = valid.replace(
+            "verify:     {green: review, fail: work, error: '@blocked'}",
+            "verify:     {green: review, fail: work, error: work}",
+        );
+        let err = load_custom(
+            verify_err_rework.as_bytes(),
+            "verify-err.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("verify.error -> work must fail");
+        assert!(err.findings.iter().any(|f| f.code == "V10"), "{err:?}");
+
+        let two_specs = valid
+            .replace(
+                "  spec:       {kind: spec, phase: spec_pending}\n",
+                "  spec:       {kind: spec, phase: spec_pending}\n  spec2:      {kind: spec, phase: spec_pending}\n",
+            )
+            .replace("spec:       {baselined: plan}", "spec:       {baselined: spec2}\n  spec2:      {baselined: plan}");
+        let err = load_custom(
+            two_specs.as_bytes(),
+            "two-specs.yaml",
+            &root,
+            Path::new(".agent-flow/compositions"),
+            &limits,
+        )
+        .err()
+        .expect("V21 two spec nodes must fail");
+        assert!(err.findings.iter().any(|f| f.code == "V21"), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn renamed_core_stage1() -> String {
+        String::from_utf8_lossy(
+            af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded"),
+        )
+        .replacen("id: core-stage1", "id: my-flow", 1)
+    }
+
+    #[test]
+    fn decl_check_and_start_give_one_verdict_on_a_custom_composition() {
+        let limits = af_decl::policy::kit_defaults();
+        let valid = renamed_core_stage1();
+        let (exp, findings) =
+            check_declared(valid.as_bytes(), "my-flow.yaml", Some(&limits)).expect("parses");
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(exp.graph.id, "my-flow");
+
+        for (from, to, code) in [
+            ("error: '@blocked'", "error: work", "V10"),
+            ("workspace: integration", "workspace: [task]", "V01"),
+            ("prompt_ref: prompts/work.md", "prompt_ref: 7", "V01"),
+            ("prompt_ref: prompts/work.md", "prompt_ref: ../x.md", "V01"),
+            ("min_approvals: 2", "min_approvals: '1'", "V01"),
+            ("kind: graph", "requires_profile: {}\nkind: graph", "V01"),
+        ] {
+            assert!(valid.contains(from), "{from}");
+            let edited = valid.replacen(from, to, 1);
+            let started = check_custom(edited.as_bytes(), "my-flow.yaml", Some(&limits))
+                .expect_err("start refuses it");
+            let (_, checked) = check_declared(edited.as_bytes(), "my-flow.yaml", Some(&limits))
+                .expect("a finding, not a parse error");
+            assert_eq!(checked, started.findings, "{to}");
+            assert!(checked.iter().any(|f| f.code == code), "{to}: {checked:?}");
+        }
+
+        let changed_kit_graph = valid
+            .replacen("id: my-flow", "id: core-stage1", 1)
+            .replacen("min_approvals: 2", "min_approvals: 3", 1);
+        let (_, findings) =
+            check_declared(changed_kit_graph.as_bytes(), "x.yaml", Some(&limits)).expect("parses");
+        assert!(
+            findings.iter().any(|f| f.code == "V01" && f.path == "id"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn decl_check_accepts_every_kit_graph_and_subgraph() {
+        let limits = af_decl::policy::kit_defaults();
+        for id in [
+            "core-stage1",
+            "bugfix",
+            "refactor",
+            "figure-out",
+            "doc-stage1",
+            "parallel",
+            "orchestrate",
+            "task-verify",
+        ] {
+            let bytes = [
+                format!("compositions/{id}/1.yaml"),
+                format!("compositions/opt-in/{id}/1.yaml"),
+            ]
+            .iter()
+            .find_map(|path| af_install::asset_bytes(path))
+            .expect("embedded");
+            let (_, findings) = check_declared(bytes, id, Some(&limits)).expect("parses");
+            assert!(findings.is_empty(), "{id}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_composition_at_the_repository_root_reads_its_neighbour_prompts() {
+        let root = std::env::temp_dir().join(format!("af-compose-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::create_dir_all(root.join(".private")).unwrap();
+        std::fs::write(root.join("prompts/work.md"), "# My work\n").unwrap();
+        std::fs::write(root.join(".private/work.md"), "# Hidden\n").unwrap();
+        let limits = af_decl::policy::kit_defaults();
+        let yaml = renamed_core_stage1();
+        let loaded = load_custom(
+            yaml.as_bytes(),
+            "my-flow.yaml",
+            &root,
+            Path::new(""),
+            &limits,
+        )
+        .expect("the root prompt is found");
+        assert_eq!(
+            loaded.prompts,
+            [("prompts/work.md".to_owned(), b"# My work\n".to_vec())]
+        );
+
+        let hidden = yaml.replacen("prompts/work.md", ".private/work.md", 1);
+        let err = load_custom(
+            hidden.as_bytes(),
+            "my-flow.yaml",
+            &root,
+            Path::new(""),
+            &limits,
+        )
+        .err()
+        .expect("a hidden directory of the repository root is not a prompt directory");
+        assert!(err.message.contains("not found"), "{err:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

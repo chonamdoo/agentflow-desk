@@ -1528,6 +1528,9 @@ fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
     if primary == "afdesk/4" {
         caps.push("afdesk/4");
     }
+    if decl::relay_needs_afdesk5(cwd, args) {
+        caps.push("afdesk/5");
+    }
     caps
 }
 
@@ -1885,7 +1888,7 @@ fn main() -> ExitCode {
     };
     let (start_relay_lock, installed_catalog, required_capability) =
         if let Some((cwd, common, leader)) = &start_repo {
-            let required_capability = match start::start_kit_requirements(&args[1..]) {
+            let required_capability = match start::start_kit_requirements(&args[1..], cwd) {
                 Ok(capability) => capability,
                 Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
             };

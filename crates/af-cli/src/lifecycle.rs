@@ -3023,8 +3023,7 @@ fn continue_run_in(
             | Decision::Blocked(
                 Blocked::GateUnavailable | Blocked::VerifyInvalid | Blocked::RepoMetadataTampered
             )
-    ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
-        if node == "verify" && key == "error");
+    ) || af_core::next::verify_error_blocked(&wr.records, &decision);
     let job = if reevaluate && run_controller_jobs {
         af_core::next::verify_job(&wr.records)
     } else {

@@ -15,7 +15,7 @@ use crate::start::Pinned;
 use crate::store::RunDir;
 use crate::verify::{DEFAULT_TEST_PATHS, stack_profile};
 
-pub const RESERVED_KEY: &str = "af-judge-rules.json";
+pub const RESERVED_KEY: &str = af_core::graph::RESERVED_PROMPT_REF;
 pub const MODE_TREE: u32 = 0o040_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

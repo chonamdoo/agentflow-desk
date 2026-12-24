@@ -307,6 +307,124 @@ pub(crate) fn run_uses_gate_mode(cwd: &Path, select: &crate::lifecycle::Select) 
     check().unwrap_or(false)
 }
 
+fn records_use_custom_graph(records: &[af_core::ledger::Record]) -> bool {
+    records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            af_core::record::Payload::BundlePinned(b) if b.graph.definition.is_some()
+        )
+    })
+}
+
+fn explicit_relay_select(args: &[String]) -> Option<crate::lifecycle::Select> {
+    let mut select = crate::lifecycle::Select::default();
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    if verb == "replay"
+        && let Some(run) = args.get(1)
+        && !run.starts_with('-')
+    {
+        select.run = Some(run.clone());
+        return Some(select);
+    }
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--run"
+            && let Some(v) = args.get(i + 1)
+        {
+            select.run = Some(v.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--run=") {
+            select.run = Some(v.to_owned());
+            i += 1;
+            continue;
+        }
+        if arg == "--worktree"
+            && let Some(v) = args.get(i + 1)
+        {
+            select.worktree = Some(v.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--worktree=") {
+            select.worktree = Some(v.to_owned());
+            i += 1;
+            continue;
+        }
+        i += if crate::flag_takes_val(arg) { 2 } else { 1 };
+    }
+    (select.run.is_some() || select.worktree.is_some()).then_some(select)
+}
+
+fn reads_no_run(args: &[String]) -> bool {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["decl" | "composition" | "kit", ..]
+            | ["plan" | "handoff", "schema"]
+            | ["continue", "--command-schema"]
+    )
+}
+
+pub(crate) fn relay_needs_afdesk5(cwd: &Path, args: &[String]) -> bool {
+    use crate::lifecycle::{Where, refuse_foreign, resolve};
+    use af_install::kitjson::{self, Installed, Layout};
+    if args.first().map(String::as_str) == Some("start") {
+        return crate::start::parse(&args[1..])
+            .is_ok_and(|o| crate::start::is_custom_composition_start(cwd, &o));
+    }
+    if reads_no_run(args) {
+        return false;
+    }
+    let check = || {
+        let location = af_git::locate(cwd).ok()?;
+        let leader = af_install::target::leader_of(&location.common)?;
+        let layout = Layout::new(&leader, &location.common);
+        let Installed::Present(record) = kitjson::read(&layout) else {
+            return None;
+        };
+        if !record.has_capability("afdesk/1") || record.has_capability("afdesk/5") {
+            return Some(false);
+        }
+        let leader = leader.canonicalize().unwrap_or(leader);
+        let w = Where {
+            location,
+            leader,
+            common: layout.common,
+        };
+        let views = crate::runsel::all_quiet(&w.leader, &w.common);
+        let select = explicit_relay_select(args).unwrap_or_default();
+        let multi_run_verb = matches!(
+            args.first().map(String::as_str),
+            Some("status" | "doctor" | "gc" | "fsck" | "cost" | "retro")
+        ) && select.run.is_none()
+            && select.worktree.is_none();
+        if !multi_run_verb
+            && let Ok(Some(run)) = resolve(&w, &views, &select, false)
+            && refuse_foreign(&w, &views, &run).is_ok()
+            && let Some(records) = views
+                .iter()
+                .find(|v| v.run == run)
+                .and_then(|v| v.records.as_deref())
+        {
+            return Some(records_use_custom_graph(records));
+        }
+        Some(
+            views
+                .iter()
+                .filter(|v| multi_run_verb || v.active)
+                .filter_map(|v| v.records.as_deref())
+                .any(records_use_custom_graph),
+        )
+    };
+    check().unwrap_or(false)
+}
+
 pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
     let mut uses_mode = false;
     let _ = stacks_at(cwd, &mut uses_mode);
@@ -380,6 +498,88 @@ fn read_nofollow_file(path: &Path, label: &str) -> Result<Source, DeclError> {
     })
 }
 
+pub(crate) fn read_optional_under_capped(
+    anchor: &Path,
+    rel: &Path,
+    max_bytes: usize,
+) -> Result<Option<Source>, DeclError> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+    let label = anchor.join(rel).display().to_string();
+    let comps: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(part) => Ok(part),
+            _ => Err(DeclError::file(&label, "invalid relative declaration path")),
+        })
+        .collect::<Result<_, _>>()?;
+    let Some((leaf, dirs)) = comps.split_last() else {
+        return Ok(None);
+    };
+    let mut dir = match open(
+        anchor,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(DeclError::file(
+                &label,
+                format_args!("cannot open anchor: {e}"),
+            ));
+        }
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for part in dirs {
+        match openat(&dir, *part, dir_flags, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(DeclError::file(
+                    &label,
+                    "path component is a symbolic link or not a directory (not followed)",
+                ));
+            }
+            Err(e) => return Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
+        }
+    }
+    let fd = match openat(
+        &dir,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(DeclError::file(&label, "is a symbolic link (not followed)"));
+        }
+        Err(e) => return Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
+    };
+    let stat = fstat(&fd).map_err(|e| DeclError::file(&label, format_args!("cannot read: {e}")))?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(DeclError::file(&label, "not a regular file"));
+    }
+    if u64::try_from(stat.st_size).is_ok_and(|sz| sz > max_bytes as u64) {
+        return Err(DeclError::file(
+            &label,
+            format_args!("exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| DeclError::file(&label, format_args!("cannot read: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(DeclError::file(
+            &label,
+            format_args!("exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(Some(Source { label, bytes }))
+}
+
 pub(crate) fn read_optional_under(anchor: &Path, rel: &Path) -> Result<Option<Source>, DeclError> {
     let label = anchor.join(rel).display().to_string();
     let comps: Vec<Component<'_>> = rel.components().collect();
@@ -440,7 +640,7 @@ fn check(kind: &str, path: &str) -> Outcome {
         // §10.5 error format on stdout; rc 2 when there is any finding.
         let limits = af_decl::policy::kit_defaults();
         let (exp, findings) =
-            crate::compose::check(&bytes, path, Some(&limits)).map_err(|e| (e, 2))?;
+            crate::compose::check_declared(&bytes, path, Some(&limits)).map_err(|e| (e, 2))?;
         let mut out = json!({"kind": kind, "path": path, "digest": af_decl::sha256_hex(&bytes)});
         let report = crate::compose::report(&exp, &findings, Some(&limits));
         for (k, v) in report.as_object().into_iter().flatten() {

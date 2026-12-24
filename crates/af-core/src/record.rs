@@ -1566,6 +1566,9 @@ pub struct GraphPin {
     /// A status name or `custom{cause, overlay}` (R14).
     pub eval_status: Value,
     pub selected_by: GraphSelectedBy,
+    /// Canonical JSON of a custom v2 composition graph (`afdesk/5`); omitted for built-in graphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -3036,6 +3039,41 @@ mod tests {
         assert_eq!(
             parsed.error,
             Some(crate::ledger::ReadError::SchemaAhead { line: 2, schema: 3 })
+        );
+    }
+
+    #[test]
+    fn graph_pin_definition_is_optional_and_omitted_for_builtins() {
+        let builtin_json = json!({
+            "id": "core-stage1",
+            "version": 1,
+            "digest_source": "a",
+            "digest_expanded": "b",
+            "treatment_digest": "c",
+            "subgraphs": {},
+            "node_types": {},
+            "prompts": {},
+            "loader_format": "1",
+            "source": null,
+            "eval_status": "candidate",
+            "selected_by": "explicit"
+        });
+        let parsed: GraphPin = serde_json::from_value(builtin_json.clone()).unwrap();
+        assert_eq!(parsed.definition, None);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized, builtin_json);
+        assert!(serialized.get("definition").is_none());
+
+        let def = crate::graph::core_stage1().to_value();
+        let mut custom_json = builtin_json;
+        custom_json["definition"] = def.clone();
+        let custom: GraphPin = serde_json::from_value(custom_json).unwrap();
+        assert_eq!(custom.definition, Some(def));
+        assert!(
+            serde_json::to_value(&custom)
+                .unwrap()
+                .get("definition")
+                .is_some()
         );
     }
 }

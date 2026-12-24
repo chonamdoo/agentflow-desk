@@ -668,6 +668,32 @@ fn verifier_target<'a>(out: &mut Vec<(String, &'a str)>, i: usize, item: &'a Val
     }
 }
 
+/// Recursively collect every string key and value of a JSON tree without echoing
+/// secret-shaped keys in the returned field paths.
+pub fn walk_json_strings<'a>(prefix: &str, value: &'a Value, out: &mut Vec<(String, &'a str)>) {
+    match value {
+        Value::String(s) => out.push((String::from(prefix), s.as_str())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                walk_json_strings(&format!("{prefix}[{i}]"), item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (i, (k, v)) in map.iter().enumerate() {
+                let key_path = format!("{prefix}.<key[{i}]>");
+                out.push((key_path.clone(), k.as_str()));
+                let child = if secret_shaped(k).is_some() {
+                    key_path
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                walk_json_strings(&child, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The enumerated free-string fields of design §5 for one record type, as
 /// `(field path, text)`. Everything else in schema 1 is an enum, a digest,
 /// a number or a controller-chosen path.
@@ -741,6 +767,14 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                     if let Some(text) = dep.as_str() {
                         out.push((format!("payload.profile.stacks[{i}].depends_on[{j}]"), text));
                     }
+                }
+            }
+            if let Some(graph) = payload.get("graph") {
+                if let Some(id) = field(graph, "id") {
+                    out.push(("payload.graph.id".to_string(), id));
+                }
+                if let Some(def) = graph.get("definition") {
+                    walk_json_strings("payload.graph.definition", def, &mut out);
                 }
             }
         }
@@ -1613,6 +1647,23 @@ mod tests {
             (
                 record("handoff.written", json!({"reason": secret})),
                 "payload.reason",
+            ),
+            (
+                record(
+                    "bundle.pinned",
+                    json!({
+                        "graph": {
+                            "id": "custom-v2",
+                            "definition": {
+                                "id": "custom-v2",
+                                "nodes": {
+                                    "design": {"kind": "agent_step", "phase": secret}
+                                }
+                            }
+                        }
+                    }),
+                ),
+                "payload.graph.definition.nodes.design.phase",
             ),
         ];
         for (unsealed, path) in cases {

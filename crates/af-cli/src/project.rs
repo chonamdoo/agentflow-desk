@@ -18,18 +18,42 @@ use serde_json::{Value, json};
 
 /// The phase label of the run (§4.1 projection): the active run-scope
 /// node's path, `blocked`/`aborted` as overlays.
-pub fn phase(records: &[Record], decision: &Decision) -> &'static str {
+pub fn phase(records: &[Record], decision: &Decision) -> String {
     let path = records.iter().rev().find_map(|r| match &r.payload {
         Payload::EdgeTaken(e) => Some(e.to_path.as_str()),
         Payload::NodeEntered(n) => Some(n.path.as_str()),
         _ => None,
     });
     match decision {
-        Decision::Done => return "done",
+        Decision::Done => return "done".to_owned(),
         Decision::Wait {
             on: af_core::WaitOn::RunAborted,
-        } => return "aborted",
+        } => return "aborted".to_owned(),
         _ => {}
+    }
+    let custom_graph = records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            Payload::BundlePinned(b) if b.graph.definition.is_some()
+        )
+    });
+    if custom_graph
+        && let Some(p) = path
+        && let Some(node) = af_core::next::fold(records)
+            .graph()
+            .and_then(|exp| exp.node(p).cloned())
+    {
+        if let Some(pinned_phase) = node.phase {
+            return pinned_phase;
+        }
+        return match node.kind {
+            af_core::graph::Kind::Spec => "spec_pending",
+            af_core::graph::Kind::Plan => "planned",
+            af_core::graph::Kind::AgentStep | af_core::graph::Kind::FanOut => "executing",
+            af_core::graph::Kind::Integrate => "integrating",
+            _ => "verifying",
+        }
+        .to_owned();
     }
     match path.and_then(|p| p.rsplit('/').next()) {
         Some("spec") => "spec_pending",
@@ -39,6 +63,7 @@ pub fn phase(records: &[Record], decision: &Decision) -> &'static str {
         Some(_) => "verifying",
         None => "created",
     }
+    .to_owned()
 }
 
 fn status_word(decision: &Decision) -> &'static str {

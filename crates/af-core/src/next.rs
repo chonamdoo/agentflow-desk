@@ -297,6 +297,7 @@ pub struct State {
     bundle_unreadable: bool,
     /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
     leader_unmeasured: bool,
+    cached_graph: core::cell::OnceCell<Option<Expanded>>,
 }
 
 /// The keys `af policy override` may raise during a run (§6, 1a).
@@ -320,14 +321,43 @@ impl State {
         }
     }
 
-    /// The pinned expanded graph: a built-in graph whose expansion is the
-    /// pinned `digest_expanded`.
+    /// The pinned expanded graph: built-in when `definition` is absent, or validated
+    /// from `bundle.pinned.graph.definition` (`afdesk/5`), matching `digest_expanded`.
     pub fn graph(&self) -> Option<Expanded> {
+        self.cached_graph
+            .get_or_init(|| self.compute_graph())
+            .clone()
+    }
+
+    fn compute_graph(&self) -> Option<Expanded> {
         let [bundle] = self.bundle_pins.as_slice() else {
             return None;
         };
-        let g = graph::builtin(&bundle.graph.id, bundle.graph.version)?;
-        let exp = graph::expand(&g);
+        let exp = match &bundle.graph.definition {
+            None => {
+                let g = graph::builtin(&bundle.graph.id, bundle.graph.version)?;
+                graph::expand(&g)
+            }
+            Some(def) => {
+                if !graph::check_custom_top_keys(def).is_empty() {
+                    return None;
+                }
+                let g = graph::from_value(def).ok()?;
+                if g.id != bundle.graph.id || g.version != bundle.graph.version {
+                    return None;
+                }
+                let exp = graph::expand(&g);
+                let limits = match self.policy_pins.as_slice() {
+                    [limits] => Some(limits),
+                    [] => None,
+                    _ => return None,
+                };
+                if !graph::validate_custom(&exp, limits).is_empty() {
+                    return None;
+                }
+                exp
+            }
+        };
         (exp.digest() == bundle.graph.digest_expanded).then_some(exp)
     }
 
@@ -496,8 +526,14 @@ impl State {
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
             Payload::RunPaused(_) => self.paused = true,
             Payload::RunResumed(_) => self.paused = false,
-            Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
-            Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
+            Payload::PolicyPinned(limits) => {
+                self.policy_pins.push(limits.clone());
+                self.cached_graph.take();
+            }
+            Payload::BundlePinned(bundle) => {
+                self.bundle_pins.push(bundle.clone());
+                self.cached_graph.take();
+            }
             Payload::NodeEntered(entered) => {
                 let inv = Invocation {
                     id: entered.invocation.clone(),
@@ -1762,13 +1798,21 @@ impl State {
         let floor = if rework {
             inv.entered
         } else {
+            let has_prior_agent_step = |after: Seq| {
+                self.invocations.iter().any(|i| {
+                    i.entered > after
+                        && i.entered < inv.entered
+                        && exp.node(&i.path).is_some_and(|n| n.kind == Kind::AgentStep)
+                })
+            };
             match self.last_entry_of(Kind::Plan, inv.entered) {
-                // A graph without a plan node: the bound `plan.validated`, else entry.
                 0 => inv
                     .inputs
                     .get("plan.validated")
                     .copied()
+                    .filter(|v| !has_prior_agent_step(*v))
                     .map_or(inv.entered, |v| v.min(inv.entered)),
+                plan_entry if has_prior_agent_step(plan_entry) => inv.entered,
                 plan_entry => plan_entry,
             }
         };
@@ -4124,6 +4168,17 @@ pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
     fold(records).verify_job()
 }
 
+pub fn verify_error_blocked(records: &[Record], decision: &Decision) -> bool {
+    let Decision::Blocked(Blocked::GraphDeclared { node, key }) = decision else {
+        return false;
+    };
+    key == "error"
+        && graph::instance_path(node).is_none()
+        && fold(records)
+            .graph()
+            .is_some_and(|exp| exp.node(node).is_some_and(|n| n.kind == Kind::Verify))
+}
+
 /// The `test_first` probe `continue` should run for `records` (see
 /// [`State::test_first_job`]).
 pub fn test_first_job(records: &[Record]) -> Option<(String, String)> {
@@ -6089,6 +6144,781 @@ mod parallel_tests {
         );
         list.push(tree("s1", true));
         assert_eq!(drive(&mut list).decision, Decision::Spawn);
+    }
+
+    fn seal_custom(recs: &[Map<String, Value>]) -> Decision {
+        let mut bytes = seal_genesis(RUN, recs[0].clone()).unwrap();
+        for item in &recs[1..] {
+            let line = seal_next(&bytes, RUN, item.clone()).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        next(&bytes, RUN)
+    }
+
+    #[test]
+    fn custom_graph_definition_runs_and_enforces_v14_rework_cap() {
+        let mut custom = graph::core_stage1();
+        custom.id = "custom-v2".into();
+        custom.version = 1;
+        for n in &mut custom.nodes {
+            if n.name == "work" {
+                n.rounds_max = Some(graph::Rounds::Fixed(2));
+            }
+        }
+        let exp = graph::expand(&custom);
+        assert!(graph::validate(&exp, None).is_empty());
+        let def = custom.to_value();
+        let digest = exp.digest();
+
+        let mut recs = vec![
+            rec(
+                "run.created",
+                json!({
+                    "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                    "prompt_protocol_digest": "d", "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "c"}, "security_digest": "S"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                    "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                    "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
+                    "verify": {"rerun_on_fail": 0}, "changed_paths_max": 4096
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                    "graph": {
+                        "id": "custom-v2", "version": 1, "digest_source": "s",
+                        "digest_expanded": digest, "treatment_digest": "t",
+                        "subgraphs": {}, "node_types": {}, "prompts": {},
+                        "loader_format": "1", "source": null,
+                        "eval_status": "candidate", "selected_by": "explicit",
+                        "definition": def
+                    },
+                    "team": null, "skills": {}, "skills_placements": {},
+                    "profile": {
+                        "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                    "provision_root": ".", "depends_on": [],
+                                    "gates_always": false, "selected_by": "explicit",
+                                    "overrides_team": false, "digest": "p",
+                                    "ignored_overrides": [], "signals": []}],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d"
+                    }
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "work", "kind": "agent_step", "scope": "run", "cause": "start", "inputs": {}}),
+                None,
+                None,
+            ),
+            rec(
+                "spec.baselined",
+                json!({
+                    "rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                    "artifact_digest": "d",
+                    "items": [{"spec_id": "S1", "requirement": "t", "verifier": {"kind": "manual"}}]
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "plan.validated",
+                json!({
+                    "rev": 1, "cause": "initial", "spec_rev": 1,
+                    "tasks": [{"task_id": "t1", "def_digest": "d"}]
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 1, "nonce": "n", "cause": "initial"}),
+                Some("t1"),
+                Some(1),
+            ),
+        ];
+
+        for (idx, sha) in ["sha1", "sha2", "sha3"].into_iter().enumerate() {
+            let from_inv = alloc::format!("i{}", idx * 2 + 1);
+            let verify_inv = alloc::format!("i{}", idx * 2 + 2);
+            recs.push(tree(sha, true));
+            recs.push(rec(
+                "edge.taken",
+                json!({
+                    "from_invocation": from_inv, "key": "exited", "to_path": "verify",
+                    "to_invocation": verify_inv, "class": "forward", "facts": [],
+                    "inputs": {}, "kit_version": "x"
+                }),
+                None,
+                None,
+            ));
+            recs.push(rec(
+                "evidence.verify",
+                json!({
+                    "sha": sha, "tree_hash": alloc::format!("T{sha}"), "stack_id": "default", "result": "fail",
+                    "flaky": false
+                }),
+                None,
+                None,
+            ));
+            let decision = seal_custom(&recs);
+            if idx < 2 {
+                assert_eq!(
+                    decision,
+                    Decision::Advance {
+                        node: "verify".into(),
+                        key: "fail".into(),
+                        to: "work".into()
+                    },
+                    "round {}",
+                    idx + 1
+                );
+                let next_inv = alloc::format!("i{}", idx * 2 + 3);
+                recs.push(rec(
+                    "edge.taken",
+                    json!({
+                        "from_invocation": verify_inv, "key": "fail", "to_path": "work",
+                        "to_invocation": next_inv, "class": "rework",
+                        "collector": "work", "round": idx + 1, "facts": [],
+                        "inputs": {}, "kit_version": "x"
+                    }),
+                    None,
+                    None,
+                ));
+            } else {
+                assert_eq!(decision, Decision::Blocked(Blocked::ReworkCap));
+            }
+        }
+    }
+
+    #[test]
+    fn tampered_custom_graph_definition_blocks_bundle_invalid() {
+        let mut custom = graph::core_stage1();
+        custom.id = "custom-v2".into();
+        let good_exp = graph::expand(&custom);
+
+        let build_and_eval = |id: &str, version: u64, digest: String, def: Value| -> Decision {
+            let recs = vec![
+                rec(
+                    "run.created",
+                    json!({
+                        "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                        "prompt_protocol_digest": "d", "providers": [],
+                        "host_compat": {"host": "claude", "registered": true, "roles": []},
+                        "enforcement": "none", "integration_base_oid": "a",
+                        "cost": {"coverage": "c"}, "security_digest": "S"
+                    }),
+                    None,
+                    None,
+                ),
+                rec(
+                    "policy.pinned",
+                    json!({
+                        "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                        "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                        "max_node_invocations": null,
+                        "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
+                        "verify": {"rerun_on_fail": 1}, "changed_paths_max": 4096
+                    }),
+                    None,
+                    None,
+                ),
+                rec(
+                    "bundle.pinned",
+                    json!({
+                        "graph": {
+                            "id": id, "version": version, "digest_source": "s",
+                            "digest_expanded": digest, "treatment_digest": "t",
+                            "subgraphs": {}, "node_types": {}, "prompts": {},
+                            "loader_format": "1", "source": null,
+                            "eval_status": "candidate", "selected_by": "explicit",
+                            "definition": def
+                        },
+                        "team": null, "skills": {}, "skills_placements": {},
+                        "profile": {
+                            "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                        "provision_root": ".", "depends_on": [],
+                                        "gates_always": false, "selected_by": "explicit",
+                                        "overrides_team": false, "digest": "p",
+                                    "ignored_overrides": [], "signals": []}],
+                            "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                            "detect_rules_digest": "d",
+                            "stacks_declaration_digest": "d",
+                            "effective_digest": "d"
+                        }
+                    }),
+                    None,
+                    None,
+                ),
+                rec(
+                    "node.entered",
+                    json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run", "cause": "start", "inputs": {}}),
+                    None,
+                    None,
+                ),
+            ];
+            seal_custom(&recs)
+        };
+
+        assert_eq!(
+            build_and_eval("custom-v2", 1, "0".repeat(64), custom.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut fwd_cycle = custom.clone();
+        for e in &mut fwd_cycle.edges {
+            if e.from == "review" && e.key == "approve" {
+                e.to = "work".into();
+            }
+        }
+        let fwd_digest = graph::expand(&fwd_cycle).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, fwd_digest, fwd_cycle.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut ci_watch = custom.clone();
+        ci_watch.nodes.push(graph::Node {
+            name: "watch".into(),
+            kind: graph::Kind::CiWatch,
+            phase: Some("verifying".into()),
+            scope: graph::Scope::Run,
+            collector: false,
+            rounds_max: None,
+            params: serde_json::Map::new(),
+            requires: None,
+        });
+        let ci_digest = graph::expand(&ci_watch).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, ci_digest, ci_watch.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut reserved_prompt = custom.clone();
+        for n in &mut reserved_prompt.nodes {
+            if n.name == "work" {
+                n.params
+                    .insert("prompt_ref".into(), json!(graph::RESERVED_PROMPT_REF));
+            }
+        }
+        let rp_digest = graph::expand(&reserved_prompt).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, rp_digest, reserved_prompt.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        assert_eq!(
+            build_and_eval("other-id", 1, good_exp.digest(), custom.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut spoofed = custom.clone();
+        spoofed.id = "core-stage1".into();
+        let spoofed_digest = graph::expand(&spoofed).digest();
+        assert_eq!(
+            build_and_eval("core-stage1", 1, spoofed_digest, spoofed.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut bad_verify_err = custom.clone();
+        for e in &mut bad_verify_err.edges {
+            if e.from == "verify" && e.key == "error" {
+                e.to = "work".into();
+            }
+        }
+        let ve_digest = graph::expand(&bad_verify_err).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, ve_digest, bad_verify_err.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut bad_prompt = custom.clone();
+        for n in &mut bad_prompt.nodes {
+            if n.name == "work" {
+                n.params
+                    .insert("prompt_ref".into(), json!("composition.yaml"));
+            }
+        }
+        let bp_digest = graph::expand(&bad_prompt).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, bp_digest, bad_prompt.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut unwired_skills = custom.clone();
+        for n in &mut unwired_skills.nodes {
+            if n.name == "work" {
+                n.params.insert("skills".into(), json!(["foo"]));
+            }
+        }
+        let sk_digest = graph::expand(&unwired_skills).digest();
+        assert_eq!(
+            build_and_eval("custom-v2", 1, sk_digest, unwired_skills.to_value()),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let mut top_unsupported = custom.to_value();
+        top_unsupported["requires_profile"] = json!({"gates": ["test"]});
+        assert_eq!(
+            build_and_eval("custom-v2", 1, good_exp.digest(), top_unsupported),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+
+        let high_policy_recs = vec![
+            rec(
+                "run.created",
+                json!({
+                    "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                    "prompt_protocol_digest": "d", "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "c"}, "security_digest": "S"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 11,
+                    "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                    "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
+                    "verify": {"rerun_on_fail": 0}, "changed_paths_max": 4096
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                    "graph": {
+                        "id": "custom-v2", "version": 1, "digest_source": "s",
+                        "digest_expanded": good_exp.digest(), "treatment_digest": "t",
+                        "subgraphs": {}, "node_types": {}, "prompts": {},
+                        "loader_format": "1", "source": null,
+                        "eval_status": "candidate", "selected_by": "explicit",
+                        "definition": custom.to_value()
+                    },
+                    "team": null, "skills": {}, "skills_placements": {},
+                    "profile": {
+                        "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                    "provision_root": ".", "depends_on": [],
+                                    "gates_always": false, "selected_by": "explicit",
+                                    "overrides_team": false, "digest": "p",
+                                    "ignored_overrides": [], "signals": []}],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d"
+                    }
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run", "cause": "start", "inputs": {}}),
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(
+            seal_custom(&high_policy_recs),
+            Decision::Blocked(Blocked::BundleInvalid)
+        );
+    }
+
+    #[test]
+    fn second_agent_step_requires_fresh_commit_after_prior_agent_step() {
+        let mut custom = graph::core_stage1();
+        custom.id = "two-phase".into();
+        custom.nodes.push(graph::Node {
+            name: "design".into(),
+            kind: graph::Kind::AgentStep,
+            phase: Some("executing".into()),
+            scope: graph::Scope::Run,
+            collector: false,
+            rounds_max: None,
+            params: serde_json::from_value(json!({
+                "workspace": "integration",
+                "prompt_ref": "prompts/design.md"
+            }))
+            .unwrap(),
+            requires: None,
+        });
+        for e in &mut custom.edges {
+            if e.from == "plan" && e.key == "validated" {
+                e.to = "design".into();
+            }
+        }
+        custom.edges.push(graph::Edge {
+            from: "design".into(),
+            key: "exited".into(),
+            to: "work".into(),
+        });
+        let exp = graph::expand(&custom);
+        assert_eq!(graph::validate_custom(&exp, None), Vec::new());
+
+        let mut recs = vec![
+            rec(
+                "run.created",
+                json!({
+                    "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                    "prompt_protocol_digest": "d", "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "c"}, "security_digest": "S"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                    "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                    "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
+                    "verify": {"rerun_on_fail": 0}, "changed_paths_max": 4096
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                    "graph": {
+                        "id": "two-phase", "version": 1, "digest_source": "s",
+                        "digest_expanded": exp.digest(), "treatment_digest": "t",
+                        "subgraphs": {}, "node_types": {}, "prompts": {},
+                        "loader_format": "1", "source": null,
+                        "eval_status": "candidate", "selected_by": "explicit",
+                        "definition": custom.to_value()
+                    },
+                    "team": null, "skills": {}, "skills_placements": {},
+                    "profile": {
+                        "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                    "provision_root": ".", "depends_on": [],
+                                    "gates_always": false, "selected_by": "explicit",
+                                    "overrides_team": false, "digest": "p",
+                                    "ignored_overrides": [], "signals": []}],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d"
+                    }
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run", "cause": "start", "inputs": {}}),
+                None,
+                None,
+            ),
+            rec(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 1, "nonce": "n1", "cause": "initial"}),
+                Some("t1"),
+                Some(1),
+            ),
+            rec(
+                "spec.baselined",
+                json!({
+                    "rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                    "artifact_digest": "d",
+                    "items": [{"spec_id": "S1", "requirement": "req", "verifier": {"kind": "manual", "target": null}}]
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "edge.taken",
+                json!({
+                    "from_invocation": "i1", "key": "baselined", "to_path": "plan",
+                    "to_invocation": "i2", "class": "forward", "facts": [6],
+                    "inputs": {"spec.baselined": 6}, "kit_version": "x"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "plan.validated",
+                json!({"rev": 1, "cause": "initial", "spec_rev": 1, "tasks": []}),
+                None,
+                None,
+            ),
+            rec(
+                "edge.taken",
+                json!({
+                    "from_invocation": "i2", "key": "validated", "to_path": "design",
+                    "to_invocation": "i3", "class": "forward", "facts": [8],
+                    "inputs": {"spec.baselined": 6, "plan.validated": 8}, "kit_version": "x"
+                }),
+                None,
+                None,
+            ),
+            tree("design-sha-1", true),
+        ];
+        assert_eq!(
+            seal_custom(&recs),
+            Decision::Advance {
+                node: "design".into(),
+                key: "exited".into(),
+                to: "work".into(),
+            }
+        );
+
+        recs.push(rec(
+            "edge.taken",
+            json!({
+                "from_invocation": "i3", "key": "exited", "to_path": "work",
+                "to_invocation": "i4", "class": "forward", "facts": [10],
+                "inputs": {"spec.baselined": 6, "plan.validated": 8}, "kit_version": "x"
+            }),
+            None,
+            None,
+        ));
+        assert_eq!(seal_custom(&recs), Decision::Spawn);
+
+        recs.push(rec(
+            "attempt.reserved",
+            json!({"task": "t1", "attempt": 2, "nonce": "n2", "cause": "initial"}),
+            Some("t1"),
+            Some(2),
+        ));
+        assert_eq!(seal_custom(&recs), Decision::Render);
+
+        recs.push(tree("work-sha-2", true));
+        assert_eq!(
+            seal_custom(&recs),
+            Decision::Advance {
+                node: "work".into(),
+                key: "exited".into(),
+                to: "verify".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_blocked_verify_is_known_by_its_kind_in_the_pinned_graph() {
+        let mut custom = graph::core_stage1();
+        custom.id = "renamed".into();
+        for n in custom.nodes.iter_mut().filter(|n| n.name == "verify") {
+            n.name = "check_build".into();
+        }
+        for n in custom.nodes.iter_mut().filter(|n| n.name == "spec_check") {
+            n.name = "verify".into();
+        }
+        for e in &mut custom.edges {
+            for end in [&mut e.from, &mut e.to] {
+                match end.as_str() {
+                    "verify" => *end = "check_build".into(),
+                    "spec_check" => *end = "verify".into(),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            graph::validate_custom(&graph::expand(&custom), None),
+            Vec::new()
+        );
+        let pinned = |g: &graph::Graph, definition: bool| {
+            let mut pin = json!({
+                "id": g.id, "version": g.version, "digest_source": "s",
+                "digest_expanded": graph::expand(g).digest(), "treatment_digest": "t",
+                "subgraphs": {}, "node_types": {}, "prompts": {},
+                "loader_format": "1", "source": null,
+                "eval_status": "candidate", "selected_by": "explicit"
+            });
+            if definition {
+                pin["definition"] = g.to_value();
+            }
+            let recs = [
+                rec(
+                    "run.created",
+                    json!({
+                        "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                        "prompt_protocol_digest": "d", "providers": [],
+                        "host_compat": {"host": "claude", "registered": true, "roles": []},
+                        "enforcement": "none", "integration_base_oid": "a",
+                        "cost": {"coverage": "c"}, "security_digest": "S"
+                    }),
+                    None,
+                    None,
+                ),
+                rec(
+                    "bundle.pinned",
+                    json!({
+                        "graph": pin,
+                        "team": null, "skills": {}, "skills_placements": {},
+                        "profile": {
+                            "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                        "provision_root": ".", "depends_on": [],
+                                        "gates_always": false, "selected_by": "explicit",
+                                        "overrides_team": false, "digest": "p",
+                                        "ignored_overrides": [], "signals": []}],
+                            "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                            "detect_rules_digest": "d",
+                            "stacks_declaration_digest": "d",
+                            "effective_digest": "d"
+                        }
+                    }),
+                    None,
+                    None,
+                ),
+            ];
+            let mut bytes = seal_genesis(RUN, recs[0].clone()).unwrap();
+            let line = seal_next(&bytes, RUN, recs[1].clone()).unwrap();
+            bytes.extend_from_slice(&line);
+            read(&bytes, RUN).ledger.records
+        };
+        let blocked = |node: &str, key: &str| {
+            Decision::Blocked(Blocked::GraphDeclared {
+                node: node.into(),
+                key: key.into(),
+            })
+        };
+
+        let renamed = pinned(&custom, true);
+        assert!(verify_error_blocked(
+            &renamed,
+            &blocked("check_build", "error")
+        ));
+        assert!(!verify_error_blocked(
+            &renamed,
+            &blocked("check_build", "fail")
+        ));
+        assert!(!verify_error_blocked(&renamed, &blocked("verify", "error")));
+        assert!(!verify_error_blocked(&renamed, &blocked("absent", "error")));
+        assert!(!verify_error_blocked(&renamed, &Decision::Render));
+
+        let core = pinned(&graph::core_stage1(), false);
+        assert!(verify_error_blocked(&core, &blocked("verify", "error")));
+        for fan_out in [graph::parallel_stage1(), graph::orchestrate_stage1()] {
+            let records = pinned(&fan_out, false);
+            assert!(verify_error_blocked(
+                &records,
+                &blocked("verify_run", "error")
+            ));
+            assert!(!verify_error_blocked(
+                &records,
+                &blocked("fan_out[t1]/verify", "error")
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_self_approval_never_advances_approval_gate() {
+        let fo = graph::figure_out_stage1();
+        let digest = graph::expand(&fo).digest();
+        let recs = vec![
+            rec(
+                "run.created",
+                json!({
+                    "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                    "prompt_protocol_digest": "d", "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "c"}, "security_digest": "S"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                    "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                    "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
+                    "verify": {"rerun_on_fail": 0}, "changed_paths_max": 4096
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                    "graph": {
+                        "id": "figure-out", "version": 1, "digest_source": "s",
+                        "digest_expanded": digest, "treatment_digest": "t",
+                        "subgraphs": {}, "node_types": {}, "prompts": {},
+                        "loader_format": "1", "source": null,
+                        "eval_status": "candidate", "selected_by": "explicit"
+                    },
+                    "team": null, "skills": {}, "skills_placements": {},
+                    "profile": {
+                        "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                    "provision_root": ".", "depends_on": [],
+                                    "gates_always": false, "selected_by": "explicit",
+                                    "overrides_team": false, "digest": "p",
+                                    "ignored_overrides": [], "signals": []}],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d"
+                    }
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "evidence.findings",
+                json!({
+                    "node_invocation": "i2", "sha": "sha1", "blob_oid": "b1",
+                    "bytes": 10, "sha256": "f".repeat(64), "outside_paths": 0, "unbound": []
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "edge.taken",
+                json!({
+                    "from_invocation": "i2", "key": "bound", "to_path": "decide",
+                    "to_invocation": "i3", "class": "forward", "facts": [4],
+                    "inputs": {}, "kit_version": "x"
+                }),
+                None,
+                None,
+            ),
+            rec(
+                "approval.findings",
+                json!({
+                    "node_invocation": "i3", "display_sha256": "f".repeat(64),
+                    "decision": "approve",
+                    "authorized_by": {"kind": "worker", "channel": "worker"},
+                    "recorded_by": {"kind": "agent"}
+                }),
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(
+            seal_custom(&recs),
+            Decision::Wait {
+                on: WaitOn::UserDecisionPending
+            }
+        );
     }
 }
 

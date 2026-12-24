@@ -577,13 +577,14 @@ pub(crate) fn scrub_report_for(r: &mut Refusal, again: &str) {
         "route_conflicts_team_pin" | "composition_conflicts_team_pin" => {
             "the team pin conflicts with the requested flow"
         }
+        "composition_invalid" => "the custom composition is invalid",
         _ => return,
     };
     let extra = Value::Object(r.extra.clone());
     if af_core::secret::secret_shaped(&r.message).is_none() && !any_secret(&extra) {
         return;
     }
-    for key in ["ask", "retry", "select_options", "candidates"] {
+    for key in ["ask", "retry", "select_options", "candidates", "errors"] {
         r.extra.remove(key);
     }
     if r.extra.get("team_pin").is_some_and(any_secret) {
@@ -1039,8 +1040,17 @@ pub(crate) fn declarations_with(
 pub(crate) struct Composition {
     pub(crate) id: String,
     pub(crate) version: u64,
-    pub(crate) bytes: &'static [u8],
+    pub(crate) bytes: Vec<u8>,
     pub(crate) selected_by: &'static str,
+    pub(crate) is_custom: bool,
+    pub(crate) source_label: String,
+    pub(crate) dir_rel: PathBuf,
+    pub(crate) expanded: Option<af_core::graph::Expanded>,
+}
+
+struct ValidatedCustomSnapshot {
+    comp: Composition,
+    loaded: crate::compose::Loaded,
 }
 
 pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
@@ -1098,8 +1108,363 @@ fn composition_selector(wanted: &str) -> (&str, Option<u64>) {
     }
 }
 
-pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
+fn is_custom_path_selector(wanted: &str) -> bool {
+    wanted.contains('/')
+        || wanted.contains('\\')
+        || wanted.ends_with(".yaml")
+        || wanted.ends_with(".yml")
+}
+
+fn safe_custom_composition_rel(wanted: &str) -> Option<PathBuf> {
+    if wanted.is_empty()
+        || wanted.starts_with('-')
+        || wanted.starts_with('/')
+        || wanted.contains('\\')
+        || wanted.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !(wanted.ends_with(".yaml") || wanted.ends_with(".yml"))
+    {
+        return None;
+    }
+    let mut trimmed = wanted;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || (trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && trimmed.as_bytes().get(1) == Some(&b':'))
+        || trimmed.contains("//")
+    {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        rel.push(segment);
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+fn is_builtin_selector(
+    wanted: &str,
+    kit: &BTreeMap<String, Vec<u64>>,
+    available_opt_in: &[(&str, u64)],
+) -> bool {
+    let (id, version) = composition_selector(wanted);
+    if available_opt_in
+        .iter()
+        .any(|(i, v)| *i == id && version.is_none_or(|w| w == *v))
+        && !kit.contains_key(id)
+    {
+        return true;
+    }
+    kit.get(id)
+        .is_some_and(|versions| version.is_none_or(|v| versions.contains(&v)))
+}
+
+fn custom_load_refusal(err: crate::compose::CustomLoadError) -> Refusal {
+    let mut r = refuse(
+        "composition_invalid",
+        format!("{} — nothing was written", err.message),
+    );
+    if !err.findings.is_empty() {
+        r.extra.insert("errors".into(), json!(err.findings));
+    }
+    scrub_report(&mut r);
+    r
+}
+
+fn custom_composition_from_source(
+    source: af_decl::profile::Source,
+    rel: &Path,
+    label: &str,
+    expected_id: Option<&str>,
+    expected_version: Option<u64>,
+    limits: Option<&af_core::policy::Limits>,
+) -> R<Composition> {
+    let exp =
+        crate::compose::check_custom(&source.bytes, label, limits).map_err(custom_load_refusal)?;
+    if kit_compositions().contains_key(&exp.graph.id)
+        || OPT_IN.iter().any(|(i, _)| *i == exp.graph.id)
+    {
+        return Err(refuse(
+            "composition_invalid",
+            format!(
+                "{label}: custom composition id {:?} collides with a built-in composition — nothing was written",
+                exp.graph.id
+            ),
+        ));
+    }
+    if let Some(id) = expected_id
+        && exp.graph.id != id
+    {
+        return Err(refuse(
+            "composition_invalid",
+            format!(
+                "{label}: declared id {:?} does not match requested {id:?} — nothing was written",
+                exp.graph.id
+            ),
+        ));
+    }
+    if let Some(version) = expected_version
+        && exp.graph.version != version
+    {
+        return Err(refuse(
+            "composition_invalid",
+            format!(
+                "{label}: declared version {} does not match requested {version} — nothing was written",
+                exp.graph.version
+            ),
+        ));
+    }
+    let id = exp.graph.id.clone();
+    let version = exp.graph.version;
+    Ok(Composition {
+        id,
+        version,
+        bytes: source.bytes,
+        selected_by: "explicit",
+        is_custom: true,
+        source_label: label.to_owned(),
+        dir_rel: rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf(),
+        expanded: Some(exp),
+    })
+}
+
+fn custom_file_composition(
+    leader: &Path,
+    rel: &Path,
+    label: &str,
+    expected_id: Option<&str>,
+    expected_version: Option<u64>,
+    limits: Option<&af_core::policy::Limits>,
+) -> R<Composition> {
+    let source = match crate::decl::read_optional_under_capped(
+        leader,
+        rel,
+        crate::compose::MAX_CUSTOM_COMPOSITION_BYTES,
+    ) {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            return Err(refuse(
+                "composition_invalid",
+                format!("custom composition {label:?} not found — nothing was written"),
+            ));
+        }
+        Err(e) => {
+            return Err(refuse(
+                "composition_invalid",
+                format!("{label}: {e} — nothing was written"),
+            ));
+        }
+    };
+    custom_composition_from_source(source, rel, label, expected_id, expected_version, limits)
+}
+
+fn resolve_custom_composition(
+    wanted: &str,
+    leader: &Path,
+    limits: Option<&af_core::policy::Limits>,
+) -> R<Option<Composition>> {
+    if wanted.starts_with('-') {
+        return Err(refuse(
+            "composition_invalid",
+            format!("invalid composition selector {wanted:?} — nothing was written"),
+        ));
+    }
+    if is_custom_path_selector(wanted) {
+        let Some(rel) = safe_custom_composition_rel(wanted) else {
+            return Err(refuse(
+                "composition_invalid",
+                format!(
+                    "custom composition path {wanted:?} must be a safe repository-relative .yaml/.yml path — nothing was written"
+                ),
+            ));
+        };
+        return custom_file_composition(leader, &rel, wanted, None, None, limits).map(Some);
+    }
+    let (id, version) = composition_selector(wanted);
+    if !af_core::graph::is_graph_id(id) || (wanted.contains('@') && version.is_none()) {
+        return Ok(None);
+    }
+    let primary = PathBuf::from(format!(".agent-flow/compositions/{id}.yaml"));
+    match crate::decl::read_optional_under_capped(
+        leader,
+        &primary,
+        crate::compose::MAX_CUSTOM_COMPOSITION_BYTES,
+    ) {
+        Ok(Some(source)) => {
+            let label = primary.to_string_lossy().into_owned();
+            return custom_composition_from_source(
+                source,
+                &primary,
+                &label,
+                Some(id),
+                version,
+                limits,
+            )
+            .map(Some);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err(refuse(
+                "composition_invalid",
+                format!("{}: {e} — nothing was written", primary.display()),
+            ));
+        }
+    }
+    if let Some(v) = version {
+        let versioned = PathBuf::from(format!(".agent-flow/compositions/{id}/{v}.yaml"));
+        match crate::decl::read_optional_under_capped(
+            leader,
+            &versioned,
+            crate::compose::MAX_CUSTOM_COMPOSITION_BYTES,
+        ) {
+            Ok(Some(source)) => {
+                let label = versioned.to_string_lossy().into_owned();
+                return custom_composition_from_source(
+                    source,
+                    &versioned,
+                    &label,
+                    Some(id),
+                    Some(v),
+                    limits,
+                )
+                .map(Some);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(refuse(
+                    "composition_invalid",
+                    format!("{}: {e} — nothing was written", versioned.display()),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn is_custom_composition_start(cwd: &Path, opts: &Options) -> bool {
+    let Some(wanted) = opts.composition.as_deref() else {
+        return false;
+    };
     let kit = kit_compositions();
+    if is_builtin_selector(wanted, &kit, OPT_IN) {
+        return false;
+    }
+    if wanted.starts_with('-') {
+        return false;
+    }
+    if is_custom_path_selector(wanted) {
+        return safe_custom_composition_rel(wanted).is_some();
+    }
+    let (id, version) = composition_selector(wanted);
+    if !af_core::graph::is_graph_id(id) || (wanted.contains('@') && version.is_none()) {
+        return false;
+    }
+    let Ok(common) = af_git::common_dir(cwd) else {
+        return false;
+    };
+    let Some(leader) = af_install::target::leader_of(&common) else {
+        return false;
+    };
+    let primary = leader.join(format!(".agent-flow/compositions/{id}.yaml"));
+    if fs::symlink_metadata(&primary).is_ok() {
+        return true;
+    }
+    version.is_some_and(|v| {
+        fs::symlink_metadata(leader.join(format!(".agent-flow/compositions/{id}/{v}.yaml"))).is_ok()
+    })
+}
+
+fn load_composition(
+    comp: &Composition,
+    leader: &Path,
+    limits: &af_core::policy::Limits,
+) -> R<crate::compose::Loaded> {
+    if comp.is_custom {
+        if let Some(exp) = &comp.expanded {
+            let findings = af_core::graph::validate_custom(exp, Some(limits));
+            if !findings.is_empty() {
+                let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+                return Err(custom_load_refusal(crate::compose::CustomLoadError {
+                    message: format!(
+                        "{} failed static validation ({}): {}",
+                        comp.source_label,
+                        codes.join(", "),
+                        findings[0].message
+                    ),
+                    findings,
+                }));
+            }
+            crate::compose::load_custom_prompts(
+                exp.clone(),
+                &comp.source_label,
+                leader,
+                &comp.dir_rel,
+            )
+            .map_err(custom_load_refusal)
+        } else {
+            crate::compose::load_custom(
+                &comp.bytes,
+                &comp.source_label,
+                leader,
+                &comp.dir_rel,
+                limits,
+            )
+            .map_err(custom_load_refusal)
+        }
+    } else {
+        crate::compose::load(&comp.id, comp.version, &comp.bytes, limits)
+            .map_err(|e| refuse("bundle_invalid", e))
+    }
+}
+
+fn validate_custom_composition_kit(record: &KitRecord, comp: &Composition) -> R<()> {
+    if comp.is_custom
+        && !crate::seams::disabled("relay_capability")
+        && !record.has_capability("afdesk/5")
+    {
+        return Err(Refusal {
+            rc: 78,
+            code: "kit_too_old",
+            message: format!(
+                "custom composition {}@{} requires kit capability \"afdesk/5\" (installed: {:?}) — run `af install` to upgrade",
+                comp.id,
+                comp.version,
+                record.capabilities()
+            ),
+            extra: Map::new(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
+    composition_at(opts, decls, None, None)
+}
+
+fn composition_at(
+    opts: &Options,
+    decls: &Decls,
+    leader: Option<&Path>,
+    limits: Option<&af_core::policy::Limits>,
+) -> R<Composition> {
+    let kit = kit_compositions();
+    if let Some(wanted) = opts.composition.as_deref()
+        && !is_builtin_selector(wanted, &kit, OPT_IN)
+        && let Some(leader) = leader
+        && let Some(custom) = resolve_custom_composition(wanted, leader, limits)?
+    {
+        return Ok(custom);
+    }
     let (id, version, selected_by) = resolve_composition(opts, decls, &kit, OPT_IN)?;
     let dir = if kit.contains_key(&id) {
         format!("compositions/{id}")
@@ -1108,10 +1473,14 @@ pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
     };
     let bytes = af_install::asset_bytes(&format!("{dir}/{version}.yaml")).expect("listed asset");
     Ok(Composition {
-        id,
+        id: id.clone(),
         version,
-        bytes,
+        bytes: bytes.to_vec(),
         selected_by,
+        is_custom: false,
+        source_label: format!("kit:{dir}/{version}.yaml"),
+        dir_rel: PathBuf::new(),
+        expanded: None,
     })
 }
 
@@ -2505,7 +2874,7 @@ pub(crate) fn node_render_floor(
         .prompts
         .iter()
         .find(|(r, _)| r == reference)
-        .map(|(r, b)| (r.as_str(), *b));
+        .map(|(r, b)| (r.as_str(), b.as_slice()));
     let mut floor = af_core::render::floor(
         &node.name,
         node.kind,
@@ -3407,7 +3776,7 @@ struct Plan {
     repo_id: String,
     records: Vec<Map<String, Value>>,
     secret: String,
-    composition: &'static [u8],
+    composition: Vec<u8>,
     /// `(prompt_ref, bytes)`: copied to `bundle/<prompt_ref>`.
     prompt_copies: Vec<(String, Vec<u8>)>,
     skill_copies: Vec<(String, Vec<u8>)>,
@@ -3848,19 +4217,19 @@ fn validate_composition_selection(
     route: Option<&Value>,
     leader: &Path,
     common: &Path,
-    (id, version): (&str, u64),
+    (id, version, is_custom): (&str, u64, bool),
     ids: &[String],
 ) -> R<()> {
     // Design §6 `start` (a composition mismatch is rc 2), proposal
     // work-type-router §1: the team pin wins over an explicit --composition,
     // an opt-in graph included. With --route, `routing::bind` makes the same
     // check (`route_conflicts_team_pin`).
-    if route.is_none()
+    if (route.is_none() || is_custom)
         && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
     {
         let resolved = format!("{id}@{version}");
         let pinned = crate::routing::pin_label(pin);
-        if pinned != resolved {
+        if is_custom || pinned != resolved {
             let hint = if pin.get("id").is_some() {
                 format!(" (start without --composition, or with --composition {pinned})")
             } else {
@@ -3910,13 +4279,19 @@ fn validate_composition_selection(
     Ok(())
 }
 
-fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) -> R<Composition> {
+fn plan_inputs(
+    opts: &Options,
+    ctx: &Ctx,
+    decls: &Decls,
+    route: Option<&Value>,
+    limits: Option<&af_core::policy::Limits>,
+) -> R<Composition> {
     if let Some(route) = route
         && opts.composition.is_none()
     {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
-    let mut comp = composition(opts, decls)?;
+    let mut comp = composition_at(opts, decls, Some(&ctx.leader), limits)?;
     let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
     validate_composition_selection(
         opts,
@@ -3924,7 +4299,7 @@ fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) 
         route,
         &ctx.leader,
         &ctx.common,
-        (&comp.id, comp.version),
+        (&comp.id, comp.version, comp.is_custom),
         &ids,
     )?;
     if route.is_some() {
@@ -3940,20 +4315,21 @@ fn start_composition(
     leader: &Path,
     common: &Path,
     ids: &[String],
+    limits: Option<&af_core::policy::Limits>,
 ) -> R<Composition> {
     if let Some(route) = route
         && opts.composition.is_none()
     {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
-    let mut comp = composition(opts, decls)?;
+    let mut comp = composition_at(opts, decls, Some(leader), limits)?;
     validate_composition_selection(
         opts,
         decls,
         route,
         leader,
         common,
-        (&comp.id, comp.version),
+        (&comp.id, comp.version, comp.is_custom),
         ids,
     )?;
     if route.is_some() {
@@ -3986,11 +4362,35 @@ fn plan(
     preallocated_run: Option<String>,
     scope_root: Option<String>,
     scope_delegated: bool,
+    custom_snapshot: Option<ValidatedCustomSnapshot>,
 ) -> R<Plan> {
     verify_opened_checkout(ctx)?;
     let mut decls = locked_declarations(&ctx.leader, &ctx.common)?;
     let route = start_route(opts, ctx)?;
-    let comp = plan_inputs(opts, ctx, &decls, route.as_ref())?;
+    let (comp, snapshot_loaded) = match custom_snapshot {
+        Some(snapshot) => {
+            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+            validate_composition_selection(
+                opts,
+                &decls,
+                route.as_ref(),
+                &ctx.leader,
+                &ctx.common,
+                (
+                    &snapshot.comp.id,
+                    snapshot.comp.version,
+                    snapshot.comp.is_custom,
+                ),
+                &ids,
+            )?;
+            let mut comp = snapshot.comp;
+            if route.is_some() {
+                comp.selected_by = "agent";
+            }
+            (comp, Some(snapshot.loaded))
+        }
+        None => (plan_inputs(opts, ctx, &decls, route.as_ref(), None)?, None),
+    };
     if let Some(min) = decls
         .team
         .as_ref()
@@ -4355,8 +4755,26 @@ fn plan(
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
     let (mut policy_pinned, mut limits, ineffective_budget_request) = start_policy(opts, &decls)?;
-    let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
-        .map_err(|e| refuse("bundle_invalid", e))?;
+    validate_custom_composition_kit(&ctx.record, &comp)?;
+    let loaded = match snapshot_loaded {
+        Some(loaded) => {
+            let findings = af_core::graph::validate_custom(&loaded.expanded, Some(&limits));
+            if !findings.is_empty() {
+                let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+                return Err(custom_load_refusal(crate::compose::CustomLoadError {
+                    message: format!(
+                        "{} failed static validation ({}): {}",
+                        comp.source_label,
+                        codes.join(", "),
+                        findings[0].message
+                    ),
+                    findings,
+                }));
+            }
+            loaded
+        }
+        None => load_composition(&comp, &ctx.leader, &limits)?,
+    };
     // `policy.max_parallel` (proposal parallel-fanout §3.5): pinned for a
     // graph with a fan_out only (first unit 2); every other pin is unchanged.
     let fans_out = loaded
@@ -4496,7 +4914,7 @@ fn plan(
     if limits.subagents.unwrap_or_default() != af_core::policy::Subagents::On {
         host_compat["degraded_delta"] = json!({"subagents_policy": "advisory"});
     }
-    let digest_source = af_core::ledger::sha256_hex(comp.bytes);
+    let digest_source = af_core::ledger::sha256_hex(&comp.bytes);
     let execution_models = declared_execution_models(&providers, profile);
     let treatment = treatment_digest(
         &digest_source,
@@ -4542,13 +4960,17 @@ fn plan(
         crate::judge_rules::RESERVED_KEY.to_owned(),
         json!(af_evidence::judge::judge_rules_ledger_digest()),
     );
+    let mut graph_pin = json!({
+        "id": comp.id, "version": comp.version, "digest_source": digest_source,
+        "digest_expanded": loaded.expanded.digest(), "treatment_digest": treatment, "subgraphs": {},
+        "node_types": {}, "prompts": bundle_prompts, "loader_format": LOADER_FORMAT, "source": null,
+        "eval_status": eval_status, "selected_by": comp.selected_by,
+    });
+    if comp.is_custom {
+        graph_pin["definition"] = loaded.expanded.graph.to_value();
+    }
     let mut bundle = json!({
-        "graph": {
-            "id": comp.id, "version": comp.version, "digest_source": digest_source,
-            "digest_expanded": loaded.expanded.digest(), "treatment_digest": treatment, "subgraphs": {},
-            "node_types": {}, "prompts": bundle_prompts, "loader_format": LOADER_FORMAT, "source": null,
-            "eval_status": eval_status, "selected_by": comp.selected_by,
-        },
+        "graph": graph_pin,
         "team": team_pin,
         "policy_envelope": {"override_max": override_max(&decls)},
         "skills": overlay.skills,
@@ -4766,9 +5188,20 @@ fn plan(
             }
         }
     }
+    let entry_node = loaded
+        .expanded
+        .node(&loaded.expanded.graph.entry)
+        .ok_or_else(|| fail("internal", "validated composition has no entry node"))?;
     records.push(record(
         "node.entered",
-        json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run", "cause": "start", "inputs": {}}),
+        json!({
+            "invocation": "i1",
+            "path": entry_node.name,
+            "kind": entry_node.kind.name(),
+            "scope": entry_node.scope,
+            "cause": "start",
+            "inputs": {}
+        }),
         actor.clone(),
         None,
         None,
@@ -4915,11 +5348,7 @@ fn plan(
         secret,
         composition: comp.bytes,
         prompt_copies: {
-            let mut copies: Vec<(String, Vec<u8>)> = loaded
-                .prompts
-                .into_iter()
-                .map(|(k, v)| (k, v.to_vec()))
-                .collect();
+            let mut copies: Vec<(String, Vec<u8>)> = loaded.prompts;
             copies.push((
                 crate::judge_rules::RESERVED_KEY.to_owned(),
                 af_evidence::judge::judge_rules_bytes(),
@@ -5358,7 +5787,7 @@ fn validate_prestart_with_catalog(
         validate_spec_arg(cwd, leader, opts)?;
     }
     let decls = locked_declarations(leader, common)?;
-    let route_and_composition = (|| -> R<Option<Value>> {
+    let route_and_composition = (|| -> R<(Option<Value>, Option<Composition>)> {
         let embedded;
         let ids = match catalog {
             StartCatalog::Embedded { .. } => {
@@ -5371,31 +5800,47 @@ fn validate_prestart_with_catalog(
         if k7_mode {
             validate_deferred_secrets(opts, route.as_ref())?;
         }
-        match catalog {
+        let custom_comp: Option<Composition> = match catalog {
             StartCatalog::Installed(catalog) => {
-                let (id, version, _) =
-                    resolve_composition(opts, &decls, &catalog.compositions, &catalog.opt_in)?;
-                validate_composition_selection(
-                    opts,
-                    &decls,
-                    route.as_ref(),
-                    leader,
-                    common,
-                    (&id, version),
-                    ids,
-                )?;
+                if let Some(wanted) = opts.composition.as_deref()
+                    && !is_builtin_selector(wanted, &catalog.compositions, &catalog.opt_in)
+                    && let Some(custom) = resolve_custom_composition(wanted, leader, None)?
+                {
+                    validate_composition_selection(
+                        opts,
+                        &decls,
+                        route.as_ref(),
+                        leader,
+                        common,
+                        (&custom.id, custom.version, custom.is_custom),
+                        ids,
+                    )?;
+                    Some(custom)
+                } else {
+                    let (id, version, _) =
+                        resolve_composition(opts, &decls, &catalog.compositions, &catalog.opt_in)?;
+                    validate_composition_selection(
+                        opts,
+                        &decls,
+                        route.as_ref(),
+                        leader,
+                        common,
+                        (&id, version, false),
+                        ids,
+                    )?;
+                    None
+                }
             }
             StartCatalog::Embedded {
                 defer_unknown_composition,
-            } => {
-                if let Err(r) = start_composition(opts, &decls, route.as_ref(), leader, common, ids)
-                    && !(defer_unknown_composition && r.code == "unknown_composition")
-                {
-                    return Err(r);
-                }
-            }
-        }
-        Ok(route)
+            } => match start_composition(opts, &decls, route.as_ref(), leader, common, ids, None) {
+                Ok(comp) if comp.is_custom => Some(comp),
+                Ok(_) => None,
+                Err(r) if defer_unknown_composition && r.code == "unknown_composition" => None,
+                Err(r) => return Err(r),
+            },
+        };
+        Ok((route, custom_comp))
     })();
     let route_and_composition = match route_and_composition {
         Err(r)
@@ -5412,7 +5857,7 @@ fn validate_prestart_with_catalog(
     if !k7_mode {
         validate_spec_arg(cwd, leader, opts)?;
     }
-    let route = route_and_composition?;
+    let (route, custom_comp) = route_and_composition?;
     if !k7_mode {
         validate_deferred_secrets(opts, route.as_ref())?;
     }
@@ -5420,7 +5865,10 @@ fn validate_prestart_with_catalog(
         explicit_stack(profile)?;
     }
     providers(opts)?;
-    start_policy(opts, &decls)?;
+    let (_, limits, _) = start_policy(opts, &decls)?;
+    if let Some(comp) = custom_comp {
+        load_composition(&comp, leader, &limits)?;
+    }
     Ok(())
 }
 
@@ -5638,7 +6086,10 @@ fn validate_spec_arg(cwd: &Path, leader: &Path, opts: &Options) -> R<()> {
     Ok(())
 }
 
-fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
+fn validate_step0(
+    opts: &Options,
+    ctx: &Ctx,
+) -> Result<Option<ValidatedCustomSnapshot>, StartInputError> {
     validate_text_args_step0(opts)?;
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
@@ -5723,18 +6174,23 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
     });
     if let Some(field) = secret_field {
         if legacy
-            && let Err(conflict) = plan_inputs(opts, ctx, &decls, route.as_ref())
+            && let Err(conflict) = plan_inputs(opts, ctx, &decls, route.as_ref(), None)
             && conflict.code == "route_conflicts_team_pin"
         {
             return Err(conflict.into());
         }
         return Err(refuse_secret(field).into());
     }
-    plan_inputs(opts, ctx, &decls, route.as_ref())?;
+    let comp = plan_inputs(opts, ctx, &decls, route.as_ref(), None)?;
     providers(opts)?;
     validate_spec_text(opts, ctx)?;
-    start_policy(opts, &decls)?;
-    Ok(())
+    let (_, limits, _) = start_policy(opts, &decls)?;
+    if comp.is_custom {
+        validate_custom_composition_kit(&ctx.record, &comp)?;
+        let loaded = load_composition(&comp, &ctx.leader, &limits)?;
+        return Ok(Some(ValidatedCustomSnapshot { comp, loaded }));
+    }
+    Ok(None)
 }
 
 fn matches_saved_start_args(opts: &Options, request: &crate::control::StartRequested) -> bool {
@@ -7352,7 +7808,7 @@ fn write_journaled(
     );
     dir.write_sidecar(run_lock, "secret", plan.secret.as_bytes())
         .map_err(|e| io_fail("run secret", e))?;
-    dir.write_in(run_lock, "bundle", "composition.yaml", plan.composition)
+    dir.write_in(run_lock, "bundle", "composition.yaml", &plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
     for (reference, bytes) in &plan.prompt_copies {
         let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
@@ -7361,6 +7817,8 @@ fn write_journaled(
         } else {
             format!("bundle/{sub}")
         };
+        dir.ensure_dir(run_lock, &subdir)
+            .map_err(|e| io_fail("bundle copy", e))?;
         dir.write_in(run_lock, &subdir, name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
@@ -7755,9 +8213,11 @@ pub fn rewrite_legacy_c0_spec(
     out
 }
 
-pub fn start_kit_requirements(args: &[String]) -> Result<&'static str, (String, u8)> {
+pub fn start_kit_requirements(args: &[String], cwd: &Path) -> Result<&'static str, (String, u8)> {
     let (opts, _) = parse_start_args(args)?;
-    let capability = if !opts.exec_args.is_empty() {
+    let capability = if is_custom_composition_start(cwd, &opts) {
+        "afdesk/5"
+    } else if !opts.exec_args.is_empty() {
         "afdesk/3"
     } else if opts.host.is_some() {
         "afdesk/2"
@@ -7859,9 +8319,9 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 .flatten()
                 .any(|path| Path::new(path).is_relative()))
         .then(|| opts.start_args.clone());
-        let missing_input = match validate_step0(&opts, &ctx) {
-            Ok(()) => None,
-            Err(StartInputError::Missing(refusal)) if replay => Some(refusal),
+        let (custom_snapshot, missing_input) = match validate_step0(&opts, &ctx) {
+            Ok(snapshot) => (snapshot, None),
+            Err(StartInputError::Missing(refusal)) if replay => (None, Some(refusal)),
             Err(error) => return Err(error.into()),
         };
         if let Some(req_id) = &opts.request_id
@@ -8080,7 +8540,14 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
 
         // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
         // and minimizes lock hold duration, #85 #13).
-        let plan = match plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated) {
+        let plan = match plan(
+            &opts,
+            &ctx,
+            pre_run.clone(),
+            scope_root,
+            scope_delegated,
+            custom_snapshot,
+        ) {
             Ok(p) => p,
             Err(refusal) => {
                 maybe_tombstone_refusal(
@@ -8302,6 +8769,7 @@ fn report_refusal(mut r: Refusal, k7_mode: bool) -> (String, u8) {
         crate::line(&Value::Object(body)).as_bytes(),
     );
     let is_k7_code = k7_mode
+        || (r.code == "kit_too_old" && r.rc == 78)
         || matches!(
             r.code,
             "start_cancelled"
@@ -8316,9 +8784,16 @@ fn report_refusal(mut r: Refusal, k7_mode: bool) -> (String, u8) {
                 | "invalid_request_id"
                 | "invalid_origin"
                 | "invalid_provider"
+                | "composition_invalid"
+                | "kit_upgrade_blocked"
         );
     if is_k7_code {
-        (format!("{}: {}", r.code, r.message), r.rc)
+        let prefix = format!("{}: ", r.code);
+        if r.message.starts_with(&prefix) {
+            (r.message, r.rc)
+        } else {
+            (format!("{}: {}", r.code, r.message), r.rc)
+        }
     } else {
         (format!("start: {}", r.message), r.rc)
     }
@@ -8618,6 +9093,13 @@ mod tests {
             ])
         );
         fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn a_builtin_selector_with_version_zero_is_not_the_latest_version() {
+        let kit = kit_compositions();
+        assert!(is_builtin_selector("bugfix@1", &kit, OPT_IN));
+        assert!(!is_builtin_selector("bugfix@0", &kit, OPT_IN));
     }
 
     #[test]
@@ -10490,5 +10972,510 @@ mod tests {
                 .is_ok()
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn custom_composition_requires_afdesk5_and_validates_at_step0() {
+        let root = scratch("start-custom-afdesk5");
+        let common = root.join(".git");
+        fs::create_dir_all(common.join("objects")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let comp_dir = root.join(".agent-flow").join("compositions");
+        fs::create_dir_all(&comp_dir).unwrap();
+
+        let valid_yaml = r#"id: two-phase
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  design:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: design}
+  design:     {exited: work}
+  work:       {exited: verify}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
+"#;
+        let cycle_yaml = valid_yaml
+            .replace("id: two-phase", "id: bad-cycle")
+            .replace(
+                "review:     {approve: spec_check, request-changes: work}",
+                "review:     {approve: work, request-changes: work}",
+            );
+        let ci_yaml = valid_yaml.replace("id: two-phase", "id: bad-ci").replace(
+            "  spec_check: {kind: spec_check, phase: verifying}\n",
+            "  spec_check: {kind: spec_check, phase: verifying}\n  watch:      {kind: ci_watch, phase: verifying}\n",
+        );
+        fs::write(comp_dir.join("two-phase.yaml"), valid_yaml).unwrap();
+        fs::write(comp_dir.join("bad-cycle.yaml"), cycle_yaml).unwrap();
+        fs::write(comp_dir.join("bad-ci.yaml"), ci_yaml).unwrap();
+
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let (binary, digest, _) = install_test_kit_binary(&layout);
+        let old_record = json!({
+            "schema": af_install::kitjson::SCHEMA, "generation": 1,
+            "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                    "capabilities": ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"]},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+        });
+        let kit_json = layout.kit_json();
+        fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
+        fs::write(&kit_json, old_record.to_string()).unwrap();
+
+        for builtin_name in [
+            "core-stage1",
+            "bugfix@1",
+            "refactor@1",
+            "figure-out@1",
+            "doc-stage1@1",
+            "parallel@1",
+            "orchestrate@1",
+        ] {
+            let cmd = args(&["start", "--composition", builtin_name]);
+            let caps = crate::required_relay_caps(&root, &cmd);
+            assert!(!caps.contains(&"afdesk/5"), "{builtin_name}: {caps:?}");
+            assert_eq!(
+                start_kit_requirements(&cmd[1..], &root).unwrap(),
+                "afdesk/1"
+            );
+        }
+
+        for custom_arg in [
+            "two-phase",
+            "two-phase@1",
+            ".agent-flow/compositions/two-phase.yaml",
+            "./.agent-flow/compositions/two-phase.yaml",
+        ] {
+            let cmd = args(&["start", "--composition", custom_arg]);
+            let caps = crate::required_relay_caps(&root, &cmd);
+            assert!(caps.contains(&"afdesk/5"), "{custom_arg}: {caps:?}");
+            assert_eq!(
+                start_kit_requirements(&cmd[1..], &root).unwrap(),
+                "afdesk/5"
+            );
+            assert!(matches!(
+                af_install::relay_with_caps(&root, &caps),
+                af_install::Relay::KitTooOld { required, .. } if required == "afdesk/5"
+            ));
+        }
+
+        for malformed in [
+            "../escape.yaml",
+            "/etc/passwd.yaml",
+            "-flag-injection",
+            ".agent-flow/./compositions/two-phase.yaml",
+            "~/two-phase.yaml",
+            "C:two-phase.yaml",
+        ] {
+            let cmd = args(&["start", "--composition", malformed]);
+            let caps = crate::required_relay_caps(&root, &cmd);
+            assert!(
+                !caps.contains(&"afdesk/5"),
+                "malformed selector {malformed} must not trigger afdesk/5 before Step 0: {caps:?}"
+            );
+            assert_eq!(
+                start_kit_requirements(&cmd[1..], &root).unwrap(),
+                "afdesk/1",
+                "{malformed}"
+            );
+            let opts = parse(&cmd[1..]).unwrap();
+            let err = validate_prestart(&opts, &root, &root, &common, false)
+                .expect_err("malformed selector must fail at Step 0");
+            assert_eq!(err.rc, 2, "{malformed}: {err:?}");
+            assert_eq!(err.code, "composition_invalid", "{malformed}: {err:?}");
+        }
+
+        for bad_arg in ["bad-cycle", "bad-ci"] {
+            let opts = parse(&args(&["--composition", bad_arg])).unwrap();
+            let err = validate_prestart(&opts, &root, &root, &common, false)
+                .expect_err("invalid custom composition must fail at Step 0");
+            assert_eq!(err.rc, 2, "{bad_arg}: {err:?}");
+            assert_eq!(err.code, "composition_invalid", "{bad_arg}: {err:?}");
+        }
+
+        let spoof_yaml = valid_yaml.replace("id: two-phase", "id: core-stage1");
+        fs::write(comp_dir.join("spoof.yaml"), spoof_yaml).unwrap();
+        let spoof_opts = parse(&args(&[
+            "--composition",
+            ".agent-flow/compositions/spoof.yaml",
+        ]))
+        .unwrap();
+        let spoof_err = validate_prestart(&spoof_opts, &root, &root, &common, false)
+            .expect_err("built-in ID spoof must fail at Step 0");
+        assert_eq!(spoof_err.rc, 2);
+        assert_eq!(spoof_err.code, "composition_invalid");
+
+        let oversized = vec![b'a'; crate::compose::MAX_CUSTOM_COMPOSITION_BYTES + 16];
+        fs::write(comp_dir.join("huge.yaml"), oversized).unwrap();
+        let huge_opts = parse(&args(&[
+            "--composition",
+            ".agent-flow/compositions/huge.yaml",
+        ]))
+        .unwrap();
+        let huge_err = validate_prestart(&huge_opts, &root, &root, &common, false)
+            .expect_err("oversized YAML must fail before parsing");
+        assert_eq!(huge_err.rc, 2);
+        assert_eq!(huge_err.code, "composition_invalid");
+
+        assert!(!common.join("agent-flow").join("control.jsonl").exists());
+        assert!(!common.join("agent-flow").join("runs").exists());
+
+        for ok_arg in ["two-phase", "./.agent-flow/compositions/two-phase.yaml"] {
+            let ok_opts = parse(&args(&["--composition", ok_arg])).unwrap();
+            validate_prestart(&ok_opts, &root, &root, &common, false).unwrap();
+        }
+
+        let team_yaml = root.join(".agent-flow").join("team.yaml");
+        fs::write(
+            &team_yaml,
+            "schema: 1\ncomposition: {id: core-stage1, version: 1}\n",
+        )
+        .unwrap();
+        let pin_opts = parse(&args(&["--composition", "two-phase"])).unwrap();
+        let pin_err = validate_prestart(&pin_opts, &root, &root, &common, false)
+            .expect_err("custom composition must conflict with team pin");
+        assert_eq!(pin_err.rc, 2);
+        assert_eq!(pin_err.code, "composition_conflicts_team_pin");
+        let _ = fs::remove_file(&team_yaml);
+
+        let custom_run = "01950000-0000-7000-8000-0000000000aa";
+        let builtin_run = "01950000-0000-7000-8000-0000000000bb";
+        let write_run_ledger = |run_id: &str, custom: bool| {
+            let run_dir = common.join("agent-flow/runs").join(run_id);
+            fs::create_dir_all(&run_dir).unwrap();
+            let mut graph_obj = json!({
+                "id": if custom { "two-phase" } else { "core-stage1" },
+                "version": 1,
+                "digest_source": "s",
+                "digest_expanded": "e",
+                "treatment_digest": "t",
+                "subgraphs": {},
+                "node_types": {},
+                "prompts": {},
+                "loader_format": "1",
+                "source": null,
+                "eval_status": "candidate",
+                "selected_by": "explicit"
+            });
+            if custom {
+                graph_obj["definition"] = json!({"id": "two-phase", "version": 1});
+            }
+            let recs = vec![
+                record(
+                    "run.created",
+                    json!({
+                        "kit_version": crate::VERSION, "render_format": "1",
+                        "pricing_digest": "d", "prompt_protocol_digest": "d",
+                        "providers": [], "host_compat": {"host": "claude", "registered": true, "roles": []},
+                        "enforcement": "none", "integration_base_oid": "a".repeat(40),
+                        "cost": {"coverage": "none"}, "security_digest": "S"
+                    }),
+                    controller_actor(),
+                    None,
+                    None,
+                ),
+                record(
+                    "bundle.pinned",
+                    json!({
+                        "graph": graph_obj,
+                        "team": null, "skills": {}, "skills_placements": {},
+                        "profile": {
+                            "stacks": [{"id": "default", "profile": "generic", "root": ".",
+                                        "provision_root": ".", "depends_on": [],
+                                        "gates_always": false, "selected_by": "explicit",
+                                        "overrides_team": false, "digest": "p",
+                                        "ignored_overrides": [], "signals": []}],
+                            "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                            "detect_rules_digest": "d",
+                            "stacks_declaration_digest": "d",
+                            "effective_digest": "d"
+                        }
+                    }),
+                    controller_actor(),
+                    None,
+                    None,
+                ),
+            ];
+            let sealed = seal_all(run_id, recs).unwrap();
+            fs::write(run_dir.join("ledger.jsonl"), sealed).unwrap();
+        };
+        write_run_ledger(custom_run, true);
+        write_run_ledger(builtin_run, false);
+
+        for relay_cmd in [
+            args(&["replay", custom_run]),
+            args(&["continue", "--run", custom_run]),
+            args(&["status", "--run", custom_run]),
+            args(&["plan", "submit", "--run", custom_run]),
+            args(&["spec", "confirm", "--run", custom_run]),
+            args(&["review", "show", "--run", custom_run]),
+            args(&["export", "--run", custom_run]),
+            args(&["cost", "--run", custom_run]),
+            args(&["status"]),
+            args(&["status", "--board"]),
+        ] {
+            let caps = crate::required_relay_caps(&root, &relay_cmd);
+            assert!(
+                caps.contains(&"afdesk/5"),
+                "relay command {relay_cmd:?} must require afdesk/5: {caps:?}"
+            );
+        }
+        for builtin_cmd in [
+            args(&["replay", builtin_run]),
+            args(&["continue", "--run", builtin_run]),
+            args(&["status", "--run", builtin_run]),
+        ] {
+            let caps = crate::required_relay_caps(&root, &builtin_cmd);
+            assert!(
+                !caps.contains(&"afdesk/5"),
+                "built-in run command {builtin_cmd:?} must not require afdesk/5: {caps:?}"
+            );
+        }
+        let needs_afdesk5 =
+            |words: &[&str]| crate::required_relay_caps(&root, &args(words)).contains(&"afdesk/5");
+        let without_run: [&[&str]; 6] = [
+            &["decl", "stacks"],
+            &["decl", "profile", "python"],
+            &["composition", "list", "--routing"],
+            &["kit", "assets", "--list"],
+            &["plan", "schema"],
+            &["continue", "--command-schema"],
+        ];
+        let implicit_run: [&[&str]; 6] = [
+            &["skill", "list"],
+            &["stack", "list"],
+            &["hold"],
+            &["hook", "stop-gate"],
+            &["continue"],
+            &["merge"],
+        ];
+        for words in without_run {
+            assert!(!needs_afdesk5(words), "{words:?} reads no run");
+        }
+        for words in implicit_run {
+            assert!(needs_afdesk5(words), "{words:?} may reach the live run");
+        }
+
+        let marker = common
+            .join("agent-flow/runs")
+            .join(custom_run)
+            .join("aborted.json");
+        fs::write(&marker, "{}\n").unwrap();
+        for words in without_run.into_iter().chain(implicit_run) {
+            assert!(!needs_afdesk5(words), "{words:?}: the custom run has ended");
+        }
+        let targeting: [&[&str]; 6] = [
+            &["status"],
+            &["status", "--board"],
+            &["cost"],
+            &["status", "--run", custom_run],
+            &["replay", "--run", custom_run],
+            &["skill", "list", "--run", custom_run],
+        ];
+        for words in targeting {
+            assert!(needs_afdesk5(words), "{words:?} reads the ended custom run");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_refused_custom_file_stays_on_disk_and_other_compositions_still_load() {
+        let root = scratch("start-custom-refused");
+        let comp_dir = root.join(".agent-flow").join("compositions");
+        fs::create_dir_all(&comp_dir).unwrap();
+        let good = r#"id: good
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: work}
+  work:       {exited: verify}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
+"#;
+        let planless = good
+            .replace("id: good", "id: planless")
+            .replace(
+                "  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}\n",
+                "",
+            )
+            .replace("  plan:       {validated: work}\n", "")
+            .replace("{baselined: plan}", "{baselined: work}")
+            .replace("unmet: plan", "unmet: work");
+        fs::write(comp_dir.join("good.yaml"), good).unwrap();
+        fs::write(comp_dir.join("planless.yaml"), &planless).unwrap();
+
+        let limits = af_decl::policy::kit_defaults();
+        let resolve = |id| resolve_custom_composition(id, &root, Some(&limits));
+        assert_eq!(
+            resolve("planless").err().map(|r| r.code),
+            Some("composition_invalid")
+        );
+        assert!(resolve("good").unwrap().is_some());
+        assert_eq!(
+            fs::read_to_string(comp_dir.join("planless.yaml")).unwrap(),
+            planless
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_composition_step0_snapshot_ignores_post_step0_disk_mutation() {
+        let root = scratch("start-custom-toctou");
+        let common = root.join(".git");
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|p| p.is_file())
+            .expect("git on PATH");
+        assert!(
+            std::process::Command::new(&git)
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(&git)
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(&git)
+                .args(["config", "user.name", "Test"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let comp_dir = root.join(".agent-flow").join("compositions");
+        fs::create_dir_all(comp_dir.join("prompts")).unwrap();
+        let original_prompt = b"# Original Step 0 Design Prompt\n";
+        let original_yaml = r#"id: two-phase
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  design:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/design.md}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: 2}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: design}
+  design:     {exited: work}
+  work:       {exited: verify}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
+"#;
+        let yaml_path = comp_dir.join("two-phase.yaml");
+        let prompt_path = comp_dir.join("prompts/design.md");
+        fs::write(&yaml_path, original_yaml).unwrap();
+        fs::write(&prompt_path, original_prompt).unwrap();
+        fs::write(root.join("README.md"), "hello\n").unwrap();
+        assert!(
+            std::process::Command::new(&git)
+                .args(["add", "."])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new(&git)
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let (binary, digest, _) = install_test_kit_binary(&layout);
+        let record_val = json!({
+            "schema": af_install::kitjson::SCHEMA, "generation": 1,
+            "kit": {"version": crate::VERSION, "target": "test", "artifact_digest": digest,
+                    "capabilities": af_install::kitjson::CURRENT_CAPABILITIES},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "toolchain": {"git": {"path": git}},
+            "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+        });
+        let record = af_install::kitjson::KitRecord::parse(record_val.to_string().as_bytes())
+            .expect("kit record");
+        let ctl = Ctl::from_record(&record, &common).expect("ctl");
+        let canon_root = canonical(&root);
+        let ctx = Ctx {
+            cwd: canon_root.clone(),
+            top: canon_root.clone(),
+            linked: false,
+            leader: canon_root.clone(),
+            common: canonical(&common),
+            record,
+            ctl,
+            principal: Principal::Human,
+            registration: crate::registry::StartRegistration::default(),
+            reuse_checkout: None,
+            opened_checkout: None,
+        };
+        let opts = parse(&args(&["--composition", "two-phase", "--allow-dirty"])).unwrap();
+        let snapshot = validate_step0(&opts, &ctx)
+            .expect("Step 0 passes")
+            .expect("custom snapshot captured");
+
+        fs::write(&yaml_path, "id: two-phase\ncorrupt: [yaml\n").unwrap();
+        fs::write(&prompt_path, b"MUTATED PROMPT AFTER STEP 0\n").unwrap();
+
+        let planned = plan(&opts, &ctx, None, None, false, Some(snapshot))
+            .expect("plan uses Step 0 snapshot without re-reading disk");
+        assert_eq!(planned.composition, original_yaml.as_bytes());
+        assert!(
+            planned
+                .prompt_copies
+                .iter()
+                .any(|(r, b)| r == "prompts/design.md" && b == original_prompt)
+        );
+        let bundle = planned
+            .records
+            .iter()
+            .find(|r| r["type"] == "bundle.pinned")
+            .expect("bundle.pinned");
+        assert_eq!(
+            bundle["payload"]["graph"]["digest_source"],
+            json!(af_core::ledger::sha256_hex(original_yaml.as_bytes()))
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

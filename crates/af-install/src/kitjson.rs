@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 use crate::fsutil;
 
 pub const SCHEMA: u64 = 2;
-pub const CURRENT_CAPABILITIES: &[&str] = &["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"];
+pub const CURRENT_CAPABILITIES: &[&str] =
+    &["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"];
 
 /// Paths of one repository's runtime root `<common>/agent-flow/`.
 #[derive(Clone, Debug)]
@@ -241,5 +242,12 @@ mod tests {
         assert!(KitRecord::parse(b"{").is_err());
         assert!(KitRecord::parse(b"{\"schema\": 1}").is_err());
         assert!(KitRecord::parse(b"{\"project_launcher_digest\": \"x\"}").is_err());
+    }
+
+    #[test]
+    fn current_capabilities_include_afdesk_5() {
+        for cap in ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"] {
+            assert!(CURRENT_CAPABILITIES.contains(&cap), "missing {cap}");
+        }
     }
 }

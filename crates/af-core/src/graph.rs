@@ -39,6 +39,8 @@ pub const BLOCKED: &str = "@blocked";
 
 pub const STALE_SPEC: &str = "stale(spec)";
 pub const STALE_PLAN: &str = "stale(plan)";
+pub const RESERVED_PROMPT_REF: &str = "af-judge-rules.json";
+pub const CUSTOM_UNSUPPORTED_TOP_KEYS: &[&str] = &["exits", "params", "policy", "requires_profile"];
 
 // --- kinds -------------------------------------------------------------------------------
 
@@ -478,12 +480,78 @@ fn each_ref(value: &Value) -> Option<(String, u64)> {
     is_graph_id(id).then(|| (id.to_owned(), version))
 }
 
-fn is_graph_id(id: &str) -> bool {
+/// Whether `id` is a valid composition graph identifier (`[a-z0-9-]`, 1..=64 bytes).
+pub fn is_graph_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `id` is reserved by a built-in kit graph or subgraph.
+pub fn is_builtin_id(id: &str) -> bool {
+    matches!(
+        id,
+        "core-stage1"
+            | "bugfix"
+            | "refactor"
+            | "figure-out"
+            | "doc-stage1"
+            | "parallel"
+            | "orchestrate"
+            | "task-verify"
+    )
+}
+
+/// Whether `reference` is a safe custom `prompt_ref` path that cannot collide
+/// with reserved bundle files (`composition.yaml`, `af-judge-rules.json`, etc.).
+pub fn is_safe_custom_prompt_ref(reference: &str) -> bool {
+    if reference.is_empty()
+        || reference.starts_with('/')
+        || reference.ends_with('/')
+        || reference.contains('\\')
+        || reference.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let mut parts = reference.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || first == "." || first == ".." {
+        return false;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    if first_lower == "composition.yaml"
+        || first_lower == RESERVED_PROMPT_REF
+        || first_lower == "skills"
+        || first_lower == "experience"
+        || first_lower.starts_with("skill-")
+        || first_lower.starts_with("profile-")
+        || first_lower.starts_with("gradle-init-")
+    {
+        return false;
+    }
+    parts.all(|p| !p.is_empty() && p != "." && p != "..")
+}
+
+/// Check raw top-level declaration keys that are unsupported in custom compositions.
+pub fn check_custom_top_keys(value: &Value) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if let Some(map) = value.as_object() {
+        for key in CUSTOM_UNSUPPORTED_TOP_KEYS {
+            if map.contains_key(*key) {
+                out.push(finding(
+                    "V01",
+                    key,
+                    format!("custom composition does not support {key:?}"),
+                    &[],
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn str_at<'a>(
@@ -907,6 +975,52 @@ fn node_of(
 impl Graph {
     pub fn node(&self, name: &str) -> Option<&Node> {
         self.nodes.iter().find(|n| n.name == name)
+    }
+
+    /// Canonical JSON declaration accepted by [`from_value`].
+    pub fn to_value(&self) -> Value {
+        let mut sorted = self.clone();
+        crate::sort::by(&mut sorted.nodes, &mut |a, b| a.name.cmp(&b.name));
+        crate::sort::by(&mut sorted.edges, &mut |a, b| {
+            (&a.from, &a.key, &a.to).cmp(&(&b.from, &b.key, &b.to))
+        });
+        let mut nodes = Map::new();
+        for n in &sorted.nodes {
+            let mut body = Map::new();
+            body.insert("kind".to_owned(), json!(n.kind.name()));
+            if n.scope != Scope::Run {
+                body.insert("scope".to_owned(), json!(n.scope));
+            }
+            if let Some(phase) = &n.phase {
+                body.insert("phase".to_owned(), json!(phase));
+            }
+            if n.collector {
+                body.insert("collector".to_owned(), json!(true));
+            }
+            if let Some(rounds_max) = &n.rounds_max {
+                body.insert("rounds_max".to_owned(), rounds_max.to_value());
+            }
+            if let Some(requires) = &n.requires {
+                body.insert("requires".to_owned(), requires.clone());
+            }
+            for (k, v) in &n.params {
+                body.insert(k.clone(), v.clone());
+            }
+            nodes.insert(n.name.clone(), Value::Object(body));
+        }
+        let edges: Vec<Value> = sorted
+            .edges
+            .iter()
+            .map(|e| json!({"from": e.from, "key": e.key, "to": e.to}))
+            .collect();
+        json!({
+            "id": sorted.id,
+            "version": sorted.version,
+            "kind": sorted.kind,
+            "entry": sorted.entry,
+            "nodes": Value::Object(nodes),
+            "edges": edges,
+        })
     }
 
     fn class_of(&self, edge: &Edge) -> (Class, Option<String>) {
@@ -1928,6 +2042,266 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     out
 }
 
+/// Static validator for custom v2 compositions (`afdesk/5`): runs [`validate`]
+/// and additionally rejects built-in ID collisions, non-graph kinds, unwired
+/// node fields (`requires`, inline `skills`), node parameters of the wrong JSON
+/// type, reserved/unsafe `prompt_ref` paths, policy-resolved `rounds_max`
+/// outside `1..=10`, and `verify.error` edges targeting anything other than
+/// `@blocked`.
+pub fn validate_custom(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
+    let mut out = validate(exp, limits);
+    let g = &exp.graph;
+    if g.kind != "graph" {
+        out.push(finding(
+            "V01",
+            "kind",
+            format!(
+                "custom composition kind must be \"graph\", not {:?}",
+                g.kind
+            ),
+            &[],
+        ));
+    }
+    if !is_graph_id(&g.id) {
+        out.push(finding(
+            "V01",
+            "id",
+            format!(
+                "custom composition id {:?} must match [a-z0-9-]{{1,64}}",
+                g.id
+            ),
+            &[],
+        ));
+    } else if is_builtin_id(&g.id) {
+        out.push(finding(
+            "V01",
+            "id",
+            format!(
+                "custom composition id {:?} collides with a built-in composition",
+                g.id
+            ),
+            &[],
+        ));
+    }
+    for n in &g.nodes {
+        if n.requires.is_some() && n.kind != Kind::Done {
+            out.push(finding(
+                "V01",
+                &format!("nodes.{}.requires", n.name),
+                "custom compositions do not support node requires overrides".into(),
+                &[],
+            ));
+        }
+        if n.params.contains_key("skills") {
+            out.push(finding(
+                "V01",
+                &format!("nodes.{}.skills", n.name),
+                "custom compositions do not support inline node skills; remove skills from the node (attaching skills to a custom composition is not supported yet)"
+                    .into(),
+                &[],
+            ));
+        }
+        for key in ["workspace", "prompt_ref"] {
+            if n.params.get(key).is_some_and(|v| !v.is_string()) {
+                out.push(finding(
+                    "V01",
+                    &format!("nodes.{}.{key}", n.name),
+                    format!("{key} is a string"),
+                    &["#300"],
+                ));
+            }
+        }
+        for key in ["max_tasks", "min_approvals"] {
+            if n.params
+                .get(key)
+                .is_some_and(|v| v.as_u64().is_none_or(|count| count == 0))
+            {
+                out.push(finding(
+                    "V01",
+                    &format!("nodes.{}.{key}", n.name),
+                    format!("{key} is an integer of 1 or more"),
+                    &["#300"],
+                ));
+            }
+        }
+        if let Some(limits) = limits
+            && n.collector
+            && let Some(Rounds::Policy(key)) = &n.rounds_max
+            && let Some(resolved) = n.rounds_max.as_ref().and_then(|r| r.resolve(limits))
+            && !(1..=10).contains(&resolved)
+        {
+            out.push(finding(
+                "V14",
+                &format!("nodes.{}.rounds_max", n.name),
+                format!("rounds_max {key} resolves to {resolved}, outside 1..10"),
+                &["#178"],
+            ));
+        }
+        if let Some(reference) = n.param_str("prompt_ref") {
+            if reference.eq_ignore_ascii_case(RESERVED_PROMPT_REF) {
+                out.push(finding(
+                    "V21",
+                    &format!("nodes.{}.prompt_ref", n.name),
+                    format!("prompt_ref '{RESERVED_PROMPT_REF}' is reserved for judge_rules"),
+                    &[],
+                ));
+            } else if !is_safe_custom_prompt_ref(reference) {
+                out.push(finding(
+                    "V01",
+                    &format!("nodes.{}.prompt_ref", n.name),
+                    format!("prompt_ref {reference:?} must be a safe non-reserved relative path"),
+                    &[],
+                ));
+            }
+        }
+        if n.kind == Kind::Verify {
+            for e in g
+                .edges
+                .iter()
+                .filter(|e| e.from == n.name && e.key == "error" && e.to != BLOCKED)
+            {
+                out.push(finding(
+                    "V10",
+                    &format!("routes.{}.error", n.name),
+                    format!("verify.error must route to {BLOCKED}, not {:?}", e.to),
+                    &[],
+                ));
+            }
+        }
+    }
+    out.extend(never_finishes(exp));
+    out
+}
+
+fn never_finishes(exp: &Expanded) -> Vec<Finding> {
+    let g = &exp.graph;
+    let mut out = Vec::new();
+    let Some(done) = g
+        .nodes
+        .iter()
+        .find(|n| n.kind == Kind::Done && n.disposition() == Disposition::Pr)
+    else {
+        return out;
+    };
+    let plan = g
+        .nodes
+        .iter()
+        .find(|n| n.kind == Kind::Plan && n.scope == Scope::Run);
+    match plan {
+        None => out.push(finding(
+            "V21",
+            &format!("nodes.{}", done.name),
+            "a pr composition needs a plan node: without one done stays blocked on the plan revision and the run cannot finish; add a plan node between spec and the first work node".into(),
+            &[],
+        )),
+        Some(plan) if plan.param_u64("max_tasks").is_some_and(|max| max > 1) => {
+            if let Some(test) = g.nodes.iter().find(|n| n.kind == Kind::TestFirst) {
+                out.push(finding(
+                    "V21",
+                    &format!("nodes.{}.max_tasks", plan.name),
+                    format!(
+                        "{} checks only the first task's test, so other tasks pass unchecked; set max_tasks to 1 or remove {}",
+                        test.name, test.name
+                    ),
+                    &[],
+                ));
+            }
+        }
+        Some(_) => {}
+    }
+    if let Err((Some(mover), owed)) = passing_run(exp, true)
+        && passing_run(exp, false).is_ok()
+    {
+        let checks = [Kind::TestFirst, Kind::Contract, Kind::Verify, Kind::Review]
+            .into_iter()
+            .filter(|kind| owed & receipt_bit(*kind) != 0)
+            .map(Kind::name)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        out.push(finding(
+            "V09′",
+            &format!("nodes.{mover}"),
+            format!(
+                "{mover} commits and no passing way to done runs {checks} again, so done can never count it at the final commit and the run cannot finish; move {mover} before {checks} or run {checks} again after {mover}"
+            ),
+            &[],
+        ));
+    }
+    out
+}
+
+fn receipt_bit(kind: Kind) -> u8 {
+    match kind {
+        Kind::TestFirst => 1,
+        Kind::Contract => 2,
+        Kind::Verify => 4,
+        Kind::Review => 8,
+        _ => 0,
+    }
+}
+
+fn passing_run(exp: &Expanded, commits: bool) -> Result<(), (Option<String>, u8)> {
+    let g = &exp.graph;
+    let verify = receipt_bit(Kind::Verify);
+    let mut at = g.entry.clone();
+    let mut fresh = 0;
+    let mut owed = 0;
+    let mut mover = None;
+    let mut seen = BTreeSet::new();
+    while seen.insert((at.clone(), fresh)) {
+        let Some(node) = g.node(&at) else { break };
+        let gated = match node.kind {
+            Kind::Done => u8::MAX,
+            Kind::Review => !verify,
+            _ => 0,
+        };
+        let stale = exp
+            .fresh_nodes_for(&node.name)
+            .iter()
+            .fold(0, |mask, n| mask | receipt_bit(n.kind))
+            & gated
+            & !fresh;
+        if stale != 0 {
+            owed = stale;
+            let Some(back) = exp.fresh_reentry_node_for(&node.name) else {
+                break;
+            };
+            at = back;
+            continue;
+        }
+        let short = match node.kind {
+            Kind::Done => (verify | receipt_bit(Kind::Review)) & !fresh,
+            Kind::SpecCheck => verify & !fresh,
+            _ => 0,
+        };
+        if short != 0 {
+            owed = short;
+            break;
+        }
+        if node.kind == Kind::Done {
+            return Ok(());
+        }
+        if commits && node.kind.moves_head() {
+            fresh = 0;
+            mover = Some(node.name.clone());
+        }
+        fresh |= receipt_bit(node.kind);
+        if node.kind == Kind::Review {
+            fresh |= verify;
+        }
+        let Some(edge) = node
+            .kind
+            .forward()
+            .first()
+            .and_then(|key| exp.edge(&node.name, key))
+        else {
+            break;
+        };
+        at = edge.to.clone();
+    }
+    Err((mover, owed))
+}
+
 // --- the built-in graphs ------------------------------------------------------------------------
 
 fn node(name: &str, kind: Kind, phase: Option<&str>) -> Node {
@@ -2872,5 +3246,178 @@ mod tests {
             expand(&core_stage1()).digest(),
             "f4227b36f42f26f8dba6a687bfb2944d1ceefc7e5ee91a810a344104ff300642"
         );
+    }
+
+    #[test]
+    fn a_policy_round_limit_above_ten_is_refused_only_in_custom_graphs() {
+        let mut high = limits();
+        high.review_rounds_max = 11;
+        high.max_plan_revs = 11;
+        for id in [
+            "core-stage1",
+            "bugfix",
+            "refactor",
+            "figure-out",
+            "doc-stage1",
+            "parallel",
+            "orchestrate",
+        ] {
+            let exp = expand(&builtin(id, 1).expect("built in"));
+            assert_eq!(validate(&exp, Some(&high)), Vec::new(), "{id}");
+        }
+        let mut custom = core_stage1();
+        custom.id = "custom".into();
+        let exp = expand(&custom);
+        assert_eq!(validate_custom(&exp, Some(&limits())), Vec::new());
+        for outside in [0, 11] {
+            let mut bounds = limits();
+            bounds.review_rounds_max = outside;
+            let found = validate_custom(&exp, Some(&bounds));
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|f| (f.code.as_str(), f.path.as_str()))
+                    .collect::<Vec<_>>(),
+                [("V14", "nodes.work.rounds_max")],
+                "{outside}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_graph_refuses_shapes_that_can_never_finish() {
+        let mut base = builtin("bugfix", 1).expect("built in");
+        base.id = "custom".into();
+        let found = |g: &Graph| {
+            validate_custom(&expand(g), Some(&limits()))
+                .into_iter()
+                .map(|f| (f.code, f.path))
+                .collect::<Vec<_>>()
+        };
+        let only = |code: &str, path: &str| vec![(code.to_owned(), path.to_owned())];
+        assert_eq!(found(&base), Vec::new());
+
+        let mut planless = base.clone();
+        planless.nodes.retain(|n| n.name != "plan");
+        planless.edges.retain(|e| e.from != "plan");
+        for e in planless.edges.iter_mut().filter(|e| e.to == "plan") {
+            e.to = "work".into();
+        }
+        assert_eq!(found(&planless), only("V21", "nodes.done"));
+
+        let mut two_tasks = base.clone();
+        for n in two_tasks.nodes.iter_mut().filter(|n| n.name == "plan") {
+            n.params.insert("max_tasks".into(), json!(2));
+        }
+        assert_eq!(found(&two_tasks), only("V21", "nodes.plan.max_tasks"));
+
+        let mut late = base.clone();
+        late.nodes.push(side_copy(&late, "work", "docs"));
+        for e in late.edges.iter_mut() {
+            if e.from == "test_first" && e.key == "green" {
+                e.to = "docs".into();
+            }
+        }
+        late.edges.push(edge("docs", "exited", "verify"));
+        assert_eq!(found(&late), only("V09′", "nodes.docs"));
+
+        let mut side = base.clone();
+        side.nodes.push(side_copy(&side, "work", "fix"));
+        for e in side.edges.iter_mut() {
+            if e.from == "test_first" && e.key == "missing" {
+                e.to = "fix".into();
+            }
+        }
+        side.edges.push(edge("fix", "exited", "verify"));
+        assert_eq!(found(&side), Vec::new());
+
+        let mut after_review = core_stage1();
+        after_review.id = "custom".into();
+        let docs = side_copy(&after_review, "work", "docs");
+        let second = side_copy(&after_review, "verify", "verify2");
+        after_review.nodes.extend([docs, second]);
+        for e in after_review.edges.iter_mut() {
+            if e.from == "review" && e.key == "approve" {
+                e.to = "docs".into();
+            }
+        }
+        after_review.edges.extend([
+            edge("docs", "exited", "verify2"),
+            edge("verify2", "green", "spec_check"),
+            edge("verify2", "fail", "work"),
+            edge("verify2", "error", BLOCKED),
+        ]);
+        assert_eq!(found(&after_review), only("V09′", "nodes.docs"));
+
+        for (id, version) in [
+            ("core-stage1", 1),
+            ("bugfix", 1),
+            ("refactor", 1),
+            ("figure-out", 1),
+            ("doc-stage1", 1),
+            ("parallel", 1),
+            ("orchestrate", 1),
+        ] {
+            let exp = expand(&builtin(id, version).expect("built in"));
+            assert!(never_finishes(&exp).is_empty(), "{id}@{version}");
+        }
+    }
+
+    fn side_copy(graph: &Graph, from: &str, name: &str) -> Node {
+        let mut node = graph.node(from).expect("source node").clone();
+        node.name = name.into();
+        node.collector = false;
+        node.rounds_max = None;
+        node
+    }
+
+    #[test]
+    fn a_custom_graph_refuses_node_parameters_of_the_wrong_type() {
+        for (node, key, bad) in [
+            ("work", "workspace", json!(["task"])),
+            ("work", "workspace", json!(null)),
+            ("work", "prompt_ref", json!({"path": "af-judge-rules.json"})),
+            ("work", "prompt_ref", json!(7)),
+            ("plan", "max_tasks", json!("1")),
+            ("plan", "max_tasks", json!(0)),
+            ("review", "min_approvals", json!("1")),
+            ("review", "min_approvals", json!(1.5)),
+            ("review", "min_approvals", json!(-1)),
+        ] {
+            let mut custom = core_stage1();
+            custom.id = "custom".into();
+            for n in custom.nodes.iter_mut().filter(|n| n.name == node) {
+                n.params.insert(key.into(), bad.clone());
+            }
+            let path = format!("nodes.{node}.{key}");
+            let found = validate_custom(&expand(&custom), Some(&limits()));
+            assert!(
+                found.iter().any(|f| f.code == "V01" && f.path == path),
+                "{path} = {bad}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_to_value_round_trips_through_from_value_with_identical_expanded_digest() {
+        for (id, version) in [
+            ("core-stage1", 1),
+            ("bugfix", 1),
+            ("refactor", 1),
+            ("figure-out", 1),
+            ("doc-stage1", 1),
+            ("parallel", 1),
+            ("orchestrate", 1),
+        ] {
+            let g = builtin(id, version).expect("built in");
+            let val = g.to_value();
+            let parsed = from_value(&val).expect("round-trips");
+            assert_eq!(expand(&parsed), expand(&g), "{id}@{version}");
+            assert_eq!(
+                expand(&parsed).digest(),
+                expand(&g).digest(),
+                "{id}@{version}"
+            );
+        }
     }
 }
