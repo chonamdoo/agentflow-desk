@@ -381,17 +381,11 @@ impl QueueRound {
         held: &Replacements,
     ) -> Lowering {
         let lowered = lowered_start_args(&self.home_dir, &start.start_args, attended).await;
-        if lock(held)
+        let is_again = lock(held)
             .values()
-            .any(|one| one.request_id == start.request_id)
-        {
-            let start_args = lowered.unwrap_or_else(|| start.start_args.clone());
-            return Lowering::Replaced(QueuedStart {
-                start_args,
-                ..start.clone()
-            });
-        }
-        let Some(start_args) = lowered else {
+            .any(|one| one.request_id == start.request_id);
+        let Some(start_args) = lowered.or_else(|| is_again.then(|| start.start_args.clone()))
+        else {
             return Lowering::Unneeded;
         };
         let (Some(_claim), Some(request_id)) = (claim_start(&start.request_id), new_request_id())
@@ -409,6 +403,16 @@ impl QueueRound {
         };
         if !board["control"]["hold"].is_null() || is_full(&board) {
             return Lowering::NoSlot;
+        }
+        if is_again {
+            let due = due_replacements(held, &board);
+            if !due.iter().any(|one| one.request_id == start.request_id) {
+                return Lowering::Skip;
+            }
+            return Lowering::Replaced(QueuedStart {
+                start_args,
+                ..start.clone()
+            });
         }
         let still_queued = board["requests"].as_array().is_some_and(|requests| {
             requests
@@ -483,7 +487,9 @@ impl QueueRound {
                 slot.close_call();
             }
             if matches!(outcome, StartOutcome::Started(_) | StartOutcome::Declined) {
-                lock(held).retain(|_, one| one.request_id != sent.request_id);
+                lock(held).retain(|old, one| {
+                    old != &sent.request_id && one.request_id != sent.request_id
+                });
             }
             match outcome {
                 StartOutcome::Started(run_id) => {
@@ -692,8 +698,12 @@ esac
         }
 
         fn spawn(&self, board: &Value) {
-            self.write("board.json", &board.to_string());
-            let all = json!({"projects": [{"path": self.root.join("repo"), "board": board}]});
+            self.spawn_from(board, board);
+        }
+
+        fn spawn_from(&self, planned: &Value, current: &Value) {
+            self.write("board.json", &current.to_string());
+            let all = json!({"projects": [{"path": self.root.join("repo"), "board": planned}]});
             self.starter.spawn_round(QueueRound {
                 all_board: all.to_string(),
                 host_id: HOST.to_string(),
@@ -709,6 +719,11 @@ esac
 
         async fn run(&self, board: &Value) {
             self.spawn(board);
+            self.starter.wait_until_idle().await;
+        }
+
+        async fn run_from(&self, planned: &Value, current: &Value) {
+            self.spawn_from(planned, current);
             self.starter.wait_until_idle().await;
         }
 
@@ -823,6 +838,46 @@ esac
             desk.run(&cancelled_board(&id)).await;
             assert_eq!(desk.starts().len(), 1, "{state}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_board_that_changed_during_the_round_is_read_again_before_the_second_call() {
+        let desk = Desk::new();
+        let id = "changed-during-the-round";
+        desk.answer("2", "af: on_hold: held");
+        desk.run(&queued_board(id)).await;
+        desk.answer("0", "");
+        let planned = cancelled_board(id);
+        let mut held = cancelled_board(id);
+        held["control"] = json!({"hold": {"gen": 1}});
+        desk.run_from(&planned, &held).await;
+        assert_eq!(
+            desk.starts().len(),
+            1,
+            "a hold that came later stops the call"
+        );
+
+        let mut restarted = cancelled_board(id);
+        restarted["cards"] = json!([card(id, "started-by-a-person", "WORKING")]);
+        desk.run_from(&planned, &restarted).await;
+        desk.run(&planned).await;
+        assert_eq!(desk.starts().len(), 1, "a person started the card later");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_went_out_under_the_old_id_is_forgotten() {
+        let desk = Desk::new();
+        let id = "started-under-the-old-id";
+        desk.write("stall-abort", "");
+        desk.run_past_timeout(&queued_board(id), "stalled").await;
+        std::fs::remove_file(desk.root.join("stall-abort")).expect("unstall");
+
+        let cap = json!({"autonomy": {"ownerCap": "full", "unattendedCap": "full"}});
+        desk.write("settings.json", &cap.to_string());
+        desk.run(&queued_board(id)).await;
+        assert_eq!(sent_id(&desk.starts()[0]), id);
+        desk.run(&cancelled_board(id)).await;
+        assert_eq!(desk.starts().len(), 1, "a later cancel is not undone");
     }
 
     #[tokio::test]
