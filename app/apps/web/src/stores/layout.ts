@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { type LastConversation, parseLastConversation } from "@/lib/last-conversation";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
@@ -99,6 +100,8 @@ interface LayoutState {
   activeRightSessionId: string | null;
   shellSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
+  lastConversation: LastConversation | null;
+  rememberConversation: (next: (last: LastConversation | null) => LastConversation | null) => void;
   setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number | null) => void;
@@ -130,6 +133,15 @@ export const useLayoutStore = create<LayoutState>()(
       activeRightSessionId: null,
       shellSessionId: null,
       dismissedRightForSession: {},
+      lastConversation: null,
+      rememberConversation: (next) =>
+        set((s) => {
+          const last = s.lastConversation;
+          const visited = next(last);
+          return visited?.projectId === last?.projectId && visited?.sessionId === last?.sessionId
+            ? s
+            : { lastConversation: visited };
+        }),
       setSidebarWidth: (w) =>
         set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -232,6 +244,7 @@ export const useLayoutStore = create<LayoutState>()(
           sidebarWidth,
           rightWidth,
           rightTab,
+          lastConversation: parseLastConversation(rest.lastConversation),
         };
       },
     },
