@@ -16,7 +16,9 @@ import { SideChatTellPm } from "./side-chat-tell-pm";
 function markOnScreen(node: HTMLDivElement | null) {
   if (!node) return;
   useLayoutStore.setState({ sideChatOnScreen: true });
-  return () => useLayoutStore.setState({ sideChatOnScreen: false });
+  return () => {
+    useLayoutStore.setState({ sideChatOnScreen: false });
+  };
 }
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
