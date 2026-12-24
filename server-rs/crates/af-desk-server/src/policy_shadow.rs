@@ -3432,6 +3432,23 @@ mod tests {
         }
     }
 
+    fn session_stored_as(db: &DeskDb, provider: &str, mut body: Value) -> SessionRecord {
+        body["provider"] = json!(af_desk_db::KNOWN_PROVIDER_IDS[0]);
+        let (created, _) = db
+            .create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                [created.id.as_str(), provider],
+            )?)
+        })
+        .expect("store provider");
+        let stored = db.get_session(&created.id).expect("read session");
+        assert_eq!(stored.provider, provider);
+        stored
+    }
+
     #[test]
     fn a_fork_checks_and_stores_the_same_permission() {
         let (_dir, db) = temp_db();
@@ -3448,27 +3465,32 @@ mod tests {
         let mut different = Vec::new();
         for provider in providers {
             for saved in ["read_only", "supervised", "auto", "full"] {
-                let (source, _) = db
-                    .create_session(
-                        &json!({
-                            "provider": provider,
-                            "role": "agent",
-                            "cwd": "/tmp",
-                            "autonomy": saved,
-                            "startMeta": { "autonomyExplicit": true },
-                        }),
-                        af_desk_db::UsageInitiatorKind::Unknown,
-                    )
-                    .expect("create source");
-                for body in [
+                let source = session_stored_as(
+                    &db,
+                    provider,
+                    json!({
+                        "role": "agent",
+                        "cwd": "/tmp",
+                        "autonomy": saved,
+                        "startMeta": { "autonomyExplicit": true },
+                    }),
+                );
+                for mut body in [
                     json!({}),
                     json!({ "autonomy": "supervised" }),
                     json!({ "autonomy": "not-a-level" }),
                     json!({ "autonomy": "workspace_auto" }),
                 ] {
+                    if crate::providers::SupportedProvider::from_id(provider).is_err() {
+                        body["provider"] = json!(af_desk_db::KNOWN_PROVIDER_IDS[0]);
+                    }
                     let (fork, _) = db
                         .fork_session(&source.id, &body, af_desk_db::UsageInitiatorKind::Unknown)
                         .expect("fork");
+                    assert_eq!(
+                        db.get_session(&fork.id).expect("read fork").provider,
+                        body["provider"].as_str().unwrap_or(provider)
+                    );
                     let stored = AutonomyLevel::from_str_lossy(Some(&fork.autonomy));
                     for actor in actors {
                         let (input, _) = build_fork_session_autonomy_input(
