@@ -23,6 +23,7 @@ const file = (path: string, change: DiffFile["change"]): DiffFile => ({
 
 const recorded = [file("src/kept.ts", "modify"), file("src/new.ts", "add")];
 let files = recorded;
+let fileEvidence: DiffResult["fileEvidence"];
 
 const sessions = [
   ["s-one", "claude"],
@@ -60,6 +61,7 @@ function renderPanel() {
       scope,
       files,
       turns: [],
+      fileEvidence,
     }),
   };
   renderWithClient(<TwoSessions />, client);
@@ -71,6 +73,7 @@ const restoreButton = (path: string) =>
 
 beforeEach(() => {
   files = recorded;
+  fileEvidence = undefined;
   useLocaleStore.getState().setLanguage("ko");
 });
 
@@ -115,6 +118,21 @@ describe("restoring one file from the diff", () => {
     );
     const [, later] = screen.getAllByRole("button", { name: "Restore src/new.ts" });
     fireEvent.click(later as HTMLElement);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("되돌리면 이 파일이 지워져요.")).toBeTruthy();
+  });
+
+  it("says restoring deletes a new file whose first record is too large to list", async () => {
+    files = [file("src/big.ts", "modify")];
+    fileEvidence = {
+      truncated: false,
+      files: [
+        { path: "src/big.ts", action: "add", state: "applied", patchTruncated: true },
+        { path: "src/big.ts", action: "edit", state: "applied" },
+      ],
+    };
+    renderPanel();
+    fireEvent.click(await restoreButton("src/big.ts"));
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByText("되돌리면 이 파일이 지워져요.")).toBeTruthy();
   });

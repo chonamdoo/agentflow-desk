@@ -171,14 +171,17 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     data?.commentPolicyError ??
     (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
   const removedByRestore = useMemo(() => {
-    const first = new Map<string, DiffFile["change"]>();
+    const first = new Map<string, string>();
+    for (const r of data?.fileEvidence?.files ?? []) {
+      if (r.state === "applied" && !first.has(r.path)) first.set(r.path, r.action);
+    }
     for (const f of files) if (!first.has(f.path)) first.set(f.path, f.change);
     return new Set(
       [...first].flatMap(([path, change]) =>
         change === "add" || change === "rename" ? [path] : [],
       ),
     );
-  }, [files]);
+  }, [data?.fileEvidence, files]);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).

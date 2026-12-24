@@ -3,9 +3,24 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
+const patch = (path: string, from: string, hunk: string) =>
+  `diff --git a/${path} b/${path}\n--- ${from}\n+++ b/${path}\n${hunk}`;
+
 const CHANGES = [
-  { path: "README.md", kind: "update", diff: "@@ -3 +3,2 @@\n tests.\n+Applications close.\n" },
-  { path: "notes.txt", kind: "add", diff: "@@ -0,0 +1 @@\n+Call the venue.\n" },
+  {
+    path: "README.md",
+    kind: "update",
+    diff: patch(
+      "README.md",
+      "a/README.md",
+      "@@ -3 +3,2 @@\n Used by the CodeDen end-to-end tests.\n+Applications close.\n",
+    ),
+  },
+  {
+    path: "notes.txt",
+    kind: "add",
+    diff: patch("notes.txt", "/dev/null", "@@ -0,0 +1 @@\n+Call the venue.\n"),
+  },
 ];
 
 function recordingProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
