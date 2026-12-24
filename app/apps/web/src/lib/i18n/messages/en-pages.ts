@@ -926,6 +926,7 @@ export const enPages = {
   "tellPm.error": "Couldn't send to the PM",
   "childThread.talkElsewhere":
     "You can't message a helper directly. Say what to change in the main chat.",
+  "childThread.noText": "This subagent's messages can't be shown yet.",
   "sideChat.title": "Side chat",
   "sideChat.plural": "Side chats",
   "sideChat.readOnly": "Read-only side chat",

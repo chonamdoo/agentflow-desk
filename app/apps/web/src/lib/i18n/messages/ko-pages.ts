@@ -916,6 +916,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "tellPm.error": "PM에게 보내지 못했어요",
   "childThread.talkElsewhere":
     "도우미에게는 직접 말할 수 없어요. 바꿀 점은 작업 대화의 입력창에서 말하세요.",
+  "childThread.noText": "이 서브에이전트가 쓴 글은 아직 보여 줄 수 없어요.",
   "sideChat.title": "잠깐 물어보기",
   "sideChat.plural": "잠깐 물어본 대화",
   "sideChat.readOnly": "읽기만 하고 파일은 바꾸지 않아요",
