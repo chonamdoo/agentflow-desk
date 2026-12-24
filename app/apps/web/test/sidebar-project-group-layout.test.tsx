@@ -1,4 +1,4 @@
-import type { Project, Session, Snapshot } from "@codeden/contracts";
+import type { ArchiveSessionResponse, Project, Session, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
@@ -468,6 +469,112 @@ describe("ProjectGroup sidebar narrow layout", () => {
       expect(screen.queryByTestId("delete-task-dialog-sess-del-active")).toBeNull();
     });
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+  });
+
+  it.each([
+    [
+      "adds the server's sentence when its own cannot name the cause",
+      { message: "The worktree contains submodules, so it was kept" },
+      "안전상 워크트리 폴더를 보존했습니다. The worktree contains submodules, so it was kept",
+    ],
+    [
+      "does the same when unpushed work is listed",
+      {
+        message: "The worktree has commits that were not pushed, so it was kept",
+        unpushed: { current: "feat/x", uncommitted: 0, branches: [], stashes: 0 },
+      },
+      "안전상 워크트리 폴더를 보존했습니다. The worktree has commits that were not pushed, so it was kept",
+    ],
+    [
+      "adds the server's sentence for a repository that is not approved",
+      {
+        status: "skipped_external",
+        reason: "unapproved_repository",
+        message: "af-bound session worktrees are managed by af gc and were kept.",
+      },
+      "안전상 워크트리 폴더를 보존했습니다. af-bound session worktrees are managed by af gc and were kept.",
+    ],
+    [
+      "keeps the translated sentence for a cause it can name",
+      {
+        reason: "dirty_files",
+        message: "The worktree has uncommitted or untracked changes, so it was kept",
+      },
+      "커밋되지 않은 변경이나 추적되지 않은 파일이 있어 삭제할 수 없습니다.",
+    ],
+    [
+      "keeps the translated sentence for a folder registered elsewhere",
+      {
+        status: "skipped_external",
+        reason: "external_origin",
+        message: "This worktree was registered externally and was kept.",
+      },
+      "외부에서 등록한 폴더를 보존했습니다.",
+    ],
+    [
+      "shows the server's sentence when there is no cause code",
+      { reason: null, message: "The worktree was moved back to its original path" },
+      "The worktree was moved back to its original path",
+    ],
+    [
+      "keeps its own sentence when the server gives a blank one",
+      { message: "  " },
+      "안전상 워크트리 폴더를 보존했습니다.",
+    ],
+    [
+      "keeps its own sentence when the server gives none",
+      { message: null },
+      "안전상 워크트리 폴더를 보존했습니다.",
+    ],
+  ])("after archiving %s", async (_name, answer, shown) => {
+    useLocaleStore.getState().setLanguage("ko");
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const project: Project = {
+      ...(baseSnap.projects[0] as Project),
+      id: "proj-kept",
+      name: "Payments",
+      slug: "payments",
+      archivedAt: null,
+      pinned: false,
+    };
+    const session = makeAgentSession(baseSnap.sessions[0] as Session, {
+      id: "sess-kept",
+      projectId: project.id,
+      title: "정산 API 점검",
+      status: "idle",
+    });
+    const archiveSession = vi.fn(async () => ({
+      session: { ...session, archivedAt: "2026-11-27T07:00:00Z" },
+      worktree: {
+        status: "kept_changes",
+        reason: "unsafe_worktree",
+        ...answer,
+      } as ArchiveSessionResponse["worktree"],
+    }));
+    const success = vi.spyOn(toast, "success");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        sessions: [session],
+        inbox: [],
+        af: undefined,
+      }),
+      archiveSession,
+    };
+
+    renderAtPath(
+      <ProjectGroup project={project} sessions={[session]} position={{ index: 0, count: 1 }} />,
+      client,
+      `/projects/${project.id}`,
+    );
+    fireEvent.click(await screen.findByTestId("sidebar-project-task-delete-sess-kept"));
+    fireEvent.click(await screen.findByTestId("confirm-task-delete-btn"));
+
+    await waitFor(() => expect(success).toHaveBeenCalled());
+    expect(success.mock.calls[0]?.[1]).toMatchObject({ description: shown });
   });
 
   it("deletes an af-registered project via project-remove confirmation dialog and navigates to /", async () => {

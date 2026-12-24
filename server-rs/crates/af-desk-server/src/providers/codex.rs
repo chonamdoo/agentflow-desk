@@ -211,6 +211,8 @@ impl ProviderAdapter for CodexAdapter {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
             reports_compaction: false,
+            session_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
+            bot_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
@@ -793,17 +795,15 @@ impl TurnLauncher for CodexAdapter {
         }
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
-        args.push(frame_prompt(
-            &effective_prompt,
-            prefixed_role_prompt,
-            handoff_context,
-        ));
+        args.push("-".to_string());
+        let input = frame_prompt(&effective_prompt, prefixed_role_prompt, handoff_context);
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
 
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some(input),
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
@@ -812,6 +812,7 @@ impl TurnLauncher for CodexAdapter {
                     request.isolation,
                     request.permission.policy() != TurnPermissionPolicy::FullBypass,
                 ),
+                settings_at: None,
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -1774,10 +1775,12 @@ pub(crate) async fn unarchive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -1788,10 +1791,12 @@ pub(crate) async fn unarchive_codex_thread(
     }
 
     let mut unarchive_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -1817,10 +1822,12 @@ pub(crate) async fn archive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
+        settings_at: None,
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {

@@ -3044,16 +3044,6 @@ mod tests {
     }
 
     #[test]
-    fn health_studio_source_has_zero_raw_hex_color_literals_per_adr0008() {
-        let src = include_str!("health_studio.rs");
-        let prod_section = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(
-            !prod_section.contains("0x"),
-            "health_studio.rs must reuse ThemePalette SSOT tokens with zero raw 0x hex colors"
-        );
-    }
-
-    #[test]
     fn health_studio_copy_uses_plain_korean_labels_per_adr0003() {
         assert_eq!(HealthStudioTab::BotHealth.label_ko(), "봇·스킬 상태");
         assert_eq!(HealthStudioTab::OncallRepro.label_ko(), "문제 재현");

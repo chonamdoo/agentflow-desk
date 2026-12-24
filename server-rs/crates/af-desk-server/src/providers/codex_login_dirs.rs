@@ -200,7 +200,8 @@ impl UserSandbox {
     }
 
     fn load(args: &[String], run: &LoginDenyRun<'_>) -> Self {
-        if args.iter().any(|arg| arg == "--ignore-user-config") {
+        let options = args.split_last().map_or(args, |(_, options)| options);
+        if options.iter().any(|arg| arg == "--ignore-user-config") {
             return Self::default();
         }
         let lookup = |key: &str| {
