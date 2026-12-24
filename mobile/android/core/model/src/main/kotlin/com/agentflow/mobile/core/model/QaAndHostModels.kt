@@ -761,38 +761,6 @@ object QaDeepLinkParser {
 }
 
 @Immutable
-data class RemoteAbortHandoffCopy(
-    val title: String,
-    val body: String,
-    val retryGuidance: String,
-)
-
-object RemoteAbortCopy {
-    fun forExitCode(code: Int): RemoteAbortHandoffCopy = when (AfExitCode.fromCode(code)) {
-        AfExitCode.REMOTE_UNREACHABLE -> RemoteAbortHandoffCopy(
-            title = "접수 여부 미확인 (종료 코드 75)",
-            body = "원격 호스트 응답이 끊겼습니다. 아직 접수되지 않았다고 단정하지 않으며, 호스트가 표지를 저장했을 수 있습니다.",
-            retryGuidance = "연결이 돌아오면 보드 상태를 다시 읽고, 표지가 보이지 않으면 같은 대상으로 다시 요청하세요.",
-        )
-        AfExitCode.ACCEPTED_CLEANUP_PENDING -> RemoteAbortHandoffCopy(
-            title = "중단 접수 · 정리 대기 (종료 코드 4)",
-            body = "호스트가 중단 요청을 받았고 정리 작업이 이어지고 있습니다.",
-            retryGuidance = "다음 스냅샷에서 취소 완료로 바뀌는지 확인하세요.",
-        )
-        AfExitCode.REFUSED, AfExitCode.BUSY -> RemoteAbortHandoffCopy(
-            title = "이번 요청 거절됨 (종료 코드 $code)",
-            body = "요청은 실행되지 않았습니다. 다른 화면의 취소 여부는 카드 상태에서 확인하세요.",
-            retryGuidance = "잠시 뒤 보드 상태를 확인하고 필요하면 다시 시도하세요.",
-        )
-        else -> RemoteAbortHandoffCopy(
-            title = "중단 상태 확인 필요 (종료 코드 $code)",
-            body = "데스크톱이나 터미널에서 실제 접수 여부를 확인하세요.",
-            retryGuidance = "보드를 새로 고침해 최신 상태를 확인하세요.",
-        )
-    }
-}
-
-@Immutable
 data class RemoteAliveLinkRow(
     val subjectKo: String,
     val statusKo: String,

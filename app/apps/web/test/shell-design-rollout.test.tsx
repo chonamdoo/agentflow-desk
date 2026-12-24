@@ -8,6 +8,7 @@ import { BotGlyph } from "@/components/shell/bot-glyph";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { Logo } from "@/components/shell/logo";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { StopAllDialog } from "@/components/shell/stop-all-dialog";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -53,6 +54,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
 
   it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {
     const estopCalls: Array<{ active: boolean; reason?: string }> = [];
+    let stopped = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -62,15 +64,23 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
             reason?: string;
           };
           estopCalls.push(body);
+          stopped = body.active;
           return Response.json({ estop: body.active, estopEpoch: estopCalls.length });
         }
-        return Response.json({ estop: false, runDriverRunning: true, classBEnabled: false });
+        return Response.json({ estop: stopped, runDriverRunning: true, classBEnabled: false });
       }),
     );
 
-    renderWithClient(<AmbientTopBar enableLiveEstopStatus={false} />, createMockClient(), {
-      withRouter: true,
-    });
+    renderWithClient(
+      <>
+        <AmbientTopBar enableLiveEstopStatus={false} />
+        <StopAllDialog live={false} />
+      </>,
+      createMockClient(),
+      {
+        withRouter: true,
+      },
+    );
 
     expect(await screen.findByTestId("ambient-needs-you")).toBeTruthy();
 
@@ -91,13 +101,10 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     fireEvent.click(screen.getByTestId("ambient-actions"));
     fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
     const releaseDialog = await screen.findByTestId("ambient-estop-dialog");
-    const step2 = within(releaseDialog).getByTestId("ambient-estop-step2") as HTMLButtonElement;
-    expect(step2.disabled).toBe(true);
+    expect(within(releaseDialog).queryByTestId("ambient-estop-step2")).toBeNull();
 
     fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step1"));
-    expect(step2.disabled).toBe(false);
-
-    fireEvent.click(step2);
+    fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step2"));
     await waitFor(() => expect(estopCalls).toHaveLength(2));
     expect(estopCalls[1]?.active).toBe(false);
     await waitFor(() => expect(screen.queryByTestId("ambient-estop-latched")).toBeNull());
@@ -161,6 +168,19 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByText("PM daily summary")).toBeTruthy();
     expect(screen.getByText("Agent report · unverified")).toBeTruthy();
     expect(screen.getByText("notice")).toBeTruthy();
+    cleanup();
+
+    const budgetAlert: InboxItem = {
+      ...msg,
+      id: "budget:b-day:2026-12-23:exceeded@10",
+      title: "12월 23일 예산을 다 썼어요 · 전체 프로젝트 · $30.00 / $10.00",
+      body: "예산을 알려 드리기만 해요. 실행은 멈추지 않아요.",
+    };
+    renderWithClient(<InboxEntry item={budgetAlert} />, createMockClient(), { withRouter: true });
+    expect(await screen.findByText(budgetAlert.title)).toBeTruthy();
+    expect(screen.getByText("예산을 알려 드리기만 해요. 실행은 멈추지 않아요.")).toBeTruthy();
+    expect(screen.queryByText("Agent report · unverified")).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
   });
 
   it("renders SearchPage empty state, dispatches short 2-char queries without length blocking, and renders elevated results list", async () => {
@@ -267,10 +287,11 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
   });
 
-  it("renders flat ADR-0005 4-noun Sidebar (Home, Confirm, Projects, Bots) with Search & Settings footer and relocates global stop", async () => {
+  it("renders flat ADR-0005 Sidebar (Confirm, Projects, Bots) without a Home entry with Search & Settings footer and relocates global stop", async () => {
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
-    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
     const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
     expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
     expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));

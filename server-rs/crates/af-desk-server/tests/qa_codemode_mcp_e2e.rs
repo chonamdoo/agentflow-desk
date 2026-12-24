@@ -2,6 +2,8 @@
 
 #[path = "common/codemode.rs"]
 mod codemode;
+#[path = "support/prebuilt_bin.rs"]
+mod prebuilt_bin;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -262,6 +264,9 @@ fn exercise(client: &mut Client) -> Value {
 }
 
 fn runner() -> PathBuf {
+    if let Some(prebuilt) = prebuilt_bin::from_env("AFDESK_JOURNEY_RUNNER_BIN") {
+        return prebuilt;
+    }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     let build = Command::new(env!("CARGO"))
         .args([
