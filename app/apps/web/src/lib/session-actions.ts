@@ -14,7 +14,7 @@ import { useRef } from "react";
 import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
-import { openWorkTasks } from "./api/work-tasks-api";
+import { notStoppedCount } from "./api/work-tasks-api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
 import { t } from "./i18n";
@@ -23,6 +23,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "./offline-guard";
+import { findOpenWork, sessionWorkSources } from "./open-work";
 import { platform } from "./platform";
 import { snapshotKey, useProject, useSnapshotData } from "./queries";
 import {
@@ -35,7 +36,7 @@ import {
   useReviewBlocked,
 } from "./session-availability";
 import { withArchivedSession } from "./snapshot-reducer";
-import { nextOpenWork, type OpenWork } from "./work-tasks";
+import { leftOpenWork, type OpenWork } from "./work-tasks";
 import {
   canReviewPreservedWorktree,
   describeWorktreePreservationReason,
@@ -321,10 +322,18 @@ export function useSessionActions(session: Session) {
       announce(result, Boolean(stopping));
     },
     onError: (error, { stopping }) => {
-      const tasks = openWorkTasks(error);
-      if (!tasks) return onError(error);
-      setArchiveWork({ session, work: nextOpenWork(tasks, Boolean(stopping), stopping ?? null) });
+      const left = notStoppedCount(error);
+      if (!stopping || left === null) return onError(error);
+      setArchiveWork({ session, work: leftOpenWork(stopping, left) });
     },
+  });
+  const lookUpWork = useMutation({
+    mutationFn: () => findOpenWork(client.workTasks, sessionWorkSources(session)),
+    onSuccess: (work) => {
+      if (work) setArchiveWork({ session, work });
+      else archive.mutate({ force: false });
+    },
+    onError,
   });
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
   // credential), then archive again, which removes the container when nothing else is left.
@@ -433,8 +442,10 @@ export function useSessionActions(session: Session) {
       stop.mutate();
     },
     archived: Boolean(session.archivedAt),
-    archive: () => archive.mutate({ force: false }),
-    archiving: archive.isPending,
+    archive: () => lookUpWork.mutate(),
+    archiving: lookUpWork.isPending || archive.isPending,
+    keepAndArchive: () =>
+      archive.mutate({ force: false }, { onSuccess: () => setArchiveWork(null) }),
     stopAndArchive: (work: OpenWork) => archive.mutate({ force: false, stopping: work }),
     unarchive: () => unarchive.mutate(),
     reviewWorktreeRemoval: () => setWorktreeRemovalSessionId(session.id),

@@ -27,6 +27,7 @@ import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { useFollowRoleChat } from "@/lib/role-chat-moved";
 import { sendErrorText, sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
+import { useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { parseSplitDraft, splitRequest, workTasksAvailable } from "@/lib/work-tasks";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
@@ -36,7 +37,6 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
-import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   ComposerBox,
   canSendDraft,
@@ -47,7 +47,8 @@ import {
 import { ComposerSubmitButton } from "./composer-frame";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
-import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
+import { parseSideChatDraft } from "./side-chat-command";
+import { SideChatMenuItem } from "./side-chat-item";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -66,7 +67,7 @@ export function Composer({
   options,
   hasOverflowOptions = false,
   contextSession,
-  aboveBox,
+  toolItems,
   pinnedBanner,
   footer,
   focusOnMount,
@@ -85,7 +86,7 @@ export function Composer({
   options: ReactNode;
   hasOverflowOptions?: boolean;
   contextSession?: Session;
-  aboveBox?: ReactNode;
+  toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
   footer?: ReactNode;
   focusOnMount?: boolean;
@@ -179,7 +180,6 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
-      aboveBox={aboveBox}
       pinnedBanner={pinnedBanner}
       footer={footer}
       menu={
@@ -210,6 +210,7 @@ export function Composer({
       options={options}
       hasOverflow={hasOverflowOptions || Boolean(running && canSteer)}
       contextSession={contextSession}
+      toolItems={toolItems}
       actions={
         running &&
         canSteer && (
@@ -258,15 +259,6 @@ export function Composer({
                 ? t("composer.steerMessage")
                 : t("composer.queueMessage")
               : t("role.send")
-          }
-          icon={
-            running ? (
-              mode === "steer" && canSteer ? (
-                <Zap aria-hidden="true" />
-              ) : (
-                <ListPlus aria-hidden="true" />
-              )
-            ) : undefined
           }
         />
       )}
@@ -321,7 +313,6 @@ export function SessionComposer({
   session,
   running,
   checking = false,
-  aboveBox,
   pinnedBanner,
   extraOptions,
   allowSideChat,
@@ -340,7 +331,6 @@ export function SessionComposer({
   session: Session;
   running: boolean;
   checking?: boolean;
-  aboveBox?: ReactNode;
   pinnedBanner?: ReactNode;
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
@@ -383,9 +373,7 @@ export function SessionComposer({
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
   const openSideChat = useLayoutStore((s) => s.openSideChat);
-  const hasCompletedReply = useTranscriptsStore((s) =>
-    hasCompletedAssistantReply(s.byId[session.id]),
-  );
+  const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
     readonly token: number;
@@ -408,11 +396,7 @@ export function SessionComposer({
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
-      : !hasCompletedReply
-        ? t("composer.sideChatNeedsReply")
-        : !sideChatAvailable
-          ? t("composer.sideChatNested")
-          : null;
+      : (sideChatEntry.reason ?? (sideChatAvailable ? null : t("composer.sideChatNested")));
 
   const followRoleChat = useFollowRoleChat();
   const send = useMutation({
@@ -754,7 +738,15 @@ export function SessionComposer({
         contextSession={
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
-        aboveBox={compact ? undefined : aboveBox}
+        toolItems={
+          !compact &&
+          session.role !== "orchestrator" &&
+          session.role !== "pm" &&
+          allowSideChat !== false &&
+          sideChatEntry.available ? (
+            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+          ) : undefined
+        }
         pinnedBanner={
           missingContext ? (
             <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">

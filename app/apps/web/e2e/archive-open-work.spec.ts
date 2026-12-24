@@ -76,13 +76,12 @@ for (const registered of [false, true]) {
       const { session } = await api("GET", `/sessions/${poster.sessionId}`);
       expect(session.archivedAt).not.toBeNull();
       expect(changes.splice(0)).toEqual([
-        [`/api/sessions/${poster.sessionId}/archive`, { force: false }],
         [`/api/sessions/${poster.sessionId}/archive`, { force: false, workTasks: "stop" }],
       ]);
       expect(await state("poster")).toEqual(["needs_review", "result"]);
       expect(await state("survey")).toEqual(["needs_review", "question"]);
 
-      await api("POST", `/sessions/${pm.id}/archive`, { workTasks: "keep" });
+      await api("POST", `/sessions/${pm.id}/archive`, {});
       await page.goto(server.url);
       const all = page.getByRole("alertdialog", { name: /이 프로젝트에 끝나지 않은 작업이 \d개/ });
       const remove = async () => {
@@ -93,21 +92,19 @@ for (const registered of [false, true]) {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.getByTestId("mobile-nav-button").click();
       await remove();
-      await expect(
-        all.getByRole("button", { name: "모두 멈추고 프로젝트 제거하기" }),
-      ).toBeInViewport({ ratio: 1 });
+      await expect(all.getByRole("button", { name: "두고 제거하기" })).toBeInViewport({ ratio: 1 });
       await page.screenshot({
         path: info.outputPath("project-narrow.png"),
         animations: "disabled",
       });
       await all.getByRole("button", { name: "취소" }).click();
-      expect(changes.splice(0)).toHaveLength(1);
+      expect(changes).toEqual([]);
       await page.setViewportSize({ width: 1280, height: 720 });
       await remove();
       await expect(all.getByRole("listitem").first()).toContainText("보관한 대화의 작업");
       await page.screenshot({ path: info.outputPath("project.png"), animations: "disabled" });
       expect(await state("survey")).toEqual(["needs_review", "question"]);
-      await all.getByRole("button", { name: "모두 멈추고 프로젝트 제거하기" }).click();
+      await all.getByRole("button", { name: "작업을 멈추고 제거하기" }).click();
       await expect(page.getByText("프로젝트를 목록에서 뺐어요.")).toBeVisible();
       await expect(page.locator(`div[data-project-id="${projectId}"]`)).toHaveCount(0);
       expect(await state("survey")).toEqual(["needs_review", "question"]);
@@ -115,14 +112,8 @@ for (const registered of [false, true]) {
       expect(left.map((project) => project.id)).not.toContain(projectId);
       expect(changes).toEqual(
         registered
-          ? [
-              ["/api/af/project-remove", { id: projectId }],
-              ["/api/af/project-remove", { id: projectId, workTasks: "stop" }],
-            ]
-          : [
-              [`/api/projects/${projectId}`, null],
-              [`/api/projects/${projectId}`, { workTasks: "stop" }],
-            ],
+          ? [["/api/af/project-remove", { id: projectId, workTasks: "stop" }]]
+          : [[`/api/projects/${projectId}`, { workTasks: "stop" }]],
       );
     } finally {
       await server.stop();

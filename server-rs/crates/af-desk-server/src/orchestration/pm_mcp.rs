@@ -1,5 +1,6 @@
 mod home;
 
+use super::fair_limits::StartPermit;
 use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
@@ -315,6 +316,14 @@ pub trait PmMcpBackend: Send + Sync {
     ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>>;
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict>;
+
+    /// Admits a real start and holds its slot until the returned permit is dropped or the start is settled.
+    fn admit_start(
+        &self,
+        request: PmAdmission,
+    ) -> BoxBackendFuture<'_, (PmAdmissionVerdict, Option<StartPermit>)> {
+        Box::pin(async move { (self.admit(request).await, None) })
+    }
 
     /// Delivers a message; card targets must be refused here when they belong to another project.
     fn message_session(
@@ -1327,17 +1336,17 @@ impl PmShared {
         }
         let owned_paths = scope.normalized_owned_paths;
 
-        match self
+        let (verdict, _permit) = self
             .turn
             .backend
-            .admit(PmAdmission {
+            .admit_start(PmAdmission {
                 project_id: project_id.clone(),
                 request_id: request_id.clone(),
                 provider: provider.clone(),
                 model: model.clone(),
             })
-            .await
-        {
+            .await;
+        match verdict {
             PmAdmissionVerdict::Admitted => {}
             PmAdmissionVerdict::Deferred { reason } => {
                 return Err(PmToolError::new("admission_deferred", reason));

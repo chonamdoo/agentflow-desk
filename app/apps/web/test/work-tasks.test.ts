@@ -67,6 +67,15 @@ describe("work task contract", () => {
     expect(task({ status: "waiting", reason: "slot" }).status).toBe("waiting");
   });
 
+  it.each([
+    ["needs_review", "run_blocked"],
+    ["failed", "cancelled"],
+  ])("keeps a %s task whose reason is %s as the server says", (status, reason) => {
+    const read = task({ status, reason });
+    expect(read.status).toBe(status);
+    expect(taskLine(read, ko)).not.toBe("상태를 확인해 주세요");
+  });
+
   it("rejects a board of another schema", () => {
     expect(WorkTaskBoard.safeParse({ ...board("1"), schema: "desk-work-tasks/2" }).success).toBe(
       false,
@@ -294,6 +303,17 @@ describe("work panel room", () => {
     expect(useLayoutStore.getState().rightSheetOpen).toBe(false);
     openRightTab("work");
     expect(useLayoutStore.getState().rightSheetOpen).toBe(true);
+    setRightPanelContext({ sessionId: null, mode: "sheet", work: null });
+  });
+
+  it("leaves a conversation without a task list as it was when the window gets narrow", () => {
+    const { setRightPanelContext, toggleRight } = useLayoutStore.getState();
+    const context = { sessionId: "plain", work: null };
+    setRightPanelContext({ ...context, mode: "inline" });
+    toggleRight(true, "plain");
+    setRightPanelContext({ ...context, mode: "sheet" });
+    expect(useLayoutStore.getState().rightSheetOpen).toBe(true);
+    toggleRight(false, "plain");
     setRightPanelContext({ sessionId: null, mode: "sheet", work: null });
   });
 });

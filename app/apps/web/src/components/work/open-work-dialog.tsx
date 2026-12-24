@@ -49,30 +49,37 @@ export function OpenWorkDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{body}</AlertDialogDescription>
         </AlertDialogHeader>
-        <ul
-          data-testid="open-work-tasks"
-          className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
-        >
-          {work.tasks.map((task) => (
-            <li
-              key={task.id}
-              className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
-            >
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate font-medium">{task.title}</span>
-                <span className="truncate text-2xs text-fg3">
-                  {[
-                    task.parentArchived ? t("work.fromArchivedChat") : taskLine(task, t),
-                    elapsedLabel(task, work.at, t),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
+        {work.tasks.length > 0 && (
+          <ul
+            data-testid="open-work-tasks"
+            className="grid max-h-[40vh] gap-[var(--s1u)] overflow-y-auto text-[length:var(--t-ui)] text-fg"
+          >
+            {work.tasks.map((task) => (
+              <li
+                key={task.id}
+                className="flex min-w-0 items-center gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2"
+              >
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate font-medium">{task.title}</span>
+                  <span className="truncate text-2xs text-fg3">
+                    {[
+                      task.fromArchivedChat ? t("work.fromArchivedChat") : taskLine(task, t),
+                      elapsedLabel(task, work.at, t),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
                 </span>
-              </span>
-              <WorkStatusBadge status={task.status} />
-            </li>
-          ))}
-        </ul>
+                <WorkStatusBadge status={task.status} />
+              </li>
+            ))}
+          </ul>
+        )}
+        {work.unread && work.tasks.length > 0 && (
+          <p role="status" className="text-2xs text-fg3">
+            {t("work.unread")}
+          </p>
+        )}
         {work.retried && (
           <p role="status" className="text-2xs text-fg3">
             {t("work.stillNotStopped")}
