@@ -73,6 +73,7 @@ import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -334,6 +335,12 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
         @Tag binding: HostBinding,
     ): Response<SessionDetailResponseDto>
+
+    @GET("/api/sessions/{id}/snapshot?turns=20")
+    suspend fun getSessionWindow(
+        @Path("id") sessionId: String,
+        @Query("item") itemId: String,
+    ): Response<SessionWindowResponseDto>
 
     @GET("/api/sessions/{id}")
     suspend fun getSessionDetail(

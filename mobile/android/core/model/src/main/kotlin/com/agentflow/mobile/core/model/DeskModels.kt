@@ -1055,6 +1055,8 @@ data class ProjectSessionDetail(
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
 )
 
 @Immutable

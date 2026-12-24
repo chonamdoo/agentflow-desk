@@ -606,6 +606,12 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
     }
 
+    override suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = runSuspendCatching {
+        hostRepository.requireHost()
+        val body = sessionBody(api.getSessionWindow(sessionId, itemId))
+        withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId))
+    }
+
     override suspend fun loadModels(sessionId: String) = runSuspendCatching {
         hostRepository.requireHost()
         api.getSessionChatModels(sessionId).chatModels()
@@ -778,7 +784,11 @@ private suspend fun fetchSessionDetailWithSnapshot(
     sessionId: String,
 ): ProjectSessionDetail {
     hostRepository.requireHost()
-    val response = api.getSessionDetail(sessionId)
+    val body = sessionBody(api.getSessionDetail(sessionId))
+    return withLinkedCardState(api, DeskMappers.mapSessionDetail(body, sessionId))
+}
+
+private fun <T> sessionBody(response: retrofit2.Response<T>): T {
     if (response.code() == 401) throw UnauthorizedSessionException()
     val body = response.body()
     if (!response.isSuccessful || body == null) {
@@ -788,7 +798,10 @@ private suspend fun fetchSessionDetailWithSnapshot(
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
         )
     }
-    val detail = DeskMappers.mapSessionDetail(body, sessionId)
+    return body
+}
+
+private suspend fun withLinkedCardState(api: AgentFlowApiService, detail: ProjectSessionDetail): ProjectSessionDetail {
     val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
         ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
     val snapResponse = try {

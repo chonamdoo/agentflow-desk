@@ -339,6 +339,22 @@ data class SessionDetailResponseDto(
 )
 
 @Serializable
+data class SessionFocusedTurnDto(
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+)
+
+@Serializable
+data class SessionWindowResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val focused: SessionFocusedTurnDto? = null,
+    val earlierTurns: Int = 0,
+    val hasMoreTurns: Boolean = false,
+)
+
+@Serializable
 data class StopSubagentRequestDto(
     val itemId: String,
     val controlId: String,

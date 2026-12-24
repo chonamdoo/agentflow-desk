@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import kotlinx.serialization.json.Json
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
@@ -35,6 +36,49 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeskMappersTest {
+    private fun message(id: String, position: Int, thread: String = "t-root") =
+        """{"sessionId":"s1","threadId":"$thread","turnId":"turn-$id","position":$position,""" +
+            """"item":{"id":"$id","kind":"user_message","input":{"text":"$id"}}}"""
+
+    private fun window(older: List<String>, latest: List<String>, earlierTurns: Int, hasMore: Boolean) =
+        DeskMappers.mapSessionWindow(
+            Json { ignoreUnknownKeys = true }.decodeFromString(
+                SessionWindowResponseDto.serializer(),
+                """{"session":{"id":"s1","provider":"zz-local-llm"},"items":[${latest.joinToString(",")}],""" +
+                    """"focused":{"items":[${older.joinToString(",")}]},"earlierTurns":$earlierTurns,"hasMoreTurns":$hasMore}""",
+            ),
+            "s1",
+        )
+
+    @Test
+    fun aFarSearchHitComesWithAGapBeforeTheRecentTurns() {
+        val detail = window(listOf(message("old", 1)), listOf(message("new1", 50), message("new2", 51)), 5, true)
+        assertEquals(listOf("old", "new1", "new2"), detail.messages.map { it.messageId })
+        assertEquals("new1", detail.resumesAtMessageId)
+        assertTrue(detail.hasEarlierTurns)
+    }
+
+    @Test
+    fun noGapLineWhenNoTurnWasSkipped() {
+        val onlyOne = window(listOf(message("old", 1)), listOf(message("new", 9)), 1, true)
+        assertNull(onlyOne.resumesAtMessageId)
+        assertFalse(onlyOne.hasEarlierTurns)
+        val touching = window(listOf(message("old", 8)), listOf(message("new", 9)), 3, true)
+        assertNull(touching.resumesAtMessageId)
+        assertTrue(touching.hasEarlierTurns)
+        val recentOnly = window(emptyList(), listOf(message("new", 9)), 0, false)
+        assertNull(recentOnly.resumesAtMessageId)
+        assertFalse(recentOnly.hasEarlierTurns)
+    }
+
+    @Test
+    fun aHitInsideAHelpersTurnComesWithItsTurn() {
+        val older = listOf(message("root", 1), message("child-hit", 2, "t-child"))
+        val detail = window(older, listOf(message("new", 90)), 4, true)
+        assertTrue(detail.messages.any { it.messageId == "child-hit" })
+        assertEquals("new", detail.resumesAtMessageId)
+    }
+
     @Test
     fun missingAndUnpricedCostsStayUnknownButReportedZeroIsReal() {
         fun usage(totals: String) = DeskMappers.mapUsage(
