@@ -80,6 +80,7 @@ import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.push.approvalAlertWording
+import com.agentflow.mobile.prefs.ReadAloudScope
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
@@ -98,6 +99,7 @@ fun SettingsScreen(
     prefs: DevicePrefsState,
     onNotifications: (Boolean) -> Unit,
     onReadAloud: (Boolean) -> Unit,
+    onReadAloudScope: (ReadAloudScope) -> Unit,
     onQuietHours: (Boolean) -> Unit,
     onQuietRange: (LocalTime, LocalTime) -> Unit,
     onDisplayMode: (DisplayMode) -> Unit,
@@ -302,6 +304,7 @@ fun SettingsScreen(
                         subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
                         trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
                     )
+                    ReadAloudScopeSetting(prefs, onReadAloudScope)
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(
                         title = "조용한 시간",

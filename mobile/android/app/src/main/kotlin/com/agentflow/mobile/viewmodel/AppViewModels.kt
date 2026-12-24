@@ -109,6 +109,7 @@ import com.agentflow.mobile.domain.usecase.withoutDamagedReplacements
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.prefs.ReadAloudScope
 import java.time.LocalTime
 import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
@@ -714,6 +715,7 @@ class BotLiveViewModel @Inject constructor(
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
     private var loadHistoryGeneration = 0L
+    private var freshEpoch = 0
     private var genUiHydrateGeneration = 0L
     private var hydratedGenUiBotId: String? = null
     private var hydratedGenUiBlocks: List<GenUiGateResult> = emptyList()
@@ -1058,6 +1060,7 @@ class BotLiveViewModel @Inject constructor(
             historySyncJob = null
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
+            freshEpoch += 1
             mutableState.value = BotLiveUiState(
                 bot = bot,
                 genUiHold = genUi.currentHold(thread),
@@ -1187,6 +1190,7 @@ class BotLiveViewModel @Inject constructor(
         if (mutableState.value.bot?.botId != botId) return
         if (!visible) {
             isThreadVisible = false
+            freshEpoch += 1
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
             streamJob?.cancel()
@@ -1437,7 +1441,8 @@ class BotLiveViewModel @Inject constructor(
                     }
                 }
             }
-            mutableState.value = BotLiveReducer.reduce(
+            val shownConversation = mutableState.value.conversationId
+            val loaded = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.HistoryLoaded(
                     conversationId = thread.conversationId,
@@ -1446,6 +1451,8 @@ class BotLiveViewModel @Inject constructor(
                     request = requestBinding,
                 ),
             ).state
+            if (shownConversation != null && shownConversation != loaded.conversationId) freshEpoch += 1
+            mutableState.value = loaded.copy(historyEpoch = freshEpoch)
             if (targetConvId != null) {
                 reconcileConversationStops(botId, targetConvId, scopedMessages)
             }
@@ -1464,19 +1471,13 @@ class BotLiveViewModel @Inject constructor(
         return outcome
     }
 
-    private fun hasPendingAssistantReply(state: BotLiveUiState): Boolean =
-        state.chatMessages.any { message ->
-            message.role == BotChatRole.ASSISTANT &&
-                (message.phase.isActiveProgress || (!message.phase.isFinal && message.isFinal == false))
-        }
-
     private fun syncPendingReplyPolling(botId: String, forceStart: Boolean = false) {
         if (!isThreadVisible || mutableState.value.bot?.botId != botId) {
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
             return
         }
-        if (!forceStart && !hasPendingAssistantReply(mutableState.value)) {
+        if (!forceStart && !mutableState.value.hasPendingReply) {
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
             return
@@ -1485,7 +1486,7 @@ class BotLiveViewModel @Inject constructor(
         val generation = botGeneration
         lateinit var launchedJob: Job
         launchedJob = viewModelScope.launch {
-            var expectPendingPollsRemaining = if (forceStart && !hasPendingAssistantReply(mutableState.value)) {
+            var expectPendingPollsRemaining = if (forceStart && !mutableState.value.hasPendingReply) {
                 FALLBACK_EXPECT_PENDING_POLLS
             } else {
                 0
@@ -1499,7 +1500,7 @@ class BotLiveViewModel @Inject constructor(
                     mutableState.value.bot?.botId == botId &&
                     polls < MAX_ACTIVE_REPLY_POLLS
                 ) {
-                    val keepPolling = expectPendingPollsRemaining > 0 || hasPendingAssistantReply(mutableState.value)
+                    val keepPolling = expectPendingPollsRemaining > 0 || mutableState.value.hasPendingReply
                     if (!keepPolling) break
                     val delayMs = (ACTIVE_REPLY_POLL_INTERVAL_MS shl consecutiveFailures.coerceAtMost(3))
                         .coerceAtMost(MAX_ACTIVE_REPLY_POLL_INTERVAL_MS)
@@ -1509,18 +1510,18 @@ class BotLiveViewModel @Inject constructor(
                         generation != botGeneration ||
                         mutableState.value.bot?.botId != botId
                     ) break
-                    if (expectPendingPollsRemaining <= 0 && !hasPendingAssistantReply(mutableState.value)) break
+                    if (expectPendingPollsRemaining <= 0 && !mutableState.value.hasPendingReply) break
                     polls += 1
                     val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
                     when (loadHistory(botId, currentConvId, suppressFailureUi = true)) {
                         HistoryLoadOutcome.APPLIED -> {
                             consecutiveFailures = 0
-                            if (hasPendingAssistantReply(mutableState.value)) {
+                            if (mutableState.value.hasPendingReply) {
                                 expectPendingPollsRemaining = 0
                             } else if (expectPendingPollsRemaining > 0) {
                                 expectPendingPollsRemaining -= 1
                             }
-                            if (expectPendingPollsRemaining <= 0 && !hasPendingAssistantReply(mutableState.value)) {
+                            if (expectPendingPollsRemaining <= 0 && !mutableState.value.hasPendingReply) {
                                 break
                             }
                         }
@@ -1607,6 +1608,7 @@ class BotLiveViewModel @Inject constructor(
     private fun handleRealtimeEvent(botId: String, event: DeskRealtimeEvent) {
         val intent = when (event) {
             is DeskRealtimeEvent.Reconnected -> {
+                if (event.reason != "ws_connected") freshEpoch += 1
                 refreshHistory(botId)
                 return
             }
@@ -3437,6 +3439,7 @@ class SettingsViewModel @Inject constructor(
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
+    fun setReadAloudScope(scope: ReadAloudScope) = devicePrefs.setReadAloudScope(scope)
     fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
     fun setQuietRange(start: LocalTime, end: LocalTime) = devicePrefs.setQuietRange(start, end)
     fun setDisplayMode(value: com.agentflow.mobile.prefs.DisplayMode) = devicePrefs.setDisplayMode(value)
