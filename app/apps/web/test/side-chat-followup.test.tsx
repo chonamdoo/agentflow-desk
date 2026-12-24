@@ -16,6 +16,8 @@ import { AppShell } from "@/components/shell/app-shell";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useSession, useTranscript } from "@/lib/queries";
@@ -594,6 +596,99 @@ describe("/btw shows the side chat it starts", () => {
     expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
     expect(router.state.location.pathname).toBe(to);
   });
+});
+
+it("shows the tab picked between the side chat and a subagent", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-helper",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: null,
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({ ...read, threads: [...read.threads, helper] });
+  useLayoutStore.getState().openSideChat(PM, SIDE);
+  useLayoutStore.getState().openChildThread(PM, helper.id);
+  renderWithClient(<RightPanel sessionId={PM} width={460} />, client, { withRouter: true });
+
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "잠깐 물어보기" }));
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.queryByText(helper.title)).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+});
+
+it("shows the summary of a subagent that wrote no text", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-quiet",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: "i-quiet",
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const task = {
+    sessionId: PM,
+    threadId: parent.rootThreadId as string,
+    turnId: "turn-quiet",
+    position: 0,
+    item: {
+      id: "i-quiet",
+      kind: "subagent" as const,
+      status: "completed" as const,
+      childThreadId: helper.id,
+      summary: "신청한 사람은 12명이에요.",
+    },
+    createdAt: day(2),
+    updatedAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({
+    ...read,
+    threads: [...read.threads, helper],
+    items: [...read.items, task],
+  });
+  renderWithClient(<ChildThreadPanel sessionId={PM} threadId={helper.id} />, client, {
+    withRouter: true,
+  });
+
+  expect(await screen.findByText("신청한 사람은 12명이에요.")).toBeTruthy();
+});
+
+it("opens a closed side chat again from its note and keeps the factory PM chat open", async () => {
+  const real = await vi.importActual<typeof import("sonner")>("sonner");
+  toast.mockImplementation(real.toast);
+  render(<real.Toaster />);
+  const { client, startSideChat, answer } = await started();
+  renderApp(client, `/projects/${PROJECT}/factory/view`, 390);
+  fireEvent.click(await screen.findByTestId("factory-view-chat-open"));
+  await askBtw();
+  await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+  act(() => answer());
+  await screen.findByTestId("side-chat-panel");
+  fireEvent.click(screen.getByRole("button", { name: "잠깐 물어보기 닫기" }));
+  const reopen = await screen.findByRole("button", { name: "다시 열기" });
+  expect(reopen.closest("[data-sonner-toast]")?.className).toContain("pointer-events-auto");
+
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  reopen.setPointerCapture = () => {};
+  fireEvent.pointerDown(reopen);
+  fireEvent.click(reopen);
+
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.getByText("Project manager chat")).toBeTruthy();
+  act(() => void real.toast.dismiss());
 });
 
 const SCREENS: [string, string][] = [

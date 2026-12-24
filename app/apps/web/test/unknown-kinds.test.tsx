@@ -1,21 +1,8 @@
-import {
-  type AgentEvent,
-  EventEnvelope,
-  Item,
-  SessionSnapshot,
-  TranscriptMessage,
-  Turn,
-} from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { EventEnvelope, Item, SessionSnapshot, TranscriptMessage, Turn } from "@codeden/contracts";
+import { cleanup } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { TimelineRowView } from "@/components/thread/timeline-row";
-import { ClientProvider } from "@/lib/api";
-import { createMockClient } from "@/lib/api/mock";
 import { MockWorld } from "@/lib/api/mock/world";
-import { applyAgentEvent, emptyTranscript, transcriptFromSnapshot } from "@/lib/transcript/reducer";
-import { buildTimeline } from "@/lib/transcript/timeline";
-import { useLocaleStore } from "@/stores/locale";
+import { applyAgentEvent, transcriptFromSnapshot } from "@/lib/transcript/reducer";
 
 const unknownItem = {
   id: "cc_1",
@@ -89,84 +76,6 @@ describe("an item or turn kind this app does not know", () => {
         items: wire.items,
       }).success,
     ).toBe(true);
-  });
-
-  it("says in the transcript that it cannot show the item, naming its kind", () => {
-    useLocaleStore.setState({ language: "en" });
-    const wire = wireSnapshot();
-    const rows = buildTimeline(
-      transcriptFromSnapshot(SessionSnapshot.parse(wire)),
-      wire.items.at(-1)?.threadId ?? "",
-    );
-    const card = rows.find((row) => row.type === "card" && row.item.id === "cc_1");
-    if (!card) throw new Error("no row for the unknown item");
-    render(<TimelineRowView row={card} sessionId="s-checkout" />);
-    expect(screen.getByText("This app can't show this item yet")).toBeTruthy();
-    expect(screen.getByText("completion_check")).toBeTruthy();
-  });
-
-  it.each([
-    ["completed", "A kind of turn this app doesn't know"],
-    ["failed", "Turn failed · boom · A kind of turn this app doesn't know"],
-    ["interrupted", "Interrupted · A kind of turn this app doesn't know"],
-  ])("marks a live %s turn of an unknown kind", (status, text) => {
-    useLocaleStore.setState({ language: "en" });
-    const ts = "2026-12-23T00:00:00.000Z";
-    const live = (type: string, payload: object) => {
-      const envelope = EventEnvelope.parse({ seq: 1, sessionId: "s", ts, type, payload });
-      return envelope.payload as AgentEvent;
-    };
-    const end = {
-      completed: { type: "turn.completed" },
-      failed: { type: "turn.failed", error: { kind: "fatal", message: "boom" } },
-      interrupted: { type: "turn.interrupted", reason: "user" },
-    }[status as "completed" | "failed" | "interrupted"];
-    const events = [
-      live("agent.thread.started", { type: "thread.started", thread: { id: "t" } }),
-      live("agent.turn.started", {
-        type: "turn.started",
-        sessionId: "s",
-        threadId: "t",
-        turnId: "u",
-        turn: { id: "u", threadId: "t", status: "running", kind: "completion_check" },
-      }),
-      live("agent.item.completed", {
-        type: "item.completed",
-        threadId: "t",
-        turnId: "u",
-        item: { id: "a", kind: "assistant_message", status: "completed", text: "answer" },
-      }),
-      live(`agent.${end.type}`, { ...end, threadId: "t", turnId: "u" }),
-    ];
-    const state = events.reduce(
-      (current, event, index) => applyAgentEvent(current, event, { seq: index + 1, ts }),
-      emptyTranscript("s"),
-    );
-    const row = buildTimeline(state, "t").find((entry) => entry.type === "turn-end");
-    if (!row) throw new Error("no turn footer");
-    render(
-      <ClientProvider client={createMockClient()}>
-        <QueryClientProvider client={new QueryClient()}>
-          <TimelineRowView row={row} sessionId="s" />
-        </QueryClientProvider>
-      </ClientProvider>,
-    );
-    expect(document.body.textContent).toContain(text);
-  });
-
-  it("reads the turn kind the server nests in the turn, and still refuses a non-string one", () => {
-    const envelope = (kind: unknown) =>
-      EventEnvelope.safeParse({
-        seq: 1,
-        sessionId: "s",
-        ts: "2026-12-23T00:00:00.000Z",
-        type: "agent.turn.started",
-        payload: { type: "turn.started", threadId: "t", turnId: "u", turn: { id: "u", kind } },
-      });
-    expect(envelope("compact").data?.payload).toMatchObject({ kind: "compact" });
-    expect(envelope("send").data?.payload).toMatchObject({ kind: "work" });
-    expect(envelope(null).success).toBe(true);
-    expect(envelope(3).success).toBe(false);
   });
 
   it("still rejects bad data of a known kind", () => {

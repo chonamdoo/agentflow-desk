@@ -112,6 +112,7 @@ export function useSideChatClosedNote() {
     toast(t("sideChat.closed"), {
       description: t("sideChat.closedKept"),
       action: { label: t("sideChat.reopen"), onClick: () => open(parentId, chat.id) },
+      className: "pointer-events-auto",
     });
   };
 }
