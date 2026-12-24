@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
+import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -222,7 +223,11 @@ data class HomeChatMessage(
     val isError: Boolean = false,
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val displayText: String = text,
+    val delivery: MessageDelivery = MessageDelivery.SENT,
 )
+
+val List<HomeChatMessage>.lastBeforeWaiting: HomeChatMessage?
+    get() = lastOrNull { it.delivery != MessageDelivery.QUEUED && it.delivery != MessageDelivery.HELD }
 
 @Immutable
 data class BriefingUiState(
@@ -262,7 +267,7 @@ data class BriefingUiState(
     val canSubmitChoice: Boolean
         get() = !isSending &&
             !isAwaitingReply &&
-            messages.lastOrNull()?.let {
+            messages.lastBeforeWaiting?.let {
                 it.role == HomeChatRole.ASSISTANT && !it.isError && it.id != submittedChoiceMessageId
             } == true
 }
@@ -469,6 +474,7 @@ object BriefingReducer {
                 isError = msg.isError,
                 genuiBlocks = msg.genuiBlocks,
                 displayText = msg.displayContent,
+                delivery = msg.delivery,
             )
         }
         val pending = state.pendingPrompt?.trim()?.takeIf { it.isNotEmpty() }

@@ -30,18 +30,29 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.MessageDelivery
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.mvi.BriefingReducer
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SessionMessageRow
+import com.agentflow.mobile.viewmodel.ProjectSessionRecallUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -397,6 +408,70 @@ class ProjectSessionChoiceRenderTest {
         )
 
         composeRule.onNodeWithTag("message-return-u2").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun theReturnButtonWaitsWhileAQuoteIsBeingChecked() {
+        setScreen(
+            { screenState("idle", unsentMessages).copy(recall = ProjectSessionRecallUiState(isVerifyingForSend = true)) },
+            mutableListOf(),
+            onReturnToDraft = {},
+        )
+
+        composeRule.onNodeWithTag("message-return-u2").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun aWaitingMessageDoesNotCloseTheHomeConversationsChoice() {
+        val detail = ProjectSessionDetail(
+            session = ProjectSessionSummary(sessionId = "s1", projectId = "", title = "홈", status = "idle"),
+            messages = persistentListOf(
+                assistantMessage(),
+                ProjectSessionMessage("u2", BotChatRole.USER, "줄 선 말", delivery = MessageDelivery.HELD),
+            ),
+        )
+        val state = BriefingReducer.messagesLoaded(BriefingUiState(sessionId = "s1"), detail)
+        val home = HomeUiState(
+            activeHost = HostProfile(
+                id = "host-1",
+                displayName = "Studio Mac",
+                baseUrl = "http://127.0.0.1:19129",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+            ),
+            snapshot = DeskSnapshot(
+                serverVersion = "0.7.14",
+                generatedAt = "2026-12-13T00:00:00Z",
+                estop = EstopState(active = false),
+                bots = emptyList(),
+                approvals = emptyList(),
+                rooms = emptyList(),
+                boardCards = emptyList(),
+                notifications = emptyList(),
+                evidence = emptyList(),
+                orchestratorSessionId = "s1",
+            ),
+        )
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(760.dp)) {
+                    BriefingScreen(
+                        home = home, state = state,
+                        unreadCount = 0, pendingConfirmCount = 0, estopActive = false, nowMs = 1_733_700_000_000L,
+                        onEdit = {}, onSend = {}, onRetry = {}, onOpenSettings = {}, onOpenNotifications = {},
+                        onOpenHalt = {}, onOpenPairing = {}, onOpenApprovals = {},
+                        activeScope = MobileScope.MOBILE_STANDARD.wire,
+                        onChoiceSelected = { submitted += it },
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("다음에 할 일 정리하기").assertExists()
+        optionNode("안 A").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("안 A"), submitted)
     }
 
     @Test

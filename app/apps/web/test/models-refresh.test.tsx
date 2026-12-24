@@ -1,3 +1,4 @@
+import type { Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,6 +6,7 @@ import { ModelVisibilitySettings } from "@/components/settings/model-visibility"
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { providers as registered } from "@/lib/api/mock/fixtures/world";
+import { snapshotKey } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -32,6 +34,32 @@ afterEach(() => {
 });
 
 describe("refreshing a provider's models", () => {
+  it("clears the last failure even when the full state can't be read", async () => {
+    const client = createMockClient();
+    const world = await client.getSnapshot();
+    const failing = {
+      ...acme,
+      capabilities: {
+        ...acme.capabilities,
+        discoveryStatus: "failed" as const,
+        discoveryError: "offline",
+      },
+    };
+    const read = vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...world,
+      runner: { ...world.runner, providers: [failing] },
+    });
+    vi.spyOn(client, "refreshModels").mockResolvedValue({ ...live, id: "acme" } as never);
+    const { queryClient } = renderWithClient(<ModelVisibilitySettings />, client);
+    const button = await screen.findByRole("button", { name: "Acme Agent 모델 다시 불러오기" });
+    read.mockRejectedValue(new Error("offline"));
+    fireEvent.click(button);
+    await screen.findByText("Fable 5.2 새 목록");
+    expect(
+      queryClient.getQueryData<Snapshot>(snapshotKey)?.runner.providers[0]?.capabilities,
+    ).toMatchObject({ discoveryStatus: "live", discoveryError: null });
+  });
+
   it("reads the answer the server gives", async () => {
     vi.stubGlobal(
       "fetch",
