@@ -12,7 +12,7 @@ import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
-import { useSideChats, useSideChatTitle } from "@/lib/side-chat";
+import { useSideChats } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
@@ -150,7 +150,6 @@ export function DetailsPanel({ session }: { session: Session }) {
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const sideChats = useSideChats(session.id);
-  const titleOf = useSideChatTitle("sideChat.untitled");
   const statusText = t(`details.status.${session.status}`);
 
   return (
@@ -288,7 +287,9 @@ export function DetailsPanel({ session }: { session: Session }) {
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
                 >
                   <StatusDot status={sc.status} />
-                  <span className="min-w-0 flex-1 truncate">{titleOf(sc)}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
+                  </span>
                   <span className="shrink-0 text-3xs text-muted-foreground">
                     {ago(sc.updatedAt, lang)}
                   </span>

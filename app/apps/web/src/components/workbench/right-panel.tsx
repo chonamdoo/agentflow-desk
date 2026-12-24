@@ -17,7 +17,7 @@ import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { useSession } from "@/lib/queries";
+import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
@@ -86,6 +86,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const noteClosed = useSideChatClosedNote();
+  const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
   const showChild = Boolean(child && child.sessionId === sessionId);
@@ -208,7 +209,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             onClose={() => {
               closeSideChat();
               if (!hasWorkbench) toggleRight(false, sessionId);
-              noteClosed(sessionId, sideChat.sessionId);
+              noteClosed(sessionId, openedSideChat);
             }}
           />
         )}

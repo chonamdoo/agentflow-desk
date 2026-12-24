@@ -311,7 +311,12 @@ describe("answer menu while things are slow or old", () => {
 });
 
 describe("past side chats in the answer menu", () => {
-  async function asked(role: Session["role"], count: number, archived = 0) {
+  async function asked(
+    role: Session["role"],
+    count: number,
+    archived = 0,
+    each: Partial<Session> = {},
+  ) {
     const { client, session } = await setup();
     const { sessionId } = await client.startSideChat(session.id, { question: "마감일은?" });
     const first = (await client.getSnapshot()).sessions.find((s) => s.id === sessionId) as Session;
@@ -321,6 +326,7 @@ describe("past side chats in the answer menu", () => {
       title: `물음 ${i}`,
       createdAt: new Date(Date.UTC(2026, 11, 23, 0, i)).toISOString(),
       archivedAt: i < archived ? "2026-12-23T01:00:00.000Z" : null,
+      ...each,
     }));
     const shown: CodeDenClient = {
       ...client,
@@ -371,6 +377,12 @@ describe("past side chats in the answer menu", () => {
     await screen.findByText("물어본 대화");
     expect(listedChats()).toHaveLength(5);
     expect(screen.queryByRole("menuitem", { name: "모두 보기" })).toBeNull();
+  });
+
+  it("leaves out one that nothing was asked on", async () => {
+    const at = "2026-12-23T00:00:00.000Z";
+    await asked("pm", 2, 0, { title: "Side chat", createdAt: at, updatedAt: at });
+    expect(screen.queryByText("물어본 대화")).toBeNull();
   });
 
   it("leaves out an archived one", async () => {

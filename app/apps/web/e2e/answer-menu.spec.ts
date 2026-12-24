@@ -177,6 +177,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await past.first().focus();
     await page.keyboard.press("Enter");
     await expect(sideAnswer).toBeVisible();
+    await expect(page).toHaveURL(/\/pm$/);
     expect((await sideChats()).length).toBe(count);
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
     const titles: string[] = (await sideChats()).map((s: { title: string }) => s.title);
@@ -200,7 +201,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       (s: { role: string }) => s.role === "pm",
     );
     for (let extra = 0; extra < 12; extra += 1)
-      await api("POST", `/sessions/${pm.id}/side-chat`, {});
+      await api("POST", `/sessions/${pm.id}/side-chat`, {
+        question: `${extra}번째로 묻는 말인데 남은 자리를 계산할 때 취소한 신청도 다시 빼야 하는지 궁금해`,
+      });
     await page.setViewportSize({ width: 390, height: 667 });
     await page.goto(`${server.url}/projects/${project.id}/pm`);
     await openAnswerMenu();
@@ -209,7 +212,13 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await expect
         .poll(async () => {
           const rect = await menu.boundingBox();
-          return !!rect && rect.y >= 12 && rect.y + rect.height <= 667 - 12;
+          return (
+            !!rect &&
+            rect.x >= 12 &&
+            rect.x + rect.width <= 390 - 12 &&
+            rect.y >= 12 &&
+            rect.y + rect.height <= 667 - 12
+          );
         })
         .toBe(true);
     };
@@ -228,6 +237,14 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await expect(item).toBeInViewport({ ratio: 1 });
     }
     await page.screenshot({ path: info.outputPath("side-many-low.png"), animations: "disabled" });
+
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/projects/${project.id}`);
+    await openAnswerMenu();
+    await past.first().click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${pm.id}$`));
+    await expect(side).toBeVisible();
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

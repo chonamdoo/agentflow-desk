@@ -8,8 +8,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { type SideChatEntry, useSideChats, useSideChatTitle } from "@/lib/side-chat";
-import { useLayoutStore } from "@/stores/layout";
+import {
+  type SideChatEntry,
+  useOpenSideChat,
+  useSideChats,
+  useSideChatTitle,
+  wasAsked,
+} from "@/lib/side-chat";
 
 export function SideChatMenuItem({
   entry,
@@ -42,8 +47,8 @@ const RECENT = 5;
 export function PastSideChats({ parentId }: { parentId: string }) {
   const { t, lang } = useI18n();
   const titleOf = useSideChatTitle("sideChat.untitled");
-  const chats = useSideChats(parentId);
-  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const chats = useSideChats(parentId).filter(wasAsked);
+  const open = useOpenSideChat();
   const [all, setAll] = useState(false);
   const focusOnShow = useCallback((node: HTMLDivElement | null) => node?.focus(), []);
   if (chats.length === 0) return null;
@@ -56,7 +61,7 @@ export function PastSideChats({ parentId }: { parentId: string }) {
           <DropdownMenuItem
             key={chat.id}
             ref={all && index === RECENT ? focusOnShow : undefined}
-            onSelect={() => openSideChat(parentId, chat.id)}
+            onSelect={() => open(parentId, chat.id)}
           >
             <span className="min-w-0 flex-1 truncate">{titleOf(chat)}</span>
             <span className="shrink-0 text-2xs text-muted-foreground">

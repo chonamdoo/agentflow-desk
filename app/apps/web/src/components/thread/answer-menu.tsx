@@ -56,7 +56,7 @@ export function AnswerMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="start"
-        className="w-auto min-w-56"
+        className="w-auto min-w-56 max-w-[min(20rem,var(--radix-dropdown-menu-content-available-width))]"
         collisionPadding={shellMetrics.subscriptions.viewportInset}
         onCloseAutoFocus={(event) => {
           if (!quoted.current) return;

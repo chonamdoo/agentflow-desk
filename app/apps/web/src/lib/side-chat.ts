@@ -24,10 +24,17 @@ function useSideChatBlock(session: Session): string | null {
   return replied ? null : t("composer.sideChatNeedsReply");
 }
 
-const isUnused = (sessionId: string) => {
+const loadedTurns = (sessionId: string) => {
   const transcript = useTranscriptsStore.getState().byId[sessionId];
-  return transcript !== undefined && Object.keys(transcript.turns).length === 0;
+  return transcript && Object.keys(transcript.turns).length;
 };
+
+const isUnused = (sessionId: string) => loadedTurns(sessionId) === 0;
+
+const UNTITLED = "Side chat";
+
+export const wasAsked = (chat: Session) =>
+  chat.title !== UNTITLED || chat.updatedAt !== chat.createdAt || Boolean(loadedTurns(chat.id));
 
 export function useSideChats(parentId: string): Session[] {
   return useSnapshotData(
@@ -44,8 +51,6 @@ export function useSideChats(parentId: string): Session[] {
   );
 }
 
-const UNTITLED = "Side chat";
-
 export function useSideChatTitle(
   untitled: "sideChat.title" | "sideChat.untitled" = "sideChat.title",
 ) {
@@ -54,22 +59,24 @@ export function useSideChatTitle(
     session?.title && session.title !== UNTITLED ? session.title : t(untitled);
 }
 
-export function useSideChatClosedNote() {
+export function useOpenSideChat() {
   const navigate = useNavigate();
-  const { t } = useI18n();
   return (parentId: string, sessionId: string) => {
-    if (isUnused(sessionId)) return;
+    const { shellSessionId, openSideChat } = useLayoutStore.getState();
+    openSideChat(parentId, sessionId);
+    if (shellSessionId !== parentId)
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: parentId } });
+  };
+}
+
+export function useSideChatClosedNote() {
+  const open = useOpenSideChat();
+  const { t } = useI18n();
+  return (parentId: string, chat: Session | undefined) => {
+    if (!chat || !wasAsked(chat)) return;
     toast(t("sideChat.closed"), {
       description: t("sideChat.closedKept"),
-      action: {
-        label: t("sideChat.reopen"),
-        onClick: () => {
-          const { activeRightSessionId, openSideChat } = useLayoutStore.getState();
-          if (activeRightSessionId !== parentId)
-            void navigate({ to: "/sessions/$sessionId", params: { sessionId: parentId } });
-          openSideChat(parentId, sessionId);
-        },
-      },
+      action: { label: t("sideChat.reopen"), onClick: () => open(parentId, chat.id) },
     });
   };
 }
