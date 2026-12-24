@@ -91,6 +91,7 @@ impl Fixture {
             retry_count: 0,
             spec_approval: None,
             post_merge: None,
+            provider: None,
             data: StageData::Ready {
                 run: "run-7".to_string(),
                 done_sha: MERGE_SHA.to_string(),
