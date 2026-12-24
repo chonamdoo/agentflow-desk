@@ -224,28 +224,57 @@ async fn tracked_slice_runs(
     submitted
 }
 
+async fn reserve_host_slot(
+    rt: &OrchestrationRuntime,
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    start: &QueuedAdmission,
+) -> Result<(AdmissionVerdict, Option<StartPermit>), DbError> {
+    let submitted = tracked_slice_runs(rt, db, project_id).await;
+    let _gate = rt.work_slot_gate.lock().await;
+    let sessions = run_db(db, DeskDb::active_pm_work_sessions).await?;
+    Ok(reserve_pm_start(rt, project_id, start, || {
+        let mut snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+        snapshots.push(work_session_snapshot(sessions));
+        snapshots
+    }))
+}
+
 async fn admit_slice_start(
     rt: &OrchestrationRuntime,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: &str,
     start: &QueuedAdmission,
-) -> (AdmissionVerdict, Option<StartPermit>) {
-    let reserve = |submitted: &BTreeMap<String, BTreeMap<String, String>>| {
-        reserve_pm_start(rt, project_id, start, || {
-            capacity_snapshots_from_fleet(rt, submitted)
-        })
-    };
-    let first = reserve(&tracked_slice_runs(rt, db, project_id).await);
+) -> Result<(AdmissionVerdict, Option<StartPermit>), DbError> {
+    let first = reserve_host_slot(rt, db, project_id, start).await?;
     if !is_host_wide_full(&first.0) {
-        return first;
+        return Ok(first);
     }
     let timeout = rt.fleet.with_projector(|p| p.config().project_timeout);
     let fetcher = AfBoardFetcher::new(Arc::clone(db), data_dir.to_path_buf(), timeout);
     if !release_ended_starts(rt, &fetcher, timeout).await {
-        return first;
+        return Ok(first);
     }
-    reserve(&tracked_slice_runs(rt, db, project_id).await)
+    reserve_host_slot(rt, db, project_id, start).await
+}
+
+fn work_count_unknown(err: &DbError) -> PmAdmissionVerdict {
+    PmAdmissionVerdict::Deferred {
+        reason: format!("work session count is unknown: {err}"),
+    }
+}
+
+pub(crate) struct WorkSessionSlot {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    permit: Option<StartPermit>,
+}
+
+impl WorkSessionSlot {
+    pub(crate) async fn release(self) {
+        let _gate = self.gate.lock().await;
+        drop(self.permit);
+    }
 }
 
 /// Slot of a PM slice whose queued `af start` is being called again.
@@ -283,7 +312,9 @@ pub async fn admit_queued_slice(
         request_id: slice.request_id.clone(),
         provider: slice.pinned_provider.clone(),
     };
-    let (verdict, permit) = admit_slice_start(rt, db, data_dir, &slice.project_id, &start).await;
+    let (verdict, permit) = admit_slice_start(rt, db, data_dir, &slice.project_id, &start)
+        .await
+        .ok()?;
     if !verdict.is_allowed() {
         return None;
     }
@@ -2391,14 +2422,20 @@ impl DeskPmBackend {
         self.dispatch_slice(slice, task, Some(done_checks)).await
     }
 
-    pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> PmAdmissionVerdict {
-        self.admit(PmAdmission {
-            project_id: WORK_SESSION_POOL.to_string(),
-            request_id: slice.request_id.clone(),
+    pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
+        let rt = self.state.orchestration();
+        let start = QueuedAdmission {
+            request_id: slice.slice_id.clone(),
             provider: slice.pinned_provider.clone(),
-            model: slice.pinned_model.clone(),
+        };
+        let (verdict, permit) =
+            admit_slice_start(rt, &self.db, &self.data_dir, WORK_SESSION_POOL, &start)
+                .await
+                .ok()?;
+        verdict.is_allowed().then(|| WorkSessionSlot {
+            gate: Arc::clone(&rt.work_slot_gate),
+            permit,
         })
-        .await
     }
 
     async fn dispatch_slice(
@@ -2812,11 +2849,7 @@ impl PmMcpBackend for DeskPmBackend {
             let mut snapshots = capacity_snapshots_from_fleet(rt, &submitted);
             match run_db(&self.db, DeskDb::active_pm_work_sessions).await {
                 Ok(sessions) => snapshots.push(work_session_snapshot(sessions)),
-                Err(err) => {
-                    return PmAdmissionVerdict::Deferred {
-                        reason: format!("work session count is unknown: {err}"),
-                    };
-                }
+                Err(err) => return work_count_unknown(&err),
             }
             admission_to_pm(admit_pm_slice(
                 rt,
@@ -2836,15 +2869,18 @@ impl PmMcpBackend for DeskPmBackend {
                 request_id: request.request_id,
                 provider: request.provider,
             };
-            let (verdict, permit) = admit_slice_start(
+            match admit_slice_start(
                 self.state.orchestration(),
                 &self.db,
                 &self.data_dir,
                 &request.project_id,
                 &start,
             )
-            .await;
-            (admission_to_pm(verdict), permit)
+            .await
+            {
+                Ok((verdict, permit)) => (admission_to_pm(verdict), permit),
+                Err(err) => (work_count_unknown(&err), None),
+            }
         })
     }
 
@@ -3282,6 +3318,8 @@ mod tests {
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
     use crate::features::af_cli::attach_plan::BoardProject;
+    use af_desk_db::write_sessions::TurnOrigin;
+    use af_desk_db::{UsageInitiatorKind, WorkCompletion};
 
     fn project(id: &str, card_key: &str, run: &str) -> BoardProject {
         BoardProject {
@@ -4215,5 +4253,311 @@ mod tests {
                 .code,
             "invalid_plan"
         );
+    }
+
+    const PLAN_AT: &str = "2026-12-24T00:00:00Z";
+
+    fn work_task(n: usize, provider: &str) -> NewPmWorkTask {
+        NewPmWorkTask {
+            slice: NewPmSwarmSlice {
+                slice_id: format!("work-{n}"),
+                project_id: "p1".to_string(),
+                mode: SliceMode::Plan,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some("plan-work".to_string()),
+                plan_sha: Some("sha-work".to_string()),
+                authorized_estop_epoch: 0,
+                request_id: plan_slice_request_id("plan-work", &format!("w{n}"), 0),
+                pinned_provider: provider.to_string(),
+                pinned_model: "model-x".to_string(),
+                pinned_effort: None,
+            },
+            completion: WorkCompletion::HumanApproval,
+            kind: None,
+            title: None,
+            depends_on: Vec::new(),
+        }
+    }
+
+    fn running_turn(db: &DeskDb, session_id: &str) {
+        db.append_session_turn_message(
+            session_id,
+            "messages",
+            &json!({ "input": { "text": "go" } }),
+            TurnOrigin::Host,
+        )
+        .expect("turn");
+    }
+
+    fn work_desk(providers: &[&str]) -> (Arc<DeskDb>, Vec<String>) {
+        let db = DeskDb::open_in_memory(None).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at) \
+                 VALUES ('p1', 'local', 'p1', 'p1', '/nonexistent/p1', ?1, ?1)",
+                [PLAN_AT],
+            )?;
+            Ok(())
+        })
+        .expect("project");
+        let pm = db
+            .create_session(
+                &json!({ "projectId": "p1", "role": "pm", "provider": "claude" }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("pm session")
+            .0
+            .id;
+        let tasks: Vec<NewPmWorkTask> = providers
+            .iter()
+            .enumerate()
+            .map(|(n, provider)| work_task(n, provider))
+            .collect();
+        db.create_pm_work_plan(&PmWorkPlanInput {
+            parent_session_id: &pm,
+            project_id: "p1",
+            plan_id: "plan-work",
+            plan_sha: "sha-work",
+            body_json: "{}",
+            tasks: &tasks,
+        })
+        .expect("plan");
+        db.decide_pm_batch("p1", "plan-work", "sha-work", true, |_, _| Ok(()))
+            .expect("approve");
+        let sessions = tasks
+            .iter()
+            .map(|task| {
+                let started = db
+                    .start_pm_work_session(&task.slice.slice_id, &[], "start")
+                    .expect("work session");
+                let session_id = started.session_id.expect("session");
+                running_turn(&db, &session_id);
+                session_id
+            })
+            .collect();
+        (Arc::new(db), sessions)
+    }
+
+    fn end_turns(db: &DeskDb) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed', completed_at = ?1 \
+                 WHERE status IN ('queued', 'starting', 'running')",
+                [PLAN_AT],
+            )?;
+            Ok(())
+        })
+        .expect("end turns");
+    }
+
+    fn starting_slice(name: &str, provider: &str) -> PmSwarmSlice {
+        let mut slice = approved_plan_slice(name);
+        slice.project_id = "p1".to_string();
+        slice.pinned_provider = provider.to_string();
+        slice
+    }
+
+    fn backend_over(
+        db: &Arc<DeskDb>,
+        rt: OrchestrationRuntime,
+        data_dir: &Path,
+    ) -> (Arc<Batch3State>, DeskPmBackend) {
+        let mut state = Batch3State::default();
+        state.orchestration = rt;
+        let state = Arc::new(state);
+        let backend = DeskPmBackend::new(
+            Arc::clone(db),
+            Arc::clone(&state),
+            Arc::new(Batch4State::default()),
+            data_dir.to_path_buf(),
+            "p1".to_string(),
+            None,
+        );
+        (state, backend)
+    }
+
+    #[tokio::test]
+    async fn starts_made_together_count_running_work_sessions() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (on_board, being_started) in [(4, 0), (0, 2)] {
+                let rt = capped_runtime(8, 6, 0);
+                let runs = [
+                    ("r-1", "q-1"),
+                    ("r-2", "q-2"),
+                    ("r-3", "q-3"),
+                    ("r-4", "q-4"),
+                ];
+                poll(&rt, "p2", &runs[..on_board]);
+                let held: Vec<_> = (0..being_started)
+                    .map(|n| start(&rt, "p2", &format!("held-{n}"), provider))
+                    .collect();
+                assert!(held.iter().all(|(verdict, _)| verdict.is_allowed()));
+                let (db, _) = work_desk(&[provider; 3]);
+                let slices = ["a", "b", "c"].map(|name| starting_slice(name, provider));
+                let nowhere = Path::new("/nonexistent");
+
+                let (a, b, c) = tokio::join!(
+                    admit_queued_slice(&rt, &db, nowhere, &slices[0]),
+                    admit_queued_slice(&rt, &db, nowhere, &slices[1]),
+                    admit_queued_slice(&rt, &db, nowhere, &slices[2]),
+                );
+
+                let admitted = [a.is_some(), b.is_some(), c.is_some()];
+                assert_eq!(
+                    admitted.into_iter().filter(|started| *started).count(),
+                    1,
+                    "{provider}: {on_board} on the board, {being_started} being started"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_work_session_holds_a_slot_only_while_its_turn_runs() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let rt = capped_runtime(1, 0, 0);
+            let (db, _) = work_desk(&[provider]);
+            let slice = starting_slice("next", provider);
+            let admit = || admit_queued_slice(&rt, &db, Path::new("/nonexistent"), &slice);
+
+            assert!(admit().await.is_none(), "{provider}: the turn is running");
+            end_turns(&db);
+            assert!(admit().await.is_some(), "{provider}: a person is awaited");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_work_session_count_defers_every_start_without_af_start() {
+        let data_dir = std::env::temp_dir().join(format!("af-count-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::write(
+            data_dir.join("fake-af"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}/af-calls'\n\
+                 [ \"$1\" != host ] || echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n",
+                data_dir.display()
+            ),
+        )
+        .expect("fake af");
+        let (db, _) = work_desk(&["claude"]);
+        let path = data_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path])?;
+            Ok(())
+        })
+        .expect("project path");
+        let slice = db
+            .create_pm_swarm_slice(NewPmSwarmSlice {
+                slice_id: "run-task".to_string(),
+                project_id: "p1".to_string(),
+                mode: SliceMode::Single,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+                plan_id: None,
+                plan_sha: None,
+                authorized_estop_epoch: 0,
+                request_id: "run-task".to_string(),
+                pinned_provider: "claude".to_string(),
+                pinned_model: "model-x".to_string(),
+                pinned_effort: None,
+            })
+            .expect("slice");
+        for (from, to) in [
+            (SliceState::Draft, SliceState::Scoped),
+            (SliceState::Scoped, SliceState::Approved),
+        ] {
+            db.transition_pm_swarm_slice(&slice.slice_id, from, to)
+                .expect("approve slice");
+        }
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE pm_swarm_slices RENAME COLUMN accepted_at TO accepted_at_gone",
+            )?;
+            Ok(())
+        })
+        .expect("break the count");
+        assert!(db.active_pm_work_sessions().is_err());
+        let (state, backend) = backend_over(&db, capped_runtime(8, 6, 0), &data_dir);
+        let slice = db
+            .get_pm_swarm_slice("run-task")
+            .expect("read")
+            .expect("slice");
+
+        for refused in [
+            backend.dispatch_batch_slice(&slice, "task").await,
+            backend.dispatch_work_run(&slice, "task", Vec::new()).await,
+        ] {
+            assert_eq!(refused.expect_err("deferred").code, "admission_deferred");
+        }
+        assert!(backend.admit_work_session(&slice).await.is_none());
+        assert!(
+            admit_queued_slice(state.orchestration(), &db, &data_dir, &slice)
+                .await
+                .is_none()
+        );
+        let calls = std::fs::read_to_string(data_dir.join("af-calls")).unwrap_or_default();
+        assert!(
+            !calls.lines().any(|call| call.starts_with("start ")),
+            "{calls}"
+        );
+        let after = db
+            .get_pm_swarm_slice("run-task")
+            .expect("read")
+            .expect("slice");
+        assert_eq!(after.state, SliceState::Approved);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn work_sessions_do_not_pass_a_cap_held_by_starts_that_nothing_shows_yet() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            for (global, per_provider) in [(1, 0), (0, 1)] {
+                let (db, sessions) = work_desk(&[provider]);
+                end_turns(&db);
+                let rt = capped_runtime(global, per_provider, 0);
+                let (_state, backend) = backend_over(&db, rt.clone(), Path::new("/nonexistent"));
+                let first = starting_slice("first", provider);
+                let second = starting_slice("second", provider);
+                let case = format!("{provider} ({global}, {per_provider})");
+
+                let (_, unseen) = start(&rt, "p2", "af-start", provider);
+                assert!(backend.admit_work_session(&first).await.is_none(), "{case}");
+                drop(unseen);
+
+                let (one, two) = tokio::join!(
+                    backend.admit_work_session(&first),
+                    backend.admit_work_session(&second),
+                );
+                assert_eq!(
+                    usize::from(one.is_some()) + usize::from(two.is_some()),
+                    1,
+                    "{case}: two work sessions at once"
+                );
+                let held = one.or(two).expect("held");
+                assert!(!start(&rt, "p2", "af-start", provider).0.is_allowed());
+
+                running_turn(&db, &sessions[0]);
+                held.release().await;
+                assert!(
+                    backend.admit_work_session(&second).await.is_none(),
+                    "{case}"
+                );
+                end_turns(&db);
+                assert!(
+                    backend.admit_work_session(&second).await.is_some(),
+                    "{case}"
+                );
+            }
+        }
     }
 }
