@@ -180,7 +180,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
     case "intake":
       return "One quick model call reads each new issue and sorts it into the Bug, Feature or Documentation lane (a type label on the issue decides it instead). It then waits for a free agent.";
     case "queued":
-      return "Waiting for a free agent. Reviews, revise rounds and rebases of open pull requests get free agents first; then items are picked by priority, then age. At the open pull request limit nothing new starts until one merges, and an item likely to touch the files of an open pull request waits behind items that don't.";
+      return "Waiting for a build to start. Items let in by hand go first, then items from trusted authors, oldest issue first. No new build starts while Agents at once or PRs open at most is full.";
     case "reproduce":
       return "An agent writes a failing test or probe that shows the bug. Once it's reproduced, the same agent moves on to the fix; if it can't be, the work stops and the issue asks for more information.";
     case "analyze":
@@ -233,7 +233,7 @@ export const PROVIDER_WAIT_HELP =
 
 /** Who gets a free agent first. */
 export const SLOT_ORDER_HELP =
-  "A free agent goes to reviews first (PRs whose CI passed, then rebases and revise rounds, then PRs whose CI still runs), then to builds, and to the scout last. Work in progress is never interrupted.";
+  "Builds start in this order: items let in by hand, then items from trusted authors, oldest issue first. The factory doesn't send a pull request back to its builder to revise it.";
 
 /** "Finishing open work (2 of 2 PRs open)". */
 export function wipLabel(wip: { openPrs: number; limit: number }): string {
