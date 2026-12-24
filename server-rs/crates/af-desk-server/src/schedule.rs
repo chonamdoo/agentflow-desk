@@ -28,6 +28,10 @@ use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+#[cfg(test)]
+use crate::timezone::budget_periods;
+pub use crate::timezone::resolve_timezone_offset;
+use crate::timezone::{CronTimezone, named_timezone_offset_minutes, parse_utc_offset_minutes};
 use crate::worktree_identity::WorktreeIdentity;
 use crate::worktree_retirement::{
     SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRetirement,
@@ -320,30 +324,7 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
         .map(|d| d.day())
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CronTimezone {
-    Iana(chrono_tz::Tz),
-    Local,
-    Fixed(FixedOffset),
-}
-
 impl CronTimezone {
-    fn resolve(tz_name: Option<&str>) -> Self {
-        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(name) = trimmed {
-            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
-                return Self::Iana(tz);
-            }
-            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
-        }
-        if let Ok(env_tz) = std::env::var("TZ")
-            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
-        {
-            return Self::Iana(tz);
-        }
-        Self::Local
-    }
-
     fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
         match self {
             Self::Iana(tz) => {
@@ -734,71 +715,6 @@ fn parse_dow_field(raw: &str, slots: &mut [bool; 7]) -> Result<(), String> {
         slots[0] = true;
     }
     Ok(())
-}
-
-/// Resolves a timezone string (IANA preset or `UTC±HH:MM`) to a `FixedOffset`, falling back to `fallback_offset_minutes`.
-pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i32) -> FixedOffset {
-    let fallback_mins = fallback_offset_minutes.clamp(-720, 840);
-    if let Some(raw) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(mins) = named_timezone_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-        if let Some(mins) = parse_utc_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-    }
-    FixedOffset::east_opt(fallback_mins * 60)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
-}
-
-fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
-    match name.to_ascii_lowercase().as_str() {
-        "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
-        "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
-        "america/los_angeles" | "pst" => Some(-480),
-        "america/denver" | "mst" => Some(-420),
-        "america/chicago" | "cst" => Some(-360),
-        "america/new_york" | "est" => Some(-300),
-        "europe/berlin" | "europe/paris" | "cet" => Some(60),
-        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
-        "australia/sydney" => Some(600),
-        _ => None,
-    }
-}
-
-fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
-    let stripped = raw
-        .strip_prefix("UTC")
-        .or_else(|| raw.strip_prefix("utc"))
-        .or_else(|| raw.strip_prefix("GMT"))
-        .or_else(|| raw.strip_prefix("gmt"))
-        .unwrap_or(raw)
-        .trim();
-    if stripped.is_empty() {
-        return None;
-    }
-    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
-        (1, r)
-    } else if let Some(r) = stripped.strip_prefix('-') {
-        (-1, r)
-    } else {
-        return None;
-    };
-    let (h_str, m_str) = match rest.split_once(':') {
-        Some((h, m)) => (h, m),
-        None => (rest, "0"),
-    };
-    let hours: i32 = h_str.parse().ok()?;
-    let mins: i32 = m_str.parse().ok()?;
-    if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) {
-        return None;
-    }
-    let total = sign * (hours * 60 + mins);
-    (-720..=840).contains(&total).then_some(total)
 }
 
 /// Formats a canonical timezone display label from an east-of-UTC offset in minutes.
@@ -6574,5 +6490,48 @@ mod tests {
             )
         );
         assert_eq!(hourly_count, 5);
+    }
+
+    #[test]
+    fn budget_days_follow_the_zone_across_midnight_and_clock_changes() {
+        let utc = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .expect("time")
+                .with_timezone(&chrono::Utc)
+        };
+        let seoul = |raw: &str| super::budget_periods(Some("Asia/Seoul"), utc(raw)).expect("seoul");
+        let eight = seoul("2026-11-10T08:00:00+09:00");
+        assert_eq!(eight.day.to_string(), "2026-11-10");
+        assert_eq!(eight.day_start, utc("2026-11-10T00:00:00+09:00"));
+        assert_eq!(eight.month_start, utc("2026-11-01T00:00:00+09:00"));
+        assert_eq!(seoul("2026-11-10T09:00:00+09:00"), eight);
+        assert_eq!(seoul("2026-11-10T23:59:59+09:00"), eight);
+        assert_eq!(
+            seoul("2026-11-11T00:00:00+09:00").day_start,
+            eight.next_day_start
+        );
+        assert_eq!(
+            seoul("2026-11-30T23:59:59+09:00").month.to_string(),
+            "2026-11-01"
+        );
+        assert_eq!(
+            seoul("2026-12-01T00:00:00+09:00").month.to_string(),
+            "2026-12-01"
+        );
+
+        let new_york =
+            |raw: &str| super::budget_periods(Some("America/New_York"), utc(raw)).expect("ny");
+        let spring = new_york("2026-03-08T12:00:00-04:00");
+        assert_eq!(spring.day_start, utc("2026-03-08T00:00:00-05:00"));
+        assert_eq!(spring.next_day_start, utc("2026-03-09T00:00:00-04:00"));
+        assert_eq!(spring.month_start, utc("2026-03-01T00:00:00-05:00"));
+        let autumn = new_york("2026-11-01T12:00:00-05:00");
+        assert_eq!(autumn.day_start, utc("2026-11-01T00:00:00-04:00"));
+        assert_eq!(autumn.next_day_start, utc("2026-11-02T00:00:00-05:00"));
+
+        let no_midnight =
+            super::budget_periods(Some("America/Santiago"), utc("2026-09-06T12:00:00-03:00"))
+                .expect("santiago");
+        assert_eq!(no_midnight.day_start, utc("2026-09-06T01:00:00-03:00"));
     }
 }
