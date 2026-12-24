@@ -1500,16 +1500,27 @@ impl ScriptRig {
     }
 
     async fn bot(&self, bot: &str, binding: &str, project_id: Option<&str>) {
-        self.ok(
-            Method::POST,
-            "/api/bots",
-            json!({
-                "botId": bot, "slug": bot, "displayName": bot, "kind": "specialist",
-                "role": "ops", "bindingId": binding, "projectId": project_id
-            }),
-            StatusCode::CREATED,
-        )
-        .await;
+        self.bot_answering(bot, binding, project_id, json!({}))
+            .await;
+    }
+
+    async fn bot_answering(
+        &self,
+        bot: &str,
+        binding: &str,
+        project_id: Option<&str>,
+        answering: Value,
+    ) {
+        let mut request = json!({
+            "botId": bot, "slug": bot, "displayName": bot, "kind": "specialist",
+            "role": "ops", "bindingId": binding, "projectId": project_id
+        });
+        request
+            .as_object_mut()
+            .expect("bot request")
+            .extend(answering.as_object().expect("answering fields").clone());
+        self.ok(Method::POST, "/api/bots", request, StatusCode::CREATED)
+            .await;
         self.pin(bot, "sk-script", &self.skill_dir).await;
         self.pin(bot, "sk-text", &self.text_skill_dir).await;
     }
@@ -1654,7 +1665,13 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
         .await;
     rig.bot("bot-other", "bind-other", Some(&other_project))
         .await;
-    rig.bot("bot-free", "bind-free", None).await;
+    rig.bot_answering(
+        "bot-free",
+        "bind-free",
+        None,
+        json!({ "agentHarness": "agy", "writeMode": "workspace_write" }),
+    )
+    .await;
 
     let standard = rig.phone("mobile:standard", None).await;
     let limited = rig
@@ -1795,16 +1812,32 @@ async fn skill_script_approvals_are_the_same_for_every_provider() {
     let temp = unique_temp_dir("script-providers");
     let (srv, rig) = ScriptRig::start(&temp).await;
     let providers = [
-        ("claude", "claude-code", "host_cli_login"),
-        ("codex", "codex", "host_cli_login"),
-        ("agy", "agy", "host_cli_login"),
-        ("local", "ollama", "none"),
-        ("unseen", "ollama", "none"),
+        (
+            "claude",
+            "claude-code",
+            "host_cli_login",
+            json!({ "agentHarness": "claude" }),
+        ),
+        (
+            "codex",
+            "codex",
+            "host_cli_login",
+            json!({ "agentHarness": "codex" }),
+        ),
+        (
+            "agy",
+            "agy",
+            "host_cli_login",
+            json!({ "agentHarness": "agy", "writeMode": "workspace_write" }),
+        ),
+        ("local", "ollama", "none", json!({ "model": "test-model" })),
+        ("unseen", "ollama", "none", json!({ "model": "test-model" })),
     ];
-    for (bot, harness, auth_mode) in providers {
+    for &(bot, harness, auth_mode, ref answering) in &providers {
         let binding = format!("bind-{bot}");
         rig.bind(&binding, harness, auth_mode).await;
-        rig.bot(bot, &binding, None).await;
+        rig.bot_answering(bot, &binding, None, answering.clone())
+            .await;
     }
     af_desk_db::DeskDb::open(&temp.join("data/agentflow.db"), None)
         .expect("open db")
@@ -1820,7 +1853,7 @@ async fn skill_script_approvals_are_the_same_for_every_provider() {
         })
         .expect("set unseen provider");
 
-    for (bot, _, _) in providers {
+    for &(bot, ..) in &providers {
         let first = rig.asked(SCRIPT_TOKEN, bot).await;
         let id = first["approvalId"].as_str().expect("approvalId");
         assert_eq!(
