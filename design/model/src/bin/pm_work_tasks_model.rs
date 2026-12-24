@@ -117,6 +117,7 @@ enum Mutation {
     DeliverWhilePaused,
     PauseStopsOthers,
     FailureWithdrawsOthers,
+    RefusalKeepsDependents,
     SecondSessionAfterRestart,
     WithdrawWaitingOnRestart,
     WithdrawWhenFull,
@@ -295,6 +296,32 @@ fn claim(s: &State, m: Mutation, index: usize, steps: &mut Steps) {
     next.tasks[index].phase = Phase::Submitting;
     let checked = started(&next, index).map(|()| next);
     steps.program(format!("작업 {index}: 시작 자리 확보"), checked);
+}
+
+fn refuse_changed_workflow(s: &State, m: Mutation, index: usize, steps: &mut Steps) {
+    if !s.enabled || s.estop || !s.tasks[index].bound || !may_start(s, index) || !has_room(s) {
+        return;
+    }
+    let mut next = *s;
+    next.tasks[index].phase = Phase::Withdrawn;
+    for waiting in next.tasks.iter_mut().skip(index + 1) {
+        if waiting.phase != Phase::Approved {
+            continue;
+        }
+        if m == Mutation::RefusalKeepsDependents {
+            steps.push(
+                StepKind::Env,
+                format!("작업 {index}: 흐름이 바뀐 작업을 기다리는 작업이 남음"),
+                Err("W25_refused_start_releases_waiting_tasks"),
+            );
+            return;
+        }
+        waiting.phase = Phase::Withdrawn;
+    }
+    steps.env(
+        format!("작업 {index}: 흐름 파일이 바뀌어 시작을 닫음"),
+        next,
+    );
 }
 
 fn create_session(s: &State, m: Mutation, index: usize, steps: &mut Steps) {
@@ -684,6 +711,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     environment(s, *m, &mut steps);
     for index in 0..TASKS {
         claim(s, *m, index, &mut steps);
+        refuse_changed_workflow(s, *m, index, &mut steps);
         create_session(s, *m, index, &mut steps);
         deliver(s, *m, index, &mut steps);
         apply_answer(s, *m, index, &mut steps);
@@ -795,7 +823,7 @@ const GOALS: [Goal; 17] = [
     }),
 ];
 
-const MUTATIONS: [(Mutation, &str); 33] = [
+const MUTATIONS: [(Mutation, &str); 34] = [
     (Mutation::StartBeforeApproval, "W1_no_start_before_approval"),
     (Mutation::PmApprovesPlan, "W1_no_start_before_approval"),
     (Mutation::SelfReportCompletes, "W2_only_a_person_completes"),
@@ -827,6 +855,10 @@ const MUTATIONS: [(Mutation, &str); 33] = [
     (
         Mutation::FailureWithdrawsOthers,
         "W8_other_tasks_keep_going",
+    ),
+    (
+        Mutation::RefusalKeepsDependents,
+        "W25_refused_start_releases_waiting_tasks",
     ),
     (
         Mutation::SecondSessionAfterRestart,
