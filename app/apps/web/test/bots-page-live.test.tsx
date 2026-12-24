@@ -16,7 +16,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useUiStore } from "@/stores/ui";
-import { renderWithClient } from "./utils";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 const HEX_B = "b".repeat(64);
@@ -728,7 +728,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     expect(screen.queryByText("Daily Ops Report")).toBeNull();
-    rerender(<BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />);
+    rerender(
+      <ClientWrapper>
+        <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />
+      </ClientWrapper>,
+    );
     await waitFor(() => {
       expect(screen.getByText("Daily Ops Report")).toBeTruthy();
     });

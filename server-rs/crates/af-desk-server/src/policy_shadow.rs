@@ -17,6 +17,7 @@ use af_protocol::policy::{
     effective_policy, fold_path_case, has_protected_write_target, is_protected_config_write_target,
     normalize_lexical_path, normalize_provider_key, normalize_slash_path,
     path_equals_or_under_folded, resolve_path_for_policy, resolve_path_for_policy_strict,
+    usual_path_spelling,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -1377,7 +1378,11 @@ fn is_macos_private_path(folded: &str) -> bool {
 }
 
 fn login_name_key(path: &Path) -> String {
-    let folded = fold_path_case(&normalize_lexical_path(path));
+    let name = normalize_lexical_path(path);
+    let folded = usual_path_spelling(Path::new(&name)).map_or_else(
+        || fold_path_case(&name),
+        |usual| fold_path_case(&normalize_slash_path(&usual.to_string_lossy())),
+    );
     match folded.strip_prefix("/private") {
         Some(rest) if is_macos_private_path(rest) => rest.to_string(),
         _ => folded,
@@ -1490,26 +1495,41 @@ impl LoginGuard {
                 }
             }
         }
+        let linked_stores: Vec<String> = login_store_names
+            .iter()
+            .filter_map(|name| resolve_path_for_policy_strict(Path::new(name)))
+            .map(|place| normalize_slash_path(&place.to_string_lossy()))
+            .filter(|place| {
+                place != "/" && !login_store_names.contains(place) && !covered_by_base_home(place)
+            })
+            .collect();
+        login_store_names.extend(linked_stores);
         Self {
             resolved_dirs,
             login_store_names,
         }
     }
 
-    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+    fn login_store_name_over(&self, path: &Path) -> Option<&str> {
         let target = login_name_key(path);
         self.login_store_names
             .iter()
-            .any(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
+            .find(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn blocks_by_name(&self, path: &Path) -> bool {
+        usual_path_spelling(path).is_none() || self.login_store_name_over(path).is_some()
     }
 
     pub(crate) fn into_dirs(self) -> Vec<String> {
         let mut dirs = self.resolved_dirs;
         for name in self.login_store_names {
             let key = login_name_key(Path::new(&name));
-            let private_names =
-                is_macos_private_path(&key).then(|| [format!("/private{key}"), key]);
-            for dir in private_names.into_iter().flatten().chain([name]) {
+            let private_name = is_macos_private_path(&key).then(|| format!("/private{key}"));
+            let usual_name =
+                (private_name.is_some() || key != fold_path_case(&name)).then_some(key);
+            for dir in private_name.into_iter().chain(usual_name).chain([name]) {
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -1552,8 +1572,8 @@ fn build_protected_path_input_with_home(
     let guard = LoginGuard::for_home(data_dir, home);
     let mut resolved_write_targets = Vec::with_capacity(paths.len());
     for target in paths {
-        if guard.blocks_by_name(target) {
-            resolved_write_targets.push(normalize_lexical_path(target));
+        if let Some(name) = guard.login_store_name_over(target) {
+            resolved_write_targets.push(name.to_string());
             continue;
         }
         let Some(resolved) = resolve_path_for_policy_strict(target) else {
@@ -2818,7 +2838,9 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         }
         PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
         PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
-        PolicyDenyReason::ProtectedPath => "Target path is protected.",
+        PolicyDenyReason::ProtectedPath => {
+            "이 폴더에서는 실행할 수 없어요. 보호하는 폴더이거나 실제 위치를 확인할 수 없는 폴더예요. 보통 경로로 프로젝트 폴더를 다시 골라 주세요."
+        }
         PolicyDenyReason::ReadOnlyUnavailable => {
             "The provider does not support read-only execution."
         }

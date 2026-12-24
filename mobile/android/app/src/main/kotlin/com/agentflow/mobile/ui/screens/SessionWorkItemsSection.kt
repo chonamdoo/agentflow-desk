@@ -137,23 +137,7 @@ internal fun SessionWorkItemsSection(
         }
 
         if (!canEdit) {
-            val readOnlyBody = when {
-                lockReason == ProjectSessionComposerLockReason.READ_ONLY ->
-                    "보기만 권한(mobile:readonly)에서는 작업 항목 조회와 이력 확인만 가능합니다."
-                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED ->
-                    "기기 인증이 해제되거나 만료되어 작업 항목을 변경할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.OFFLINE ->
-                    "오프라인 상태에서는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.ESTOP ->
-                    "전체 정지 중에는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
-                    "호스트 점검 중에는 작업 항목을 수정할 수 없습니다."
-                lockReason == ProjectSessionComposerLockReason.SYNCING ->
-                    "세션 상태를 동기화하고 있습니다…"
-                isArchived ->
-                    "보관된 세션에서는 작업 항목 조회와 이력 확인만 가능합니다."
-                else -> null
-            }
+            val readOnlyBody = workItemsReadOnlyBody(lockReason, isArchived)
             if (readOnlyBody != null) {
                 Text(
                     text = readOnlyBody,
@@ -282,6 +266,27 @@ internal fun SessionWorkItemsSection(
             )
         }
     }
+}
+
+internal fun workItemsReadOnlyBody(
+    lockReason: ProjectSessionComposerLockReason?,
+    isArchived: Boolean,
+): String? = when {
+    lockReason == ProjectSessionComposerLockReason.READ_ONLY ->
+        "보기만 권한(mobile:readonly)에서는 작업 항목 조회와 이력 확인만 가능합니다."
+    lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED ->
+        "기기 인증이 해제되거나 만료되어 작업 항목을 변경할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.OFFLINE ->
+        "오프라인 상태에서는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.ESTOP ->
+        "전체 정지 중에는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
+        "호스트 점검 중에는 작업 항목을 수정할 수 없습니다."
+    lockReason == ProjectSessionComposerLockReason.SYNCING ->
+        "세션 상태를 동기화하고 있습니다…"
+    isArchived ->
+        "보관된 세션에서는 작업 항목 조회와 이력 확인만 가능합니다."
+    else -> null
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -422,7 +427,7 @@ private fun SessionWorkItemRow(
 }
 
 @Composable
-private fun SessionWorkItemsHistoryBlock(
+internal fun SessionWorkItemsHistoryBlock(
     entries: List<SessionWorkItemHistoryEntry>,
     isLoading: Boolean,
     filterItemId: String?,
