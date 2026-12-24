@@ -5,6 +5,7 @@ use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
 use af_desk_db::write_sessions::{
@@ -40,6 +41,7 @@ use crate::orchestration::role_wake::{
     RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
     authorize_role_wake_with_host_mode, authorize_session_turn_with_host_mode, wake_role,
 };
+use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -530,7 +532,7 @@ fn session_turn_error_response(
 pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: crate::providers::agy_read_only_unavailable_message(),
     }
 }
 
@@ -816,7 +818,7 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
         SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
         SessionTurnDispatchError::CapabilityUnavailable => (
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
-            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            crate::providers::agy_read_only_unavailable_message(),
         ),
         SessionTurnDispatchError::Recall(recall_err) => {
             (recall_err.code.to_string(), recall_err.message)
@@ -840,9 +842,6 @@ async fn dispatch_session_turn_action_locked(
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
-    if is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
@@ -911,7 +910,7 @@ async fn dispatch_session_turn_action_locked(
                     project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: req_account,
+                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -925,6 +924,21 @@ async fn dispatch_session_turn_action_locked(
                 && provider_update_action.is_provider_id_updating(req_provider)
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
+            }
+            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+                && !db.session_has_client_message(&sid_c, &body)?
+                && !crate::session_runner::calls_a_bot(db, &body)?
+            {
+                return Err(DbError::Conflict {
+                    code: "account_unavailable",
+                    message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
+                });
             }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
@@ -1111,6 +1125,14 @@ async fn dispatch_session_turn_action_locked(
         };
         let saved_attachments = pending.finish();
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_control
+            && !is_duplicate
+            && val["status"] == "running"
+            && let Some(picked) = selection.as_ref().filter(|s| s.picks_host_login())
+            && matches!(crate::session_runner::calls_a_bot(db, &body), Ok(false))
+        {
+            let _ = db.use_picked_host_login(&sid_c, &picked.provider);
+        }
         if !is_duplicate && let Some(ref audit) = pending_recall_audit {
             audit.record_allow(db, &sid_c);
         }
@@ -1232,10 +1254,6 @@ async fn dispatch_session_turn_action_locked(
     {
         env.state.rollback_active_account_turn_reservation(res);
     }
-    if !is_control {
-        env.state.bump_session_limit_retry_epoch(&sid);
-    }
-
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
             env.state.clear_queued_turn_wakes(&sid);
@@ -1681,11 +1699,38 @@ enum HomeRequestPlan {
     Card(Value),
 }
 
+async fn accept_material(
+    ctx: &Batch3Context<'_>,
+    body: &mut Value,
+    target: MaterialSendTarget<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let guard = ctx.as_material_guard();
+    match crate::project_materials::verify_material_ref_for_send(&guard, body, target).await? {
+        Some(verified) => verified
+            .apply(body)
+            .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1()))),
+        None => Ok(()),
+    }
+}
+
+async fn accept_session_material(
+    ctx: &Batch3Context<'_>,
+    body: &mut Value,
+    session_id: &str,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let body_project_id = body_str(body, "projectId").map(str::to_string);
+    let target = MaterialSendTarget::SessionMessage {
+        session_id,
+        body_project_id: body_project_id.as_deref(),
+    };
+    accept_material(ctx, body, target).await
+}
+
 async fn handle_home_project_request(
     ctx: &Batch3Context<'_>,
     b1: &crate::routes_batch1::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1706,17 +1751,11 @@ async fn handle_home_project_request(
             "targetProjectId or projectName is required",
         );
     }
-    let guard_ctx = ctx.as_material_guard();
-    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-        &guard_ctx,
-        &body,
-        crate::project_materials::MaterialSendTarget::HomeProjectRequest {
-            target_project_id: target_project_id.as_deref(),
-            project_name: project_name.as_deref(),
-        },
-    )
-    .await
-    {
+    let material_target = MaterialSendTarget::HomeProjectRequest {
+        target_project_id: target_project_id.as_deref(),
+        project_name: project_name.as_deref(),
+    };
+    if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
         return *resp;
     }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
@@ -1798,7 +1837,7 @@ async fn handle_home_project_confirm(
     b1: &crate::routes_batch1::Batch1Context<'_>,
     binding_id: String,
 ) -> Response<Full<Bytes>> {
-    let body = match ctx.parse_json_or_empty() {
+    let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -1817,6 +1856,13 @@ async fn handle_home_project_confirm(
             "targetProjectId is required",
         );
     };
+    let material_target = MaterialSendTarget::HomeProjectRequest {
+        target_project_id: Some(&project_id),
+        project_name: None,
+    };
+    if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+        return *resp;
+    }
     let target_epoch = body_str(&body, "targetEpoch").map(str::to_string);
     let sha = raw_sha256.clone();
     let host_mode_confirm = ctx.host_state.current_mode();
@@ -2345,7 +2391,7 @@ pub async fn handle(
         } else {
             None
         };
-        let (body, force) = if let Some(id) = resolution_id {
+        let (mut body, force) = if let Some(id) = resolution_id {
             let id = id.to_owned();
             let actor = ctx.actor.to_owned();
             match run_db(ctx.db, move |db| conflicts::decide(db, &id, &actor, body)).await {
@@ -2379,14 +2425,28 @@ pub async fn handle(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+        let verified_material = match crate::project_materials::verify_material_ref_for_send(
             &guard_ctx,
             &body,
-            crate::project_materials::MaterialSendTarget::SessionCreate { target_project_id },
+            MaterialSendTarget::SessionCreate { target_project_id },
         )
         .await
         {
-            return Some(*resp);
+            Ok(verified) => verified,
+            Err(resp) => return Some(*resp),
+        };
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
+        if has_initial_turn
+            && let Some(verified) = verified_material
+            && let Err(err) = verified.apply(&mut body)
+        {
+            return Some(db_error_response(err, &b1));
         }
         if body
             .get("id")
@@ -2401,13 +2461,6 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let mut body_create = body.clone();
-        let has_initial_attachments = body
-            .get("input")
-            .and_then(|v| v.get("attachments"))
-            .or_else(|| body.get("attachments"))
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let host_mode_create = ctx.host_state.current_mode();
         let create_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let is_conflict_resolution = resolution_id.is_some();
@@ -2636,7 +2689,7 @@ pub async fn handle(
                         project_paused: false,
                         requested_provider: req_provider,
                         requested_model: req_model,
-                        requested_account: req_account,
+                        requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
                         account_ready: !explicit_account_missing,
                         backup_accounts: Vec::new(),
                         write_targets,
@@ -3069,6 +3122,11 @@ pub async fn handle(
                     ));
                 }
             }
+            match account_change_in_patch(ctx, &sid, &body).await {
+                Ok(true) => return Some(handle_session_switch_account(ctx, sid, Some(body)).await),
+                Ok(false) => {}
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
             let touches_effort_or_target = body.get("effort").is_some()
                 || body.get("provider").is_some()
                 || body.get("model").is_some();
@@ -3162,6 +3220,7 @@ pub async fn handle(
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
                 let mut patch_body = body;
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut patch_body);
                 if crate::policy_shadow::raises_read_only_chat(
                     &current,
                     patch_body.get("autonomy").and_then(Value::as_str),
@@ -3281,6 +3340,11 @@ pub async fn handle(
                 }
                 let target_settings =
                     touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let stored_default_logins: Vec<String> = crate::providers::SupportedProvider::ALL
+                    .iter()
+                    .map(|provider| format!("default:{}", provider.id()))
+                    .filter(|id| crate::policy_shadow::account_row_exists(db, id))
+                    .collect();
                 let (mut session, _) = db.update_session_with_target_check(
                     &sid,
                     &patch_body,
@@ -3291,7 +3355,11 @@ pub async fn handle(
                                 settings,
                                 target.provider,
                                 target.model,
-                                target.account_id,
+                                crate::policy_shadow::precheck_account_with(
+                                    |id| stored_default_logins.iter().any(|stored| stored == id),
+                                    target.provider,
+                                    target.account_id,
+                                ),
                             ) =>
                         {
                             Err(DbError::Conflict {
@@ -3334,7 +3402,7 @@ pub async fn handle(
                 return Some(resp);
             }
             if action == "switch-account" && *method == Method::POST {
-                return Some(handle_session_switch_account(ctx, sid).await);
+                return Some(handle_session_switch_account(ctx, sid, None).await);
             }
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
@@ -3391,7 +3459,11 @@ pub async fn handle(
                             project_paused: false,
                             requested_provider: &current.provider,
                             requested_model: current.model.as_deref(),
-                            requested_account: current.account_id.as_deref(),
+                            requested_account: crate::policy_shadow::precheck_account(
+                                db,
+                                &current.provider,
+                                current.account_id.as_deref(),
+                            ),
                             account_ready: true,
                             backup_accounts: Vec::new(),
                             write_targets,
@@ -3546,29 +3618,16 @@ pub async fn handle(
                     Ok(scope) => scope,
                     Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
                 };
-                let body = match ctx.parse_json_or_empty() {
+                let mut body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if action == "messages" {
-                    let guard_ctx = ctx.as_material_guard();
-                    let body_project_id = body
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
-                        &guard_ctx,
-                        &body,
-                        crate::project_materials::MaterialSendTarget::SessionMessage {
-                            session_id: &sid,
-                            body_project_id,
-                        },
-                    )
-                    .await
-                    {
+                if matches!(action, "messages" | "steer") {
+                    if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
                     }
+                } else if let Some(fields) = body.as_object_mut() {
+                    fields.remove(MATERIAL_REF_KEY);
                 }
                 return Some(
                     match dispatch_session_turn_action(
@@ -3600,6 +3659,7 @@ pub async fn handle(
                         body.get("startMeta").or_else(|| body.get("start_meta")),
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
+                af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -3995,9 +4055,55 @@ fn account_switch_blocked_response(
     )
 }
 
+async fn account_change_in_patch(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+    body: &Value,
+) -> Result<bool, DbError> {
+    let requested = match body.get("accountId").or_else(|| body.get("account_id")) {
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.trim()).filter(|id| !id.is_empty()),
+        _ => return Ok(false),
+    };
+    if !crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir)) {
+        return Ok(false);
+    }
+    let next_provider = body
+        .get("provider")
+        .map(|raw| raw.as_str().and_then(normalize_session_provider_id));
+    if next_provider == Some(None) {
+        return Ok(false);
+    }
+    let sid = sid.to_string();
+    let current = run_db(ctx.db, move |db| db.get_session(&sid)).await?;
+    let provider_changes = next_provider
+        .flatten()
+        .is_some_and(|next| normalize_session_provider_id(&current.provider) != Some(next));
+    if provider_changes || requested == current.account_id.as_deref() {
+        return Ok(false);
+    }
+    let only_switch_fields = body.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "accountId" | "account_id" | "provider" | "model" | "effort"
+            )
+        })
+    });
+    if only_switch_fields {
+        return Ok(true);
+    }
+    Err(DbError::Conflict {
+        code: "account_switch_new_session_required",
+        message: "Changing the account starts a new conversation; change other fields separately"
+            .to_string(),
+    })
+}
+
 async fn handle_session_switch_account(
     ctx: &Batch3Context<'_>,
     sid: String,
+    patch: Option<Value>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let verify_mobile = || {
@@ -4026,7 +4132,8 @@ async fn handle_session_switch_account(
     if let Err(response) = verify_mobile() {
         return *response;
     }
-    let body = match ctx.parse_json_or_empty() {
+    let from_patch = patch.is_some();
+    let body = match patch.map_or_else(|| ctx.parse_json_or_empty(), Ok) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -4312,7 +4419,11 @@ async fn handle_session_switch_account(
                     project_paused: false,
                     requested_provider: &current.provider,
                     requested_model: Some(req_model),
-                    requested_account: account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        db,
+                        &current.provider,
+                        account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -4343,6 +4454,7 @@ async fn handle_session_switch_account(
             provider_update_in_progress: updating,
             target_verification_state,
             target_isolation_unsupported,
+            accept_accounts_without_login: from_patch,
             initiator_kind,
         };
         if mobile_allowed_projects.is_some()
@@ -4406,6 +4518,9 @@ async fn handle_session_switch_account(
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     drop(lock_guard);
 
+    if from_patch {
+        return json_response_opts(StatusCode::OK, &outcome.session, ctx.csp_host, ctx.skip_csp);
+    }
     let mut payload = json!({
         "session": outcome.session,
         "switchedFromAccountId": outcome.switched_from_account_id,
@@ -4502,7 +4617,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     project_paused: false,
                     requested_provider: &norm_provider,
                     requested_model: source.model.as_deref(),
-                    requested_account: source.account_id.as_deref(),
+                    requested_account: crate::policy_shadow::precheck_account(
+                        db,
+                        &norm_provider,
+                        source.account_id.as_deref(),
+                    ),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
@@ -4637,6 +4756,18 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     )
 }
 
+fn queued_input(body: Value) -> Value {
+    let Some(mut input) = body.get("input").cloned() else {
+        return body;
+    };
+    if let (Some(fields), Some(material)) = (input.as_object_mut(), body.get(MATERIAL_REF_KEY)) {
+        fields
+            .entry(MATERIAL_REF_KEY)
+            .or_insert_with(|| material.clone());
+    }
+    input
+}
+
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -4670,9 +4801,12 @@ async fn handle_queue(
             .get("clientMessageId")
             .or_else(|| body.get("client_message_id"))
             .cloned();
-        let mut raw_input = body.get("input").cloned().unwrap_or(body);
+        let mut raw_input = queued_input(body);
         if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
+            return Some(*resp);
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
@@ -4773,7 +4907,11 @@ async fn handle_queue(
             }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let steer_body = json!({ "input": peeked.input });
+        let queued_material = peeked.input.get(MATERIAL_REF_KEY).cloned();
+        let mut steer_body = json!({ "input": peeked.input });
+        if let Some(material) = queued_material {
+            steer_body[MATERIAL_REF_KEY] = material;
+        }
         let effort_patch = if steer_body.get("effort").is_some()
             || steer_body
                 .get("input")
@@ -4863,7 +5001,10 @@ async fn handle_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let raw_input = body.get("input").cloned().unwrap_or(body);
+            let mut raw_input = queued_input(body);
+            if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
+                return Some(*resp);
+            }
             let data_dir = ctx.data_dir.to_path_buf();
             let sid_att = sid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
@@ -5021,10 +5162,16 @@ async fn handle_orchestration(
         });
     }
     if *method == Method::POST && sub == "/orchestrator/messages" {
-        let body = match ctx.parse_json_or_empty() {
+        let mut body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let material_target = MaterialSendTarget::SessionCreate {
+            target_project_id: None,
+        };
+        if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+            return Some(*resp);
+        }
         return Some(
             wake_response(
                 ctx,
@@ -5137,10 +5284,17 @@ async fn handle_orchestration(
             });
         }
         if tail == "pm/messages" && *method == Method::POST {
-            let body = match ctx.parse_json_or_empty() {
+            let mut body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let material_target = MaterialSendTarget::HomeProjectRequest {
+                target_project_id: Some(&project_id),
+                project_name: None,
+            };
+            if let Err(resp) = accept_material(ctx, &mut body, material_target).await {
+                return Some(*resp);
+            }
             return Some(
                 wake_response(
                     ctx,

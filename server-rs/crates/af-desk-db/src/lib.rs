@@ -33,7 +33,9 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
+pub mod material_refs;
 pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
@@ -76,6 +78,7 @@ pub mod storage_maintenance;
 pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;

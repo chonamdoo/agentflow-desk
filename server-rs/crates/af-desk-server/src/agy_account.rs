@@ -196,6 +196,7 @@ struct AgyAcpTrackedSession {
 struct AgyAcpTrackerState {
     sessions: HashMap<String, AgyAcpTrackedSession>,
     invalidated_accounts: std::collections::HashSet<String>,
+    history_blocked_chats: std::collections::HashSet<String>,
     next_seq: u64,
 }
 
@@ -237,7 +238,7 @@ impl AgyAcpSessionTracker {
             let Some(oldest_key) = state
                 .sessions
                 .iter()
-                .min_by_key(|(_, entry)| entry.touched_seq)
+                .min_by_key(|(_, entry)| (entry.history_blocked, entry.touched_seq))
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -366,6 +367,22 @@ impl AgyAcpSessionTracker {
         if let Some(entry) = state.sessions.get_mut(desk_session_id) {
             entry.history_blocked = true;
         }
+    }
+
+    pub fn block_chat_history(&self, chat_id: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_blocked_chats
+            .insert(chat_id.to_string());
+    }
+
+    pub fn is_chat_history_blocked(&self, chat_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_blocked_chats
+            .contains(chat_id)
     }
 
     pub fn reject_identity(&self, desk_session_id: &str) {
