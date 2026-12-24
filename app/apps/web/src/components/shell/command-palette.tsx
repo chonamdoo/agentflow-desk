@@ -4,7 +4,6 @@ import {
   Activity,
   AlertCircle,
   ArrowRightLeft,
-  Bot,
   Cpu,
   FolderPlus,
   GitFork,

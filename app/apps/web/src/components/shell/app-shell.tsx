@@ -1,4 +1,4 @@
-import type { DesktopRemoteDisconnect, Session, Snapshot } from "@codeden/contracts";
+import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
 import { useEffect, useState } from "react";
