@@ -545,6 +545,33 @@ impl DeskDb {
         })
     }
 
+    pub fn tool_output_owner(&self, blob_id: &str) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| {
+            let owner = conn
+                .query_row(
+                    "SELECT CASE b.owner_kind
+                       WHEN 'bot_chat_message' THEN
+                         (SELECT json_object('botId', m.bot_id, 'projectId', m.linked_project_id)
+                          FROM bot_chat_messages m WHERE m.message_id = b.owner_id)
+                       WHEN 'room_message' THEN
+                         (SELECT json_object('roomId', m.room_id, 'botId',
+                                   CASE WHEN m.origin_class = 'bot' THEN m.author_ref END)
+                          FROM p4_room_messages m WHERE m.msg_id = b.owner_id)
+                       WHEN 'item' THEN
+                         (SELECT json_object('sessionIds', json_group_array(i.session_id))
+                          FROM items i WHERE i.id = b.owner_id HAVING COUNT(*) > 0)
+                     END
+                     FROM tool_output_blobs b WHERE b.blob_id = ?1 LIMIT 1",
+                    [blob_id.trim()],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(owner
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok()))
+        })
+    }
+
     /// Persists a redacted prompt checkpoint enforcing byte bounds and clean secret inspection.
     pub fn upsert_prompt_checkpoint(
         &self,

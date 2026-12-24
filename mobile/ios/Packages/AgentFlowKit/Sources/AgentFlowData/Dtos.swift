@@ -4,14 +4,17 @@ import Foundation
 
 public struct FlexibleTimestamp: Decodable, Sendable {
     public let date: Date?
+    public let text: String?
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if let millis = try? container.decode(Double.self) {
             self.date = Date(timeIntervalSince1970: millis / 1000.0)
+            self.text = nil
             return
         }
         if let text = try? container.decode(String.self) {
+            self.text = text
             let iso = ISO8601DateFormatter()
             iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             if let parsed = iso.date(from: text) {
@@ -23,6 +26,7 @@ public struct FlexibleTimestamp: Decodable, Sendable {
             return
         }
         self.date = nil
+        self.text = nil
     }
 }
 
@@ -1880,7 +1884,8 @@ extension DtoMapper {
             updatedAt: updatedAt,
             afRun: afRun,
             linkedCardState: linkedCardState,
-            archivedAt: dto.archivedAt
+            archivedAt: dto.archivedAt,
+            createdAt: dto.createdAt?.text
         )
     }
 

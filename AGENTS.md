@@ -28,4 +28,5 @@
 | TS 단일 코어·`af` 경계·문서 포인터 | TS 이중 코어·하위 `AGENTS.md` 깨짐 금지 | `sh tools/lint-diff.sh --check-repo-guards` (`af-adr-lint`), `app/scripts/lint-{electron-boundaries,renderer-memory}.mjs`, `tools/test-g6-docs-structure.sh` |
 | 비밀 접두사·자격증명 I/O·macOS 테스트·`control-desk`·가드너 배선 | 비밀 파일·`56e44dba4`·`680ca6c0e`·배선 누락 금지 | `.agent-flow/arch-rules.toml` (`af-arch-lint check`, `tools/check-adr-ci.sh` Stage 9) |
 | 스킬 다이제스트·MCP 중복·Feature Map 셀렉터 | 스킬 락 불일치·중복 설명·유령 셀렉터 금지 | `tools/check-skills-ci.sh`, `af-feature-map-check` |
+| 어댑터 밖 프로바이더 이름 비교 | 이름 대신 설명자나 서버 값으로 판단 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `provider-name-shrink-only`, 목록 `tools/provider-name-branch-pending.txt`, `ADR-0013 §2.8`) |
 | 문서 `파일:줄` 참조(저장소 경로·`agentflow-core:`·`external:` 접두사) | 사라진 파일·줄 수를 넘는 참조 금지 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `doc-ref-shrink-only`, 목록 `tools/doc-ref-pending.txt`, `ADR-0029 §3.2`) |
