@@ -219,6 +219,10 @@ fn start_isolated_desk_server(
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("HOME", fake_host_home)
+        .env("PATH", incident_values::path_with_fake_gh(root))
+        .env("AFDESK_TEST_GH_BIN", incident_values::fake_gh())
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env_remove("AGY_HOME")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -929,6 +933,9 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
     );
 }
 
+#[path = "support/incident_values.rs"]
+mod incident_values;
+
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -936,6 +943,11 @@ async fn verify_factory_readouts(
     bounds: Bounds<gpui::Pixels>,
 ) {
     let labels = ui_components::ChildLayoutProbe::default();
+    let connected = client.clone();
+    let server = incident_values::Server {
+        client,
+        runtime: Arc::clone(&runtime),
+    };
     let factory_win = cx
         .open_window(
             WindowOptions {
@@ -952,7 +964,7 @@ async fn verify_factory_readouts(
                         factory_incidents_pane::FactoryIncidentsPane::new(cx, runtime, stop);
                     pane.layout_probe = Some(labels.clone());
                     pane.set_context(
-                        Some(client),
+                        Some(connected),
                         Some("proj-nav-1".into()),
                         None,
                         Some("software_factory"),
@@ -999,6 +1011,7 @@ async fn verify_factory_readouts(
             labels.borrow()
         );
     }
+    incident_values::verify(cx, factory_win, &server).await;
 }
 
 pub fn run() {
