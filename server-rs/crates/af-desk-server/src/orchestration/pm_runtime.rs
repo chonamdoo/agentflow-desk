@@ -3317,8 +3317,13 @@ mod tests {
     };
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
+    use crate::automation_engine::AutomationRuntime;
     use crate::features::af_cli::attach_plan::BoardProject;
-    use af_desk_db::write_sessions::TurnOrigin;
+    use crate::limit_resume::LimitResumeQueue;
+    use af_desk_db::limit_resume::{
+        LimitFailure, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
+    };
+    use af_desk_db::write_sessions::{FailSessionTurnParams, TurnOrigin};
     use af_desk_db::{UsageInitiatorKind, WorkCompletion};
 
     fn project(id: &str, card_key: &str, run: &str) -> BoardProject {
@@ -4558,6 +4563,239 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+    }
+
+    struct LimitDesk {
+        root: std::path::PathBuf,
+        queue: LimitResumeQueue,
+        runtime: AutomationRuntime,
+        work: Vec<String>,
+    }
+
+    impl LimitDesk {
+        fn new(provider: &str, work_sessions: usize, retry: std::time::Duration) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = std::env::temp_dir().join(format!("af-limit-slot-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&root).expect("desk dir");
+            let hold = root.join("hold");
+            std::fs::write(&hold, "").expect("hold");
+            let cli = root.join("held-cli");
+            std::fs::write(
+                &cli,
+                format!(
+                    "#!/bin/sh\ncase \"${{1:-}}\" in\n  --version|-v) echo '9.9.9'; exit 0 ;;\n  \
+                     auth|login) printf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; \
+                     exit 0 ;;\nesac\nwhile [ -f '{}' ]; do sleep 0.02; done\nexit 1\n",
+                    hold.display()
+                ),
+            )
+            .expect("fake cli");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake cli");
+
+            let (db, work) = work_desk(&vec![provider; work_sessions]);
+            let cwd = root.display().to_string();
+            db.with_conn(|conn| {
+                conn.execute("UPDATE projects SET path = ?1", [&cwd])?;
+                conn.execute("UPDATE sessions SET cwd = ?1, model = NULL", [&cwd])?;
+                Ok(())
+            })
+            .expect("real directory");
+            let mut state = Batch3State::default();
+            state.orchestration = capped_runtime(1, 0, 0);
+            *state.test_provider_bin.lock().expect("bin") = Some(cli);
+            *state.session_auto_retry_delays.lock().expect("delays") = Some(vec![retry]);
+            Self {
+                queue: LimitResumeQueue::default(),
+                runtime: AutomationRuntime {
+                    db,
+                    state: Arc::new(state),
+                    realtime: Arc::new(Batch4State::default()),
+                    data_dir: root.clone(),
+                },
+                root,
+                work,
+            }
+        }
+
+        fn chat(&self, provider: &str) -> String {
+            let chat = self
+                .runtime
+                .db
+                .create_session(
+                    &json!({ "provider": provider, "cwd": self.root.display().to_string() }),
+                    UsageInitiatorKind::Owner,
+                )
+                .expect("chat")
+                .0
+                .id;
+            running_turn(&self.runtime.db, &chat);
+            chat
+        }
+
+        fn hit_limit(&self, session_id: &str, minutes_ago: i64) {
+            let db = &self.runtime.db;
+            let turn = db
+                .list_turns(session_id)
+                .expect("turns")
+                .into_iter()
+                .find(|turn| turn.status == "running")
+                .expect("running turn");
+            let session = db.get_session(session_id).expect("session");
+            let accounts = db.list_provider_accounts().expect("accounts");
+            let account = crate::session_runner::next_turn_account(&session, &accounts)
+                .expect("next account");
+            let resume_at = chrono::Utc::now() - chrono::TimeDelta::minutes(minutes_ago);
+            db.fail_session_turn_with_params(FailSessionTurnParams {
+                session_id,
+                thread_id: &turn.thread_id,
+                turn_id: &turn.id,
+                error_code: USAGE_LIMIT_CODE,
+                error_message: "usage limit reached",
+                file_evidence: None,
+                limit: LimitFailure {
+                    resets_at: None,
+                    resume: Some(LimitResumeRequest {
+                        resume_at: Ok(resume_at),
+                        target: LimitResumeTarget::new(&session, account),
+                        provenance: crate::policy_shadow::TurnProvenance::for_actor(
+                            "bot:pm_runtime",
+                        )
+                        .encode(),
+                        turn_wake: None,
+                    }),
+                },
+            })
+            .expect("limit");
+        }
+
+        async fn resume_once(&mut self) {
+            self.queue.run_next(&self.runtime).await;
+        }
+
+        fn turns(&self, session_id: &str) -> usize {
+            self.runtime.db.list_turns(session_id).expect("turns").len()
+        }
+
+        fn view(&self, session_id: &str) -> serde_json::Value {
+            self.runtime
+                .db
+                .limit_resume_view(session_id, true, crate::session_runner::next_turn_account)
+                .expect("view")
+        }
+    }
+
+    impl Drop for LimitDesk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const RETRY_SOON: std::time::Duration = std::time::Duration::from_millis(1);
+    const RETRY_LATE: std::time::Duration = std::time::Duration::from_secs(3600);
+    const AFTER_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
+    #[tokio::test]
+    async fn pausing_a_work_task_ends_its_limit_resume() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+            let session = desk.work[0].clone();
+            desk.hit_limit(&session, 1);
+            assert_eq!(desk.view(&session)["state"], "scheduled", "{provider}");
+
+            desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
+
+            assert_eq!(desk.view(&session)["reason"], "stopped", "{provider}");
+            let next = desk.runtime.db.next_limit_resume().expect("next");
+            assert_eq!(next, None, "{provider}");
+            desk.resume_once().await;
+            assert_eq!(desk.turns(&session), 1, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_recorded_after_a_pause_starts_no_turn() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 1, RETRY_SOON);
+            let session = desk.work[0].clone();
+            desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
+            desk.hit_limit(&session, 1);
+            let next = desk.runtime.db.next_limit_resume().expect("next");
+            assert!(next.is_some(), "{provider}: the pause came first");
+
+            desk.resume_once().await;
+
+            assert_eq!(desk.turns(&session), 1, "{provider}");
+            assert_eq!(desk.view(&session)["reason"], "stopped", "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_resume_waits_for_a_free_slot_and_only_one_starts() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 3, RETRY_SOON);
+            let (first, second) = (desk.work[1].clone(), desk.work[2].clone());
+            desk.hit_limit(&first, 2);
+            desk.hit_limit(&second, 1);
+
+            for _ in 0..4 {
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            let turns = desk.turns(&first) + desk.turns(&second);
+            assert_eq!(turns, 2, "{provider}: the only slot is taken");
+            for session in [&first, &second] {
+                assert_eq!(desk.view(session)["state"], "scheduled", "{provider}");
+            }
+
+            end_turns(&desk.runtime.db);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while desk.turns(&first) + desk.turns(&second) == 2 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{provider}: nothing started"
+                );
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            for _ in 0..4 {
+                desk.resume_once().await;
+                tokio::time::sleep(AFTER_RETRY).await;
+            }
+            let turns = desk.turns(&first) + desk.turns(&second);
+            assert_eq!(turns, 3, "{provider}: one slot, one start");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_waiting_for_a_slot_does_not_hold_back_a_chat() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let mut desk = LimitDesk::new(provider, 2, RETRY_LATE);
+            let waiting = desk.work[1].clone();
+            let chat = desk.chat(provider);
+            desk.hit_limit(&waiting, 2);
+            desk.hit_limit(&chat, 1);
+
+            desk.resume_once().await;
+            desk.resume_once().await;
+
+            assert_eq!(desk.turns(&chat), 2, "{provider}: the chat starts on time");
+            assert_eq!(desk.turns(&waiting), 1, "{provider}");
+            assert_eq!(desk.view(&waiting)["state"], "scheduled", "{provider}");
         }
     }
 }

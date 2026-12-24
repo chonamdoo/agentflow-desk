@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::limit_resume::{LimitResumeReason, end_limit_resume_on_conn};
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::write::append_event_on_conn;
 use crate::write_sessions::create_session_on_conn_with_data_dir;
@@ -1332,6 +1333,9 @@ impl DeskDb {
             ensure_unfinished(&task)?;
             if !task.is_paused_by_user() {
                 mark_paused(conn, task_id, &now_iso(), PAUSED_BY_USER)?;
+            }
+            if let Some(session_id) = task.session_id.as_deref() {
+                end_limit_resume_on_conn(conn, session_id, LimitResumeReason::Stopped)?;
             }
             require_work_task(conn, task_id)
         })
