@@ -64,7 +64,7 @@ impl DeskApp {
         }
     }
 
-    pub(crate) fn tab_from_target_bar(
+    pub(crate) fn tab_to_next_stop(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,

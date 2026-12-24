@@ -24,6 +24,11 @@ use crate::{CenterMode, DeskApp, build_app_keybindings};
 const MOST_TAB_STOPS: usize = 60;
 
 #[cfg(feature = "gallery-observe")]
+const KEY_ACTIVATION: &str = "observed";
+#[cfg(not(feature = "gallery-observe"))]
+const KEY_ACTIVATION: &str = "NOT_RUN";
+
+#[cfg(feature = "gallery-observe")]
 fn tap(cx: &mut AsyncApp, window: AnyWindowHandle, key: &str) {
     press(cx, window, key);
     let keystroke = Keystroke::parse(key).expect("keystroke");
@@ -49,6 +54,7 @@ fn open_by_key(cx: &mut AsyncApp, _: &Entity<DeskApp>, window: AnyWindowHandle, 
 #[cfg(not(feature = "gallery-observe"))]
 fn open_by_key(cx: &mut AsyncApp, app: &Entity<DeskApp>, window: AnyWindowHandle, key: &str) {
     press(cx, window, key);
+    eprintln!("ADD_PROJECT_KEYBOARD_ACTIVATION_NOT_RUN key={key}");
     app.read_with(cx, |app, _| {
         app.backend
             .ui_tx
@@ -156,7 +162,7 @@ async fn verify_empty_screen(
         Some(&empty_button),
         "Tab must reach the button after setup"
     );
-    eprintln!("ADD_PROJECT_KEYBOARD_EMPTY_SCREEN_VERIFIED");
+    eprintln!("ADD_PROJECT_KEYBOARD_EMPTY_SCREEN_VERIFIED activation={KEY_ACTIVATION}");
     empty_button
 }
 
@@ -207,7 +213,7 @@ async fn add_by_keyboard(
         focused(cx, window).as_ref() == Some(&composer)
     })
     .await;
-    eprintln!("ADD_PROJECT_KEYBOARD_SAVED_VERIFIED");
+    eprintln!("ADD_PROJECT_KEYBOARD_SAVED_VERIFIED activation={KEY_ACTIVATION}");
     id
 }
 
@@ -287,7 +293,7 @@ async fn verify_sidebar_button(
         focused(cx, window).as_ref() == Some(&composer)
     })
     .await;
-    eprintln!("ADD_PROJECT_KEYBOARD_SIDEBAR_VERIFIED");
+    eprintln!("ADD_PROJECT_KEYBOARD_SIDEBAR_VERIFIED activation={KEY_ACTIVATION}");
 }
 
 async fn verify_beside_messages(
@@ -351,7 +357,7 @@ async fn verify_beside_messages(
     walk_to(cx, window, "tab", &composer);
     walk_to(cx, window, "shift-tab", &button);
     walk_to(cx, window, "shift-tab", &composer);
-    eprintln!("ADD_PROJECT_KEYBOARD_BESIDE_MESSAGES_VERIFIED");
+    eprintln!("ADD_PROJECT_KEYBOARD_BESIDE_MESSAGES_VERIFIED activation={KEY_ACTIVATION}");
 }
 
 async fn verify(cx: &mut AsyncApp, runtime: &Arc<Runtime>, base_url: &str, root: &Path) {

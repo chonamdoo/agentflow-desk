@@ -377,7 +377,8 @@ def gpui_observe_required(task, args):
 
     if all_tests or not (named_tests or other_targets):
         return True
-    return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
+    observed = ("settings_pane_layout", "add_project_keyboard_real_server_journey")
+    return any(fnmatch.fnmatchcase(target, name) for name in named_tests for target in observed)
 
 
 def gpui_observe_inputs():

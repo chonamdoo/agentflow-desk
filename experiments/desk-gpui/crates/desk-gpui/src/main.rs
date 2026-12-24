@@ -19421,7 +19421,7 @@ impl DeskApp {
                 })),
             },
         )
-        .on_key_down(cx.listener(Self::tab_from_target_bar));
+        .on_key_down(cx.listener(Self::tab_to_next_stop));
 
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
@@ -20163,8 +20163,7 @@ impl DeskApp {
                             on_apply_suggestion: None,
                             on_dismiss_suggestion: None,
                         },
-                    )
-                    .on_key_down(cx.listener(Self::tab_from_target_bar));
+                    );
                     if show_project_starters {
                         let active_target = self.current_draft_target_key(cx);
                         let problem_hint =
@@ -20911,6 +20910,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(Self::tab_to_next_stop))
             .child(tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
                 el.on_children_prepainted(project_home_starters::record_children(
                     probe,
