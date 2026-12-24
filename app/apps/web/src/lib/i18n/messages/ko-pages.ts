@@ -22,6 +22,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pauseTitle": "이 봇 멈추기",
   "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "멈추기",
+  "bots.stoppedRun":
+    "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.",
+  "bots.cancelStoppedRun": "실행 취소",
   "bots.group.settings": "그룹 설정",
   "bots.group.about": "{name} 그룹의 멤버와 대화 방식을 정해요.",
   "bots.group.members": "멤버 {count}",
