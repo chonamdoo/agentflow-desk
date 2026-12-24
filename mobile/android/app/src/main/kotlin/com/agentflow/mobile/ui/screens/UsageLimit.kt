@@ -33,12 +33,13 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.viewmodel.LimitStop
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import com.agentflow.mobile.viewmodel.resumesAfterLimit
@@ -62,8 +63,8 @@ data class UsageLimitUi(
     val onOpenSettings: () -> Unit,
 )
 
-internal fun usageLimitTitle(provider: String?): String {
-    val name = AccountFailoverProvider.fromWire(provider)?.displayName ?: provider?.trim().orEmpty()
+internal fun usageLimitTitle(providers: ProviderDirectory, provider: String?): String {
+    val name = provider?.trim()?.takeIf { it.isNotEmpty() }?.let { providers.nameOf(it) }.orEmpty()
     return if (name.isEmpty()) "사용 한도가 찼어요" else "$name 사용 한도가 찼어요"
 }
 
@@ -113,14 +114,15 @@ internal fun canStartWithAnotherAccount(
     accounts: AccountFailoverUiState,
     provider: String?,
     project: RegisteredProject?,
+    providers: ProviderDirectory = ProviderDirectory(),
 ): Boolean {
     if (project == null) return false
     val projectProvider = project.defaultProvider
-    val limited = AccountFailoverProvider.fromWire(provider) ?: return false
+    val limited = providers.idOf(provider) ?: return false
     val startsWithPick = if (projectProvider == null) {
         accounts.selectedNewChatAccounts.keys.all { it == limited }
     } else {
-        AccountFailoverProvider.fromWire(projectProvider) == limited
+        providers.idOf(projectProvider) == limited
     }
     return accounts.allowConversationAccountSwitch && startsWithPick &&
         accounts.slices.any { slice -> slice.provider == limited && slice.allAccounts.count { it.isVerified } > 1 }
@@ -163,7 +165,7 @@ internal fun UsageLimitCard(provider: String?, limit: UsageLimitUi, serverText: 
     var showText by rememberSaveable { mutableStateOf(false) }
     DsCard(modifier = Modifier.testTag("usage-limit-card")) {
         StatusPill("멈춤", StatusTone.NEEDS)
-        Text(usageLimitTitle(provider), style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+        Text(usageLimitTitle(LocalProviderDirectory.current, provider), style = MaterialTheme.typography.titleMedium, color = tokens.fg)
         Text(usageLimitBody(limit), style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
         if (serverText.isNotBlank()) {
             TextButton(
@@ -189,11 +191,12 @@ internal fun LimitNoticeDialog(
     hasCard: Boolean,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
+    providers: ProviderDirectory = LocalProviderDirectory.current,
 ) {
     val reset = usageLimitReset(nowMs, notice.resetsAtEpochMs, notice.resetsAt)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(usageLimitTitle(notice.provider)) },
+        title = { Text(usageLimitTitle(providers, notice.provider)) },
         text = {
             Text(
                 if (hasCard) "$reset 멈춘 대화를 열면 어떻게 이어지는지 볼 수 있어요." else reset,

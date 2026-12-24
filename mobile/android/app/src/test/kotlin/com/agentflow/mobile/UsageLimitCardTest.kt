@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
@@ -11,7 +12,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
@@ -20,10 +20,12 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.UsageLimitUi
@@ -73,25 +75,27 @@ class UsageLimitCardTest {
         DeskMappers.mapSessionDetail(SessionDetailResponseDto(items = items.toList()), "s-1").messages
 
     private fun show(messages: List<ProjectSessionMessage>, status: String = "idle", provider: String = "claude") = compose.setContent {
-        AgentFlowTheme {
-            ProjectSessionScreen(
-                state = ProjectSessionUiState(
-                    sessionId = "s-1",
-                    session = ProjectSessionSummary(sessionId = "s-1", projectId = "p", title = "대화", status = status, provider = provider),
-                    messages = messages.toImmutableList(),
-                ),
-                scope = MobileScope.MOBILE_STANDARD.wire,
-                estopActive = false,
-                hostMode = HostMode.NORMAL,
-                usageLimit = limit(),
-                onEditInput = {},
-                onSendMessage = {},
-                onLoadModels = { Result.success(emptyList()) },
-                onSelectModel = {},
-                onInterrupt = {},
-                onRetry = {},
-                onBack = {},
-            )
+        CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "s-1",
+                        session = ProjectSessionSummary(sessionId = "s-1", projectId = "p", title = "대화", status = status, provider = provider),
+                        messages = messages.toImmutableList(),
+                    ),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    usageLimit = limit(),
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onInterrupt = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
         }
     }
 
@@ -131,7 +135,7 @@ class UsageLimitCardTest {
 
     private fun account(id: String, state: String = "verified") = ProviderAccountItem(
         id = id,
-        provider = AccountFailoverProvider.CLAUDE,
+        provider = ProviderId("claude"),
         label = id,
         authMode = "subscription_cli",
         enabled = true,
@@ -141,7 +145,7 @@ class UsageLimitCardTest {
 
     private fun accounts(vararg items: ProviderAccountItem, allowed: Boolean = true) = AccountFailoverUiState(
         slices = persistentListOf(
-            ProviderFailoverSlice(AccountFailoverProvider.CLAUDE, availableAccounts = items.toList().toImmutableList()),
+            ProviderFailoverSlice(ProviderId("claude"), availableAccounts = items.toList().toImmutableList()),
         ),
         allowConversationAccountSwitch = allowed,
     )
@@ -160,7 +164,7 @@ class UsageLimitCardTest {
         assertFalse(canStartWithAnotherAccount(accounts(account("a"), account("b"), allowed = false), "claude", project("claude")))
         assertFalse(
             canStartWithAnotherAccount(
-                two.copy(selectedNewChatAccounts = persistentMapOf(AccountFailoverProvider.CODEX to "c")),
+                two.copy(selectedNewChatAccounts = persistentMapOf(ProviderId("codex") to "c")),
                 "claude",
                 project(null),
             ),
@@ -171,8 +175,9 @@ class UsageLimitCardTest {
 
     @Test
     fun everyRegisteredProviderIsNamedAndOffersItsOwnSecondAccount() {
-        AccountFailoverProvider.entries.forEach { provider ->
-            assertEquals("${provider.displayName} 사용 한도가 찼어요", usageLimitTitle(provider.wire))
+        testProviders.entries.forEach { entry ->
+            val provider = entry.id
+            assertEquals("${entry.displayName} 사용 한도가 찼어요", usageLimitTitle(testProviders, provider.wire))
             val two = AccountFailoverUiState(
                 slices = persistentListOf(
                     ProviderFailoverSlice(
@@ -185,7 +190,7 @@ class UsageLimitCardTest {
                 ),
                 allowConversationAccountSwitch = true,
             )
-            assertTrue(provider.wire, canStartWithAnotherAccount(two, provider.wire, project(provider.wire)))
+            assertTrue(provider.wire, canStartWithAnotherAccount(two, provider.wire, project(provider.wire), testProviders))
         }
     }
 
@@ -258,7 +263,7 @@ class UsageLimitCardTest {
         )
         assertEquals(at("2027-01-02T03:00:00Z"), notice.resetsAtEpochMs)
         assertEquals(null, notice.copy(resetsAt = "16:20").resetsAtEpochMs)
-        compose.setContent { AgentFlowTheme { LimitNoticeDialog(notice, now, hasCard = true, { opened += 1 }, {}) } }
+        compose.setContent { CompositionLocalProvider(LocalProviderDirectory provides testProviders) { AgentFlowTheme { LimitNoticeDialog(notice, now, hasCard = true, { opened += 1 }, {}) } } }
         compose.onNodeWithText("Codex 사용 한도가 찼어요").assertIsDisplayed()
         compose.onNodeWithText("에 다시 쓸 수 있어요.", substring = true).assertIsDisplayed()
         compose.onAllNodesWithTag("limit-modal-do-not-ask").assertCountEquals(0)
