@@ -659,7 +659,8 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if let Some(wi) = &request.session_work_items_mcp
-                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
+                    && (wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp())
                 {
                     append_codex_mcp_server_args(
                         &mut args,

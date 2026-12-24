@@ -2273,7 +2273,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
 
     fn is_session_work_items_mcp_permission(&self, params: &Value) -> bool {
         self.session_work_items_mcp.as_ref().is_some_and(|wi| {
-            (wi.is_report_only()
+            (wi.allowed_when_read_only()
                 || (self.tool_profile != ToolProfile::NoTools
                     && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
                 && self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
@@ -2418,7 +2418,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(wi) = &self.session_work_items_mcp
             && http_supported
-            && (wi.is_report_only()
+            && (wi.allowed_when_read_only()
                 || (self.tool_profile != ToolProfile::NoTools
                     && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
         {
@@ -4762,7 +4762,7 @@ where
             }
         }
         if let Some(wi) = request.plan.session_work_items_mcp.as_deref()
-            && (wi.is_report_only()
+            && (wi.allowed_when_read_only()
                 || (request.plan.tool_profile != ToolProfile::NoTools
                     && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject))
             && let Some(port) =

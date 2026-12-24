@@ -5692,6 +5692,7 @@ impl DeskDb {
         resolution: Option<&Value>,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<usize, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change(ids.iter().map(String::as_str))?;
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
         let current_status = current.map(str::to_string);
@@ -5745,6 +5746,7 @@ impl DeskDb {
         id: &str,
         allowed_project_ids: Option<&[String]>,
     ) -> Result<InboxItemRecord, DbError> {
+        crate::pm_swarm::work::refuse_direct_inbox_change([id])?;
         let iid = id.to_string();
         let now = now_iso();
         let allowed = crate::read::allowed_projects_param(allowed_project_ids);

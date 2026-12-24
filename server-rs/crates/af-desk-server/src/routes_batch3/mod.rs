@@ -28,6 +28,7 @@ pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub(crate) mod subagent_stop;
 pub mod voice;
+pub(crate) mod work_tasks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -153,6 +154,7 @@ pub struct Batch3State {
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
+    pub(crate) work_tasks: Arc<crate::orchestration::pm_work::WorkTasks>,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
@@ -192,6 +194,10 @@ impl Batch3State {
     /// Returns the process-wide orchestration runtime (fair scheduler, wake coalescer, fleet projector).
     pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
         &self.orchestration
+    }
+
+    pub(crate) fn work_tasks(&self) -> &Arc<crate::orchestration::pm_work::WorkTasks> {
+        &self.work_tasks
     }
 
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
