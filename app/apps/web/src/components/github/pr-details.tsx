@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useSession } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -115,6 +116,7 @@ export function PrDetailsView({
   prId: string;
   showSession?: boolean;
 }) {
+  const { lang } = useI18n();
   const client = useClient();
   const files = useOpenFiles();
   const {
@@ -252,7 +254,9 @@ export function PrDetailsView({
                     {r.state.replace("_", " ")}
                   </span>
                   {r.submittedAt && (
-                    <span className="ml-auto text-muted-foreground">{ago(r.submittedAt)}</span>
+                    <span className="ml-auto text-muted-foreground">
+                      {ago(r.submittedAt, lang)}
+                    </span>
                   )}
                 </div>
                 {r.body && <p className="mt-1 text-xs text-muted-foreground">{r.body}</p>}

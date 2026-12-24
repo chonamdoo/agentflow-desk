@@ -7,6 +7,8 @@ import { useI18n } from "./i18n";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
 
+export const COMPACTION_SETTINGS_ANCHOR = "compaction";
+
 const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
 
 /**
@@ -20,8 +22,8 @@ export const compactSupported = (
 
 /**
  * Why a session that supports compaction can't compact right now, or null when it can (the
- * server checks the same, and also refuses while messages wait in its queue). `checking`: the
- * project's checks are running after its last turn.
+ * server only refuses an archived session). `checking`: the project's checks are running after
+ * its last turn.
  */
 export function compactBlocked(
   session: Pick<Session, "status" | "resumeToken">,
