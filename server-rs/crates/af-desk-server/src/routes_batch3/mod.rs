@@ -1,5 +1,6 @@
 pub mod bot_approvals;
 pub mod bot_backups_onboarding;
+mod bot_binding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
 pub(crate) mod bot_local_import;

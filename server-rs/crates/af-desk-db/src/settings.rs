@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use af_protocol::policy::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -2424,6 +2425,26 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("auto") => Some("auto"),
         Some("full") => Some("full"),
         _ => None,
+    }
+}
+
+pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
+    AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .map(AutonomyLevel::as_str)
+}
+
+pub fn canonicalize_requested_autonomy(body: &mut Value) {
+    let requested = requested_autonomy(body);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match requested {
+        Some(level) => {
+            obj.insert("autonomy".to_string(), Value::String(level.to_string()));
+        }
+        None => {
+            obj.remove("autonomy");
+        }
     }
 }
 
