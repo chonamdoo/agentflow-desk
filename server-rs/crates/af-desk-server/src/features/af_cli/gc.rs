@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use http::StatusCode;
@@ -13,7 +12,6 @@ use super::cli::{
     ctx_publish_credential, invoke_af_with_options, is_uuidv7, non_empty_body_str,
     resolve_af_launch_for_probe,
 };
-use super::cli_capabilities::AfCliCapabilityProbe;
 use super::review::{kit_has_capability, resolve_start_project};
 use crate::capability::{Capability, FeatureSupport, Reason, unavailable_response};
 use crate::factory::af_port::parse_board_snapshot;
@@ -44,27 +42,8 @@ fn conflict(code: &'static str, message: impl Into<String>) -> Refusal {
 
 fn unknown(what: &str, why: impl std::fmt::Display) -> Refusal {
     conflict(
-        "workspace_unverified",
+        "cleanup_unverified",
         format!("{what} 확인하지 못해 워크트리를 지우지 않았습니다: {why}"),
-    )
-}
-
-pub(crate) async fn refuse_unconfirmed_core(
-    probe: &Arc<AfCliCapabilityProbe>,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Option<Response<Full<Bytes>>> {
-    probe.refresh().await;
-    probe
-        .cached_capabilities()
-        .is_some_and(|caps| caps.gc_run == FeatureSupport::ProbeFailed)
-        .then(|| refuse(unconfirmed_core(), csp_host, skip_csp))
-}
-
-fn unconfirmed_core() -> Refusal {
-    conflict(
-        "workspace_unverified",
-        "AgentFlow가 워크트리 정리를 지원하는지 확인하지 못해 지우지 않았습니다. 잠시 뒤 다시 눌러 주세요.",
     )
 }
 
@@ -113,19 +92,13 @@ pub(super) async fn handle(ctx: &Batch2Context<'_>, body: &Value) -> Response<Fu
     } else {
         FeatureSupport::Unsupported
     };
-    match supported {
-        FeatureSupport::Supported => {}
-        FeatureSupport::ProbeFailed => {
-            return refuse(unconfirmed_core(), ctx.csp_host, ctx.skip_csp);
-        }
-        FeatureSupport::Unsupported | FeatureSupport::MissingDependency => {
-            return unavailable_response(
-                Capability::AfGcRun,
-                Reason::MissingDependency,
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
+    if supported != FeatureSupport::Supported {
+        return unavailable_response(
+            Capability::AfGcRun,
+            Reason::MissingDependency,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
     }
     if let Err(refusal) = check(ctx, &root, &git_dir, run).await {
         return refuse(refusal, ctx.csp_host, ctx.skip_csp);
@@ -271,7 +244,7 @@ async fn check(
             format!("열린 PR #{number} 이 있어 워크트리를 지우지 않았습니다."),
         )),
         Ok(Some(Block::ClosedUnsaved(number))) => Err(conflict(
-            "workspace_unverified",
+            "cleanup_unverified",
             format!(
                 "병합 없이 닫힌 PR #{number} 의 커밋을 원격 브랜치에서 확인하지 못해 워크트리를 지우지 않았습니다."
             ),
