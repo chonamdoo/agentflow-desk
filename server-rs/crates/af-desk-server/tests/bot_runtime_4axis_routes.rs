@@ -1707,6 +1707,11 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{hidden}");
     assert_eq!(hidden["error"]["code"], "bot_not_found", "{hidden}");
+    assert!(
+        rig.listed_bots(&limited, "/api/bots/bot-free/approvals")
+            .await
+            .is_empty()
+    );
 
     for (bot, approval, status, by_bot, by_approval, text_status, text_code) in [
         (
