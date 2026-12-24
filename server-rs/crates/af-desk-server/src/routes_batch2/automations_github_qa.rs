@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb,
     validate_usage_budget, validate_usage_percent, validate_usage_price,
@@ -665,22 +665,38 @@ pub async fn handle(
             ));
         }
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
-        let writer = scope.clone();
-        let aliases = match run_db(ctx.db, move |db| writer.aliases_in(db)).await {
-            Ok(aliases) => aliases,
+        let write_dir = ctx.data_dir.to_path_buf();
+        let write_scope = scope.clone();
+        let state = std::sync::Arc::clone(ctx.state);
+        let written = run_db(ctx.db, move |db| {
+            let aliases = if write_scope.is_restricted() {
+                Registry::aliases(db)?
+            } else {
+                Registry::default()
+            };
+            let _held = crate::budget_store::one_save_at_a_time();
+            if write_scope.is_restricted() {
+                let mut stored = af_desk_db::settings::read_usage_settings_json(&write_dir);
+                if body["budgets"].is_null() {
+                    body["budgets"] = stored["budgets"].take();
+                } else {
+                    crate::mobile_project_scope::keep_hidden_budgets(
+                        &aliases,
+                        &write_scope,
+                        &stored,
+                        &mut body,
+                    );
+                }
+            }
+            let written = crate::budget_store::save_usage_settings(db, &state, &write_dir, &body);
+            Ok((aliases, written))
+        })
+        .await;
+        let (aliases, written) = match written {
+            Ok(done) => done,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        if scope.is_restricted() {
-            let mut stored = af_desk_db::settings::read_usage_settings_json(ctx.data_dir);
-            if body["budgets"].is_null() {
-                body["budgets"] = stored["budgets"].take();
-            } else {
-                crate::mobile_project_scope::keep_hidden_budgets(
-                    &aliases, &scope, &stored, &mut body,
-                );
-            }
-        }
-        if let Err(err) = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body) {
+        if let Err(err) = written {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "settings_write_failed",
@@ -865,7 +881,7 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 resolved
@@ -943,7 +959,7 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 Ok(public_triage_result(

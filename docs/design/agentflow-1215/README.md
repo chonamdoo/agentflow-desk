@@ -15,7 +15,7 @@
 ## 구현 순서
 
 1. 기존 공통 컴포넌트를 먼저 확인합니다. Web은 [ui](../../../app/apps/web/src/components/ui), Mac은 [ui_components](../../../experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs), Android는 [components](../../../mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components), iOS는 [AgentFlowDesignSystem](../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem)을 사용합니다.
-2. [최신 시안](../../../design/ui/agentflow/index.html)은 앱과 같은 토큰을 사용합니다. 프로젝트 목록은 `mountAgentSidebar`, 입력창은 `mountFinalComposer`, 후보는 `mountComposerCandidates`에서 수정합니다. [시안 전용 효과와 별칭](../../../design/tokens/preview.json)은 제품 토큰과 분리합니다.
+2. 새로 만들거나 크게 바꾸는 화면은 [Nara 시안](../nara/README.md)을 따릅니다. [지금 앱의 시안](../../../design/ui/agentflow/index.html)은 앱과 같은 토큰을 사용하며, 화면에 Nara 시안을 적용할 때까지 기준입니다. 프로젝트 목록은 `mountAgentSidebar`, 입력창은 `mountFinalComposer`, 후보는 `mountComposerCandidates`에서 수정합니다. [시안 전용 효과와 별칭](../../../design/tokens/preview.json)은 제품 토큰과 분리합니다.
 3. 토큰을 변경하면 저장소 루트에서 아래 명령으로 앱과 시안을 함께 갱신합니다. 생성된 파일은 직접 수정하지 않습니다.
 
 ```sh

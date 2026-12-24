@@ -9,6 +9,7 @@ use crate::write::append_event_on_conn;
 
 const READ: &str = "browser.read";
 const INTERACT: &str = "browser.interact";
+const SEEN_FIELD: &str = "expectedCapabilities";
 const KNOWN_CAPABILITIES: &[&str] = &[
     READ,
     INTERACT,
@@ -62,7 +63,10 @@ impl Switch {
     }
 }
 
-pub(crate) struct CapabilityList(BTreeMap<String, Map<String, Value>>);
+pub(crate) struct CapabilityList {
+    wanted: BTreeMap<String, Map<String, Value>>,
+    seen: Option<BTreeMap<String, Value>>,
+}
 
 fn invalid(code: &'static str, message: String) -> DbError {
     DbError::InvalidInput { code, message }
@@ -84,8 +88,49 @@ fn requested_scope(name: &str, entry: &Map<String, Value>) -> Result<Map<String,
     }
 }
 
+fn parse_seen_capabilities(input: &Value) -> Result<Option<BTreeMap<String, Value>>, DbError> {
+    let Some(raw) = input.get(SEEN_FIELD).filter(|raw| !raw.is_null()) else {
+        return Ok(None);
+    };
+    let malformed = || {
+        invalid(
+            "invalid_capability",
+            format!("{SEEN_FIELD} must be the capabilities list read from this bot"),
+        )
+    };
+    let mut seen = BTreeMap::new();
+    for entry in raw.as_array().ok_or_else(malformed)? {
+        let fields = entry
+            .as_object()
+            .filter(|fields| fields.len() == 2)
+            .ok_or_else(malformed)?;
+        let text = |name: &str| fields.get(name).and_then(Value::as_str);
+        let (Some(name), Some(scope)) = (text("capability"), text("scopeJson")) else {
+            return Err(malformed());
+        };
+        if seen
+            .insert(name.to_string(), comparable_scope(scope))
+            .is_some()
+        {
+            return Err(malformed());
+        }
+    }
+    Ok(Some(seen))
+}
+
+fn comparable_scope(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
 pub(crate) fn parse_capability_list(input: &Value) -> Result<Option<CapabilityList>, DbError> {
+    let seen = parse_seen_capabilities(input)?;
     let Some(raw) = input.get("capabilities").filter(|raw| !raw.is_null()) else {
+        if seen.is_some() {
+            return Err(invalid(
+                "invalid_capability",
+                format!("{SEEN_FIELD} needs capabilities"),
+            ));
+        }
         return Ok(None);
     };
     let entries = raw.as_array().ok_or_else(|| {
@@ -129,7 +174,7 @@ pub(crate) fn parse_capability_list(input: &Value) -> Result<Option<CapabilityLi
             format!("Capability '{INTERACT}' needs '{READ}'"),
         ));
     }
-    Ok(Some(CapabilityList(list)))
+    Ok(Some(CapabilityList { wanted: list, seen }))
 }
 
 fn stored_capabilities(
@@ -182,12 +227,25 @@ pub(crate) fn apply_capability_list_on_tx(
     list: &CapabilityList,
 ) -> Result<(), DbError> {
     let stored = stored_capabilities(tx, bot_id)?;
-    for (name, requested) in &list.0 {
+    if let Some(seen) = &list.seen {
+        let current: BTreeMap<String, Value> = shown_capabilities(&stored)
+            .map(|(name, raw)| (name.clone(), comparable_scope(raw)))
+            .collect();
+        if &current != seen {
+            return Err(DbError::Conflict {
+                code: "bot_capabilities_changed",
+                message:
+                    "The capabilities of this bot changed after they were read. Reload the bot and try again."
+                        .to_string(),
+            });
+        }
+    }
+    for (name, requested) in &list.wanted {
         if Switch::find(name).is_none() {
             check_other_capability(name, requested, stored.get(name))?;
         }
     }
-    let wanted = |switch: &Switch| list.0.contains_key(switch.capability);
+    let wanted = |switch: &Switch| list.wanted.contains_key(switch.capability);
     if SWITCHES
         .iter()
         .all(|switch| switch.is_on(&stored) == wanted(switch))
@@ -260,14 +318,20 @@ fn scope_to_turn_on(
     }
 }
 
+fn shown_capabilities(
+    stored: &BTreeMap<String, String>,
+) -> impl Iterator<Item = (&String, &String)> {
+    stored
+        .iter()
+        .filter(move |(name, _)| Switch::find(name).is_none_or(|switch| switch.is_on(stored)))
+}
+
 pub(crate) fn granted_capabilities_on_conn(
     conn: &Connection,
     bot_id: &str,
 ) -> Result<Vec<Value>, DbError> {
     let stored = stored_capabilities(conn, bot_id)?;
-    Ok(stored
-        .iter()
-        .filter(|(name, _)| Switch::find(name).is_none_or(|switch| switch.is_on(&stored)))
+    Ok(shown_capabilities(&stored)
         .map(|(name, raw)| json!({ "capability": name, "scopeJson": raw }))
         .collect())
 }
