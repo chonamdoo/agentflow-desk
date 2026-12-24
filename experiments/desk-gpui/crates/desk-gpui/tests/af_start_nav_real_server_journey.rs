@@ -30,6 +30,12 @@ use crate::icons::DeskAssets;
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings};
 
 const DISCOVERED_MODEL: &str = "claude-fable-5-2";
+const START_REFUSALS: &str = include_str!("../../../../../design/fixtures/af-start-refusals.json");
+const REFUSED_START: &str = "refused-start-";
+
+fn start_refusals() -> Vec<Value> {
+    serde_json::from_str(START_REFUSALS).expect("start refusal samples")
+}
 
 struct TempDirGuard(PathBuf);
 
@@ -70,6 +76,25 @@ fn write_synthetic_af_cli(
     let data_dir_str = data_dir.display().to_string();
     let repo_dir_str = repo_dir.display().to_string();
     let start_marker_str = start_marker.display().to_string();
+    let refusals_dir = bin_dir.join("start-refusals");
+    let refusals_dir_str = refusals_dir.display().to_string();
+    std::fs::create_dir_all(&refusals_dir).expect("create start refusals dir");
+    for (index, sample) in start_refusals().iter().enumerate() {
+        for (name, text) in [
+            (
+                "out",
+                sample["stdout"].as_str().expect("stdout").to_string(),
+            ),
+            (
+                "err",
+                sample["stderr"].as_str().expect("stderr").to_string(),
+            ),
+            ("code", sample["exitCode"].to_string()),
+        ] {
+            std::fs::write(refusals_dir.join(format!("{index}.{name}")), text)
+                .expect("write start refusal");
+        }
+    }
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = "state-root" ]; then
@@ -102,6 +127,14 @@ if [ "$1" = "start" ]; then
       done
       printf '{{"requested":"%s","origin":"%s","run":"run-%s"}}\n' "$request" "$origin" "$request"
       exit 0
+      ;;
+    *{REFUSED_START}*)
+      all="$*"
+      n="${{all##*{REFUSED_START}}}"
+      n="${{n%%[!0-9]*}}"
+      cat "{refusals_dir_str}/$n.out"
+      cat "{refusals_dir_str}/$n.err" >&2
+      exit "$(cat "{refusals_dir_str}/$n.code")"
       ;;
     *case-composition-invalid*)
       printf '{{"refused":"composition_invalid","message":"missing deliverable","errors":[{{"code":"missing_deliverable","stage":"implement","message":"missing deliverable"}}]}}\n'
@@ -654,6 +687,128 @@ fn trigger_rendered_click(
         handler(window, cx);
     })
     .unwrap_or_else(|err| panic!("invoke on_click handler for {element_id}: {err:?}"));
+}
+
+async fn submit_start_title(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &gpui::Entity<DeskApp>,
+    any_win: AnyWindowHandle,
+    probe: &LayoutProbe,
+    click_probe: &AfStartClickProbe,
+    title: &str,
+) {
+    app_entity
+        .update(cx, |app, cx| {
+            app.af_start_modal.update(cx, |modal, cx| {
+                let end = modal.state.title_composer.text().encode_utf16().count();
+                modal
+                    .state
+                    .title_composer
+                    .replace_text_in_range(Some(0..end), title);
+                assert_eq!(modal.state.title_composer.text(), title);
+                cx.notify();
+            })
+        })
+        .expect("write start title");
+    any_win
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .expect("draw start modal");
+    cx.update(|cx| trigger_rendered_click(any_win, probe, click_probe, "af-start-submit", cx))
+        .expect("submit start modal");
+}
+
+async fn verify_refused_starts(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &gpui::Entity<DeskApp>,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    any_win: AnyWindowHandle,
+    probe: &LayoutProbe,
+    click_probe: &AfStartClickProbe,
+) {
+    let started_notice = Some(("새 작업을 시작했습니다.".to_string(), false));
+    app_entity
+        .update(cx, |app, _| app.action_notice = None)
+        .expect("clear earlier notice");
+    ui_tx
+        .send(BackendMsg::OpenAfStartModal {
+            project_id: "proj-nav-1".into(),
+        })
+        .await
+        .expect("open start modal");
+    wait_for_ui(cx, "open start modal for refused starts", |cx| {
+        app_entity
+            .read_with(cx, |app, _| app.show_af_start_modal)
+            .unwrap()
+    })
+    .await;
+    app_entity
+        .update(cx, |app, cx| {
+            app.af_start_modal.update(cx, |modal, _| {
+                modal
+                    .state
+                    .select_provider(AfStartProviderChoice::Provider("codex".into()));
+            })
+        })
+        .expect("select provider");
+
+    for (index, sample) in start_refusals().iter().enumerate() {
+        let name = &sample["name"];
+        let raw = sample["stderr"].as_str().expect("stderr").trim();
+        let title = format!("{REFUSED_START}{index}");
+        submit_start_title(cx, app_entity, any_win, probe, click_probe, &title).await;
+        wait_for_ui(cx, &format!("answer to the refused start: {name}"), |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    !app.show_af_start_modal
+                        || app
+                            .af_start_modal
+                            .read(cx)
+                            .state
+                            .refusal_banner
+                            .as_ref()
+                            .is_some_and(|banner| banner.raw_detail.contains(raw))
+                })
+                .unwrap()
+        })
+        .await;
+        app_entity
+            .read_with(cx, |app, cx| {
+                assert!(
+                    app.show_af_start_modal,
+                    "a refused start closed the modal: {name}"
+                );
+                assert_ne!(app.action_notice, started_notice, "{name}");
+                let state = &app.af_start_modal.read(cx).state;
+                assert_eq!(state.title_composer.text(), title, "{name}");
+                let banner = state.refusal_banner.as_ref().expect("refusal banner");
+                match sample["shows"].as_str() {
+                    Some(text) => assert_eq!(banner.summary_ko, text, "{name}"),
+                    None => assert_eq!(banner.finding_summaries_ko, [raw], "{name}"),
+                }
+            })
+            .expect("read refused start");
+    }
+
+    submit_start_title(
+        cx,
+        app_entity,
+        any_win,
+        probe,
+        click_probe,
+        "journey-start-after-refusals",
+    )
+    .await;
+    wait_for_ui(cx, "a normal start after refusals closes the modal", |cx| {
+        app_entity
+            .read_with(cx, |app, _| !app.show_af_start_modal)
+            .unwrap()
+    })
+    .await;
+    app_entity
+        .read_with(cx, |app, _| {
+            assert_eq!(app.action_notice, started_notice);
+        })
+        .expect("read started notice");
 }
 
 async fn verify_start_modes(
@@ -1471,6 +1626,7 @@ pub fn run() {
                     .expect("verify Escape preserves prior Qa tab");
 
                 verify_start_modes(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe, &marker_path).await;
+                verify_refused_starts(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe).await;
                 verify_project_archive(cx, &app_entity, any_win, &runtime, &client, &oldest_archive).await;
                 restore_from_other_client(&base_url, token, &oldest_archive);
                 wait_for_ui(cx, "remote restore re-enables the displayed conversation", |cx| {

@@ -13,6 +13,7 @@ use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::af_port::AfInvokerPort;
+use af_desk_server::factory::deployment_port::DeploymentPort;
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::loop_task::{
     DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, DbInboxPort, FactoryLoopConfig,
@@ -2332,6 +2333,8 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/regression_deploy.rs"]
+mod regression_deploy;
 #[path = "support/regression_revert.rs"]
 mod regression_revert;
 #[path = "support/regression_watch.rs"]
@@ -3263,6 +3266,10 @@ impl GithubPort for EstopDuringGithubRead {
     ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
         self.stop_if_armed();
         self.inner.commit_runs(repo, sha, limit)
+    }
+
+    fn deployments(&self) -> &dyn DeploymentPort {
+        self.inner.deployments()
     }
 
     fn reverts(&self) -> &dyn RevertPort {

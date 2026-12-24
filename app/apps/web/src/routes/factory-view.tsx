@@ -12,6 +12,7 @@ import { EmptyState } from "@/components/common/bits";
 import { FactoryNotConnectedNotice } from "@/components/factory/factory-not-connected";
 import { StartThrottleNotice } from "@/components/factory/start-throttle-notice";
 import { WorkerRefusalNotice } from "@/components/factory/worker-refusal-notice";
+import { FactorySideChat } from "@/components/factory-view/factory-side-chat";
 import type { SceneChat } from "@/components/factory-view/floor/floor-scene";
 import { useChatColumn, useNow, useRoomy, useWide } from "@/components/factory-view/hooks";
 import { ItemSheet } from "@/components/factory-view/item-sheet";
@@ -308,6 +309,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               <QuickChat projectId={projectId} onCollapse={() => setChatOpen(false)} />
             </aside>
           )}
+          <FactorySideChat projectId={projectId} />
           {wide && !(chatColumn && (chatOpen || scene)) && (
             <button
               type="button"

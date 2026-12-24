@@ -1196,6 +1196,11 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     for f in ["-i", "--sandbox", "--enable"] {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
+    flags.extend(
+        cv.iter()
+            .filter(|v| v.starts_with("sandbox_mode="))
+            .map(|v| format!("-c={v}")),
+    );
     let bypass_flags = collect_dangerous_flags(args, CODEX_VALUE_FLAGS);
     let prompt = codex_prompt_text(args, std::io::stdin().lock())?;
     let rec = InvocationRecord {

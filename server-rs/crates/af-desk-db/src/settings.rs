@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use af_protocol::policy::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -504,6 +505,7 @@ pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
     "prFeedback",
     "conversationQuote",
     "approvedRecall",
+    "pmWorkTasks",
 ];
 pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
 pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
@@ -525,6 +527,7 @@ pub(crate) struct OptInSettingsPatchTouch {
     pub(crate) sessions_section_invalid: bool,
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
+    pub(crate) sessions_pm_work_tasks: bool,
     pub(crate) bots_section_invalid: bool,
     pub(crate) bots_memory_restore_review: bool,
     pub(crate) providers_section_invalid: bool,
@@ -547,6 +550,7 @@ impl OptInSettingsPatchTouch {
         self.sessions_section_invalid
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
+            || self.sessions_pm_work_tasks
             || self.providers_section_invalid
             || self.providers_multi_account_login
             || self.providers_agy_read_only_sandbox
@@ -570,6 +574,7 @@ pub(crate) fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatch
         Some(Value::Object(obj)) => {
             out.sessions_conversation_quote = obj.contains_key("conversationQuote");
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
+            out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
         }
         Some(_) => out.sessions_section_invalid = true,
     }
@@ -1644,11 +1649,25 @@ fn normalize_projects_in_place(settings: &mut Value) {
     }
 }
 
-fn validate_project_override_entry(pid: &str, entry: &Value) -> Result<(), DbError> {
+fn validate_project_override_entry(
+    pid: &str,
+    entry: &Value,
+    is_patch: bool,
+) -> Result<(), DbError> {
     if entry.is_null() {
         return Ok(());
     }
     let obj = require_settings_object(entry, &format!("projects.{pid}"))?;
+    if let Some(cc) = obj.get("completionChecks") {
+        if is_patch {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.completionChecks cannot be modified via PATCH /api/settings"
+            )));
+        }
+        if !cc.is_null() {
+            crate::completion_checks::validate_completion_checks_setting(pid, cc)?;
+        }
+    }
     if let Some(autonomy) = obj.get("autonomy")
         && !autonomy.is_null()
         && autonomy
@@ -1879,7 +1898,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(projects) = patch.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, true)?;
         }
     }
     Ok(())
@@ -2270,7 +2289,7 @@ pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> 
     if let Some(projects) = settings.get("projects") {
         let map = require_settings_object(projects, "projects")?;
         for (pid, entry) in map {
-            validate_project_override_entry(pid, entry)?;
+            validate_project_override_entry(pid, entry, false)?;
         }
     }
     crate::settings_contract::validate_merged_settings_contract(settings)
@@ -2420,6 +2439,26 @@ pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
         Some("auto") => Some("auto"),
         Some("full") => Some("full"),
         _ => None,
+    }
+}
+
+pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
+    AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .map(AutonomyLevel::as_str)
+}
+
+pub fn canonicalize_requested_autonomy(body: &mut Value) {
+    let requested = requested_autonomy(body);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match requested {
+        Some(level) => {
+            obj.insert("autonomy".to_string(), Value::String(level.to_string()));
+        }
+        None => {
+            obj.remove("autonomy");
+        }
     }
 }
 
@@ -5489,6 +5528,7 @@ mod tests {
             ("lsp", "directDownload"),
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("bots", "memoryRestoreReview"),
             ("providers", "multiAccountLogin"),
             ("providers", "claudeForceLivePreflight"),
@@ -5622,6 +5662,7 @@ mod tests {
             ("lsp", "directDownload"),
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("bots", "memoryRestoreReview"),
             ("providers", "multiAccountLogin"),
             ("providers", "agyReadOnlySandbox"),
@@ -5822,6 +5863,7 @@ mod tests {
         for (section, key) in [
             ("sessions", "conversationQuote"),
             ("sessions", "approvedRecall"),
+            ("sessions", "pmWorkTasks"),
             ("providers", "multiAccountLogin"),
             ("providers", "agyReadOnlySandbox"),
             ("providers", "claudeForceLivePreflight"),

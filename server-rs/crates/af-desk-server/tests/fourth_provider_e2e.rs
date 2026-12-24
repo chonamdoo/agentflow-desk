@@ -153,9 +153,10 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
 
     let storable: Vec<&str> = SupportedProvider::ALL
         .into_iter()
-        .filter_map(|provider| provider.provider_id().registration().bot_binding_harness)
+        .map(|provider| provider.provider_id().registration().bot_binding_harness)
         .collect();
-    assert_eq!(storable, ["claude-code", "codex", "agy"]);
+    assert_eq!(storable[..3], ["claude-code", "codex", "agy"]);
+    assert!(storable.contains(&NEW.id()), "{storable:?}");
     for accepted in &storable {
         let (status, body) = call(
             srv.port(),
@@ -184,7 +185,13 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
         );
     }
 
-    for rejected in ["claude", "antigravity", NEW.id()] {
+    for rejected in [
+        "claude",
+        "antigravity",
+        "synthetic-cli",
+        "never-registered",
+        "opencode",
+    ] {
         let (status, body) = call(
             srv.port(),
             Method::PUT,

@@ -35,6 +35,7 @@ use crate::capability::State;
 use crate::config::HostMode;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::is_valid_commit_sha;
+use crate::factory::health_port::{HealthPort, HttpsHealth};
 use crate::factory::ports::{
     AbortOutcome, AfPort, BoardCapacity, BoardRunEntry, BoardRunObservation, BoardSnapshot,
     CostAmount, DoneSha, FactoryClock, GithubPort, InboxNotice, InboxPort, InboxPrRef,
@@ -514,6 +515,8 @@ pub struct FactorySupervisor {
     utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     global_kill_switch: AtomicBool,
     post_merge_watch_open: AtomicBool,
+    health_port: Mutex<Arc<dyn HealthPort>>,
+    health_answers: Mutex<HashMap<String, (Timestamp, post_merge_watch::HealthAnswer)>>,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
     server_shutdown_rx: watch::Receiver<bool>,
@@ -551,6 +554,8 @@ impl FactorySupervisor {
             post_merge_watch_open: AtomicBool::new(
                 post_merge_watch::capability_state() == State::Available,
             ),
+            health_port: Mutex::new(Arc::new(HttpsHealth)),
+            health_answers: Mutex::new(HashMap::new()),
             viewer_login_cache: Mutex::new(None),
             local_shutdown_tx,
             server_shutdown_rx,
@@ -5266,6 +5271,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::factory::deployment_port::DeploymentPort;
     use crate::factory::ports::{
         AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
@@ -6353,6 +6359,10 @@ mod tests {
             self.inner.commit_runs(repo, sha, limit)
         }
 
+        fn deployments(&self) -> &dyn DeploymentPort {
+            self.inner.deployments()
+        }
+
         fn reverts(&self) -> &dyn RevertPort {
             self.inner.reverts()
         }
@@ -6830,6 +6840,10 @@ mod tests {
             _limit: usize,
         ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn deployments(&self) -> &dyn DeploymentPort {
+            unreachable!("this test watches no merge")
         }
 
         fn reverts(&self) -> &dyn RevertPort {

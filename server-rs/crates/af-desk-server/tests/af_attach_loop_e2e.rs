@@ -705,6 +705,7 @@ async fn invoker_spawn_af_supervised_reaps_its_child_when_the_audit_write_fails(
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("restore home");
@@ -865,6 +866,7 @@ async fn invoker_spawn_af_supervised_outlives_its_handle_and_logs_the_call() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect("spawn supervised af");
@@ -914,6 +916,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("non scope exec argv must be refused");
@@ -929,6 +932,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("scope exec without `--` must be refused");
@@ -957,6 +961,7 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         stdout: Stdio::null(),
         stderr: Stdio::null(),
         publish_credential: None,
+        project_ci_env: false,
     })
     .await
     .expect_err("spawn in a missing cwd must fail");
@@ -2444,6 +2449,95 @@ async fn attach_no_human_marker_and_first_input() {
         !log_raw.contains(&synthetic_secret),
         "attach log must redact secrets: {log_raw}"
     );
+
+    let _ = fs::remove_dir_all(&record_dir);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_worker_gets_ci_only_while_the_board_project_keeps_it_on() {
+    const PROBE: &str = "AF_ATTACH_CI_ENV_PROBE";
+    const NAME: &str = "attach_worker_gets_ci_only_while_the_board_project_keeps_it_on";
+    if std::env::var_os(PROBE).is_none() {
+        for server_ci in [Some("owner-value"), None] {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", NAME])
+                .env(PROBE, "1")
+                .env_remove("CI");
+            if let Some(value) = server_ci {
+                child.env("CI", value);
+            }
+            let out = child.output().expect("respawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "server CI {server_ci:?}: {stdout}"
+            );
+        }
+        return;
+    }
+    let record_dir = temp_root("ci-rec");
+    fs::create_dir_all(&record_dir).expect("create record dir");
+    let record = record_dir.join("ci.log");
+    let script = format!(
+        "printf '%s\\n' \"${{CI-__UNSET__}}\" >> \"{}\"\nexit 0",
+        record.display()
+    );
+    let mut fx = AttachFixture::start_with(
+        "ci",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        &script,
+        &script,
+    )
+    .await;
+    let board_path = fx.af.state.display().to_string();
+    let (status, body) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({ "id": "fake", "name": "Board Repo", "path": board_path }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["id"], "fake", "{body}");
+
+    let owner = std::env::var("CI").ok();
+    let cases = [
+        (
+            false,
+            owner.clone().unwrap_or_else(|| "__UNSET__".to_string()),
+        ),
+        (true, owner.unwrap_or_else(|| "true".to_string())),
+    ];
+    for (ci_on, expected) in cases {
+        let (status, body) = fx
+            .request(
+                Method::PATCH,
+                "/api/projects/fake",
+                json!({ "agentCiEnv": ci_on }),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+        let _ = fs::remove_file(&record);
+        let run = fx.start_fake_run(
+            if ci_on { "card:cion" } else { "card:cioff" },
+            Some(FAKE_HOST_ID),
+            "claude",
+            &["--permission-mode", "auto"],
+        );
+        let attach = fx.server().af_attach().expect("attach supervisor");
+        let report = attach.tick_once().await;
+        assert!(report.attached_runs.contains(&run), "{report:?}");
+        wait_until_async("ci worker finishes", || {
+            fx.af.board_run(&run)["turns"] == 1 && attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let recorded = fs::read_to_string(&record).expect("read worker record");
+        assert_eq!(recorded.trim(), expected, "agentCiEnv={ci_on}");
+    }
 
     let _ = fs::remove_dir_all(&record_dir);
     fx.shutdown_server().await;
