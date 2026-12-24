@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -156,7 +159,11 @@ class ChatStartShellTest {
         composeRule.onNodeWithTag("home-project-target-picker").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("프로젝트 바꾸기").assertIsDisplayed()
-        composeRule.onNode(hasText(project) and hasText("대화", substring = true) and isSelectable()).performClick()
+        composeRule.onNode(hasText(project) and hasText("대화", substring = true) and isSelectable()).pressInSheet()
+    }
+
+    private fun SemanticsNodeInteraction.pressInSheet() {
+        assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
     }
 
     @Test
@@ -269,7 +276,7 @@ class ChatStartShellTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText(WAITS_FOR_SEND).assertIsDisplayed()
         composeRule.onNodeWithTag("project-target-all").assertIsNotEnabled()
-        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).performClick()
+        composeRule.onNode(hasText("Alpha") and hasText("대화", substring = true) and isSelectable()).pressInSheet()
         awaitChat("Alpha", "Alpha 최근 대화")
     }
 
