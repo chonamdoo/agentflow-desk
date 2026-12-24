@@ -54,6 +54,7 @@ const PROJECT = "p-storefront";
 const SIDE = "s-side-followup";
 const QUESTION = "마감일은?";
 
+const histories: ReturnType<typeof createBrowserHistory>[] = [];
 const day = (hour: number) => new Date(Date.UTC(2026, 11, 23, hour)).toISOString();
 
 function sideChat(parent: Session, id: string, init: Partial<Session> = {}): Session {
@@ -186,6 +187,7 @@ afterEach(() => {
   toast.mockReset();
   act(() => useUiStore.getState().setPaletteOpen(false));
   useTranscriptsStore.setState({ byId: {} });
+  for (const history of histories.splice(0)) history.destroy();
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
 });
@@ -339,9 +341,11 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
       );
     },
   });
+  const history = createBrowserHistory();
+  histories.push(history);
   const router = createRouter({
     routeTree: root.addChildren([shell.addChildren([session, project]), factory]),
-    history: createBrowserHistory(),
+    history,
   });
   const view = render(
     <ClientProvider client={client}>

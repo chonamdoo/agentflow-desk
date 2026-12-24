@@ -26,7 +26,7 @@ import {
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
-import { useSideChatEntry } from "@/lib/side-chat";
+import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -370,6 +370,7 @@ export function SessionComposer({
     !!missingContext ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
   const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
@@ -567,10 +568,13 @@ export function SessionComposer({
       inFlightSendSessionsRef.current.add(targetSessionId);
       const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
       setSideChatPending(true);
+      const askedFrom = window.location.pathname;
       void client
         .startSideChat(targetSessionId, parsed.question ? { question: parsed.question } : {})
         .then((res) => {
-          if (epoch === getComposerDraftAuthEpoch()) openSideChat(targetSessionId, res.sessionId);
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          const show = window.location.pathname === askedFrom ? goToSideChat : openSideChat;
+          show(targetSessionId, res.sessionId);
         })
         .catch((e: Error) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;

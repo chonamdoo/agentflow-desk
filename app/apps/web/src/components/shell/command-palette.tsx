@@ -46,6 +46,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
@@ -210,6 +211,7 @@ export function CommandPalette() {
     : SETTINGS.filter((section) => section !== "utility");
   const navigate = useNavigate();
   const layout = useLayoutStore();
+  const togglePanel = useToggleRightPanel();
   const toggleTheme = useThemeStore((s) => s.toggle);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
@@ -426,7 +428,7 @@ export function CommandPalette() {
               icon={<PanelRight />}
               label={t("palette.toggleRightPanel")}
               keys="rightPanel"
-              onSelect={run(() => layout.toggleRight())}
+              onSelect={run(() => togglePanel())}
             />
             <Row
               icon={<Moon />}

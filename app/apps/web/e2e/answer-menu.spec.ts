@@ -245,6 +245,41 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await past.first().click();
     await expect(page).toHaveURL(new RegExp(`/sessions/${pm.id}$`));
     await expect(side).toBeVisible();
+
+    const { sessionId: quiet } = await api("POST", `/sessions/${pm.id}/side-chat`, {});
+    await api("PATCH", `/sessions/${quiet}`, { title: "이름만 바꾼 대화" });
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    await openAnswerMenu();
+    await page.getByRole("menuitem", { name: "모두 보기" }).click();
+    await expect.poll(() => listed.count()).toBeGreaterThan(12);
+    await expect(page.getByRole("menuitem", { name: /이름만 바꾼 대화/ })).toHaveCount(0);
+
+    const closedNote = page.getByText("물어본 내용은 이 대화의 기록에 남아요.");
+    await past.first().click();
+    await expect(side).toBeVisible();
+    await page.getByRole("button", { name: "Close panel" }).click();
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.getByRole("button", { name: "다시 열기", exact: true }).click();
+    await expect(side).toBeVisible();
+    await expect(closedNote).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("dialog").getByTestId("side-chat-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(side).toHaveCount(0);
+    await expect(closedNote).toBeVisible();
+    await page.screenshot({ path: info.outputPath("side-closed-narrow.png") });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    for (const path of [`/projects/${project.id}`, `/projects/${project.id}/factory/view`]) {
+      await page.goto(`${server.url}${path}`);
+      await expect(page.getByText("정원에서 신청한 사람 수를 빼요.").first()).toBeVisible();
+      const ask = page.getByRole("combobox", { name: "메시지" });
+      await ask.fill("/btw 남은 일은?");
+      await ask.press("Enter");
+      await expect(page).toHaveURL(new RegExp(`/sessions/${pm.id}$`));
+      await expect(side).toBeVisible();
+    }
   } finally {
     if (existsSync(join(bin, "calls")))
       appendFileSync(info.outputPath("calls.txt"), readFileSync(join(bin, "calls")));

@@ -20,6 +20,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import {
@@ -127,6 +128,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  const togglePanel = useToggleRightPanel();
   useEffect(() => {
     layout.setActiveRightSessionId(sessionId ?? null);
     layout.setShellSessionId(sessionId ?? null);
@@ -253,10 +255,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
         </main>
 
         {panel && useSheetPanel && (
-          <Sheet
-            open={layout.rightSheetOpen}
-            onOpenChange={(open) => layout.toggleRight(open, panel)}
-          >
+          <Sheet open={layout.rightSheetOpen} onOpenChange={(open) => togglePanel(open, panel)}>
             <SheetContent
               side="right"
               showCloseButton={false}
