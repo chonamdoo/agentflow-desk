@@ -241,6 +241,43 @@ describe("usage limit card", () => {
     expect(live.send).not.toHaveBeenCalled();
   });
 
+  it("offers no account of a provider whose accounts the server cannot verify", () => {
+    live.multiAccount = false;
+    live.provider = "agy";
+    const unverifiable = {
+      provider: "agy",
+      verificationState: "unverified",
+      identitySource: "none",
+    };
+    live.accounts = [
+      account("a1", "계정 1", limited(), unverifiable),
+      account("a2", "계정 2", {}, unverifiable),
+    ];
+    useSessionLimitsStore
+      .getState()
+      .record(
+        { ...reached(null), provider: "agy" },
+        { autoRetry: true, turnId: "t1", sessionAccountId: "a1" },
+      );
+    show();
+    expect(screen.getByText("AGY · 계정 1의 5시간 한도가 찼어요")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "이 대화에서 쓸 계정" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "이 계정으로 바꾸기" })).toBeNull();
+    expect(screen.getByRole("button", { name: "다시 시도하기" })).toBeTruthy();
+  });
+
+  it("works for a local model without accounts or limits", () => {
+    live.multiAccount = false;
+    live.provider = "local-llm";
+    live.accountId = null;
+    live.accounts = [];
+    show();
+    expect(screen.getByText("local-llm의 사용 한도가 찼어요")).toBeTruthy();
+    expect(outlook()).toBe("언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.");
+    expect(screen.queryByRole("button", { name: "이 계정으로 바꾸기" })).toBeNull();
+    expect(screen.getByRole("button", { name: "다시 시도하기" })).toBeTruthy();
+  });
+
   it("has no start button without another account, in a role chat that would lose its role, or on an earlier turn", () => {
     const start = () => screen.queryByRole("button", { name: "새 대화 시작하기" });
     const all = live.accounts;

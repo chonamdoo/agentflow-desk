@@ -1,11 +1,15 @@
 import type { AfProjectState, Snapshot } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfCardList } from "@/components/af/af-card-list";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { ProjectPage } from "@/routes/project";
 import { renderWithClient } from "./utils";
 
+const BEST_EFFORT_TEXT =
+  "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
+const ABORTING_SLOW_TEXT = "남은 프로세스가 있을 수 있다. 확인하는 법";
 const CLI_OK = { code: 0, stdout: "", stderr: "", timedOut: false };
 
 async function buildSnapshot(
@@ -101,5 +105,86 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     fireEvent.click(retry);
     await waitFor(() => expect(timer.textContent).toBe("Recovery timer: Off"));
     expect(checks).toEqual([project.id, project.id, project.id]);
+  });
+
+  it("best-effort-notice-after-cancel", async () => {
+    const gradeCSnapshot = await buildSnapshot("proj-c", {
+      id: "proj-c",
+      path: "/repos/proj-c",
+      scope: { grade: "C", containment: "none", root: null },
+      recovery: { timer: false },
+      cards: [
+        { key: "card:c1", origin: "card:c1", run: "run-1", card_state: "WORKING" },
+        { key: "card:c2", origin: "card:c2", run: "run-2", card_state: "WORKING" },
+      ],
+      runs: [],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(gradeCSnapshot);
+        if (url.endsWith("/api/af/abort")) {
+          return Response.json({
+            code: 0,
+            stdout: JSON.stringify({ accepted: true, guarantee: "best_effort" }),
+            stderr: "",
+            timedOut: false,
+          });
+        }
+        return Response.json(CLI_OK);
+      }),
+    );
+
+    renderWithClient(<AfCardList projectId="proj-c" />, createHttpClient("http://desk"));
+
+    expect(screen.queryByTestId("af-best-effort-notice")).toBeNull();
+
+    const card1 = within(await screen.findByTestId("af-card-card:c1"));
+    fireEvent.click(card1.getByTestId("af-action-abort"));
+
+    const firstNotice = await screen.findByTestId("af-best-effort-notice");
+    expect(firstNotice.textContent).toContain(BEST_EFFORT_TEXT);
+
+    fireEvent.click(within(firstNotice).getByTestId("af-best-effort-dismiss"));
+    await waitFor(() => expect(screen.queryByTestId("af-best-effort-notice")).toBeNull());
+
+    const card2 = within(screen.getByTestId("af-card-card:c2"));
+    fireEvent.click(card2.getByTestId("af-action-abort"));
+
+    const secondNotice = await screen.findByTestId("af-best-effort-notice");
+    expect(secondNotice.textContent).toContain(BEST_EFFORT_TEXT);
+  });
+
+  it("shows remaining process check guidance when ABORTING exceeds 30s", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-11-23T12:00:00.000Z"));
+
+    const abortingSnapshot = await buildSnapshot("proj-abort", {
+      id: "proj-abort",
+      path: "/repos/proj-abort",
+      scope: { grade: "C", containment: "none", root: null },
+      recovery: { timer: false },
+      cards: [{ key: "card:ab1", origin: "card:ab1", run: "run-ab1", card_state: "ABORTING" }],
+      runs: [{ run: "run-ab1", card_state: "ABORTING" }],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(abortingSnapshot);
+        return Response.json(CLI_OK);
+      }),
+    );
+
+    renderWithClient(<AfCardList projectId="proj-abort" />, createHttpClient("http://desk"));
+
+    await screen.findByTestId("af-card-card:ab1");
+    expect(screen.queryByText(ABORTING_SLOW_TEXT)).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(screen.queryByText(ABORTING_SLOW_TEXT)).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const slowNotice = await screen.findByTestId("af-aborting-slow-notice");
+    expect(slowNotice.textContent).toContain(ABORTING_SLOW_TEXT);
   });
 });

@@ -1,16 +1,20 @@
-import type {
-  AutonomyLevel,
-  ForkKind,
-  ProviderInfo,
-  Session,
-  Settings,
-  Snapshot,
+import {
+  type AutonomyLevel,
+  type ForkKind,
+  type Project,
+  ProviderCapabilities,
+  type ProviderInfo,
+  type Session,
+  type Settings,
+  type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ProjectGithub } from "@/components/github/project-github";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { createMockClient } from "@/lib/api/mock";
+import { projects as fixtureProjects, providers as known } from "@/lib/api/mock/fixtures/world";
 import { applyLevels } from "@/lib/apply-level";
 import { planLevelChanges } from "@/lib/project-permissions";
 import { snapshotKey } from "@/lib/queries";
@@ -90,6 +94,45 @@ describe("the owner's permission limit", () => {
     fireEvent.click(within(cards).getByRole("button", { name: /^Full/ }));
     await waitFor(() =>
       expect(client.updateSettings).toHaveBeenLastCalledWith({ autonomy: { default: "full" } }),
+    );
+  });
+});
+
+const unheardOf: ProviderInfo = {
+  id: "acme",
+  displayName: "Acme local",
+  capabilities: ProviderCapabilities.parse({}),
+  models: [],
+};
+
+describe.each([...known, unheardOf])("on $id", (provider) => {
+  const note = "Lowered to Supervised when it runs.";
+
+  it("starts work on an issue with the level that was picked", async () => {
+    const client = await setup("supervised", [], "full", provider);
+    const startSession = vi.fn(async () => ({ status: "skipped" as const }));
+    client.startSession = startSession;
+    const project = fixtureProjects.find((p) => p.id === "p-storefront") as Project;
+    const { issues } = await client.github.issues(project.id, "open");
+    const issue = issues.find((i) => i.sessionIds.length === 0);
+    renderWithClient(<ProjectGithub project={project} />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId(`issue-start-${issue?.number}`));
+    const levels = await screen.findByTestId<HTMLSelectElement>("issue-start-permission");
+    await waitFor(() =>
+      expect(Array.from(levels.options).map((o) => o.value)).toEqual([
+        ...(provider.capabilities.readOnly ? ["read_only"] : []),
+        "supervised",
+        "auto",
+        "full",
+      ]),
+    );
+    fireEvent.change(levels, { target: { value: "full" } });
+    expect(levels.selectedOptions[0]?.textContent).toContain(note);
+    fireEvent.click(screen.getByTestId("issue-start-confirm"));
+    await waitFor(() =>
+      expect(startSession).toHaveBeenCalledWith(
+        expect.objectContaining({ autonomy: "full", provider: provider.id }),
+      ),
     );
   });
 });

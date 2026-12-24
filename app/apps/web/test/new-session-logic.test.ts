@@ -118,6 +118,14 @@ describe("resolveDraftChoice (the New session draft's defaults)", () => {
       effort: null,
     });
   });
+
+  it("takes the autonomy picked, else the project's, else the Settings default", () => {
+    const autonomy = (c: DraftChoice, d: DraftDefaults) => resolveDraftChoice(c, d).autonomy;
+    expect(autonomy(choice(), defaults({ defaultAutonomy: "supervised" }))).toBe("supervised");
+    const project = projectWith({ autonomy: "full" });
+    expect(autonomy(choice(), defaults({ project }))).toBe("full");
+    expect(autonomy(choice({ autonomy: "read_only" }), defaults({ project }))).toBe("read_only");
+  });
 });
 
 describe("buildStartRequest", () => {

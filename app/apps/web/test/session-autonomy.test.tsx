@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionOptions } from "@/components/composer/session-options";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { renderWithClient } from "./utils";
 
 const toast = vi.hoisted(() =>
@@ -26,6 +26,10 @@ const agent = (over: Partial<Session> = {}): Session =>
   });
 
 /** The session as the app renders it: read from the snapshot, which a PATCH updates. */
+function FromSnapshot({ id }: { id: string }) {
+  const session = useSnapshotData((s) => s.sessions.find((x) => x.id === id), undefined);
+  return session ? <SessionOptions session={session} running /> : null;
+}
 
 async function pickAutonomy(label: string) {
   const trigger = screen.getByRole("button", { name: "Permissions" });
@@ -34,6 +38,31 @@ async function pickAutonomy(label: string) {
 }
 
 describe("SessionOptions autonomy (§11.2)", () => {
+  it("shows the server's level and saves a change with PATCH", async () => {
+    const client = createMockClient();
+    const updateSession = vi.spyOn(client, "updateSession");
+    await client.updateSession("s-checkout", { autonomy: "auto" });
+    updateSession.mockClear();
+    renderWithClient(<FromSnapshot id="s-checkout" />, client);
+    const trigger = await screen.findByRole("button", { name: "Permissions" });
+    expect(trigger.textContent).toContain("Auto");
+
+    toast.success.mockClear();
+    await pickAutonomy("Full");
+    await waitFor(() =>
+      expect(updateSession).toHaveBeenCalledWith("s-checkout", { autonomy: "full" }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Permissions: Full", {
+        id: "session-options-s-checkout",
+        description: "Applies from the next tool call.",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Permissions" }).textContent).toContain("Full"),
+    );
+  });
+
   it("says a running Codex turn keeps its level until the next turn", async () => {
     const client = createMockClient();
     const { queryClient } = renderWithClient(

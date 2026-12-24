@@ -9,7 +9,12 @@ import type { CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { projects } from "@/lib/api/mock/fixtures/world";
-import { canAskForPullRequest, latestUserMessage, OPEN_PR_PROMPT } from "@/lib/pull-request";
+import {
+  canAskForPullRequest,
+  latestUserMessage,
+  OPEN_PR_PROMPT,
+  pullRequestOffer,
+} from "@/lib/pull-request";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { usePrRequestsStore } from "@/stores/pr-requests";
 import { renderWithClient } from "./utils";
@@ -53,6 +58,40 @@ describe("canAskForPullRequest", () => {
 });
 
 describe("pullRequestOffer", () => {
+  const offer = (over: Partial<Parameters<typeof pullRequestOffer>[0]> = {}) =>
+    pullRequestOffer({
+      session,
+      project: github,
+      pr: null,
+      connected: true,
+      queue: [],
+      latest: null,
+      asked: undefined,
+      ...over,
+    });
+  const queued = (text: string): QueuedMessage => ({
+    id: "q-1",
+    sessionId: session.id,
+    input: { text, attachments: [] },
+    from: "user",
+    createdAt: session.createdAt,
+  });
+
+  it("says requested, not Open PR, while the request is queued behind the running turn", () => {
+    expect(offer({ queue: [queued("Fix the typo"), queued(OPEN_PR_PROMPT)] })).toEqual({
+      canAsk: false,
+      requested: "queued",
+      pr: null,
+    });
+  });
+
+  it("says requested while the turn that carries it runs, and offers again once it ended", () => {
+    const latest = { id: "u-2", asksForPr: true, running: true };
+    expect(offer({ latest })).toEqual({ canAsk: false, requested: "sent", pr: null });
+    expect(offer({ latest: { ...latest, running: false } }).canAsk).toBe(true);
+    expect(offer({ latest: { ...latest, asksForPr: false } }).canAsk).toBe(true);
+  });
+
   it("reads the root thread's latest user message and its turn from the transcript", () => {
     const t = emptyTranscript(session.id);
     t.rootThreadId = "th-root";
@@ -125,6 +164,19 @@ describe("Issue / PR tab: Open pull request", () => {
     return { sendMessage };
   }
 
+  it("asks the session's agent to open a pull request, queued behind a running turn", async () => {
+    const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
+    const { sendMessage } = renderPanel(session);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Open pull request/ }));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: OPEN_PR_PROMPT }, "queue");
+    await waitFor(() =>
+      expect(success).toHaveBeenCalledWith("Asked the agent to open a pull request"),
+    );
+    success.mockRestore();
+  });
+
   it("asks only once: a second press before GitHub reports the PR sends nothing more", async () => {
     const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
     const { sendMessage } = renderPanel(session);
@@ -161,5 +213,22 @@ describe("Issue / PR tab: Open pull request", () => {
     expect(screen.queryByRole("button", { name: /^Open PR$|Open pull request/ })).toBeNull();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     success.mockRestore();
+  });
+
+  it("says the request is queued behind the running turn, also after a reload", async () => {
+    const { sendMessage } = renderPanel(session, [
+      {
+        id: "q-pr",
+        sessionId: session.id,
+        input: { text: OPEN_PR_PROMPT, attachments: [] },
+        from: "user",
+        createdAt: session.createdAt,
+      },
+    ]);
+    expect(await screen.findByText(/queued behind the running turn/)).toBeTruthy();
+    const requested = screen.getByRole("button", { name: /PR requested/ });
+    expect((requested as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /Open pull request/ })).toBeNull();
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 });
