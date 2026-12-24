@@ -190,7 +190,7 @@ export function SwarmApproval({
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
       return orchestration.decideBatch(scopeProjectId, batchId, planSha, action);
     },
-    onSuccess: (result, { action }) => {
+    onSuccess: (result, { action, scopeProjectId }) => {
       if (result.dispatchError) {
         toast.error(
           result.dispatchError.message,
@@ -204,8 +204,16 @@ export function SwarmApproval({
         );
         return;
       }
-      if (action === "reject") toast.success(t("role.swarmRejected"));
-      else if (!work.ownerId) {
+      if (action === "reject") {
+        toast.success(t("role.swarmRejected"));
+        if (work.ownerId) {
+          orchestration
+            .send("pm", scopeProjectId, { text: t("work.planSingleRequest") }, "queue")
+            .catch((error: Error) =>
+              toast.error(t("work.planSingleError"), { description: error.message }),
+            );
+        }
+      } else if (!work.ownerId) {
         toast.info(
           t("role.swarmStarted", { count: result.slices.filter((s) => s.afRunId).length }),
         );
