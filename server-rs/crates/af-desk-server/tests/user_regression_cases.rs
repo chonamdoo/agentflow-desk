@@ -599,8 +599,14 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
         })
     );
     assert_eq!(history["files"].as_array().unwrap().len(), 2);
-    assert_eq!(history["files"][0]["patch"], first["files"][1]["patch"]);
-    assert_eq!(history["files"][1]["patch"], second["files"][0]["patch"]);
+    let served = |record: &Value| {
+        format!(
+            "diff --git a/shared.txt b/shared.txt\n--- a/shared.txt\n+++ b/shared.txt\n{}",
+            record["patch"].as_str().unwrap()
+        )
+    };
+    assert_eq!(history["files"][0]["patch"], served(&first["files"][1]));
+    assert_eq!(history["files"][1]["patch"], served(&second["files"][0]));
     for (turn, evidence, index) in [(&t2, &second, 0), (&t1, &first, 1)] {
         let (status, body) = request_turn_diff(server.port(), &session.id, turn).await;
         assert_eq!(status, StatusCode::OK);
@@ -609,7 +615,7 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
         assert_eq!(
             body["files"],
             json!([{
-                "path":"shared.txt", "change":"modify", "patch":evidence["files"][index]["patch"],
+                "path":"shared.txt", "change":"modify", "patch":served(&evidence["files"][index]),
                 "additions":1, "deletions":1, "binary":false
             }])
         );
@@ -647,7 +653,9 @@ async fn turn_diff_without_a_workdir_distinguishes_missing_evidence_from_missing
     assert_eq!(
         body["files"],
         json!([{
-            "path":"empty", "change":"add", "patch":"", "additions":0, "deletions":0, "binary":false
+            "path":"empty", "change":"add",
+            "patch":"diff --git a/empty b/empty\n--- /dev/null\n+++ b/empty",
+            "additions":0, "deletions":0, "binary":false
         }])
     );
     let (status, body) = request_turn_diff(server.port(), &session.id, &legacy).await;
