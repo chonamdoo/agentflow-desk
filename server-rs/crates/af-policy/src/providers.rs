@@ -121,7 +121,7 @@ pub enum AllowlistEnrollment {
 pub struct ProviderRegistration {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
-    pub bot_binding_harness: Option<&'static str>,
+    pub bot_binding_harness: &'static str,
     pub display_name: &'static str,
     pub allowlist_enrollment: AllowlistEnrollment,
     pub managed_local_cli: bool,
@@ -170,7 +170,7 @@ provider_registry! {
     Claude => ProviderRegistration {
         id: "claude",
         aliases: &["claude-code"],
-        bot_binding_harness: Some("claude-code"),
+        bot_binding_harness: "claude-code",
         display_name: "Claude",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
@@ -213,7 +213,7 @@ provider_registry! {
     Codex => ProviderRegistration {
         id: "codex",
         aliases: &[],
-        bot_binding_harness: Some("codex"),
+        bot_binding_harness: "codex",
         display_name: "Codex",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
@@ -231,7 +231,7 @@ provider_registry! {
     Agy => ProviderRegistration {
         id: "agy",
         aliases: &["antigravity"],
-        bot_binding_harness: Some("agy"),
+        bot_binding_harness: "agy",
         display_name: "Antigravity",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
@@ -250,7 +250,7 @@ provider_registry! {
     Synthetic => ProviderRegistration {
         id: "synthetic",
         aliases: &["synthetic-cli"],
-        bot_binding_harness: None,
+        bot_binding_harness: "synthetic",
         display_name: "Synthetic",
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
         managed_local_cli: true,
@@ -269,7 +269,7 @@ provider_registry! {
     SyntheticLocal => ProviderRegistration {
         id: "synthetic-local",
         aliases: &[],
-        bot_binding_harness: None,
+        bot_binding_harness: "synthetic-local",
         display_name: "Synthetic Local",
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
         managed_local_cli: false,
@@ -654,10 +654,13 @@ mod tests {
                 assert_eq!(canonical_provider_id(raw), registration.id, "{raw}");
                 assert_eq!(crate::normalize_provider_key(raw), registration.id, "{raw}");
             }
-            if let Some(harness) = registration.bot_binding_harness {
-                assert!(registration.matches(harness), "{harness}");
-                assert_eq!(ProviderId::resolve(harness), Some(provider), "{harness}");
-            }
+            let harness = registration.bot_binding_harness;
+            assert!(registration.matches(harness), "{harness}");
+            assert_eq!(ProviderId::resolve(harness), Some(provider), "{harness}");
+            assert!(
+                harness == registration.id || harness == "claude-code",
+                "{harness}: clients send the id of a new provider as its binding name"
+            );
         }
         for retired in RETIRED_PROVIDERS {
             assert_eq!(ProviderId::resolve(retired.id), None);
