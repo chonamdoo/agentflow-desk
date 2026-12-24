@@ -2,55 +2,6 @@
   "id": "digest-id",
   "projectId": "project-id",
   "day": "2026-12-23",
-  "shipped": [
-    {
-      "itemId": "fi-m",
-      "title": "완료 글",
-      "pr": {
-        "number": 12,
-        "url": "https://github.com/o/r/pull/12",
-        "state": "merged"
-      },
-      "reverted": false
-    }
-  ],
-  "rejected": [
-    {
-      "itemId": "fi-r",
-      "title": "거절 글",
-      "stage": "rejected",
-      "reason": "dismissed"
-    },
-    {
-      "itemId": "fi-f",
-      "title": "실패 글",
-      "stage": "failed",
-      "reason": null
-    }
-  ],
-  "waiting": [
-    {
-      "itemId": "fi-a",
-      "title": "첫 대기 글",
-      "stage": "queued",
-      "inboxItemId": null
-    },
-    {
-      "itemId": "fi-b",
-      "title": "둘째 대기 글",
-      "stage": "candidate",
-      "inboxItemId": null
-    }
-  ],
-  "totalItems": 5,
-  "text": "Factory digest (2026-12-23): 1 shipped, 2 rejected, 2 waiting",
-  "createdAt": "2026-12-23T00:00:00+00:00",
-  "spend": null,
-  "decisions": null,
-  "handled": null,
-  "spotChecks": null,
-  "lessons": null,
-  "followUps": null,
   "digest": {
     "id": "digest-id",
     "projectId": "project-id",
@@ -58,51 +9,36 @@
     "shipped": [
       {
         "itemId": "fi-m",
-        "title": "완료 글",
-        "pr": {
-          "number": 12,
-          "url": "https://github.com/o/r/pull/12",
-          "state": "merged"
-        },
-        "reverted": false
+        "title": "완료 글"
       }
     ],
     "rejected": [
       {
         "itemId": "fi-r",
         "title": "거절 글",
-        "stage": "rejected",
-        "reason": "dismissed"
+        "stage": "rejected"
       },
       {
         "itemId": "fi-f",
         "title": "실패 글",
-        "stage": "failed",
-        "reason": null
+        "stage": "failed"
       }
     ],
     "waiting": [
       {
         "itemId": "fi-a",
         "title": "첫 대기 글",
-        "stage": "queued",
-        "inboxItemId": null
+        "stage": "queued"
       },
       {
         "itemId": "fi-b",
         "title": "둘째 대기 글",
-        "stage": "candidate",
-        "inboxItemId": null
+        "stage": "candidate"
       }
     ],
     "totalItems": 5,
     "text": "Factory digest (2026-12-23): 1 shipped, 2 rejected, 2 waiting",
-    "createdAt": "2026-12-23T00:00:00+00:00",
-    "spend": null,
-    "decisions": null,
-    "handled": null,
-    "spotChecks": null,
-    "lessons": null,
-    "followUps": null
-  }
+    "createdAt": "2026-12-23T00:00:00+00:00"
+  },
+  "createdAt": "2026-12-23T00:00:00+00:00"
 }

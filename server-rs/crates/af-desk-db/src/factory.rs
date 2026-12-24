@@ -748,49 +748,6 @@ fn factory_digest_notice_body(digest: &Value) -> String {
     lines.join("\n")
 }
 
-fn factory_digest_merge_facts(
-    tx: &Connection,
-    project_id: &str,
-    item_id: &str,
-) -> Result<(Option<Value>, Option<bool>), DbError> {
-    let mut stmt = tx.prepare(
-        "SELECT event FROM factory_item_events \
-         WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq",
-    )?;
-    let events = stmt
-        .query_map(params![project_id, item_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let (mut pr, mut reverted) = (None, None);
-    for raw in events {
-        match serde_json::from_str::<ItemEvent>(&raw) {
-            Ok(ItemEvent::Published { pr: found })
-                if found.number > 0
-                    && !found
-                        .url
-                        .contains(|c: char| c.is_whitespace() || c.is_control())
-                    && found
-                        .url
-                        .strip_prefix("https://")
-                        .is_some_and(|rest| !rest.is_empty()) =>
-            {
-                pr = Some(json!({ "number": found.number, "url": found.url, "state": "merged" }));
-            }
-            Ok(ItemEvent::WatchingCompleted) => reverted = Some(false),
-            Ok(ItemEvent::RevertedObserved { .. }) => reverted = Some(true),
-            _ => {}
-        }
-    }
-    Ok((pr, reverted))
-}
-
-fn factory_digest_rejection_reason(raw: &str) -> Option<Value> {
-    match serde_json::from_str::<ItemState>(raw).ok()?.data {
-        StageData::Rejected { reason } => serde_json::to_value(reason).ok(),
-        StageData::Failed { code, .. } => Some(json!(code)),
-        _ => None,
-    }
-}
-
 fn raise_factory_digest_notice_on_conn(
     tx: &Connection,
     project_id: &str,
@@ -2736,26 +2693,12 @@ impl DeskDb {
                         .to_string();
                     match stage.as_str() {
                         "merged" | "shipped" => {
-                            let (pr, reverted) = factory_digest_merge_facts(tx, &pid, iid)?;
-                            shipped.push(json!({
-                                "itemId": iid,
-                                "title": title,
-                                "pr": pr,
-                                "reverted": reverted
-                            }))
+                            shipped.push(json!({ "itemId": iid, "title": title }))
                         }
-                        "rejected" | "failed" => rejected.push(json!({
-                            "itemId": iid,
-                            "title": title,
-                            "stage": stage,
-                            "reason": factory_digest_rejection_reason(raw)
-                        })),
-                        _ => waiting.push(json!({
-                            "itemId": iid,
-                            "title": title,
-                            "stage": stage,
-                            "inboxItemId": null
-                        })),
+                        "rejected" | "failed" => {
+                            rejected.push(json!({ "itemId": iid, "title": title, "stage": stage }))
+                        }
+                        _ => waiting.push(json!({ "itemId": iid, "title": title, "stage": stage })),
                     }
                 }
                 let text = format!(
@@ -2773,13 +2716,7 @@ impl DeskDb {
                     "waiting": waiting,
                     "totalItems": rows.len(),
                     "text": text,
-                    "createdAt": now,
-                    "spend": null,
-                    "decisions": null,
-                    "handled": null,
-                    "spotChecks": null,
-                    "lessons": null,
-                    "followUps": null
+                    "createdAt": now
                 });
                 if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
                 {
@@ -2802,11 +2739,13 @@ impl DeskDb {
                     &json!({ "projectId": pid, "digestId": id, "day": day }),
                 )?;
                 raise_factory_digest_notice_on_conn(tx, &pid, &day, &digest_val, &now)?;
-                let mut response = digest_val.clone();
-                response["day"] = json!(day);
-                response["createdAt"] = json!(now);
-                response["digest"] = digest_val;
-                Ok(response)
+                Ok(json!({
+                    "id": id,
+                    "projectId": pid,
+                    "day": day,
+                    "digest": digest_val,
+                    "createdAt": now
+                }))
             })
         })
     }

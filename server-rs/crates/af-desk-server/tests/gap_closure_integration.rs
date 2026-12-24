@@ -12,7 +12,6 @@ use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{spawn_server, spawn_server_without_af_projector};
-use af_factory_core::{IssueRef, ItemEvent, ItemState, PrRef, RejectedReason, StageData};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1852,7 +1851,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
 }
 
 #[tokio::test]
-async fn factory_digest_response_matches_the_shape_the_web_reads() {
+async fn factory_digest_lists_newest_first_and_says_how_many_it_left_out() {
     let temp = unique_temp_dir("digest-shape");
     let data_dir = temp.join("data");
     let lock_home = temp.join("lock");
@@ -1870,54 +1869,15 @@ async fn factory_digest_response_matches_the_shape_the_web_reads() {
         }))
         .expect("create project")
         .0;
-    let issue = IssueRef {
-        repo: "o/r".to_string(),
-        number: 7,
-        title: "거절 글".to_string(),
-        author: "a".to_string(),
-        labels: Vec::new(),
-        created_at: 0,
-    };
-    let mut state = ItemState::candidate("fi-r", issue);
-    state.data = StageData::Rejected {
-        reason: RejectedReason::Dismissed,
-    };
-    let mut rejected = serde_json::to_value(&state).expect("state");
-    rejected["title"] = json!("거절 글");
     let seed = |id: &str, stage: &str, item: &Value| {
         db.upsert_factory_item(&project.id, Some(id), stage, id, item)
             .expect("seed item");
     };
     seed("fi-m", "merged", &json!({ "title": "완료 글" }));
-    seed("fi-r", "rejected", &rejected);
+    seed("fi-r", "rejected", &json!({ "title": "거절 글" }));
     seed("fi-f", "failed", &json!({ "title": "실패 글" }));
     seed("fi-a", "queued", &json!({ "title": "첫 대기 글" }));
     seed("fi-b", "candidate", &json!({ "title": "둘째 대기 글" }));
-    let events = [
-        ItemEvent::Published {
-            pr: PrRef {
-                number: 12,
-                url: "https://github.com/o/r/pull/12".to_string(),
-                head_sha: "a".repeat(40),
-            },
-        },
-        ItemEvent::WatchingCompleted,
-    ];
-    db.with_conn(|conn| {
-        for (seq, event) in (1_i64..).zip(&events) {
-            conn.execute(
-                "INSERT INTO factory_item_events (project_id, item_id, seq, event, at) \
-                 VALUES (?1, 'fi-m', ?2, ?3, '2026-12-23T00:00:00Z')",
-                params![
-                    project.id,
-                    seq,
-                    serde_json::to_string(event).expect("event")
-                ],
-            )?;
-        }
-        Ok(())
-    })
-    .expect("seed events");
     drop(db);
 
     let token = "gap-closure-test-token-0123456789abcdef";
