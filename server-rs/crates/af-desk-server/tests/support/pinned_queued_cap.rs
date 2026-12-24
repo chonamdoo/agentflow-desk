@@ -185,6 +185,18 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         .to_owned();
     repo.af(&["abort", "--request", &lost]);
     assert_eq!(repo.card("lost")["card_state"], "CANCELLED");
+    assert_eq!(repo.card("lost")["request_id"], lost.as_str());
+    let requests = repo.board()["requests"].clone();
+    assert!(
+        requests
+            .as_array()
+            .expect("requests")
+            .iter()
+            .any(
+                |request| request["request_id"] == lost.as_str() && request["state"] == "cancelled"
+            ),
+        "{requests}"
+    );
 
     let (status, patched) = repo
         .h

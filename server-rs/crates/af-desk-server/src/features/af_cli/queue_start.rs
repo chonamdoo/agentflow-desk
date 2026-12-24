@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
-use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState};
+use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState, slice_ref_for_plan};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
@@ -184,7 +184,7 @@ fn queued_start(request: &Value, host_id: &str) -> Option<QueuedStart> {
 }
 
 /// Picks the queued requests that this host may call again; the factory retries its own `issue:` requests and a delegation (`bot:`) already ended when its start was refused.
-pub fn plan_queued_starts(all_board: &str, host_id: &str) -> Vec<ProjectQueue> {
+fn plan_queued_starts(all_board: &str, host_id: &str, held: &Replacements) -> Vec<ProjectQueue> {
     let Ok(root) = serde_json::from_str::<Value>(all_board.trim()) else {
         return Vec::new();
     };
@@ -201,17 +201,48 @@ pub fn plan_queued_starts(all_board: &str, host_id: &str) -> Vec<ProjectQueue> {
                 return None;
             }
             let path = text(project, "path").or_else(|| text(&board["project"], "path"))?;
-            let starts: Vec<_> = board["requests"]
+            let mut starts: Vec<_> = board["requests"]
                 .as_array()?
                 .iter()
                 .filter_map(|request| queued_start(request, host_id))
                 .collect();
+            starts.extend(due_replacements(held, board));
             (!starts.is_empty()).then(|| ProjectQueue {
                 path: PathBuf::from(path),
                 starts,
             })
         })
         .collect()
+}
+
+type Replacements = Mutex<BTreeMap<String, QueuedStart>>;
+
+fn lock(held: &Replacements) -> MutexGuard<'_, BTreeMap<String, QueuedStart>> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn due_replacements(held: &Replacements, board: &Value) -> Vec<QueuedStart> {
+    let entries = |list: &str| board[list].as_array().into_iter().flatten();
+    let mut due = Vec::new();
+    lock(held).retain(|old, start| {
+        let sent_id = Some(start.request_id.as_str());
+        let mut known = entries("requests").chain(entries("cards"));
+        if known.any(|entry| text(entry, "request_id") == sent_id) {
+            return false;
+        }
+        let is_old = |entry: &Value| text(entry, "request_id") == Some(old.as_str());
+        if !entries("requests").any(|one| is_old(one) && text(one, "state") == Some("cancelled")) {
+            return true;
+        }
+        let is_overtaken = entries("cards").any(|card| {
+            start.origin.is_some()
+                && [text(card, "key"), text(card, "origin")].contains(&start.origin.as_deref())
+                && (!is_old(card) || text(card, "card_state") != Some("CANCELLED"))
+        });
+        due.extend((!is_overtaken).then(|| start.clone()));
+        !is_overtaken
+    });
+    due
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,10 +378,20 @@ impl QueueRound {
         project: &ProjectQueue,
         start: &QueuedStart,
         attended: bool,
+        held: &Replacements,
     ) -> Lowering {
-        let Some(start_args) =
-            lowered_start_args(&self.home_dir, &start.start_args, attended).await
-        else {
+        let lowered = lowered_start_args(&self.home_dir, &start.start_args, attended).await;
+        if lock(held)
+            .values()
+            .any(|one| one.request_id == start.request_id)
+        {
+            let start_args = lowered.unwrap_or_else(|| start.start_args.clone());
+            return Lowering::Replaced(QueuedStart {
+                start_args,
+                ..start.clone()
+            });
+        }
+        let Some(start_args) = lowered else {
             return Lowering::Unneeded;
         };
         let (Some(_claim), Some(request_id)) = (claim_start(&start.request_id), new_request_id())
@@ -382,19 +423,25 @@ impl QueueRound {
             "--request".to_string(),
             start.request_id.clone(),
         ];
-        match self.af(project, AfCallKind::Write, &abort).await {
-            Some(out) if !out.timed_out && matches!(out.code, Some(0 | 4)) => {
-                Lowering::Replaced(QueuedStart {
-                    request_id,
-                    origin: start.origin.clone(),
-                    start_args,
-                })
-            }
-            _ => Lowering::Skip,
+        let out = self.af(project, AfCallKind::Write, &abort).await;
+        let Some(out) = out.filter(|out| out.timed_out || matches!(out.code, Some(0 | 4))) else {
+            return Lowering::Skip;
+        };
+        let original = QueuedStart {
+            request_id,
+            ..start.clone()
+        };
+        lock(held).insert(start.request_id.clone(), original.clone());
+        if out.timed_out {
+            return Lowering::Skip;
         }
+        Lowering::Replaced(QueuedStart {
+            start_args,
+            ..original
+        })
     }
 
-    async fn run_project(&self, project: &ProjectQueue) {
+    async fn run_project(&self, project: &ProjectQueue, held: &Replacements) {
         for start in &project.starts {
             if self.is_stopping() || is_in_flight(&start.request_id) {
                 return;
@@ -414,7 +461,7 @@ impl QueueRound {
                 }
             };
             let attended = self.db.is_some() && slice.is_none();
-            let replaced = match self.lower_permission(project, start, attended).await {
+            let replaced = match self.lower_permission(project, start, attended, held).await {
                 Lowering::Unneeded => None,
                 Lowering::Replaced(replaced) => Some(replaced),
                 not_started => {
@@ -430,9 +477,13 @@ impl QueueRound {
             if let (Some((slot, _)), Some(replaced)) = (&slice, &replaced) {
                 slot.link(&replaced.request_id);
             }
-            let outcome = self.call(project, replaced.as_ref().unwrap_or(start)).await;
+            let sent = replaced.as_ref().unwrap_or(start);
+            let outcome = self.call(project, sent).await;
             if let Some((slot, _)) = &slice {
                 slot.close_call();
+            }
+            if matches!(outcome, StartOutcome::Started(_) | StartOutcome::Declined) {
+                lock(held).retain(|_, one| one.request_id != sent.request_id);
             }
             match outcome {
                 StartOutcome::Started(run_id) => {
@@ -465,7 +516,8 @@ fn pm_slice_permission(db: &DeskDb, origin: Option<&str>) -> StartPermission {
         Ok(None) => StartPermission::Open,
         Ok(Some(slice))
             if slice.state != SliceState::Withdrawn
-                && db.recheck_estop_epoch(slice.authorized_estop_epoch).is_ok() =>
+                && db.recheck_estop_epoch(slice.authorized_estop_epoch).is_ok()
+                && !is_retried(db, &slice) =>
         {
             StartPermission::PmSlice(Box::new(slice))
         }
@@ -473,25 +525,41 @@ fn pm_slice_permission(db: &DeskDb, origin: Option<&str>) -> StartPermission {
     }
 }
 
-/// Calls queued `af start` requests again when a slot frees; it keeps no list of its own.
+fn is_retried(db: &DeskDb, slice: &PmSwarmSlice) -> bool {
+    slice.plan_id.as_deref().is_some_and(|plan_id| {
+        let own = slice_ref_for_plan(plan_id, &slice.request_id);
+        db.list_pm_plan_slices(&slice.project_id, plan_id)
+            .map(|all| {
+                all.iter()
+                    .skip_while(|other| other.slice_id != slice.slice_id)
+                    .skip(1)
+                    .any(|other| slice_ref_for_plan(plan_id, &other.request_id) == own)
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// Calls queued `af start` requests again when a slot frees; it remembers only those it cancelled and still has to record.
 #[derive(Default)]
 pub struct QueueStarter {
     running: Arc<tokio::sync::Mutex<()>>,
+    held: Arc<Replacements>,
 }
 
 impl QueueStarter {
     /// Starts one pass in the background unless the previous pass is still running.
     pub fn spawn_round(&self, round: QueueRound) {
-        let queues = plan_queued_starts(&round.all_board, &round.host_id);
-        if queues.is_empty() {
-            return;
-        }
         let Ok(running) = Arc::clone(&self.running).try_lock_owned() else {
             return;
         };
+        let held = Arc::clone(&self.held);
+        let queues = plan_queued_starts(&round.all_board, &round.host_id, &held);
+        if queues.is_empty() {
+            return;
+        }
         tokio::spawn(async move {
             for project in &queues {
-                round.run_project(project).await;
+                round.run_project(project, &held).await;
             }
             drop(running);
         });
@@ -506,10 +574,11 @@ impl QueueStarter {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use af_desk_db::pm_swarm::{NewPmSwarmSlice, SliceMode, SliceProvenance};
+    use af_desk_db::pm_swarm::{
+        NewPmSwarmSlice, SliceMode, SliceProvenance, plan_slice_request_id,
+    };
 
     use super::*;
     use crate::orchestration::fair_limits::{FairLimitsConfig, InFlightReservation};
@@ -528,113 +597,294 @@ mod tests {
         held: Vec<InFlightReservation>,
     }
 
-    fn fake_af(root: &Path, board: &Value) {
-        let at = |name: &str| root.join(name).display().to_string();
-        std::fs::write(root.join("board.json"), board.to_string()).expect("board");
-        let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n\
-             status) cat '{board}' ;;\n\
-             abort) exit 0 ;;\n\
-             start) printf '%s\\n' \"$@\" > '{started}.new' && mv '{started}.new' '{started}'; exec sleep 30 ;;\n\
-             *) exit 1 ;;\n\
-             esac\n",
-            board = at("board.json"),
-            started = at("started"),
-        );
-        let af = root.join("af");
-        std::fs::write(&af, script).expect("af");
-        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let lock = json!({"schema": 1, "af": {"path": af}});
-        std::fs::write(root.join("tools.lock.json"), lock.to_string()).expect("lock");
+    const FAKE_AF: &str = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+status) cat board.json ;;
+abort) if [ -f stall-abort ]; then echo > stalled; exec sleep 30; fi ;;
+start) printf '%s\n' "$*" >> calls; if [ -f stall-start ]; then exec sleep 30; fi; cat stderr >&2; exit "$(cat code)" ;;
+*) exit 1 ;;
+esac
+"#;
+
+    const FULL_ACCESS: [&str; 5] = [
+        "--provider",
+        "claude",
+        "--exec-arg",
+        "--dangerously-skip-permissions",
+        "task",
+    ];
+
+    struct Desk {
+        root: PathBuf,
+        db: Arc<DeskDb>,
+        rt: OrchestrationRuntime,
+        starter: QueueStarter,
     }
 
-    async fn pm_start_that_times_out(slice_id: &str, start_args: &[&str]) -> TimedOutStart {
-        let root = std::env::temp_dir().join(format!("af-queue-timeout-{}", uuid::Uuid::new_v4()));
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).expect("repo");
-        let queued = request(slice_id, &[("start_args", json!(start_args))]);
-        fake_af(&root, &json!({"requests": [queued]}));
-        let settings = json!({"autonomy": {"ownerCap": "full", "unattendedCap": "supervised"}});
-        std::fs::write(root.join("settings.json"), settings.to_string()).expect("settings");
-
-        let db = Arc::new(DeskDb::open_in_memory(None).expect("db"));
-        db.create_pm_swarm_slice(NewPmSwarmSlice {
-            slice_id: slice_id.to_string(),
-            project_id: "p1".to_string(),
-            mode: SliceMode::Plan,
-            provenance: SliceProvenance::User,
-            declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
-            plan_id: None,
-            plan_sha: None,
-            authorized_estop_epoch: 0,
-            request_id: format!("request-{slice_id}"),
-            pinned_provider: "claude".to_string(),
-            pinned_model: "any-model".to_string(),
-            pinned_effort: None,
-        })
-        .expect("slice");
-        let rt = OrchestrationRuntime::new(
-            FairLimitsConfig::default(),
-            WakeCoalesceConfig::default(),
-            FleetProjectorConfig::default(),
-        );
-        rt.fleet.with_projector(|projector| {
-            projector.register_project("p1".to_string(), Instant::now());
-            projector.apply_poll_result(
-                "p1",
-                ProjectPollResult::Ok(ProjectBoardSnapshot {
-                    project_id: "p1".to_string(),
-                    live_runs: 0,
-                    queued_runs: 0,
-                    live_run_refs: Vec::new(),
-                    exceptions: Vec::new(),
-                }),
-                Instant::now(),
+    impl Desk {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("af-queue-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("repo")).expect("repo");
+            let rt = OrchestrationRuntime::new(
+                FairLimitsConfig::default(),
+                WakeCoalesceConfig::default(),
+                FleetProjectorConfig::default(),
             );
-        });
-        let round = QueueRound {
-            all_board: String::new(),
-            host_id: HOST.to_string(),
-            home_dir: root.clone(),
-            db: Some(db),
-            orchestration: Some(rt.clone()),
-            host_mode: HostRuntimeState::new(HostMode::Normal).mode_handle(),
-            publish_credential: None,
-            stops: [watch::channel(false).1, watch::channel(false).1],
-            wake: Arc::default(),
-        };
-        let project = ProjectQueue {
-            path: repo,
-            starts: vec![queued_start(&queued, HOST).expect("queued")],
-        };
-
-        let running = tokio::spawn(async move { round.run_project(&project).await });
-        let started = root.join("started");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !started.exists() {
-            assert!(
-                !running.is_finished() && Instant::now() < deadline,
-                "af start was not called"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            rt.fleet.with_projector(|projector| {
+                projector.register_project("p1".to_string(), Instant::now());
+                projector.apply_poll_result(
+                    "p1",
+                    ProjectPollResult::Ok(ProjectBoardSnapshot {
+                        project_id: "p1".to_string(),
+                        live_runs: 0,
+                        queued_runs: 0,
+                        live_run_refs: Vec::new(),
+                        exceptions: Vec::new(),
+                    }),
+                    Instant::now(),
+                );
+            });
+            let desk = Self {
+                db: Arc::new(DeskDb::open_in_memory(None).expect("db")),
+                rt,
+                starter: QueueStarter::default(),
+                root,
+            };
+            desk.write("af", FAKE_AF);
+            let af = desk.root.join("af");
+            std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            let lock = json!({"schema": 1, "af": {"path": af}});
+            desk.write("tools.lock.json", &lock.to_string());
+            let cap =
+                json!({"autonomy": {"ownerCap": "supervised", "unattendedCap": "supervised"}});
+            desk.write("settings.json", &cap.to_string());
+            desk.answer("0", "");
+            desk
         }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(601)).await;
-        tokio::time::resume();
-        running.await.expect("round");
 
-        let called = std::fs::read_to_string(&started).expect("start args");
-        let called_as = called
-            .lines()
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.root.join(name), text).expect(name);
+        }
+
+        fn answer(&self, code: &str, stderr: &str) {
+            self.write("code", code);
+            self.write("stderr", stderr);
+        }
+
+        fn slice(&self, slice_id: &str, plan_id: Option<&str>, request_id: &str) {
+            self.db
+                .create_pm_swarm_slice(NewPmSwarmSlice {
+                    slice_id: slice_id.to_string(),
+                    project_id: "p1".to_string(),
+                    mode: SliceMode::Plan,
+                    provenance: SliceProvenance::User,
+                    declared_owned_paths_json: "[\"src/a.rs\"]".to_string(),
+                    plan_id: plan_id.map(str::to_string),
+                    plan_sha: None,
+                    authorized_estop_epoch: 0,
+                    request_id: request_id.to_string(),
+                    pinned_provider: "claude".to_string(),
+                    pinned_model: "any-model".to_string(),
+                    pinned_effort: None,
+                })
+                .expect("slice");
+        }
+
+        fn spawn(&self, board: &Value) {
+            self.write("board.json", &board.to_string());
+            let all = json!({"projects": [{"path": self.root.join("repo"), "board": board}]});
+            self.starter.spawn_round(QueueRound {
+                all_board: all.to_string(),
+                host_id: HOST.to_string(),
+                home_dir: self.root.clone(),
+                db: Some(Arc::clone(&self.db)),
+                orchestration: Some(self.rt.clone()),
+                host_mode: HostRuntimeState::new(HostMode::Normal).mode_handle(),
+                publish_credential: None,
+                stops: [watch::channel(false).1, watch::channel(false).1],
+                wake: Arc::default(),
+            });
+        }
+
+        async fn run(&self, board: &Value) {
+            self.spawn(board);
+            self.starter.wait_until_idle().await;
+        }
+
+        async fn run_past_timeout(&self, board: &Value, stalled_at: &str) {
+            self.spawn(board);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !std::fs::read_to_string(self.root.join(stalled_at))
+                .is_ok_and(|text| text.ends_with('\n'))
+            {
+                assert!(Instant::now() < deadline, "af did not stall");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(601)).await;
+            tokio::time::resume();
+            self.starter.wait_until_idle().await;
+        }
+
+        fn starts(&self) -> Vec<String> {
+            std::fs::read_to_string(self.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn sent_id(start: &str) -> String {
+        start
+            .split_whitespace()
             .skip_while(|arg| *arg != "--request-id")
             .nth(1)
             .expect("request id")
-            .to_string();
-        let held = rt
+            .to_string()
+    }
+
+    fn card(slice: &str, request_id: &str, state: &str) -> Value {
+        json!({"key": format!("card:{slice}"), "request_id": request_id, "card_state": state})
+    }
+
+    fn queued_board(id: &str) -> Value {
+        json!({
+            "requests": [request(id, &[("start_args", json!(FULL_ACCESS))])],
+            "cards": [card(id, id, "QUEUED")],
+        })
+    }
+
+    fn cancelled_board(id: &str) -> Value {
+        let changes = [
+            ("start_args", json!(FULL_ACCESS)),
+            ("state", json!("cancelled")),
+        ];
+        json!({"requests": [request(id, &changes)], "cards": [card(id, id, "CANCELLED")]})
+    }
+
+    async fn pm_start_that_times_out(slice_id: &str, start_args: &[&str]) -> TimedOutStart {
+        let desk = Desk::new();
+        desk.slice(slice_id, None, &format!("request-{slice_id}"));
+        desk.write("stall-start", "");
+        let board = json!({"requests": [request(slice_id, &[("start_args", json!(start_args))])]});
+        desk.run_past_timeout(&board, "calls").await;
+        let called_as = sent_id(&desk.starts()[0]);
+        let held = desk
+            .rt
             .fair
             .with_scheduler(|scheduler| scheduler.settled_starts());
-        std::fs::remove_dir_all(&root).expect("cleanup");
         TimedOutStart { called_as, held }
+    }
+
+    #[tokio::test]
+    async fn a_start_cancelled_to_be_lowered_is_sent_once_more() {
+        for (case, code, stderr) in [
+            ("held", "2", "af: on_hold: held"),
+            ("busy", "3", ""),
+            ("failed", "1", ""),
+        ] {
+            let desk = Desk::new();
+            let id = format!("again-{case}");
+            desk.answer(code, stderr);
+            desk.run(&queued_board(&id)).await;
+            let first = desk.starts();
+            assert_eq!(first.len(), 1, "{case}");
+            assert!(
+                !first[0].contains("--dangerously-skip-permissions"),
+                "{case}"
+            );
+
+            desk.answer("0", "");
+            desk.run(&cancelled_board(&id)).await;
+            desk.run(&cancelled_board(&id)).await;
+            assert_eq!(desk.starts(), [first[0].as_str(); 2], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_started_again_by_a_person_is_not_started_twice() {
+        for state in ["WORKING", "CANCELLED"] {
+            let desk = Desk::new();
+            let id = format!("restarted-{state}");
+            desk.answer("2", "af: on_hold: held");
+            desk.run(&queued_board(&id)).await;
+            desk.answer("0", "");
+            let mut board = cancelled_board(&id);
+            board["cards"] = json!([card(&id, "started-by-a-person", state)]);
+            desk.run(&board).await;
+            desk.run(&cancelled_board(&id)).await;
+            assert_eq!(desk.starts().len(), 1, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_start_is_left_to_the_queue() {
+        let desk = Desk::new();
+        let id = "recorded";
+        desk.answer("2", "af: at_capacity: full");
+        desk.run(&queued_board(id)).await;
+        let new_id = sent_id(&desk.starts()[0]);
+        desk.answer("0", "");
+        let recorded = request(&new_id, &[("origin", json!(format!("card:{id}")))]);
+        let mut board = cancelled_board(id);
+        board["requests"] = json!([board["requests"][0], recorded]);
+        board["cards"] = json!([card(id, &new_id, "QUEUED")]);
+        desk.run(&board).await;
+        assert_eq!(desk.starts().len(), 2, "by the queue, not also from memory");
+    }
+
+    #[tokio::test]
+    async fn an_abort_that_times_out_is_sent_once_the_board_shows_it_cancelled() {
+        let desk = Desk::new();
+        let id = "stalled-abort";
+        desk.write("stall-abort", "");
+        desk.run_past_timeout(&queued_board(id), "stalled").await;
+        assert!(desk.starts().is_empty());
+        std::fs::remove_file(desk.root.join("stall-abort")).expect("unstall");
+
+        desk.run(&cancelled_board(id)).await;
+        let starts = desk.starts();
+        assert_eq!(starts.len(), 1);
+        assert_ne!(sent_id(&starts[0]), id);
+        assert!(!starts[0].contains("--dangerously-skip-permissions"));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_stopped_or_retried_slice_is_not_started_again() {
+        for change in ["nothing", "withdrawn", "stopped", "retried"] {
+            let desk = Desk::new();
+            let id = format!("slice-{change}");
+            let attempt = |number| plan_slice_request_id("plan-1", "ref-1", number);
+            desk.slice(&id, Some("plan-1"), &attempt(1));
+            desk.answer("2", "af: on_hold: held");
+            desk.run(&queued_board(&id)).await;
+            assert_eq!(desk.starts().len(), 1, "{change}");
+
+            match change {
+                "withdrawn" => {
+                    desk.db
+                        .transition_pm_swarm_slice(&id, SliceState::Draft, SliceState::Withdrawn)
+                        .expect("withdraw");
+                }
+                "stopped" => {
+                    desk.db.set_estop(true).expect("stop");
+                }
+                "retried" => desk.slice("slice-again", Some("plan-1"), &attempt(2)),
+                _ => {}
+            }
+            desk.answer("0", "");
+            desk.run(&cancelled_board(&id)).await;
+            let expected = if change == "nothing" { 2 } else { 1 };
+            assert_eq!(desk.starts().len(), expected, "{change}");
+        }
     }
 
     #[tokio::test]
@@ -704,7 +954,7 @@ mod tests {
 
     fn planned(board: Value) -> Vec<String> {
         let all = json!({"projects": [{"id": "p", "path": "/repo", "board": board}]});
-        plan_queued_starts(&all.to_string(), HOST)
+        plan_queued_starts(&all.to_string(), HOST, &Replacements::default())
             .into_iter()
             .flat_map(|queue| queue.starts)
             .map(|start| start.request_id)
@@ -736,8 +986,9 @@ mod tests {
             board["requests"] = requests.clone();
             assert_eq!(planned(board).len(), count);
         }
-        assert!(plan_queued_starts("not json", HOST).is_empty());
-        assert!(plan_queued_starts(r#"{"projects":[{"id":"p","error":"x"}]}"#, HOST).is_empty());
+        for unreadable in ["not json", r#"{"projects":[{"id":"p","error":"x"}]}"#] {
+            assert!(plan_queued_starts(unreadable, HOST, &Replacements::default()).is_empty());
+        }
     }
 
     #[test]
@@ -759,7 +1010,7 @@ mod tests {
             let all = json!({"projects": [{"path": "/repo", "board": {
                 "requests": [request("q", &[("start_args", json!(args))])]
             }}]});
-            let queues = plan_queued_starts(&all.to_string(), HOST);
+            let queues = plan_queued_starts(&all.to_string(), HOST, &Replacements::default());
             let mut expected = vec![
                 "start",
                 "--request-id",
