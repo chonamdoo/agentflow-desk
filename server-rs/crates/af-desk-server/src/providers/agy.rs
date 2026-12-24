@@ -182,6 +182,11 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            cli_memory: crate::providers::CliMemory::Unknown,
+        },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
