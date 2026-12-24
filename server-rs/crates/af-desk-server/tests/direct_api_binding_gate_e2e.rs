@@ -1798,6 +1798,118 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
 }
 
 #[tokio::test]
+async fn direct_api_stop_watch_reason_reaches_the_failed_turn() {
+    let runtime = DirectApiRuntime::OpenaiResponses;
+    let model = runtime_model(runtime);
+
+    for (case, expected) in [
+        ("switch_binding_installed", "bot_not_active"),
+        ("estop_on", "estop_active"),
+        ("owner_stop", "direct_api_cancelled"),
+    ] {
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let fake = FakeProviderServer::start(vec![
+            FakeStep::GatedJson {
+                body: tool_call_payload(runtime, "call-1", "bot_status"),
+                entered: Arc::clone(&entered),
+                proceed: Arc::clone(&proceed),
+            },
+            FakeStep::Json(final_text_payload(runtime, "must-never-arrive")),
+        ])
+        .await;
+        let srv = TestServer::start_at_root(temp_dir(&format!("watch-{case}")), case).await;
+        configure_loopback_runtime(&srv, runtime, model, fake.addr, false);
+        let slug = case.replace('_', "-");
+        let bot_id = format!("bot-w-{slug}");
+        let account_id = format!("acc-w-{slug}");
+        let binding_id = format!("bind-w-{slug}");
+        let (_, _, binding_gen) =
+            setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+
+        let (status, sent) = srv
+            .send(
+                "POST",
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(&json!({ "content": "run tool", "clientMessageId": format!("cm-{case}") })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{case}: {sent}");
+        let msg_id = sent["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("msg id")
+            .to_string();
+
+        entered.notified().await;
+        match case {
+            "switch_binding_installed" => {
+                let (st, r) = srv
+                    .send(
+                        "PUT",
+                        "/api/bots/provider-bindings/bind-inst-watch",
+                        Some(&json!({
+                            "harness": "codex",
+                            "model": "gpt-5",
+                            "authMode": "host_cli_login"
+                        })),
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                let (st, r) = srv
+                    .send(
+                        "PUT",
+                        &format!("/api/bots/{bot_id}/binding"),
+                        Some(&json!({
+                            "bindingId": "bind-inst-watch",
+                            "expectedBindingGeneration": binding_gen
+                        })),
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{case}: {r}");
+            }
+            "estop_on" => {
+                let (st, r) = srv
+                    .send("POST", "/api/bots/estop", Some(&json!({ "active": true })))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{case}: {r}");
+            }
+            "owner_stop" => {
+                let conversation_id: String = srv
+                    .db()
+                    .with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT conversation_id FROM bot_chat_messages WHERE message_id = ?1",
+                            [&msg_id],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .expect("conversation id");
+                let (st, r) = srv
+                    .send(
+                        "POST",
+                        &format!("/api/bots/{bot_id}/conversations/{conversation_id}/stop"),
+                        None,
+                    )
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{case}: {r}");
+            }
+            _ => unreachable!(),
+        }
+
+        let (phase, _content, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
+        assert_eq!(phase, "failed", "{case} must fail");
+        assert_eq!(reason.as_deref(), Some(expected), "{case}");
+        assert_eq!(
+            fake.hits(),
+            1,
+            "{case}: must send 0 follow-up HTTP requests"
+        );
+        proceed.notify_one();
+        srv.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn direct_api_rejects_unknown_and_duplicate_tool_calls_without_follow_up_http() {
     let runtime = DirectApiRuntime::AnthropicMessages;
     let model = runtime_model(runtime);
