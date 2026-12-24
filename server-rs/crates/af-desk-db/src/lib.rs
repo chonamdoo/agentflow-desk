@@ -7,6 +7,7 @@ pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub(crate) mod bot_capability_switches;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
@@ -17,8 +18,11 @@ pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
+pub mod budget_alerts;
+pub mod budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
+pub mod completion_checks;
 pub mod connectors;
 pub mod conversation_quotes;
 pub mod conversation_recall;
@@ -30,13 +34,16 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod limit_resume;
 pub mod lsp_install_intents;
+pub mod material_refs;
 pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
 pub mod multi_account;
+pub mod outbound_send_outcomes;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
@@ -62,15 +69,18 @@ pub mod rooms;
 mod routine_failure_notice;
 pub mod self_improvement;
 pub mod session_lifecycle;
+pub mod session_purge;
 pub mod session_tool_approvals;
 pub mod settings;
 pub(crate) mod settings_contract;
+pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
 pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
@@ -134,6 +144,20 @@ pub use channel_tickets::{
     CreateChannelTicketInput, DEFAULT_BOT_TICKET_TTL_MS, DEFAULT_CHANNEL_TICKET_TTL_MS,
     IssueBotActionTicketInput,
 };
+pub use completion_checks::{
+    AutoTurnEnd, AutoTurnGate, BootReconcileReport, COMPLETION_CHECK_ITEM_KIND,
+    COMPLETION_CHECK_MAX_RETURNS, COMPLETION_CHECK_TURN_KIND, COMPLETION_CHECK_USAGE_ORIGIN,
+    CompletionCheckChainRecord, CompletionCheckClose, CompletionCheckFailureSummary,
+    CompletionCheckLastResult, CompletionCheckPendingMeta, CompletionCheckSetting,
+    CreateCompletionCheckChainInput, DETAIL_AUTO_RETRY_OFF, DETAIL_CHECK_GROUP_UNVERIFIED,
+    DETAIL_ESTOP_ACTIVE, DETAIL_QUEUED_TURN_MISSING, DETAIL_UNATTENDED_WRITE_UNAVAILABLE,
+    EnqueueRetryTurnInput, EnqueueRetryTurnOutcome, InterruptedCompletionCheck,
+    QueuedAutoTurnRecovery, SessionRetryChoice, StoredCheckProcessIdentity,
+    TryStartAutoTurnOutcome, TryStartCheckOutcome, build_completion_check_item_json,
+    can_session_run_checks, check_command_str, check_effective_timeout_sec, compute_commands_hash,
+    read_project_completion_checks_setting, session_retry_choice,
+    validate_completion_checks_setting,
+};
 pub use connectors::{
     CONNECTOR_PLAIN_FIELDS, CONNECTOR_STATES, CONNECTOR_TRANSPORT_MODES, ClaimOutboundSendInput,
     ConnectorRuntimePatch, ConnectorRuntimeRecord, CreateOutboundSendApprovalInput,
@@ -171,6 +195,13 @@ pub use multi_account::{
     AccountImpactCapabilities, AccountImpactPreservedRecords, AccountImpactProject,
     AccountImpactScheduledJob, AccountImpactSummary, MAX_ACCOUNT_DISPLAY_ALIAS_CHARS,
     default_account_display_label,
+};
+pub use pm_swarm::work::{
+    COMPOSITION_CHANGED, DeleteWork, NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT,
+    PAUSED_BY_RESTART, PAUSED_BY_USER, PmAnswerSummary, PmWorkPlanInput, PmWorkTask, START_FAILED,
+    WORK_REQUEST_PREFIX, WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption,
+    WorkOwnerMessage, WorkRequest, WorkRequestPhase, WorkRequestType, WorkSendChannel,
+    WorkSendOutcome, WorkSessionNotes, WorkTurn,
 };
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
@@ -218,6 +249,7 @@ pub use settings::{
     resolve_effective_compaction_threshold, resolve_enabled_provider,
     resolve_known_model_context_window, resolve_session_body_with_enabled_provider,
 };
+pub use settings_names::{validate_usage_budget, validate_usage_percent, validate_usage_price};
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
     MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,

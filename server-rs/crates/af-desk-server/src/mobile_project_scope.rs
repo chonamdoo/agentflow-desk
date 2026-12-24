@@ -45,6 +45,7 @@ pub enum RealtimeEventScopePolicy {
     ChannelTicketBound,
     ConflictBound,
     RunnerBound,
+    RecordedProject(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1069,6 +1070,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy("session.archived", RealtimeEventScopePolicy::SessionBound),
     event_policy("session.created", RealtimeEventScopePolicy::SessionBound),
+    event_policy(
+        "session.deleted",
+        RealtimeEventScopePolicy::RecordedProject("/projectId"),
+    ),
     event_policy(
         "session.queue.added",
         RealtimeEventScopePolicy::SessionBound,
@@ -2123,6 +2128,9 @@ pub(crate) fn inbox_item_in_scope(
     item: &InboxItemRecord,
 ) -> Result<bool, DbError> {
     let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
+    if item.id.starts_with("budget:") {
+        return Ok(scope.allows(project_id, aliases));
+    }
     record_in_scope(db, aliases, scope, project_id, session_id)
 }
 
@@ -2478,12 +2486,31 @@ impl<'a> ForeignOwners<'a> {
         Ok(())
     }
 
+    fn strip_scope_text(&self, value: &mut Value) -> Result<bool, DbError> {
+        let Some(raw) = value.as_str() else {
+            return self.strip_items(value);
+        };
+        let Ok(mut scope) = serde_json::from_str::<Value>(raw) else {
+            return Ok(true);
+        };
+        let saved = scope.clone();
+        let foreign = self.strip_items(&mut scope)?;
+        if scope != saved {
+            *value = Value::String(scope.to_string());
+        }
+        Ok(foreign)
+    }
+
     fn strip_items(&self, value: &mut Value) -> Result<bool, DbError> {
         match value {
             Value::Object(fields) => {
                 let mut foreign = false;
                 for (key, child) in fields.iter_mut() {
-                    foreign |= self.field_names_foreign(key, child)? || self.strip_items(child)?;
+                    foreign |= if key == "scopeJson" {
+                        self.strip_scope_text(child)?
+                    } else {
+                        self.field_names_foreign(key, child)? || self.strip_items(child)?
+                    };
                 }
                 Ok(foreign)
             }
@@ -2549,6 +2576,11 @@ pub(crate) fn filter_persisted_ws_event(
             payload_first_project_id(&event.payload, pointers)
                 .is_some_and(|pid| scope.allows(Some(pid), aliases))
         }
+        RealtimeEventScopePolicy::RecordedProject(pointer) => event
+            .payload
+            .pointer(pointer)
+            .filter(|value| value.is_null() || value.is_string())
+            .is_some_and(|value| Binding::of_project(value.as_str(), aliases, scope).permits()),
         RealtimeEventScopePolicy::FilterProjectIdList(pointer) => {
             let Some(arr) = event
                 .payload
@@ -2654,7 +2686,8 @@ fn filter_ephemeral_ws_event(
         }
         RealtimeEventScopePolicy::FilterProjectIdList(_)
         | RealtimeEventScopePolicy::FilterAutomationIdList
-        | RealtimeEventScopePolicy::FilterSettings(_) => false,
+        | RealtimeEventScopePolicy::FilterSettings(_)
+        | RealtimeEventScopePolicy::RecordedProject(_) => false,
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,

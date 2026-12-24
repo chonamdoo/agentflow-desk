@@ -51,6 +51,7 @@ pub struct CreateLiveSessionQuestionInput<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub questions: &'a [Value],
+    pub provider_asks_questions: fn(&str) -> bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1025,6 +1026,14 @@ impl DeskDb {
                         message: format!("Session request {req_id} could not be settled"),
                     });
                 }
+                if row.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+                    crate::pm_swarm::work::apply_work_answer_on_conn(
+                        tx,
+                        sid,
+                        req_id,
+                        &canonical_response,
+                    )?;
+                }
 
                 if let Some((item_id, _, item_thread_id, item_turn_id, mut item_data)) =
                     linked_question_item
@@ -1151,10 +1160,13 @@ impl DeskDb {
                 message: format!("Session {sid} is archived"),
             });
         }
-        if session.provider != "claude" {
+        if !(input.provider_asks_questions)(&session.provider) {
             return Err(DbError::Conflict {
                 code: "unsupported_provider",
-                message: "Live user questions are only supported for Claude sessions".to_string(),
+                message: format!(
+                    "{} sessions cannot ask the user a question",
+                    session.provider
+                ),
             });
         }
 
@@ -1416,10 +1428,8 @@ impl DeskDb {
                    AND items.status = 'in_progress' \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map(params![sid, tid, req_id], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params![sid, tid, req_id], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = tx.prepare(
                 "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
@@ -1438,10 +1448,8 @@ impl DeskDb {
                    AND items.status = 'in_progress' \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map(params![sid, tid], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params![sid, tid], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;
@@ -1479,10 +1487,8 @@ impl DeskDb {
                    ) \
                  ORDER BY inbox_items.created_at ASC, inbox_items.id ASC",
             )?;
-            let mapped = stmt
-                .query_map([], map_open_live_question_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map([], map_open_live_question_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let expired_req_ids = expire_open_live_question_rows_on_tx(&tx, rows, reason)?;

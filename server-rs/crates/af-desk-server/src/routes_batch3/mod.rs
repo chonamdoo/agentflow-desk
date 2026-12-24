@@ -12,19 +12,24 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod mobile_push_events;
+mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 mod queued_turns;
 pub mod room_summary;
+pub(crate) mod session_delete;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
 pub(crate) mod subagent_stop;
 pub mod voice;
+pub(crate) mod work_tasks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -104,7 +109,6 @@ pub struct Batch3State {
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub queued_turn_wakes:
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
@@ -126,6 +130,7 @@ pub struct Batch3State {
         Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub(crate) report_mcp_host: Option<Arc<crate::self_improvement::report_mcp::ReportMcpHost>>,
+    pub(crate) server_token: Option<String>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub sandbox_host: Mutex<crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
@@ -150,6 +155,7 @@ pub struct Batch3State {
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
+    pub(crate) work_tasks: Arc<crate::orchestration::pm_work::WorkTasks>,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
@@ -160,8 +166,10 @@ pub struct Batch3State {
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
+    pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    pub completion_checks: crate::completion_checks::CompletionCheckRuntime,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
@@ -188,6 +196,10 @@ impl Batch3State {
     /// Returns the process-wide orchestration runtime (fair scheduler, wake coalescer, fleet projector).
     pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
         &self.orchestration
+    }
+
+    pub(crate) fn work_tasks(&self) -> &Arc<crate::orchestration::pm_work::WorkTasks> {
+        &self.work_tasks
     }
 
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
@@ -329,46 +341,6 @@ impl Batch3State {
             .unwrap_or(true);
         if !has_active {
             self.unregister_active_account_turn(session_id);
-        }
-    }
-
-    /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
-    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
-    }
-
-    /// Returns the current auto-retry generation for `session_id`.
-    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(session_id).copied().unwrap_or(0)
-    }
-
-    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard.entry(session_id.to_string()).or_insert(0)
-    }
-
-    pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (sid, epoch) in guard.iter_mut() {
-            if !af_bound_ids.contains(sid) {
-                *epoch = epoch.saturating_add(1);
-            }
         }
     }
 

@@ -841,7 +841,7 @@ async fn negative_guards_no_text_promotion_no_spawn_completion_promotion_and_den
     );
     assert_eq!(
         SupportedProvider::Agy.live_todo_stream_support(),
-        StructuredProgressSupport::Unsupported
+        StructuredProgressSupport::Supported
     );
     assert_eq!(
         SupportedProvider::Agy.live_subagent_stream_support(),
@@ -1191,7 +1191,7 @@ fi\n",
 
 #[cfg(unix)]
 #[tokio::test]
-async fn external_client_snapshot_separates_unsupported_agy_from_supported_zero_items() {
+async fn external_client_snapshot_separates_unsupported_streams_from_supported_zero_items() {
     let root = unique_temp_dir("c51-external-contract");
     let repo_dir = root.join("repo");
     let fake_home = root.join("home");
@@ -1232,7 +1232,7 @@ printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,
     assert_eq!(claude_caps["liveSubagentStream"], json!(true));
     assert_eq!(codex_caps["liveTodoStream"], json!(true));
     assert_eq!(codex_caps["liveSubagentStream"], json!(true));
-    assert_eq!(agy_caps["liveTodoStream"], json!(false));
+    assert_eq!(agy_caps["liveTodoStream"], json!(true));
     assert_eq!(agy_caps["liveSubagentStream"], json!(false));
 
     let discovery_data = root.join("discovery-data");
@@ -1249,15 +1249,15 @@ printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,
             .find(|p| p["id"] == id)
             .unwrap_or_else(|| panic!("missing runner provider {id}"))
     };
-    for (id, expected_stream) in [("claude", true), ("codex", true), ("agy", false)] {
+    for (id, expected_subagents) in [("claude", true), ("codex", true), ("agy", false)] {
         let caps = &find_runner_provider(id)["capabilities"];
         assert_eq!(
             caps["subagents"],
             json!(false),
             "{id} must preserve existing subagents tool flag"
         );
-        assert_eq!(caps["liveTodoStream"], json!(expected_stream));
-        assert_eq!(caps["liveSubagentStream"], json!(expected_stream));
+        assert_eq!(caps["liveTodoStream"], json!(true));
+        assert_eq!(caps["liveSubagentStream"], json!(expected_subagents));
         assert_eq!(
             caps["oneShot"],
             json!(
@@ -1353,7 +1353,9 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":8,\"out
             "supported_observed"
         }
     };
-    assert_eq!(classify_todo(agy_caps, &[]), "unsupported");
+    let unread = json!({ "liveTodoStream": false, "liveSubagentStream": false });
+    assert_eq!(classify_todo(&unread, &[]), "unsupported");
+    assert_eq!(classify_todo(agy_caps, &[]), "supported_zero_observed");
     assert_eq!(
         classify_todo(claude_caps, claude_items),
         "supported_zero_observed"

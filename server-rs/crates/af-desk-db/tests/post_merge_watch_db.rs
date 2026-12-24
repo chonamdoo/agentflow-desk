@@ -187,6 +187,7 @@ fn failed() -> WatchOutcome {
     WatchOutcome {
         result: WatchResult::Failed,
         failed_signals: vec![SignalSource::Ci],
+        no_deployment_record: false,
     }
 }
 
@@ -324,9 +325,11 @@ fn regression_watch_human_reason_updates_the_same_notice() {
     };
     let flagged = fx
         .db
-        .record_post_merge_human_reason(
+        .record_post_merge_event(
             fx.item().rev,
-            HumanReason::RepoChanged,
+            &ItemEvent::WatchNeedsHuman {
+                reason: HumanReason::RepoChanged,
+            },
             &fx.notice(&kind, "저장소가 바뀌었어요"),
             AT,
         )
@@ -340,12 +343,68 @@ fn regression_watch_human_reason_updates_the_same_notice() {
             "since": "1970-01-01T00:16:40Z",
             "until": "1970-01-01T02:16:40Z",
             "humanReason": "repo_changed",
+            "deploymentRecord": null,
             "revert": null
         })
     );
     let body = "SELECT COUNT(*) FROM inbox_items WHERE body = '저장소가 바뀌었어요'";
     assert_eq!(fx.count(body), 1);
     assert_eq!(fx.count("SELECT COUNT(*) FROM inbox_items"), 1);
+}
+
+#[test]
+fn regression_revert_call_is_saved_only_while_nothing_stops_it() {
+    let fx = Fixture::new("revert-call");
+    let on = json!({ "postMergeWatch": { "enabled": true } });
+    fx.save(on.clone(), LimitsWriter::OWNER).expect("on");
+    fx.db.resume_project_factory(&fx.project).expect("resume");
+    let watching = fx.watching_item();
+    let resume_seq = fx.fail(watching.rev).expect("failure").expect("saved");
+    let intended = fx
+        .db
+        .apply_item_event(
+            &fx.project,
+            ITEM,
+            fx.item().rev,
+            &ItemEvent::RevertIntended,
+            AT,
+        )
+        .expect("intended");
+    let call = |rev: i64, seq: u64| fx.db.record_revert_call(&fx.project, ITEM, rev, seq, AT);
+    let called = || {
+        let record = fx.item().state.post_merge.expect("record");
+        record.creation.expect("creation").called
+    };
+    let not_saved = |label: &str| {
+        let saved = call(intended.rev, resume_seq).expect(label);
+        assert!(saved.is_none(), "{label}");
+        assert_eq!(fx.item().rev, intended.rev, "{label}");
+        assert!(!called(), "{label}");
+    };
+
+    let off = json!({ "postMergeWatch": { "enabled": false } });
+    fx.save(off, LimitsWriter::OWNER).expect("off");
+    not_saved("turned off");
+    fx.save(on, LimitsWriter::OWNER).expect("on again");
+    fx.db.set_estop(true).expect("estop");
+    not_saved("estop");
+    fx.db.set_estop(false).expect("estop off");
+    fx.db
+        .set_project_kill_switch(&fx.project, true)
+        .expect("kill switch");
+    not_saved("kill switch");
+    fx.db
+        .set_project_kill_switch(&fx.project, false)
+        .expect("kill switch off");
+    let older = call(intended.rev, resume_seq - 1).expect("resumed since");
+    assert!(older.is_none());
+
+    let stale = call(watching.rev, resume_seq).expect_err("stale revision");
+    assert!(matches!(stale, DbError::Conflict { .. }));
+    let saved = call(intended.rev, resume_seq).expect("called");
+    assert_eq!(saved.expect("row").rev, fx.item().rev);
+    assert!(called());
+    call(fx.item().rev, resume_seq).expect_err("called twice");
 }
 
 #[test]
@@ -409,6 +468,7 @@ fn regression_watch_record_reads_the_same_in_every_answer_and_keeps_the_stage_ti
         "since": "1970-01-01T00:16:40Z",
         "until": "1970-01-01T02:16:40Z",
         "humanReason": null,
+        "deploymentRecord": null,
         "revert": null
     });
     let single = fx.db.get_factory_item(&fx.project, ITEM).expect("item");

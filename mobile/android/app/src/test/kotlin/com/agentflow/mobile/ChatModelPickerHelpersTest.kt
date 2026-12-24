@@ -3,7 +3,6 @@ package com.agentflow.mobile
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.ui.components.formatEffortLabelKo
 import com.agentflow.mobile.ui.components.formatProviderDisplayName
-import com.agentflow.mobile.ui.components.groupModelsByProvider
 import com.agentflow.mobile.ui.components.reconcileSelectedModelWithCatalog
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
 import org.junit.Assert.assertEquals
@@ -30,19 +29,6 @@ class ChatModelPickerHelpersTest {
         assertEquals("매우 높음", formatEffortLabelKo("xhigh"))
         assertEquals("최대", formatEffortLabelKo("max"))
         assertEquals("extreme", formatEffortLabelKo("extreme"))
-    }
-
-    @Test
-    fun groupModelsByProviderOrdersClaudeCodexAgyDeterministically() {
-        val agy = ChatModelOption("host:agy", "agy", "gemini-4-neon-high", "Antigravity · Gemini 4", providerLabel = "Antigravity")
-        val codex = ChatModelOption("host:codex", "codex", "gpt-5.4", "Codex · GPT-5.4", providerLabel = "Codex", efforts = listOf("low", "high"), defaultEffort = "high")
-        val claude = ChatModelOption("host:claude", "claude", "claude-opus-4-1", "Claude · Opus 4.1", providerLabel = "Claude", efforts = listOf("low", "medium", "high", "max"), defaultEffort = "medium")
-
-        val grouped = groupModelsByProvider(listOf(agy, codex, claude), testProviders)
-        assertEquals(listOf("claude", "codex", "agy"), grouped.map { it.first })
-        assertEquals(listOf(claude), grouped[0].second)
-        assertEquals(listOf(codex), grouped[1].second)
-        assertEquals(listOf(agy), grouped[2].second)
     }
 
     @Test

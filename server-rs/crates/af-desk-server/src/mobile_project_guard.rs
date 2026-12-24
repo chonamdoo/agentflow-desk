@@ -181,7 +181,11 @@ pub(crate) async fn authorize(
 }
 
 fn handler_refuses_every_restricted_phone(req: &GuardedRequest<'_>) -> bool {
-    req.parts.method == Method::POST && matches!(req.path, "/api/projects" | "/api/projects/clone")
+    req.parts.method == Method::POST
+        && matches!(
+            req.path,
+            "/api/projects" | "/api/projects/clone" | "/api/projects/empty"
+        )
 }
 
 async fn refuse_foreign_write(

@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_desk_db::mobile_push::MobilePushTokenRecord;
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
@@ -228,6 +229,11 @@ pub struct ApprovalPush {
     pub card_id: String,
 }
 
+pub struct PushMessage {
+    pub body: String,
+    pub data: Vec<(&'static str, String)>,
+}
+
 fn approval_kind_label_ko(action_class: &str) -> &'static str {
     match action_class {
         "financial" => "돈 쓰기",
@@ -242,15 +248,18 @@ fn approval_kind_label_ko(action_class: &str) -> &'static str {
     }
 }
 
-pub fn build_approval_push(bot_name: &str, action_class: &str, card_id: &str) -> ApprovalPush {
-    let clean_name: String = bot_name
-        .chars()
+pub(super) fn clean_push_name(name: &str) -> String {
+    name.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
         .trim()
         .chars()
         .take(BOT_NAME_MAX_CHARS)
-        .collect();
+        .collect()
+}
+
+pub fn build_approval_push(bot_name: &str, action_class: &str, card_id: &str) -> ApprovalPush {
+    let clean_name = clean_push_name(bot_name);
     let display = if clean_name.is_empty() {
         "봇"
     } else {
@@ -512,7 +521,7 @@ impl PushDispatcher {
         &self,
         cfg: &ApnsConfig,
         token: &str,
-        push: &ApprovalPush,
+        push: &PushMessage,
     ) -> PushSendOutcome {
         let Ok(bearer) = self.cache.apns_bearer(cfg).await else {
             return PushSendOutcome::Failed;
@@ -527,14 +536,16 @@ impl PushDispatcher {
             origin.trim_end_matches('/'),
             encode_uri_component(token)
         );
-        let payload = json!({
+        let mut payload = json!({
             "aps": {
                 "alert": { "body": push.body },
                 "sound": "default",
             },
-            "cardId": push.card_id,
-        })
-        .to_string();
+        });
+        for (key, value) in &push.data {
+            payload[*key] = json!(value);
+        }
+        let payload = payload.to_string();
         let headers = vec![
             ("authorization", format!("bearer {bearer}")),
             ("apns-topic", cfg.topic.clone()),
@@ -574,7 +585,7 @@ impl PushDispatcher {
         &self,
         cfg: &FcmConfig,
         token: &str,
-        push: &ApprovalPush,
+        push: &PushMessage,
     ) -> PushSendOutcome {
         let Ok((project_id, access_token)) =
             self.cache.fcm_access_token(cfg, self.http.as_ref()).await
@@ -585,11 +596,16 @@ impl PushDispatcher {
             Some(override_url) => override_url.to_string(),
             None => format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"),
         };
+        let data: Map<String, Value> = push
+            .data
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), json!(value)))
+            .collect();
         let payload = json!({
             "message": {
                 "token": token,
                 "notification": { "body": push.body },
-                "data": { "cardId": push.card_id },
+                "data": data,
                 "android": { "priority": "HIGH" },
             }
         })
@@ -656,15 +672,29 @@ impl PushDispatcher {
             return 0;
         }
         let push = build_approval_push(&bot_name, &action_class, &format!("apr:{approval_id}"));
+        let message = PushMessage {
+            body: push.body,
+            data: vec![("cardId", push.card_id)],
+        };
+        self.deliver(db, cfg, targets, &message).await
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        db: &Arc<DeskDb>,
+        cfg: &PushConfig,
+        targets: Vec<MobilePushTokenRecord>,
+        push: &PushMessage,
+    ) -> usize {
         let mut sent = 0usize;
         for entry in targets {
             let outcome = match entry.platform.as_str() {
                 "apns" => match cfg.apns.as_ref() {
-                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, &push).await,
+                    Some(apns_cfg) => self.send_apns(apns_cfg, &entry.token, push).await,
                     None => continue,
                 },
                 "fcm" => match cfg.fcm.as_ref() {
-                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, &push).await,
+                    Some(fcm_cfg) => self.send_fcm(fcm_cfg, &entry.token, push).await,
                     None => continue,
                 },
                 _ => continue,
@@ -697,7 +727,7 @@ pub struct MobileParityState {
     ticket_owners: Mutex<TicketOwnerMap>,
     push_config_override: RwLock<Option<PushConfig>>,
     last_estop_cleared: Mutex<Option<EstopClearedInfo>>,
-    dispatcher: Arc<PushDispatcher>,
+    pub(super) dispatcher: Arc<PushDispatcher>,
 }
 
 impl Default for MobileParityState {
@@ -736,6 +766,13 @@ pub fn spawn_push_dispatcher(
     parity: Arc<MobileParityState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    super::mobile_push_events::spawn(
+        Arc::clone(&db),
+        Arc::clone(&b2),
+        &realtime,
+        Arc::clone(&parity),
+        shutdown_rx.clone(),
+    );
     let mut rx = realtime.subscribe();
     tokio::spawn(async move {
         loop {

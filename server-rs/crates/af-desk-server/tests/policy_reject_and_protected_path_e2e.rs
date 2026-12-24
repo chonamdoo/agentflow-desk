@@ -551,6 +551,97 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn config_save_works_in_every_locatable_folder_and_explains_the_rest() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = unique_temp_dir("spelled-config");
+    let root = fs::canonicalize(&temp).expect("canonicalize root");
+    for dir in [
+        "data",
+        "lock",
+        "usual/.agent-flow",
+        "volume/.agent-flow",
+        "hidden/.agent-flow",
+    ] {
+        fs::create_dir_all(root.join(dir)).expect("mkdir");
+    }
+    let hidden = fs::metadata(root.join("hidden")).expect("hidden metadata");
+    let srv = spawn_server(test_config(&root.join("data"), &root.join("lock")), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    for (name, path, expected) in [
+        (
+            "usual",
+            root.join("usual").display().to_string(),
+            StatusCode::OK,
+        ),
+        (
+            "volume",
+            format!("/System/Volumes/Data{}/volume", root.display()),
+            StatusCode::OK,
+        ),
+        (
+            "hidden",
+            format!("/.vol/{}/{}", hidden.dev(), hidden.ino()),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (st, proj) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": name, "path": path })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{name}: {proj}");
+        for (endpoint, config_root, file, place) in [
+            ("/api/agent-config/file", "project", "a.md", "a.md"),
+            ("/api/files", "project", "b.md", "b.md"),
+            (
+                "/api/agent-config/file",
+                "agentflow",
+                "INSTRUCTIONS.md",
+                ".agent-flow/INSTRUCTIONS.md",
+            ),
+        ] {
+            let (st, saved) = http_req(
+                port,
+                Method::PUT,
+                endpoint,
+                Some(json!({
+                    "root": config_root,
+                    "projectId": proj["project"]["id"],
+                    "path": file,
+                    "content": name
+                })),
+            )
+            .await;
+            assert_eq!(st, expected, "{name} {endpoint} {file}: {saved}");
+            assert_eq!(
+                fs::read_to_string(root.join(name).join(place)).is_ok_and(|text| text == name),
+                expected == StatusCode::OK,
+                "{name} {endpoint} {file}: {saved}"
+            );
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(saved["error"]["code"], "forbidden_file", "{saved}");
+                assert!(
+                    saved["error"]["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("실제 위치를 확인할 수 없어요")),
+                    "{endpoint} {file}: {saved}"
+                );
+            }
+        }
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
+
 #[tokio::test]
 async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads() {
     let root = unique_temp_dir("p8-677-read");

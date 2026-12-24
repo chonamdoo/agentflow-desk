@@ -37,6 +37,8 @@
 - `post_merge_watch_output.txt`: `post_merge_watch_model`의 출력이다.
 - `src/bin/server_release_model.rs`: Desk 서버의 판 전환과 자동 복귀 상태 기계다(#2575, `SPEC/CONTRACTS.md` §23.1).
 - `server_release_output.txt`: `server_release_model`의 출력이다.
+- `src/bin/pm_work_tasks_model.rs`: PM 작업 세션과 승인한 계획의 시작 근거 모델이다(#2631, `SPEC/CONTRACTS.md` §54).
+- `pm_work_tasks_output.txt`: `pm_work_tasks_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
@@ -66,6 +68,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predi
 cargo run --release --manifest-path design/model/Cargo.toml --bin completion_check_model | diff -u - design/model/completion_check_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin post_merge_watch_model | diff -u - design/model/post_merge_watch_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin server_release_model | diff -u - design/model/server_release_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model | diff -u - design/model/pm_work_tasks_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -557,6 +560,42 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 - **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
 - **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
+## PM 작업 세션 모델 (`pm_work_tasks_model`, #2631)
+
+`CONTRACTS.md` §54를 검사한다. 하위 모델은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model -- --trace
+```
+
+| 성질 | 뜻 | 변이 |
+|---|---|---|
+| `W1` | 사람이 승인하기 전에는 시작하지 않는다 | `StartBeforeApproval`, `PmApprovesPlan` |
+| `W2` | 사람만 완료로 만든다 | `SelfReportCompletes`, `SubmitCompletes`, `TurnEndCompletes`, `AgentAnswersOwnRequest` |
+| `W3` | 앞 작업이 완료된 뒤 시작한다 | `IgnoreDependency`, `DependencyOnSubmit` |
+| `W4` | 정지 중에는 시작과 새 턴이 없다 | `StartDuringStop`, `CreateAfterStop`, `DeliverDuringStop`, `MessageDuringStop` |
+| `W5` | 정지로 풀린 승인은 아무것도 시작하지 않는다 | `StaleApprovalStarts`, `StaleApprovalDelivers` |
+| `W6` | 자리 수를 넘지 않는다 | `StartIgnoresCapacity`, `DeliverIgnoresCapacity` |
+| `W7`, `W8` | 멈춘 작업은 턴을 받지 않고, 나머지는 계속한다 | `StartWhilePaused`, `DeliverWhilePaused`, `PauseStopsOthers`, `FailureWithdrawsOthers` |
+| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 스스로 다시 돌지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesTurn` |
+| `W12`, `W13` | 발송마다 승인이 따로 있고 한 번만 보낸다 | `SendWithoutAnswer`, `ApprovalReused`, `ResendAfterUnknown` |
+| `W14`, `W16` | 답 하나로 두 곳이 닫히고, 답이 작업에 닿는다 | `AnswerClosesOnlyInbox`, `SupersedeLeavesInbox`, `AnswerNotDelivered` |
+| `W15`, `W17` | 끄면 시작이 없고, 다른 프로젝트의 부모를 받지 않는다 | `OffStarts`, `OffDelivers`, `ForeignParentAccepted` |
+| `W18` | 승인 없이 사람이 시작한 것으로 보지 않는다 | `UnapprovedCountsAsPerson` |
+| `W19` | 정지 뒤 옛 승인으로 시작하지 않는다 | `OldEpochCountsAsPerson`, `StopAfterClaimIgnored` |
+| `W20` | 바뀐 계획을 옛 승인으로 시작하지 않는다 | `RevisedPlanKeepsApproval` |
+| `W21` | 승인 한 번으로 두 번 시작하지 않는다 | `ApprovalStartsTwice` |
+| `W22` | 작업자는 사람 주체가 되지 않는다 | `MarkerInsteadOfAuthority` |
+| `W23` | 승인한 시작이 무인이라는 이유로 거절되지 않는다 | `ApprovedStaysUnattended` |
+| `W24` | 승인 없는 시작은 프로바이더가 허용할 때만 된다 | `UnattendedIgnoresProvider`, `OldCoreGetsAuthority` |
+| `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
+
+- **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
+- **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
@@ -621,7 +660,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
-| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. 되돌리기(#2569)와 배포·상태 확인(#2570)은 구현 전이라 `sync_commit`은 그대로 둔다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
+| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. #2569가 되돌리기 초안의 생성, 확인, 관측을 연결해 새 파일 3개와 심볼 13개를 더하고 `handle_watch_needs_human`을 `change_failed_watch`로 바꿨다. #2570이 배포 결과와 상태 확인 주소 읽기를 연결해 새 파일 3개와 심볼 9개를 더했다. `sync_commit`은 #2570 병합 뒤에 갱신한다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
 | `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
 ## Rust 모델(pstack) 작성·유지 절차

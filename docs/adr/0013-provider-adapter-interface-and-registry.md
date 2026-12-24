@@ -46,7 +46,8 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `min_usage_interval_secs` | 같은 계정의 사용량을 다시 조회하기까지의 최소 시간(초) |
 | `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
 | `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`, 정책이 쓰는 `write_root`) 또는 `None`. 보호할 설정 폴더는 `config_root.dir`과 `cli_sync.user_dir`을 합친 `settings_dirs()`이고, 점으로 시작하는 소문자 한 단계 폴더가 아니면 컴파일되지 않는다. 로컬 LLM처럼 설정 폴더가 없으면 둘 다 `None`으로 둔다(`#2588`) |
-| `login_store: Option<LoginStoreSpec>` | `config_root` 밖에 있는 로그인 저장 위치(`home_dirs`, `files`) 또는 `None`. 이 값이 있으면 보호 목록을 만들 때 이 폴더와 `account_env.profile_dir` 환경 변수가 가리키는 폴더의 링크를 풀지 않고 이름으로 막는다. 로그인 파일 보호는 `credential_files()`, 폴더 보호는 `settings_dirs()`에 이 폴더를 더한 `private_home_dirs()`를 쓴다. DB의 봇 파일 단계는 서버가 `DeskDb::set_protected_login_dirs`로 넘긴 함수로 판정하고, 넘기지 않으면 거절한다(`#2588`) |
+| `login_store: Option<LoginStoreSpec>` | `config_root` 밖에 있는 로그인 저장 위치(`home_dirs`, `files`, `data_dirs`) 또는 `None`. `data_dirs`는 서버 데이터 폴더 아래에 이 프로바이더가 계정 자료를 두는 하위 폴더다. 여기 적은 폴더는 다른 계정의 대화에서 막는다. 빈 배열도 컴파일되므로, 새 하위 폴더에 계정 자료를 두면 반드시 적는다. 이 값이 있으면 보호 목록을 만들 때 이 폴더와 `account_env.profile_dir` 환경 변수가 가리키는 폴더의 링크를 풀지 않고 이름으로 막는다. 로그인 파일 보호는 `credential_files()`, 폴더 보호는 `settings_dirs()`에 이 폴더를 더한 `private_home_dirs()`를 쓴다. DB의 봇 파일 단계는 서버가 `DeskDb::set_protected_login_dirs`로 넘긴 함수로 판정하고, 넘기지 않으면 거절한다(`#2588`) |
+| `login_dir_rule: LoginDirRule` | 대화를 실행할 때 다른 계정의 로그인 폴더를 막는 방법(`#2757`). `Argv`는 CLI가 막는 규칙을 실행 인자로 받는 프로바이더가 고르고, 규칙을 넣는 함수를 준다. `AcpSettings`는 ACP로 실행하며 서버가 설정 파일과 승인 응답으로 막는 프로바이더가 고른다. `NoFileTools`는 파일 도구가 없는 프로바이더만 고른다. 서버는 이 실행을 운영체제 샌드박스로 감싸지만 그 샌드박스는 macOS에만 있으므로, 파일 도구가 있는 프로바이더에는 쓰지 않는다 |
 | `account_env: AccountEnvSpec` | 격리 프로필 디렉터리 환경 변수(`ProfileDirEnv`), 구독 실행 시 제거할 호스트 키(`subscription_env_removals`, `isolated_only_subscription_removals`), API 키 바인딩(`ApiKeyEnv`), 격리 구독 프로필 지원 여부 |
 | `turn: TurnSpec` | 기동 타임아웃 정책(`StartupTimeout::{Standard, CodexAppServer}`), 출력 형식 `output: TurnOutput::{Stream(StreamDialect), AcpEvents}` |
 | `capabilities: Capabilities` | `BotRouting::{ResponseTags, DeskMcpTools}`, `auto_fallback`, `auto_fallback_priority`, `af_coding_delegation`, `text_only_one_shot`, `usage_mode: UsageMode`, `usage_tokens: UsageTokenOverlap`, `live_tool_approval`, `interactive_question`, `subagent_stop`, `history_hide`, `hooks`, `skill_switches` |
@@ -56,7 +57,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | 등록부 필드 | 뜻 |
 | --- | --- |
 | `id`, `aliases`, `display_name` | 정규 ID, 별칭, 표시명 |
-| `bot_binding_harness` | `provider_bindings`에 저장하는 봇 연결 이름. `None`이면 봇 연결 저장을 `400 unsupported_harness`로 거절한다. DB 제약 `provider_bindings_harness_chk`가 이름을 고정하므로, 새 이름은 그 제약을 고치는 마이그레이션이 먼저다 |
+| `bot_binding_harness` | `provider_bindings`에 저장하는 봇 연결 이름. 새 프로바이더는 `id`와 같은 값을 쓴다. 클라이언트가 스냅샷의 `id`를 그대로 보내기 때문이다. DB 제약 `provider_bindings_harness_chk`는 이름의 모양만 검사하므로 새 이름에 마이그레이션이 필요하지 않다 |
 | `allowlist_enrollment` | `PredatesSeedRecord`는 채움 기록이 생기기 전부터 있던 프로바이더다. 새 프로바이더는 `FillOnce`를 쓴다(`CONTRACTS.md` §30.4) |
 | `managed_local_cli` | 서버가 설치 상태와 갱신을 관리하는 로컬 CLI인지. 참이면 소유자의 자동 갱신 동의(`providers.cliAutoUpdate`)를 저장할 수 있다. 실제 자동 실행은 따로 `cli_update.opt_in_auto_update`가 막는다 |
 | `stores_account_failover` | 예비 계정 설정을 저장하는 고정 필드가 있는지. 거짓이면 저장 요청을 거절한다 |

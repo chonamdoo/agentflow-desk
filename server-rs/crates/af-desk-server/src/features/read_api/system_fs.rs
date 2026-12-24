@@ -6,6 +6,7 @@ use af_desk_db::{
     ArtifactRecord, DbError, DeskDb, is_provider_disabled, normalize_provider_id,
     read_disabled_providers, read_settings_json,
 };
+use af_protocol::image_engines::ImageEngine;
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use http::StatusCode;
@@ -481,33 +482,33 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     let engines = [
         ImageEngineDescriptor {
             id: SupportedProvider::Codex.id(),
-            label: "Codex",
+            label: ImageEngine::CLI.label(),
             available: codex_avail,
             reason: codex_reason,
             requires_api_key: false,
             reference_images: true,
             exact_size: false,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::CLI.default_model(),
         },
         ImageEngineDescriptor {
-            id: "gemini",
-            label: "Gemini",
+            id: ImageEngine::Gemini.id(),
+            label: ImageEngine::Gemini.label(),
             available: gemini_avail,
             reason: gemini_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: false,
-            default_model: "gemini-2.5-flash-image",
+            default_model: ImageEngine::Gemini.default_model(),
         },
         ImageEngineDescriptor {
-            id: "openai",
-            label: "OpenAI Images",
+            id: ImageEngine::OpenAi.id(),
+            label: ImageEngine::OpenAi.label(),
             available: openai_avail,
             reason: openai_reason,
             requires_api_key: true,
             reference_images: true,
             exact_size: true,
-            default_model: "gpt-image-1",
+            default_model: ImageEngine::OpenAi.default_model(),
         },
     ];
 
@@ -517,10 +518,7 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
             "engine": Value::Null,
             "reason": "이미지 생성이 꺼져 있습니다",
         })
-    } else if normalized_engine == SupportedProvider::Codex.id()
-        || normalized_engine == "gemini"
-        || normalized_engine == "openai"
-    {
+    } else if ImageEngine::from_id(&normalized_engine).is_some() {
         if let Some(eng) = engines.iter().find(|e| e.id == normalized_engine) {
             if eng.available {
                 json!({ "engine": eng.id })
@@ -571,6 +569,18 @@ async fn handle_image_engines(ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn is_forbidden_artifact_target(resolved: &Path, data_dir: &Path) -> bool {
+    let (Some(target), Some(data_dir)) = (
+        resolve_path_for_guard(resolved),
+        resolve_path_for_guard(data_dir),
+    ) else {
+        return true;
+    };
+    target
+        .strip_prefix(&data_dir)
+        .is_ok_and(is_forbidden_config_relative_path)
+}
+
 fn serve_artifact_file(
     rel_or_abs: &str,
     media_type: &str,
@@ -609,18 +619,7 @@ fn serve_artifact_file(
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
-    let Some(canon_data_dir) = resolve_path_for_guard(ctx.data_dir) else {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading daemon state or credential files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
-    if let Ok(canon_rel) = resolved.strip_prefix(&canon_data_dir)
-        && is_forbidden_config_relative_path(canon_rel)
-    {
+    if is_forbidden_artifact_target(&resolved, ctx.data_dir) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1185,6 +1184,70 @@ mod tests {
             Some(10)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_links_to_credential_files_are_refused_in_every_spelling_of_the_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-artifact-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        fs::write(root.join("auth.json"), "canary").expect("credential file");
+        fs::write(root.join("report.md"), "report").expect("artifact file");
+        for (link, target) in [("a.md", "auth.json"), ("b.md", "report.md")] {
+            std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+        }
+        let mut data_dirs = vec![root.clone()];
+        if cfg!(target_os = "macos") {
+            data_dirs.push(format!("/System/Volumes/Data{}", root.display()).into());
+        }
+        for data_dir in data_dirs {
+            for (link, forbidden) in [("a.md", true), ("b.md", false)] {
+                let resolved =
+                    super::resolve_contained_path(&data_dir, link).expect("resolve artifact");
+                assert_eq!(
+                    super::is_forbidden_artifact_target(&resolved, &data_dir),
+                    forbidden,
+                    "{}",
+                    resolved.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_spelling_of_the_data_dir_is_refused_by_the_folder_list() {
+        let root = std::env::temp_dir().join(format!(
+            "af-spelled-fs-list-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        for dir in ["home/repo", "data/vault"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let root = fs::canonicalize(&root).expect("canonicalize root");
+        let home = root.join("home").display().to_string();
+        let list = |path: String| {
+            super::list_fs_directories_payload(Some(&path), true, &home, &root.join("data"))
+        };
+        for prefix in ["", "/System/Volumes/Data", "/.nofollow", "/.resolve/1"] {
+            for refused in ["data", "data/vault"] {
+                let path = format!("{prefix}{}/{refused}", root.display());
+                assert!(
+                    list(path.clone()).is_err_and(|(status, _, _)| status == StatusCode::FORBIDDEN),
+                    "{path}"
+                );
+            }
+            let path = format!("{prefix}{home}");
+            let listed = list(path.clone()).expect("list home");
+            assert_eq!(listed["path"], json!(home), "{path}");
+            assert_eq!(listed["entries"][0]["name"], json!("repo"), "{path}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

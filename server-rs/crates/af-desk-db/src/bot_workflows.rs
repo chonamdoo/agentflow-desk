@@ -4442,7 +4442,6 @@ mod handoff_guard_tests {
                 &format!("{key}-dr"),
                 &format!("{key}-st"),
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve delegation");
         let delegation_id = started.delegation.delegation_id;
@@ -6210,7 +6209,6 @@ mod handoff_guard_tests {
         del_run_id: &str,
         step_id: &str,
         repo_id: &str,
-        task: &str,
     ) -> WorkflowAfDelegationInput {
         WorkflowAfDelegationInput {
             workflow_run_id: wf_run_id.to_string(),
@@ -6224,7 +6222,7 @@ mod handoff_guard_tests {
                 run_id: del_run_id.to_string(),
                 step_id: step_id.to_string(),
                 repo_id: repo_id.to_string(),
-                task: task.to_string(),
+                task: "Fix bug".to_string(),
                 taint: false,
                 af_run_id: None,
                 status: AF_DELEGATION_STATUS_PENDING.to_string(),
@@ -6429,7 +6427,6 @@ mod handoff_guard_tests {
             "delrun-app-1",
             "step-app-1",
             "repo-1",
-            "Fix bug",
         );
         let started = db
             .approve_workflow_af_delegation(&input)
@@ -6479,7 +6476,6 @@ mod handoff_guard_tests {
             "delrun-dup-1",
             "step-dup-1",
             "repo-1",
-            "Fix bug",
         );
         let input2 = make_delegation_input(
             "d1-dup-run",
@@ -6489,7 +6485,6 @@ mod handoff_guard_tests {
             "delrun-dup-2",
             "step-dup-2",
             "repo-1",
-            "Fix bug",
         );
         db.approve_workflow_af_delegation(&input1)
             .expect("first approval");
@@ -6551,7 +6546,6 @@ mod handoff_guard_tests {
             "delrun-rb-1",
             "step-rb-1",
             "repo-1",
-            "Fix bug",
         );
         assert!(db.approve_workflow_af_delegation(&input).is_err());
         db.with_conn(|c| {
@@ -6605,7 +6599,6 @@ mod handoff_guard_tests {
             "delrun-vo-1",
             "step-vo-1",
             "repo-1",
-            "Fix bug",
         );
         let started = db.approve_workflow_af_delegation(&input).expect("approve");
         let bypass_err = db
@@ -6701,7 +6694,6 @@ mod handoff_guard_tests {
                 "delrun-mr-1",
                 "step-mr-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-mr-1");
@@ -6773,7 +6765,6 @@ mod handoff_guard_tests {
                 "delrun-fg-1",
                 "step-fg-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-fg-owned");
@@ -6860,7 +6851,6 @@ mod handoff_guard_tests {
                 "delrun-mr2-1",
                 "step-mr2-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         let ev = build_valid_evidence(
@@ -6916,7 +6906,6 @@ mod handoff_guard_tests {
                 "delrun-bs-1",
                 "step-bs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-bs-1");
@@ -6982,7 +6971,6 @@ mod handoff_guard_tests {
                     "delrun-tp-1",
                     "step-tp-1",
                     "repo-1",
-                    "Fix bug",
                 ))
                 .expect("approve");
             bind_delegation_running(&db, &started.delegation.delegation_id, "af-tp-1");
@@ -7139,7 +7127,6 @@ mod handoff_guard_tests {
                 "delrun-ld-1",
                 "step-ld-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-ld-1");
@@ -7196,7 +7183,6 @@ mod handoff_guard_tests {
                 "delrun-dc-1",
                 "step-dc-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-dc-1");
@@ -7265,7 +7251,6 @@ mod handoff_guard_tests {
                 "delrun-cs-1",
                 "step-cs-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         bind_delegation_running(&db, &started.delegation.delegation_id, "af-cs-1");
@@ -7377,7 +7362,6 @@ mod handoff_guard_tests {
                 del_run,
                 step_id,
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         }
@@ -7431,7 +7415,6 @@ mod handoff_guard_tests {
                 "delrun-pr-1",
                 "step-pr-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
@@ -7493,7 +7476,6 @@ mod handoff_guard_tests {
                 "delrun-pg-1",
                 "step-pg-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.update_af_delegation_status(&crate::af_delegations::UpdateAfDelegationStatusInput {
@@ -7684,7 +7666,6 @@ mod handoff_guard_tests {
                 del_run,
                 step_id,
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         }
@@ -7771,7 +7752,6 @@ mod handoff_guard_tests {
                 "delrun-ua-1",
                 "step-ua-1",
                 "repo-1",
-                "Fix bug",
             ))
             .expect("approve");
         db.with_conn(|c| {
@@ -7853,7 +7833,6 @@ mod handoff_guard_tests {
                     del_run,
                     step_id,
                     "repo-1",
-                    "Fix bug",
                 ))
                 .expect("approve");
             bind_delegation_running(&db, &started.delegation.delegation_id, &format!("af-{run}"));

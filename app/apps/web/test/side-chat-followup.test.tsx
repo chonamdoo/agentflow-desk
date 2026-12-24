@@ -8,20 +8,21 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { PastSideChats } from "@/components/composer/side-chat-item";
-import { QuickChat } from "@/components/factory-view/quick-chat";
 import { AppShell } from "@/components/shell/app-shell";
-import { AssistantMessage } from "@/components/thread/messages";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useSession, useTranscript } from "@/lib/queries";
 import { useSideChatClosedNote } from "@/lib/side-chat";
+import { FactoryViewPage } from "@/routes/factory-view";
 import { ProjectPage } from "@/routes/project";
 import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
@@ -63,7 +64,7 @@ function sideChat(parent: Session, id: string, init: Partial<Session> = {}): Ses
     id,
     role: "agent",
     parentSessionId: parent.id,
-    provider: PROVIDER,
+    provider: parent.provider,
     autonomy: "read_only",
     status: "idle",
     title: "Side chat",
@@ -110,10 +111,11 @@ function snapshotOf(session: Session, turnCount: number): SessionSnapshot {
 async function world(
   build: (parent: Session) => { chat: Session; turns: number }[],
   parentId = PM,
+  providerId = PROVIDER,
 ) {
   const base = createMockClient();
   const found = (await base.getSnapshot()).sessions.find((s) => s.id === parentId) as Session;
-  const parent = { ...found, provider: PROVIDER };
+  const parent = { ...found, provider: providerId };
   const chats = build(parent);
   const reads: string[] = [];
   const client: CodeDenClient = {
@@ -133,9 +135,17 @@ async function world(
             ...next.runner.providers,
             {
               ...template,
-              id: PROVIDER,
-              name: "Local LLM",
-              capabilities: { ...template.capabilities, readOnly: true },
+              id: providerId,
+              displayName: "Local LLM",
+              capabilities: {
+                ...Object.fromEntries(
+                  Object.entries(template.capabilities).map(([key, value]) => [
+                    key,
+                    typeof value === "boolean" ? false : value,
+                  ]),
+                ),
+                readOnly: true,
+              } as typeof template.capabilities,
             },
           ],
         },
@@ -317,7 +327,10 @@ function setViewportWidth(width: number) {
         matches:
           (query.includes("767.98px") && width < 768) ||
           (query.includes("1023.98px") && width < 1024) ||
-          (query.includes("1279.98px") && width < 1280),
+          (query.includes("1279.98px") && width < 1280) ||
+          (query.includes("min-width: 640px") && width >= 640) ||
+          (query.includes("min-width: 1024px") && width >= 1024) ||
+          (query.includes("min-width: 1280px") && width >= 1280),
         media: query,
         onchange: null,
         addListener: () => {},
@@ -357,28 +370,31 @@ function renderApp(client: CodeDenClient, path: string, width = 1440) {
       return <ProjectPage projectId={projectId} tab="chat" />;
     },
   });
+  const pm = createRoute({
+    getParentRoute: () => shell,
+    path: "/projects/$projectId/pm",
+    component: function Pm() {
+      const { projectId } = pm.useParams();
+      return <ProjectPage projectId={projectId} tab="chat" focusPm />;
+    },
+  });
+  const home = createRoute({
+    getParentRoute: () => shell,
+    path: "/home",
+    component: () => null,
+  });
   const factory = createRoute({
     getParentRoute: () => root,
     path: "/projects/$projectId/factory/view",
     component: function Factory() {
       const { projectId } = factory.useParams();
-      return (
-        <>
-          <QuickChat projectId={projectId} />
-          <AssistantMessage
-            item={{ id: "a1", kind: "assistant_message", status: "completed", text: "답변" }}
-            streaming={false}
-            sessionId={PM}
-            menuTurnId="pm-turn-1"
-          />
-        </>
-      );
+      return <FactoryViewPage key={projectId} projectId={projectId} />;
     },
   });
   const history = createBrowserHistory();
   histories.push(history);
   const router = createRouter({
-    routeTree: root.addChildren([shell.addChildren([session, project]), factory]),
+    routeTree: root.addChildren([shell.addChildren([session, project, pm, home]), factory]),
     history,
   });
   const view = render(
@@ -484,37 +500,24 @@ async function askBtw() {
   fireEvent.keyDown(box, { key: "Enter" });
 }
 
+async function started(providerId = PROVIDER) {
+  const made = await world(askedChat, PM, providerId);
+  let answer = () => {};
+  const startSideChat = vi.fn(
+    () =>
+      new Promise<{ sessionId: string }>((resolve) => {
+        answer = () => resolve({ sessionId: SIDE });
+      }),
+  );
+  return {
+    ...made,
+    client: { ...made.client, startSideChat },
+    startSideChat,
+    answer: () => answer(),
+  };
+}
+
 describe("/btw shows the side chat it starts", () => {
-  async function started() {
-    const made = await world(askedChat);
-    let answer = () => {};
-    const startSideChat = vi.fn(
-      () =>
-        new Promise<{ sessionId: string }>((resolve) => {
-          answer = () => resolve({ sessionId: SIDE });
-        }),
-    );
-    return {
-      ...made,
-      client: { ...made.client, startSideChat },
-      startSideChat,
-      answer: () => answer(),
-    };
-  }
-
-  it.each([
-    ["the project chat", `/projects/${PROJECT}`],
-    ["the factory view", `/projects/${PROJECT}/factory/view`],
-  ])("moves from %s to the chat that has the panel", async (_name, path) => {
-    const { client, startSideChat, answer } = await started();
-    const { router } = renderApp(client, path);
-    await askBtw();
-    await waitFor(() => expect(startSideChat).toHaveBeenCalledWith(PM, { question: QUESTION }));
-    act(() => answer());
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/sessions/${PM}`));
-    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
-  });
-
   it("stays on a chat that already has the panel", async () => {
     const { client, startSideChat, answer } = await started();
     const { router } = renderApp(client, `/sessions/${PM}`);
@@ -533,10 +536,10 @@ describe("/btw shows the side chat it starts", () => {
     await askBtw();
     await waitFor(() => expect(startSideChat).toHaveBeenCalled());
     await act(async () => {
-      router.history.push(`/projects/${PROJECT}/factory/view`);
+      router.history.push("/projects/p-billing/factory/view");
     });
     await act(async () => answer());
-    expect(router.state.location.pathname).toBe(`/projects/${PROJECT}/factory/view`);
+    expect(router.state.location.pathname).toBe("/projects/p-billing/factory/view");
     expect(useLayoutStore.getState().sideChat).toBeNull();
   });
 
@@ -577,33 +580,358 @@ describe("/btw shows the side chat it starts", () => {
     });
   });
 
-  it("shows it when the user moved to another screen of the same chat", async () => {
+  it.each([
+    ["the chat's own screen", `/sessions/${PM}`],
+    ["the factory view of the same PM", `/projects/${PROJECT}/factory/view`],
+  ])("shows it when the user moved to %s", async (_name, to) => {
     const { client, startSideChat, answer } = await started();
     const { router } = renderApp(client, `/projects/${PROJECT}`);
     await askBtw();
     await waitFor(() => expect(startSideChat).toHaveBeenCalled());
     await act(async () => {
-      router.history.push(`/sessions/${PM}`);
+      router.history.push(to);
     });
     await waitFor(() => expect(useLayoutStore.getState().shellSessionId).toBe(PM));
     act(() => answer());
     expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
-    expect(router.state.location.pathname).toBe(`/sessions/${PM}`);
+    expect(router.state.location.pathname).toBe(to);
+  });
+});
+
+it("shows the tab picked between the side chat and a subagent", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-helper",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: null,
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({ ...read, threads: [...read.threads, helper] });
+  useLayoutStore.getState().openSideChat(PM, SIDE);
+  useLayoutStore.getState().openChildThread(PM, helper.id);
+  renderWithClient(<RightPanel sessionId={PM} width={460} />, client, { withRouter: true });
+
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "잠깐 물어보기" }));
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.queryByText(helper.title)).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
+  expect(await screen.findByText(helper.title)).toBeTruthy();
+  expect(panel()).toBeNull();
+});
+
+it("shows the summary of a subagent that wrote no text", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-quiet",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: "i-quiet",
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const task = {
+    sessionId: PM,
+    threadId: parent.rootThreadId as string,
+    turnId: "turn-quiet",
+    position: 0,
+    item: {
+      id: "i-quiet",
+      kind: "subagent" as const,
+      status: "completed" as const,
+      childThreadId: helper.id,
+      summary: "신청한 사람은 12명이에요.",
+    },
+    createdAt: day(2),
+    updatedAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({
+    ...read,
+    threads: [...read.threads, helper],
+    items: [...read.items, task],
+  });
+  renderWithClient(<ChildThreadPanel sessionId={PM} threadId={helper.id} />, client, {
+    withRouter: true,
   });
 
-  it("moves to the chat when the answer menu asks from a factory view opened from it", async () => {
+  expect(await screen.findByText("신청한 사람은 12명이에요.")).toBeTruthy();
+});
+
+it("opens a closed side chat again from its note and keeps the factory PM chat open", async () => {
+  const real = await vi.importActual<typeof import("sonner")>("sonner");
+  toast.mockImplementation(real.toast);
+  render(<real.Toaster />);
+  const { client, startSideChat, answer } = await started();
+  renderApp(client, `/projects/${PROJECT}/factory/view`, 390);
+  fireEvent.click(await screen.findByTestId("factory-view-chat-open"));
+  await askBtw();
+  await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+  act(() => answer());
+  await screen.findByTestId("side-chat-panel");
+  fireEvent.click(screen.getByRole("button", { name: "잠깐 물어보기 닫기" }));
+  const reopen = await screen.findByRole("button", { name: "다시 열기" });
+  expect(reopen.closest("[data-sonner-toast]")?.className).toContain("pointer-events-auto");
+
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  reopen.setPointerCapture = () => {};
+  fireEvent.pointerDown(reopen);
+  fireEvent.click(reopen);
+
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.getByText("Project manager chat")).toBeTruthy();
+  act(() => void real.toast.dismiss());
+});
+
+const SCREENS: [string, string][] = [
+  ["the project chat", `/projects/${PROJECT}`],
+  ["the factory view", `/projects/${PROJECT}/factory/view`],
+];
+
+async function openAnswerMenu() {
+  const menus = await screen.findAllByRole("button", { name: "답변 더 보기" });
+  fireEvent.keyDown(menus.at(-1) as HTMLElement, { key: "Enter" });
+}
+
+function panelTabs() {
+  const column = screen.getByTestId("side-chat-panel").closest("aside") as HTMLElement;
+  return within(column).getAllByRole("tab");
+}
+
+describe.each(SCREENS)("a side chat beside %s", (name, path) => {
+  beforeEach(() => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+  });
+
+  it("does not open by itself", async () => {
+    const { client } = await world(askedChat);
+    renderApp(client, path);
+    await screen.findAllByRole("button", { name: "답변 더 보기" });
+    expect(panel()).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close panel" })).toBeNull();
+  });
+
+  it.each([PROVIDER, "never-seen"])(
+    "opens /btw on the same address with only its own tab for %s",
+    async (provider) => {
+      const { client, startSideChat, answer } = await started(provider);
+      const { router } = renderApp(client, path);
+      await askBtw();
+      await waitFor(() => expect(startSideChat).toHaveBeenCalledWith(PM, { question: QUESTION }));
+      act(() => answer());
+      expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+      expect(router.state.location.href).toBe(path);
+      expect(panelTabs()).toHaveLength(1);
+    },
+  );
+
+  it("offers to ask on the side from an answer and opens it on the same address", async () => {
     const { client, startSideChat, answer } = await started();
-    const { router } = renderApp(client, `/sessions/${PM}`);
-    await waitFor(() => expect(useLayoutStore.getState().activeRightSessionId).toBe(PM));
-    await act(async () => {
-      router.history.push(`/projects/${PROJECT}/factory/view`);
-    });
-    const menus = await screen.findAllByRole("button", { name: "답변 더 보기" });
-    fireEvent.keyDown(menus.at(-1) as HTMLElement, { key: "Enter" });
+    const { router } = renderApp(client, path);
+    await openAnswerMenu();
     fireEvent.click(await screen.findByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" }));
     await waitFor(() => expect(startSideChat).toHaveBeenCalled());
     act(() => answer());
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/sessions/${PM}`));
     expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.href).toBe(path);
+  });
+
+  it("opens a chat asked before on the same address", async () => {
+    const { client } = await world(askedChat);
+    const { router } = renderApp(client, path);
+    await openAnswerMenu();
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: new RegExp(QUESTION.slice(0, -1)) }),
+    );
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.href).toBe(path);
+  });
+
+  const shellOnly =
+    name === "the project chat" ? ["the keyboard shortcut", "the command palette"] : [];
+  const closes = CLOSE_PATHS.filter(([way]) =>
+    [
+      "the panel's close button",
+      "Escape on the phone sheet",
+      "the side chat's own close button",
+      ...shellOnly,
+    ].includes(way),
+  );
+
+  it.each(closes)("says once that it closed after %s", async (_way, width, close) => {
+    const { client } = await world(askedChat);
+    const { router } = renderApp(client, path, width);
+    await showSideChat(PM);
+    await close();
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast.mock.calls[0]?.[0]).toBe(CLOSED);
+    act(() => toast.mock.calls[0]?.[1].action.onClick());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.href).toBe(path);
+  });
+
+  it("is a sheet on a phone", async () => {
+    const { client } = await world(askedChat);
+    renderApp(client, path, 390);
+    await showSideChat(PM);
+    expect(screen.getByTestId("side-chat-panel").closest('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("does not stay on a screen without that chat", async () => {
+    const { client } = await world(askedChat);
+    const { router } = renderApp(client, path);
+    await showSideChat(PM);
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}?tab=work`);
+    });
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(useLayoutStore.getState().shellSessionId).toBeNull();
+  });
+});
+
+describe("moving inside the app to a factory view whose status is already loaded", () => {
+  const factoryView = `/projects/${PROJECT}/factory/view`;
+
+  it("keeps /btw beside the factory view", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, factoryView);
+    await screen.findByRole("combobox", { name: "메시지" });
+    await act(async () => {
+      router.history.push(`/projects/${PROJECT}`);
+    });
+    await waitFor(() => expect(useLayoutStore.getState().shellSessionId).toBe(PM));
+    await act(async () => {
+      router.history.push(factoryView);
+    });
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    act(() => answer());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(factoryView);
+  });
+});
+
+const ASK_ASIDE = "하던 일은 두고 잠깐 물어보기";
+
+const featureOff = (s: Snapshot): Snapshot => ({
+  ...s,
+  capabilities: {
+    schema: s.capabilities?.schema ?? 1,
+    items: {
+      ...s.capabilities?.items,
+      "sessions.side_chat": { state: "unavailable", reason: "disabled" },
+    },
+  },
+});
+const cannotOnlyRead = (s: Snapshot): Snapshot => ({
+  ...s,
+  runner: {
+    ...s.runner,
+    providers: s.runner.providers.map((p) =>
+      p.id === PROVIDER ? { ...p, capabilities: { ...p.capabilities, readOnly: false } } : p,
+    ),
+  },
+});
+const archivedProject = (s: Snapshot): Snapshot => ({
+  ...s,
+  projects: s.projects.filter((p) => p.id !== PROJECT),
+});
+
+const MISSING_PROJECT: Record<string, string> = {
+  [`/projects/${PROJECT}`]: "프로젝트를 찾을 수 없습니다",
+  [`/projects/${PROJECT}/factory/view`]: "Project not found",
+};
+
+async function startedWith(edit: (s: Snapshot) => Snapshot) {
+  const made = await started();
+  const client: CodeDenClient = {
+    ...made.client,
+    getSnapshot: async () => edit(await made.client.getSnapshot()),
+  };
+  return { ...made, client };
+}
+
+describe.each(SCREENS)("what keeps a side chat closed beside %s", (_name, path) => {
+  beforeEach(() => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+  });
+
+  it("does not offer or start it when the server turns the feature off", async () => {
+    const { client, startSideChat } = await startedWith(featureOff);
+    renderApp(client, path);
+    await openAnswerMenu();
+    await screen.findByRole("menu");
+    expect(screen.queryByRole("menuitem", { name: ASK_ASIDE })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await askBtw();
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
+  });
+
+  it("says why and does not start it for an AI that cannot only read", async () => {
+    const { client, startSideChat } = await startedWith(cannotOnlyRead);
+    renderApp(client, path);
+    await openAnswerMenu();
+    const entry = await screen.findByRole("menuitem", { name: new RegExp(ASK_ASIDE) });
+    expect(entry.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(entry);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await askBtw();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("이 AI는 읽기만 하는 대화를 열 수 없어요."),
+    );
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
+  });
+
+  it("has no way to ask in an archived project", async () => {
+    const { client, startSideChat } = await startedWith(archivedProject);
+    renderApp(client, path);
+    expect(await screen.findByText(MISSING_PROJECT[path] as string)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "답변 더 보기" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "메시지" })).toBeNull();
+    expect(startSideChat).not.toHaveBeenCalled();
+    expect(panel()).toBeNull();
+  });
+});
+
+describe("screens that already had a side chat", () => {
+  it.each([
+    ["the PM screen", `/projects/${PROJECT}/pm`],
+    ["a session", `/sessions/${PM}`],
+  ])("still opens it on %s", async (_name, path) => {
+    const { client } = await world(askedChat);
+    const { router } = renderApp(client, path);
+    await showSideChat(PM);
+    expect(router.state.location.pathname).toBe(path);
+  });
+
+  it("still opens the home chat's on the home screen", async () => {
+    const { client, parent } = await world(askedChat, "s-orchestrator");
+    const set = await client.getSnapshot();
+    renderApp(
+      {
+        ...client,
+        getSnapshot: async () => ({
+          ...set,
+          settings: { ...set.settings, setup: { completed: true, completedAt: day(1) } },
+        }),
+      },
+      "/home",
+    );
+    await showSideChat(parent.id);
+    expect(panel()).toBeTruthy();
   });
 });

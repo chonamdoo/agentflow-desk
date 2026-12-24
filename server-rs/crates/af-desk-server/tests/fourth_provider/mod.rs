@@ -14,6 +14,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod bot_binding;
+mod compaction;
 mod missing_features;
 mod unregistered;
 
@@ -53,7 +55,7 @@ impl Install {
         fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"-p\" ]; then\n  printf '%s\\0' \"$@\" >> '{}'\nfi\nprintf '%s\\n' '{line}'\n",
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nif [ \"$1\" = \"-p\" ]; then\n  printf '%s\\0' \"$@\" >> '{}'\nfi\nprintf '%s\\n' '{line}'\n",
                 install.root.join("argv").display()
             ),
         )
