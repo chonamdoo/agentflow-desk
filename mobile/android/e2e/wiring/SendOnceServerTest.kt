@@ -42,6 +42,8 @@ class SendOnceServerTest : WiringServerCase() {
         private val sockets = CopyOnWriteArrayList<Socket>()
         private val sendRequest = Regex("POST /api/sessions/[^ /]+/messages ")
         val url = "http://127.0.0.1:${listener.localPort}"
+        private val ownHost = "Host: 127.0.0.1:${listener.localPort}\r\n"
+        private val serverHost = "Host: 127.0.0.1:$upstreamPort\r\n"
         val posts = AtomicInteger()
         val responsesToLose = AtomicInteger()
 
@@ -60,29 +62,29 @@ class SendOnceServerTest : WiringServerCase() {
             val losing = AtomicBoolean(false)
             thread(isDaemon = true) {
                 pump(client, server) { chunk ->
-                    if (sendRequest.containsMatchIn(String(chunk, Charsets.ISO_8859_1))) {
+                    val request = String(chunk, Charsets.ISO_8859_1)
+                    if (sendRequest.containsMatchIn(request)) {
                         posts.incrementAndGet()
                         if (responsesToLose.getAndUpdate { maxOf(it - 1, 0) } > 0) losing.set(true)
                     }
-                    true
+                    request.replace(ownHost, serverHost).toByteArray(Charsets.ISO_8859_1)
                 }
             }
             thread(isDaemon = true) {
-                pump(server, client) {
+                pump(server, client) { chunk ->
                     if (losing.get()) client.setSoLinger(true, 0)
-                    !losing.get()
+                    chunk.takeUnless { losing.get() }
                 }
             }
         }
 
-        private fun pump(from: Socket, to: Socket, forward: (ByteArray) -> Boolean) {
+        private fun pump(from: Socket, to: Socket, forwarded: (ByteArray) -> ByteArray?) {
             runCatching {
                 val buffer = ByteArray(65536)
                 while (true) {
                     val read = from.getInputStream().read(buffer)
                     if (read < 0) break
-                    val chunk = buffer.copyOf(read)
-                    if (!forward(chunk)) break
+                    val chunk = forwarded(buffer.copyOf(read)) ?: break
                     to.getOutputStream().write(chunk)
                     to.getOutputStream().flush()
                 }
@@ -98,9 +100,11 @@ class SendOnceServerTest : WiringServerCase() {
     }
 
     private var forwarder: ResponseLosingForwarder? = null
+    private var openedPhone: Phone? = null
 
     @After
-    fun closeForwarder() {
+    fun closePhoneAndForwarder() {
+        openedPhone?.finish()
         forwarder?.close()
     }
 
@@ -131,6 +135,7 @@ class SendOnceServerTest : WiringServerCase() {
         )
 
         fun open() {
+            openedPhone = this
             compose.setContent {
                 val state by conversation.state.collectAsState()
                 AgentFlowTheme {
@@ -156,6 +161,11 @@ class SendOnceServerTest : WiringServerCase() {
             compose.onNodeWithContentDescription("보내기").performClick()
             compose.waitForIdle()
             await { !conversation.state.value.isSending }
+        }
+
+        fun reconnect() {
+            conversation.refresh()
+            await { !conversation.state.value.isConnectionLost }
         }
 
         fun type(text: String) {
@@ -184,7 +194,6 @@ class SendOnceServerTest : WiringServerCase() {
         assertEquals("posts=${phone.link.posts.get()}", 1, phone.turns())
         assertEquals(null, phone.conversation.state.value.errorMessage)
         assertEquals("", phone.conversation.state.value.inputText)
-        phone.finish()
     }
 
     @Test
@@ -199,13 +208,13 @@ class SendOnceServerTest : WiringServerCase() {
         assertTrue(phone.conversation.state.value.errorMessage != null)
         assertEquals("안녕", phone.conversation.state.value.inputText)
         phone.link.responsesToLose.set(0)
+        phone.reconnect()
         phone.tapSend()
 
         assertTrue("posts=${phone.link.posts.get()}", phone.link.posts.get() >= 2)
         assertEquals("posts=${phone.link.posts.get()}", 1, phone.turns())
         assertEquals(null, phone.conversation.state.value.errorMessage)
         assertEquals("", phone.conversation.state.value.inputText)
-        phone.finish()
     }
 
     @Test
@@ -221,7 +230,6 @@ class SendOnceServerTest : WiringServerCase() {
 
         assertEquals(2, phone.link.posts.get())
         assertEquals(2, phone.turns())
-        phone.finish()
     }
 
     @Test
@@ -234,6 +242,7 @@ class SendOnceServerTest : WiringServerCase() {
         phone.type("안녕")
         phone.tapSend()
         phone.link.responsesToLose.set(0)
+        phone.reconnect()
 
         val queued = call("GET", "/api/sessions/${phone.sessionId}/queue").getValue("messages").jsonArray
         call("DELETE", "/api/sessions/${phone.sessionId}/queue/${queued.single().jsonObject.text("id")}")
@@ -250,6 +259,5 @@ class SendOnceServerTest : WiringServerCase() {
         assertEquals(3, phone.turns())
         File(root, "release").writeText("")
         await { sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${phone.sessionId}' AND status IN ('running','starting','queued');") == "0" }
-        phone.finish()
     }
 }

@@ -80,13 +80,23 @@ class ProjectSessionSendOnceViewModelTest {
 
     private val lost: suspend (Sent) -> Result<String> = { Result.failure(IOException("Connection reset")) }
     private val delivered: suspend (Sent) -> Result<String> = { Result.success("running") }
-
-    private fun TestScope.opened(repo: KeyRecordingRepo): ProjectSessionViewModel {
-        val vm = ProjectSessionViewModel(repo)
-        vm.openSession("s1")
-        runCurrent()
-        return vm
+    private val conflicted: suspend (Sent) -> Result<String> = {
+        Result.failure(ConversationRecallApiException(409, "idempotency_key_conflict", "already used"))
     }
+
+    private fun inOpenedConversation(body: TestScope.(ProjectSessionViewModel, KeyRecordingRepo) -> Unit) =
+        runTest(testDispatcher) {
+            val repo = KeyRecordingRepo()
+            val vm = ProjectSessionViewModel(repo)
+            try {
+                vm.openSession("s1")
+                runCurrent()
+                body(vm, repo)
+            } finally {
+                vm.closeSession()
+                runCurrent()
+            }
+        }
 
     private fun TestScope.send(vm: ProjectSessionViewModel, text: String) {
         vm.editInput(text)
@@ -99,26 +109,16 @@ class ProjectSessionSendOnceViewModelTest {
         runCurrent()
     }
 
-    private fun TestScope.close(vm: ProjectSessionViewModel) {
-        vm.closeSession()
-        runCurrent()
-    }
-
     @Test
-    fun aPlainSendCarriesAKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo()
-        val vm = opened(repo)
-
+    fun aPlainSendCarriesAKey() = inOpenedConversation { vm, repo ->
         send(vm, "안녕")
 
         assertNotNull(repo.sent.single().key)
-        close(vm)
     }
 
     @Test
-    fun resendingTheSameDraftAfterAFailureReusesTheKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo().apply { reply = lost }
-        val vm = opened(repo)
+    fun resendingTheSameDraftAfterAFailureReusesTheKey() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
 
         send(vm, "안녕")
         vm.sendMessage()
@@ -129,14 +129,10 @@ class ProjectSessionSendOnceViewModelTest {
         assertNotNull(repo.sent[0].key)
         assertEquals(repo.sent[0].key, repo.sent[1].key)
         assertEquals(repo.sent[0].key, repo.sent[2].key)
-        close(vm)
     }
 
     @Test
-    fun theSameTextAfterASuccessGetsANewKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo()
-        val vm = opened(repo)
-
+    fun theSameTextAfterASuccessGetsANewKey() = inOpenedConversation { vm, repo ->
         send(vm, "안녕")
         send(vm, "안녕")
 
@@ -144,13 +140,11 @@ class ProjectSessionSendOnceViewModelTest {
         assertNotNull(repo.sent[0].key)
         assertNotNull(repo.sent[1].key)
         assertNotEquals(repo.sent[0].key, repo.sent[1].key)
-        close(vm)
     }
 
     @Test
-    fun editingTheDraftAwayAndBackGetsANewKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo().apply { reply = lost }
-        val vm = opened(repo)
+    fun editingTheDraftAwayAndBackGetsANewKey() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
 
         send(vm, "안녕")
         vm.editInput("")
@@ -160,35 +154,67 @@ class ProjectSessionSendOnceViewModelTest {
         assertNotNull(repo.sent[0].key)
         assertNotNull(repo.sent[1].key)
         assertNotEquals(repo.sent[0].key, repo.sent[1].key)
-        close(vm)
     }
 
     @Test
-    fun theSameAnswerToTheSameQuestionKeepsItsKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo().apply { reply = lost }
-        val vm = opened(repo)
+    fun theSameAnswerToTheSameQuestionKeepsItsKey() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
 
         choose(vm, "안 A")
         choose(vm, "안 A")
         choose(vm, "안 B")
+        choose(vm, "안 A")
         repo.lastMessageId = "question-2"
         vm.refresh()
         runCurrent()
         choose(vm, "안 A")
 
-        assertEquals(4, repo.sent.size)
+        assertEquals(5, repo.sent.size)
         val keys = repo.sent.map { it.key }
         assertNotNull(keys[0])
         assertEquals(keys[0], keys[1])
         assertNotEquals(keys[0], keys[2])
-        assertNotEquals(keys[0], keys[3])
-        close(vm)
+        assertEquals(keys[0], keys[3])
+        assertNotEquals(keys[0], keys[4])
     }
 
     @Test
-    fun aChoiceLeavesThePendingDraftKeyAlone() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo().apply { reply = lost }
-        val vm = opened(repo)
+    fun aKeyConflictOnAChoiceGivesTheSameAnswerANewKey() = inOpenedConversation { vm, repo ->
+        repo.reply = conflicted
+
+        choose(vm, "안 A")
+        choose(vm, "안 A")
+
+        assertEquals(2, repo.sent.size)
+        assertNotNull(repo.sent[0].key)
+        assertNotNull(repo.sent[1].key)
+        assertNotEquals(repo.sent[0].key, repo.sent[1].key)
+    }
+
+    @Test
+    fun aLateSuccessOfAChoiceDropsItsKey() = inOpenedConversation { vm, repo ->
+        val first = CompletableDeferred<Result<String>>()
+        repo.reply = { first.await() }
+
+        choose(vm, "안 A")
+        vm.openSession("s2")
+        runCurrent()
+        first.complete(Result.success("running"))
+        runCurrent()
+        repo.reply = delivered
+        vm.openSession("s1")
+        runCurrent()
+        choose(vm, "안 A")
+
+        assertEquals(listOf("s1", "s1"), repo.sent.map { it.sessionId })
+        assertNotNull(repo.sent[0].key)
+        assertNotNull(repo.sent[1].key)
+        assertNotEquals(repo.sent[0].key, repo.sent[1].key)
+    }
+
+    @Test
+    fun aChoiceLeavesThePendingDraftKeyAlone() = inOpenedConversation { vm, repo ->
+        repo.reply = lost
 
         send(vm, "안녕")
         choose(vm, "안 A")
@@ -202,17 +228,11 @@ class ProjectSessionSendOnceViewModelTest {
         assertNotNull(repo.sent[1].key)
         assertNotEquals(repo.sent[0].key, repo.sent[1].key)
         assertEquals(repo.sent[0].key, repo.sent[3].key)
-        close(vm)
     }
 
     @Test
-    fun aKeyConflictOnAPlainSendDropsTheKey() = runTest(testDispatcher) {
-        val repo = KeyRecordingRepo().apply {
-            reply = {
-                Result.failure(ConversationRecallApiException(409, "idempotency_key_conflict", "already used"))
-            }
-        }
-        val vm = opened(repo)
+    fun aKeyConflictOnAPlainSendDropsTheKey() = inOpenedConversation { vm, repo ->
+        repo.reply = conflicted
 
         send(vm, "안녕")
         assertEquals(
@@ -227,14 +247,12 @@ class ProjectSessionSendOnceViewModelTest {
         assertNotNull(repo.sent[0].key)
         assertNotNull(repo.sent[1].key)
         assertNotEquals(repo.sent[0].key, repo.sent[1].key)
-        close(vm)
     }
 
     @Test
-    fun aLateSuccessFromAnotherConversationKeepsThePendingDraftKey() = runTest(testDispatcher) {
+    fun aLateSuccessFromAnotherConversationKeepsThePendingDraftKey() = inOpenedConversation { vm, repo ->
         val first = CompletableDeferred<Result<String>>()
-        val repo = KeyRecordingRepo().apply { reply = { first.await() } }
-        val vm = opened(repo)
+        repo.reply = { first.await() }
 
         send(vm, "먼저 보낸 말")
         vm.openSession("s2")
@@ -249,6 +267,5 @@ class ProjectSessionSendOnceViewModelTest {
         assertEquals(listOf("s1", "s2", "s2"), repo.sent.map { it.sessionId })
         assertNotNull(repo.sent[1].key)
         assertEquals(repo.sent[1].key, repo.sent[2].key)
-        close(vm)
     }
 }

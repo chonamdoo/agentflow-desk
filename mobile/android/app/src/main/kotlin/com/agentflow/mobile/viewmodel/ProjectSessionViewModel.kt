@@ -293,6 +293,7 @@ class ProjectSessionViewModel internal constructor(
     private var pendingCreateIdempotencyKey: String? = null
     private var pendingRecallFingerprint: PendingRecallSendFingerprint? = null
     private var pendingRecallClientMessageId: String? = null
+    private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
     private var visibleSessionId: String? = null
     private val subagentCoordinator = SubagentControlCoordinator()
     private val subagentStopJobs = mutableMapOf<String, Job>()
@@ -2778,12 +2779,11 @@ class ProjectSessionViewModel internal constructor(
             sentAttachments = persistentListOf(),
             preservesDraft = true,
             choiceMessageId = questionId,
-            clientMessageId = choiceClientMessageId(current.sessionId, questionId, answer),
+            clientMessageId = choiceClientMessageIds.getOrPut(Triple(current.sessionId, questionId, answer)) {
+                "and-choice-${UUID.randomUUID()}"
+            },
         )
     }
-
-    private fun choiceClientMessageId(sessionId: String, questionId: String, answer: String): String =
-        "and-choice-${UUID.nameUUIDFromBytes("$sessionId\n$questionId\n$answer".toByteArray())}"
 
     private fun send(
         sentText: String,
@@ -2826,6 +2826,7 @@ class ProjectSessionViewModel internal constructor(
                 clientMessageId = clientMessageId,
             )
                 .onSuccess {
+                    choiceClientMessageIds.values.remove(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
@@ -2923,6 +2924,10 @@ class ProjectSessionViewModel internal constructor(
                     if (error is UnauthorizedSessionException) {
                         originatingHost?.let { sessionExpiry?.expire(it) }
                     }
+                    val isKeyConflict = error is ConversationRecallApiException &&
+                        ConversationRecallPolicy.classifyError(error) ==
+                        ConversationRecallBlockReason.IdempotencyKeyConflict
+                    if (isKeyConflict) choiceClientMessageIds.values.remove(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onFailure
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
@@ -2945,9 +2950,6 @@ class ProjectSessionViewModel internal constructor(
                             )
                             effectChannel.trySend(reason.userFacingMessageKo)
                         } else {
-                            val isKeyConflict = error is ConversationRecallApiException &&
-                                ConversationRecallPolicy.classifyError(error) ==
-                                ConversationRecallBlockReason.IdempotencyKeyConflict
                             if (isKeyConflict && clientMessageId == pendingRecallClientMessageId) {
                                 pendingRecallFingerprint = null
                                 pendingRecallClientMessageId = null
