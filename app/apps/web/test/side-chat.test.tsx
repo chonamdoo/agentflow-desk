@@ -241,6 +241,7 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
       },
     });
 
+    useLayoutStore.setState({ shellSessionId: parent.id });
     renderWithClient(<SessionComposer session={parent} running />, client);
     const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
 

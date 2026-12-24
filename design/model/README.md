@@ -593,7 +593,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `policy_model` | `P10` | 없음 | 사람이 따르는 절차라 제품 코드가 없다. |
 | `policy_model` | `P11`·`P13`의 직접 API 부분, `P14`–`P16`, `P18`, `P20`, `P21` | 꺼짐 | `evaluate_pre_binding`·`verify_turn_pin`·`evaluate_selection_conflict`는 `DirectApiCallExecutor`만 부르고, 이 실행기는 제품 호출처가 없다(`#2421` 미병합). 지금은 `direct_api_selection_gate`가 봇의 직접 API 선택을 거절한다(#2597). |
 | `policy_model` | `P22` 연결 저장 | 꺼짐 | `owner_authorization`·`validate_owner_actor`·`upsert_verified_direct_api_binding`은 시험만 부른다. 제품의 저장 경로 `upsert_provider_binding_as`는 직접 API 연결을 `unsupported_harness`로 모두 거절한다(#2597). |
-| `worktree_retirement_model` | `T1` 열린 PR 제외 | 없음 | `has_open_pull_request`는 `sessions.pr`을 읽지만 이 열을 쓰는 제품 코드가 없다(시험만 쓴다). 열린 PR이 있는 작업 폴더도 보관하고 기한이 지나면 자동 정리 대상이 된다. 변이 `ttl_drop_pr`과 같다(#2596). |
+| `worktree_retirement_model` | `T1` 열린 PR 제외 | 일부 | 보관과 자동 정리는 지우기 직전에 `ensure_published`로 GitHub에 열린 PR을 묻는다. 열려 있거나 확인하지 못하면 폴더를 남긴다. 포크에서 연 PR은 원래 저장소가 리모트나 연결된 PR 기록에 없으면 보지 못한다. 이때도 커밋은 포크에 푸시된 상태다(#2596). |
 | `direct_api_call_model` | 호출 전체 | 꺼짐 | `#2421` 미병합이라 `DirectApiCallExecutor`의 제품 호출처가 없다. |
 | `completion_check_model` | 전체 | 없음 | `#2526` 미병합이라 구현 전이다. |
 | `server_release_model` | 전체 | 없음 | `#2576` 미병합이라 구현 전이다. |
@@ -621,7 +621,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `workflow_predicate_model` | `0fd53b98f` | `94419b85c`(#2333)·`a1aab8bc2`(#2334)·`109270d5f`(#2335)·`3ada2ee2a`(#2515)가 엄격 조건식 검증과 `decide_rule` 이동 번호 오류 거절을 반영했다. |
 | `direct_api_call_model` | `0fd53b98f` | `#2419`(`1bd0f5817`) `DirectApiBindingStore`·`direct_api_ledger.rs`(`DirectApiCallLedger`)와 `#2420`(`e16c4bbe7`) `direct_api/{executor,policy,transport,pricing,anthropic_messages,openai_responses,google_generate_content,types}.rs` 및 마이그레이션 3종(`20261215090000_direct_api_harness_ids`, `20261218090000_provider_account_key_registrations`, `20261222030000_direct_api_call_ledger`)을 대조해 `coverage.tsv`에 추가했다. **`#2421` 실전 배선은 아직 미병합이다.** 정지·정책 판정을 정의한 `af-policy/src/lib.rs`(`stop_decision`, `effective_policy`)를 추가했다. |
 | `completion_check_model` | `0fd53b98f` | 구현 전 기준점(`#2526` 미병합). `2ec69ce8a`는 `resolve_provider_binary`·`subtool_calls_server`·`spawn_spec`의 가시성 축소뿐이며 동작은 같다. `0fd53b98f`(#2563)는 `write_bots.rs`의 `is_estop_on_conn`을 `pub`으로 바꾸기만 했고 판정은 같다. |
-| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
+| `post_merge_watch_model` | `b7c8c983c` | #2566. 병합 뒤 감시와 되돌리기의 구현 전 기준점. #2568이 `branch_ci`를 `commit_runs`로 바꾸고 감시와 정지를 연결해 새 파일 3개와 심볼 9개를 `coverage.tsv`에 더했다. #2569가 되돌리기 초안의 생성, 확인, 관측을 연결해 새 파일 3개와 심볼 13개를 더하고 `handle_watch_needs_human`을 `change_failed_watch`로 바꿨다. 배포·상태 확인(#2570)은 구현 전이라 `sync_commit`은 그대로 둔다. `post_merge_watch_output.txt`: 615,624상태·4,020,264전이·반례 0·순환 0·도달 27/27·변이 44/44. |
 | `server_release_model` | `b4035f3b2` | #2575. 구현 전 기준점(`#2576` 병합 뒤 갱신). `server_release_output.txt`: 3,577,970상태·9,104,080전이와 803,569상태·2,050,206전이·반례 0·순환 0·도달 가능성 23/23·변이 36/36. |
 
 ## Rust 모델(pstack) 작성·유지 절차

@@ -34,12 +34,14 @@ import com.agentflow.mobile.core.designsystem.components.LayerHeader
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderEntry
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -216,15 +218,34 @@ internal fun BudgetDialog(close: () -> Unit, save: suspend (Double) -> Result<St
 
 @Composable
 internal fun AccountDialog(close: () -> Unit, save: suspend (WorkspaceEdit.Account) -> Result<String>) {
-    var provider by rememberSaveable { mutableStateOf<AccountFailoverProvider?>(null) }
+    val providers = LocalProviderDirectory.current.entries
+    var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(requireNotNull(provider), name)) }) { busy ->
-        Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
-        AccountFailoverProvider.entries.forEach { option ->
-            SettingsRow(option.displayName, subtitle = if (provider == option) "선택됨" else null, onClick = if (busy) null else ({ provider = option }))
-        }
-        OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("계정 표시 이름") }, singleLine = true, enabled = !busy)
+    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
+        AccountFields(providers, provider, name, busy, onProvider = { provider = it }, onName = { name = it })
     }
+}
+
+@Composable
+internal fun AccountFields(
+    providers: List<ProviderEntry>,
+    provider: String?,
+    name: String,
+    busy: Boolean,
+    onProvider: (String) -> Unit,
+    onName: (String) -> Unit,
+) {
+    Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
+    if (providers.isEmpty()) Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
+    providers.forEach { option ->
+        val reason = if (option.usesLogin) null else "이 프로바이더는 로그인 계정을 쓰지 않습니다."
+        SettingsRow(
+            option.displayName,
+            subtitle = reason ?: if (provider == option.id.wire) "선택됨" else null,
+            onClick = if (busy || reason != null) null else ({ onProvider(option.id.wire) }),
+        )
+    }
+    OutlinedTextField(name, onName, Modifier.fillMaxWidth(), label = { Text("계정 표시 이름") }, singleLine = true, enabled = !busy)
 }
 
 @Composable

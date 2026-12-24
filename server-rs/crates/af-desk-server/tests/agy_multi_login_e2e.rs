@@ -646,7 +646,7 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "unsupported model: gemini-restricted",
         "model not available for this account",
         "model_not_found: unknown model id",
-        "AGY 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
+        "Antigravity 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
     ] {
         assert_eq!(
             classify_acp_error_code(raw),
@@ -664,8 +664,8 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "403 Forbidden: workspace write blocked",
         "PERMISSION_DENIED: tool execution denied by policy",
         "permission mode not supported",
-        "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
-        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
+        "Antigravity 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
+        "Antigravity 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
     ] {
         assert_eq!(
             classify_acp_error_code(raw),

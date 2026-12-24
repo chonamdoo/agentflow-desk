@@ -224,11 +224,35 @@ impl DeskDb {
         self.bot_skill_health_summary_at(window_days, Utc::now(), &bundled_skill_ids)
     }
 
+    pub fn bot_skill_health_summary_for_bots(
+        &self,
+        window_days: u32,
+        visible_bot_ids: &BTreeSet<String>,
+    ) -> Result<BotSkillHealthSummary, DbError> {
+        let bundled_skill_ids = load_bundled_skill_ids()?;
+        self.compute_bot_skill_health(
+            window_days,
+            Utc::now(),
+            &bundled_skill_ids,
+            Some(visible_bot_ids),
+        )
+    }
+
     pub fn bot_skill_health_summary_at(
         &self,
         window_days: u32,
         now_utc: DateTime<Utc>,
         bundled_skill_ids: &BTreeSet<String>,
+    ) -> Result<BotSkillHealthSummary, DbError> {
+        self.compute_bot_skill_health(window_days, now_utc, bundled_skill_ids, None)
+    }
+
+    fn compute_bot_skill_health(
+        &self,
+        window_days: u32,
+        now_utc: DateTime<Utc>,
+        bundled_skill_ids: &BTreeSet<String>,
+        visible_bot_ids: Option<&BTreeSet<String>>,
     ) -> Result<BotSkillHealthSummary, DbError> {
         let window_days = clamp_health_window_days(window_days);
         let cutoff_utc = now_utc - Duration::days(i64::from(window_days));
@@ -245,7 +269,7 @@ impl DeskDb {
                  WHERE state != 'archived'
                  ORDER BY created_at ASC, bot_id ASC",
             )?;
-            let bot_rows = bot_stmt
+            let mut bot_rows = bot_stmt
                 .query_map([], |row| {
                     Ok(BotIdentityRow {
                         bot_id: row.get(0)?,
@@ -255,6 +279,9 @@ impl DeskDb {
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(visible) = visible_bot_ids {
+                bot_rows.retain(|bot| visible.contains(&bot.bot_id));
+            }
 
             let known_bot_ids: BTreeSet<String> =
                 bot_rows.iter().map(|b| b.bot_id.clone()).collect();

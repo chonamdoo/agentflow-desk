@@ -283,6 +283,7 @@ mod tests {
     fn cli_turn(env: &[(&str, &str)]) -> TurnTransport {
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: None,
                 args: Vec::new(),
                 env: env
                     .iter()
@@ -290,6 +291,7 @@ mod tests {
                     .collect(),
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
+                settings_at: None,
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: StartupTimeout::Standard,

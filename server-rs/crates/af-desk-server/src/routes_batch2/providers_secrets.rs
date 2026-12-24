@@ -2101,6 +2101,16 @@ pub async fn handle(
     if path == "/updates/notes" && *method == Method::GET {
         return Some(handle_get_update_notes(ctx));
     }
+    if path == "/updates/deployment" && *method == Method::GET {
+        return crate::server_deployment::deployment_root().map(|root| {
+            json_response_opts(
+                StatusCode::OK,
+                &crate::server_deployment::read_server_deployment(&root),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        });
+    }
 
     None
 }

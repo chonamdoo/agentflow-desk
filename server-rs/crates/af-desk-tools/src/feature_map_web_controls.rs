@@ -110,6 +110,15 @@ impl JsxOpeningTag {
         self.literal("data-testid")
             .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
     }
+
+    pub fn component_test_id_prop(&self) -> Option<&str> {
+        let leaf = self.name.rsplit('.').next().unwrap_or(&self.name);
+        if !leaf.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        self.literal("testId")
+            .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -196,7 +205,7 @@ fn skip_comment(bytes: &[u8], start: usize) -> usize {
     (cur + 2).min(bytes.len())
 }
 
-fn skip_braced(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn skip_braced(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut cur = open;
     while cur < bytes.len() {

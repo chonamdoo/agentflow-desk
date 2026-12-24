@@ -109,8 +109,77 @@ pub fn normalize_lexical_path(path: &Path) -> String {
     normalize_slash_path(&current.to_string_lossy())
 }
 
+#[cfg(target_os = "macos")]
+fn is_shared_with_data_volume(root: &Path, data_volume: &Path, parts: &[Component<'_>]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |base: &Path, end: usize| {
+        let path: PathBuf = base
+            .components()
+            .chain(parts[..end].iter().copied())
+            .collect();
+        let meta = fs::symlink_metadata(path).ok()?;
+        (!meta.file_type().is_symlink()).then(|| (meta.dev(), meta.ino()))
+    };
+    (1..=parts.len())
+        .map_while(|end| Some(id(root, end)? == id(data_volume, end)?))
+        .any(|shared| shared)
+}
+
+#[cfg(target_os = "macos")]
+pub fn usual_path_spelling(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let parts: Vec<Component<'_>> = path
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
+        .collect();
+    let mut rest = parts.as_slice();
+    loop {
+        let starts_with = |names: &[&str]| {
+            rest.len() >= names.len()
+                && names
+                    .iter()
+                    .zip(rest)
+                    .all(|(name, part)| part.as_os_str().eq_ignore_ascii_case(name))
+        };
+        let skipped = if starts_with(&[".vol"]) {
+            return None;
+        } else if starts_with(&[".nofollow"]) {
+            1
+        } else if starts_with(&[".resolve"]) {
+            2
+        } else if starts_with(&["System", "Volumes", "Data"])
+            && !rest.contains(&Component::ParentDir)
+            && is_shared_with_data_volume(
+                Path::new("/"),
+                Path::new("/System/Volumes/Data"),
+                &rest[3..],
+            )
+        {
+            3
+        } else {
+            return Some([Component::RootDir].iter().chain(rest).collect());
+        };
+        rest = rest.get(skipped..).unwrap_or_default();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn usual_path_spelling(path: &Path) -> Option<PathBuf> {
+    Some(path.to_path_buf())
+}
+
 pub fn resolve_path_for_policy_strict(path: &Path) -> Option<PathBuf> {
-    resolve_path_with_hops_strict(path, 0)
+    let mut current = usual_path_spelling(path)?;
+    for _ in 0..=MAX_POLICY_SYMLINK_HOPS {
+        let resolved = resolve_path_with_hops_strict(&current, 0)?;
+        current = usual_path_spelling(&resolved)?;
+        if current == resolved {
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 pub fn resolve_path_for_policy(path: &Path) -> String {
@@ -478,5 +547,20 @@ mod tests {
             resolved_home_dir: Some("/policy-test-root/home"),
             protected_login_dirs: &login_dirs,
         }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_link_into_the_data_volume_is_not_a_shared_folder() {
+        let base = std::env::temp_dir().join(format!("af-data-volume-link-{}", std::process::id()));
+        let (root, data) = (base.join("root"), base.join("data"));
+        fs::create_dir_all(&root).expect("create root");
+        fs::create_dir_all(data.join("work/repo")).expect("create data folder");
+        std::os::unix::fs::symlink(data.join("work"), root.join("work")).expect("symlink");
+        let parts: Vec<Component<'_>> = Path::new("work/repo").components().collect();
+        let linked = is_shared_with_data_volume(&root, &data, &parts);
+        let same = is_shared_with_data_volume(&data, &data, &parts);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!((linked, same), (false, true));
     }
 }
