@@ -16,8 +16,9 @@ import { DecisionMetricsProvider } from "@/components/ui/decision-metrics-summar
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
+import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
@@ -54,7 +55,7 @@ function useFirstRunRedirect(data: Snapshot | undefined) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const pending = data ? !isSetupCompleted(data.settings) : false;
   useEffect(() => {
-    if (pending && pathname === "/") void navigate({ to: "/setup" });
+    if (pending && (pathname === "/" || pathname === "/home")) void navigate({ to: "/setup" });
   }, [pending, pathname, navigate]);
 }
 
@@ -139,7 +140,7 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const projectChat = useRoleSession("pm", chatProjectId);
   const sessionId =
     params.sessionId ??
-    (pathname === "/"
+    (pathname === "/home"
       ? orchestrator?.id
       : pmProjectId
         ? pmSession?.id
@@ -151,6 +152,31 @@ function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDiscon
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  const tab = useRouterState({
+    select: (s) => {
+      const search = s.location.search as { tab?: string; archived?: boolean };
+      return search.tab ?? (search.archived ? "work" : undefined);
+    },
+  });
+  const routeProject = useProject(params.projectId);
+  const routeSession = params.sessionId ? currentSession : undefined;
+  useEffect(() => {
+    layout.setActiveRightSessionId(sessionId ?? null);
+    layout.setShellSessionId(sessionId ?? null);
+    layout.rememberConversation((last) =>
+      visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
+    );
+    return () => layout.setShellSessionId(null);
+  }, [
+    sessionId,
+    pathname,
+    tab,
+    routeProject,
+    routeSession,
+    layout.setActiveRightSessionId,
+    layout.setShellSessionId,
+    layout.rememberConversation,
+  ]);
   const work = useWorkBoard(currentSession);
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();

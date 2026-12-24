@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { type LastConversation, parseLastConversation } from "@/lib/last-conversation";
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
@@ -114,15 +115,19 @@ interface LayoutState {
   sideChat: { parentSessionId: string; sessionId: string } | null;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
+  shellSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
   rightMode: RightPanelLayout["mode"] | null;
   work: WorkPanelContext | null;
   workPanels: Record<string, boolean>;
+  lastConversation: LastConversation | null;
+  rememberConversation: (next: (last: LastConversation | null) => LastConversation | null) => void;
   setSidebarWidth: (w: number | null) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number | null) => void;
   setActiveRightSessionId: (sessionId: string | null) => void;
   setRightPanelContext: (context: RightPanelContext) => void;
+  setShellSessionId: (sessionId: string | null) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -170,10 +175,20 @@ export const useLayoutStore = create<LayoutState>()(
       sideChat: null,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
+      shellSessionId: null,
       dismissedRightForSession: {},
       rightMode: null,
       work: null,
       workPanels: {},
+      lastConversation: null,
+      rememberConversation: (next) =>
+        set((s) => {
+          const last = s.lastConversation;
+          const visited = next(last);
+          return visited?.projectId === last?.projectId && visited?.sessionId === last?.sessionId
+            ? s
+            : { lastConversation: visited };
+        }),
       setSidebarWidth: (w) =>
         set({ sidebarWidth: w === null ? null : clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
@@ -198,6 +213,7 @@ export const useLayoutStore = create<LayoutState>()(
           };
         });
       },
+      setShellSessionId: (shellSessionId) => set({ shellSessionId }),
       toggleRight: (open, sessionId) =>
         set((s) => {
           if (s.work) {
@@ -265,6 +281,7 @@ export const useLayoutStore = create<LayoutState>()(
         activeRightSessionId: _ar,
         rightMode: _rm,
         work: _w,
+        shellSessionId: _ss,
         ...rest
       }) => rest,
       merge: (persistedState, currentState) => {
@@ -294,6 +311,7 @@ export const useLayoutStore = create<LayoutState>()(
           sidebarWidth,
           rightWidth,
           rightTab,
+          lastConversation: parseLastConversation(rest.lastConversation),
         };
       },
     },

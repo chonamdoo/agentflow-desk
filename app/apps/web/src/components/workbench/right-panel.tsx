@@ -19,8 +19,9 @@ import { Button } from "@/components/ui/button";
 import { WorkPanel } from "@/components/work/work-panel";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { useSession } from "@/lib/queries";
+import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
+import { useSideChatClosedNote } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useWorkBoard } from "@/lib/work-tasks";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
@@ -88,6 +89,8 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
+  const noteClosed = useSideChatClosedNote();
+  const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
   const work = useWorkBoard(session);
@@ -224,6 +227,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             onClose={() => {
               closeSideChat();
               if (!hasWorkbench && !showWork) toggleRight(false, sessionId);
+              noteClosed(sessionId, openedSideChat);
             }}
           />
         )}
