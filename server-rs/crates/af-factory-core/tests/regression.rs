@@ -1,12 +1,13 @@
 use af_factory_core::{
     AutonomyMode, ChangedFile, Deployment, DeploymentStatus, Effect, FactoryLimits, GatePolicy,
-    HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState,
-    LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations, PauseReason,
-    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT,
-    RevertCheck, RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading,
-    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
-    WorkflowRun, build_protected_path_policy_with_vision, check_revert_conditions, compare_revert,
-    decide_watch, desired_inbox, judge_ci, judge_deployments, next, plan,
+    HEALTH_MIN_INTERVAL_SECONDS, HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent,
+    ItemStage, ItemState, LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations,
+    PauseReason, PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts,
+    REVERT_LOOKUP_LIMIT, RevertCheck, RevertComparison, RevertCreation, RevertFacts,
+    RevertPrRecord, SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile,
+    TreeListing, WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
+    check_revert_conditions, commit_has_no_deployment, compare_revert, decide_watch, desired_inbox,
+    judge_ci, judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;
@@ -168,6 +169,31 @@ fn regression_deployment_judges_each_state() {
 }
 
 #[test]
+fn regression_deployment_record_is_missing_only_when_the_list_was_read_and_has_none() {
+    let named = ["staging".to_string(), "production".to_string()];
+    let elsewhere = [deployment(1, 10, "preview", &["success"])];
+    let one = [deployment(1, 10, "production", &["success"])];
+    assert!(commit_has_no_deployment(&named, Some(&[])));
+    assert!(commit_has_no_deployment(&named, Some(&elsewhere)));
+    assert!(!commit_has_no_deployment(&named, Some(&one)));
+    assert!(!commit_has_no_deployment(&named, None));
+    assert!(!commit_has_no_deployment(&[], Some(&[])));
+}
+
+#[test]
+fn regression_record_saved_without_the_deployment_field_reads_as_not_missing() {
+    let saved = serde_json::json!({
+        "result": "unknown",
+        "failedSignals": [],
+        "since": SINCE,
+        "until": UNTIL,
+    });
+    let record: PostMergeRecord = serde_json::from_value(saved.clone()).expect("record");
+    assert!(!record.outcome.no_deployment_record);
+    assert_eq!(serde_json::to_value(&record).expect("json"), saved);
+}
+
+#[test]
 fn regression_deployment_uses_the_newest_status_of_the_newest_deployment() {
     let environments = ["production".to_string()];
     let newest_wins = [
@@ -322,6 +348,20 @@ fn regression_health_fails_on_three_consecutive_5xx() {
             SignalVerdict::Unknown,
             "{reset:?}"
         );
+    }
+}
+
+#[test]
+fn regression_health_is_due_at_once_then_after_a_minute_or_a_clock_that_moved_back() {
+    assert!(HealthProgress::start(URL).is_due(SINCE));
+    let checked = health(&[(1_100, OK)]);
+    for (at, due) in [
+        (1_100, false),
+        (1_100 + HEALTH_MIN_INTERVAL_SECONDS - 1, false),
+        (1_100 + HEALTH_MIN_INTERVAL_SECONDS, true),
+        (1_099, true),
+    ] {
+        assert_eq!(checked.is_due(at), due, "{at}");
     }
 }
 
@@ -1349,6 +1389,7 @@ fn failed_record() -> PostMergeRecord {
         outcome: WatchOutcome {
             result: WatchResult::Failed,
             failed_signals: vec![SignalSource::Deployment, SignalSource::Health],
+            no_deployment_record: false,
         },
         since: SINCE,
         until: UNTIL,
@@ -1461,6 +1502,7 @@ fn outcome(result: WatchResult, failed_signals: &[SignalSource]) -> WatchOutcome
     WatchOutcome {
         result,
         failed_signals: failed_signals.to_vec(),
+        no_deployment_record: false,
     }
 }
 
@@ -1524,6 +1566,30 @@ fn regression_watch_decision_closes_or_keeps_the_item() {
     assert!(failed.has_failed_after_merge());
     assert!(!record.resumed_after_failure(4));
     assert!(record.resumed_after_failure(5));
+}
+
+#[test]
+fn regression_watch_keeps_health_checks_only_while_it_watches() {
+    let checked = |status, at| ItemEvent::HealthChecked {
+        url: URL.to_string(),
+        status,
+        at,
+    };
+    let once = next(&started(), checked(BROKEN, 1_060)).expect("first check");
+    let twice = next(&once, checked(BROKEN, 1_120)).expect("second check");
+    let record = twice.post_merge.as_ref().expect("record");
+    assert_eq!(
+        record.health,
+        Some(health(&[(1_060, BROKEN), (1_120, BROKEN)]))
+    );
+    assert_eq!(record.outcome, outcome(WatchResult::Watching, &[]));
+    for state in [
+        old_record(),
+        decided(WatchResult::Passed, &[]),
+        decided(WatchResult::Failed, &[SignalSource::Ci]),
+    ] {
+        assert!(next(&state, checked(OK, 1_060)).is_err());
+    }
 }
 
 #[test]

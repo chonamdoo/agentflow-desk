@@ -349,29 +349,11 @@ pub fn classify_quota_window_id(
         "weekly" | "seven_day" | "7d" | "seven-day" | "week" => {
             (ReviewQuotaWindowKind::Weekly, None)
         }
-        "weekly-opus" | "seven_day_opus" | "5h-opus" | "five_hour_opus" => {
-            (ReviewQuotaWindowKind::ModelScoped, Some("opus".to_string()))
-        }
-        "weekly-sonnet" | "seven_day_sonnet" | "5h-sonnet" | "five_hour_sonnet" => (
-            ReviewQuotaWindowKind::ModelScoped,
-            Some("sonnet".to_string()),
-        ),
-        "weekly-haiku" | "seven_day_haiku" | "5h-haiku" | "five_hour_haiku" => (
-            ReviewQuotaWindowKind::ModelScoped,
-            Some("haiku".to_string()),
-        ),
         "account" | "account_wide" | "account-wide" => (ReviewQuotaWindowKind::AccountWide, None),
-        _ => {
-            for prefix in ["model:", "weekly-model:", "5h-model:", "seven_day_model:"] {
-                if let Some(rest) = lower.strip_prefix(prefix) {
-                    let scope = rest.trim();
-                    if !scope.is_empty() {
-                        return (ReviewQuotaWindowKind::ModelScoped, Some(scope.to_string()));
-                    }
-                }
-            }
-            (ReviewQuotaWindowKind::AccountWide, None)
-        }
+        _ => match crate::providers::window_model_scope(&lower) {
+            Some(scope) => (ReviewQuotaWindowKind::ModelScoped, Some(scope.to_string())),
+            None => (ReviewQuotaWindowKind::AccountWide, None),
+        },
     }
 }
 
@@ -576,15 +558,9 @@ fn canonical_window_id_key(kind: ReviewQuotaWindowKind, window_id: &str) -> Stri
     match kind {
         ReviewQuotaWindowKind::FiveHour => "5h".to_string(),
         ReviewQuotaWindowKind::Weekly => "weekly".to_string(),
-        ReviewQuotaWindowKind::ModelScoped => match lower.as_str() {
-            "weekly-opus" | "seven_day_opus" => "weekly-opus".to_string(),
-            "5h-opus" | "five_hour_opus" => "5h-opus".to_string(),
-            "weekly-sonnet" | "seven_day_sonnet" => "weekly-sonnet".to_string(),
-            "5h-sonnet" | "five_hour_sonnet" => "5h-sonnet".to_string(),
-            "weekly-haiku" | "seven_day_haiku" => "weekly-haiku".to_string(),
-            "5h-haiku" | "five_hour_haiku" => "5h-haiku".to_string(),
-            _ => lower,
-        },
+        ReviewQuotaWindowKind::ModelScoped => {
+            crate::providers::canonical_window_id(&lower).map_or(lower, ToString::to_string)
+        }
         ReviewQuotaWindowKind::AccountWide => match lower.as_str() {
             "account" | "account_wide" | "account-wide" => "account".to_string(),
             _ => lower,
