@@ -588,7 +588,10 @@ class WorkTasksShellTest {
         DevicePrefs(app).setNotifiedWorkRequestIds(emptySet())
         scenario = ActivityScenario.launch(MainActivity::class.java)
         composeRule.waitUntil(30_000) { "GET /api/snapshot" in requests }
-        composeRule.waitUntil(10_000) { alerts.allNotifications.any { it.channelId == ApprovalNotifier.WORK_REQUEST_CHANNEL_ID } }
+        composeRule.waitUntil(10_000) {
+            composeRule.waitForIdle()
+            alerts.allNotifications.any { it.channelId == ApprovalNotifier.WORK_REQUEST_CHANNEL_ID }
+        }
         composeRule.onNode(isSelectable() and hasText("확인")).performClick()
         awaitText("시안을 골라 주세요")
         composeRule.onNodeWithText("시안을 골라 주세요").performClick()
