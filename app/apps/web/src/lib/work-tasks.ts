@@ -35,7 +35,7 @@ export function useWorkTasksAvailable(): boolean {
   return workTasksAvailable(useCapabilities());
 }
 
-export function workBoardOwnerId(session: Session | undefined): string | null {
+function workBoardOwnerId(session: Session | undefined): string | null {
   if (!session || session.archivedAt) return null;
   if (session.role === "pm") return session.id;
   return isWorkTaskSession(session) ? (session.parentSessionId ?? null) : null;
