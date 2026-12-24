@@ -119,10 +119,11 @@ function TranscriptSkeleton() {
  */
 export function ThreadView({
   sessionId,
+  hideProjectMenu,
   empty,
   focusItemId,
   aboveComposer,
-  composerAboveBox,
+  belowHeader,
   composerExtraOptions,
   pinnedBanner,
   beforeSend,
@@ -136,10 +137,11 @@ export function ThreadView({
   deferClearOnIntercept,
 }: {
   sessionId: string;
+  hideProjectMenu?: boolean;
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
-  composerAboveBox?: React.ReactNode;
+  belowHeader?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
   pinnedBanner?: React.ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
@@ -261,7 +263,8 @@ export function ThreadView({
       data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
-      <ThreadHeader session={session} running={running} />
+      <ThreadHeader session={session} running={running} hideProjectMenu={hideProjectMenu} />
+      {belowHeader}
       <McpNotice session={session} />
       {history && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
@@ -302,7 +305,7 @@ export function ThreadView({
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
+        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
           {!history ? (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
@@ -353,7 +356,6 @@ export function ThreadView({
                 session={session}
                 running={running}
                 checking={checking}
-                aboveBox={composerAboveBox}
                 extraOptions={composerExtraOptions}
                 beforeSend={beforeSend}
                 onSendSuccess={onSendSuccess}

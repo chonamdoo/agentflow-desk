@@ -7,26 +7,28 @@ import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { useAutomationRuns, useAutomations } from "@/lib/automations";
 import { ago, duration } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { RUN_STATUS, SKIP_REASON, TRIGGERED_BY } from "./meta";
 import { useAutomationActions } from "./use-automation-actions";
 
-const FILTERS: { id: AutomationRunStatus | "all"; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "running", label: "Running" },
-  { id: "queued", label: "Queued" },
-  { id: "skipped", label: "Skipped" },
-  { id: "failed", label: "Failed" },
+const FILTERS: readonly (AutomationRunStatus | "all")[] = [
+  "all",
+  "running",
+  "queued",
+  "skipped",
+  "failed",
 ];
 
 const SKIP_REASON_ENTRIES = Object.entries(SKIP_REASON) as [
   NonNullable<AutomationRun["skipReason"]>,
-  string,
+  MessageKey,
 ][];
 
 const REFUSAL_TONE_STYLE = { "--tone": "var(--refusal)" } as CSSProperties;
 
 function RunDetailLine({ run, name }: { run: AutomationRun; name: string }) {
+  const { t } = useI18n();
   if (run.skipReason) {
     return (
       <span
@@ -34,7 +36,7 @@ function RunDetailLine({ run, name }: { run: AutomationRun; name: string }) {
         data-tone="refusal"
         data-skip-reason={run.skipReason}
       >
-        {SKIP_REASON[run.skipReason]}
+        {t(SKIP_REASON[run.skipReason])}
       </span>
     );
   }
@@ -87,10 +89,11 @@ function RunTableRow({
   projectId: string;
   onCancel: () => void;
 }) {
+  const { lang, t } = useI18n();
   const status = RUN_STATUS[run.status];
   const took =
     run.finishedAt && run.status !== "skipped"
-      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt))
+      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt), lang)
       : null;
   return (
     <tr
@@ -112,7 +115,7 @@ function RunTableRow({
                   : "text-fg",
             )}
           >
-            {status.label}
+            {t(status.label)}
           </span>
         </span>
       </td>
@@ -128,7 +131,7 @@ function RunTableRow({
       </td>
       <td className="whitespace-nowrap">{TRIGGERED_BY[run.triggeredBy]}</td>
       <td className="whitespace-nowrap tabular-nums" title={run.startedAt}>
-        {ago(run.startedAt)}
+        {ago(run.startedAt, lang)}
       </td>
       <td className="num">{took ?? "—"}</td>
       <td className="text-right whitespace-nowrap">
@@ -147,10 +150,11 @@ function CompactRunRow({
   name: string;
   onCancel: () => void;
 }) {
+  const { lang, t } = useI18n();
   const status = RUN_STATUS[run.status];
   const took =
     run.finishedAt && run.status !== "skipped"
-      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt))
+      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt), lang)
       : null;
   return (
     <div
@@ -172,13 +176,13 @@ function CompactRunRow({
                 : "text-fg",
           )}
         >
-          {status.label}
+          {t(status.label)}
         </span>
       </span>
       <span className="min-w-0">
         <RunDetailLine run={run} name={name} />
         <span className="mt-0.5 block t-3xs ink4">
-          {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt)}
+          {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt, lang)}
           {took && ` · ${took}`}
         </span>
       </span>
@@ -198,6 +202,7 @@ export function RunsTable({
   automationId?: string;
   limit?: number;
 }) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<AutomationRunStatus | "all">("all");
   const runs = useAutomationRuns({
     projectId,
@@ -217,13 +222,13 @@ export function RunsTable({
         <div className="flex flex-wrap items-center gap-2">
           {FILTERS.map((f) => (
             <button
-              key={f.id}
+              key={f}
               type="button"
-              aria-pressed={filter === f.id}
-              onClick={() => setFilter(f.id)}
+              aria-pressed={filter === f}
+              onClick={() => setFilter(f)}
               className="chip"
             >
-              <span>{f.label}</span>
+              <span>{t(f === "all" ? "status.run.all" : RUN_STATUS[f].label)}</span>
             </button>
           ))}
         </div>
@@ -290,7 +295,7 @@ export function RunsTable({
                   data-skip-reason={reason}
                   style={REFUSAL_TONE_STYLE}
                 >
-                  <span>{label}</span>
+                  <span>{t(label)}</span>
                 </span>
               ))}
             </div>

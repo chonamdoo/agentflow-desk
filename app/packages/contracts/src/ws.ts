@@ -290,6 +290,9 @@ export const SnapshotProviderDescriptor = z.looseObject({
   displayName: z.string().optional(),
   aliases: z.array(z.string()).optional(),
   enabled: z.boolean().optional(),
+  setupLabel: z.string().optional(),
+  loginCommand: z.string().nullish(),
+  cliSyncSupported: z.boolean().optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });
 export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;

@@ -119,8 +119,46 @@ export const FactoryLimits = z.object({
    * are listed as ignored and only taken on when you, or the PM at your request, let one in.
    */
   trustedAuthors: z.array(GithubLogin).max(200).default([]),
+  /**
+   * "Approve specs before building" (software factory only): new work waits in the queue until a
+   * person approves it or asks for changes. A dark factory never waits on a person, so it is
+   * saved as off there. Off (the default): the builder starts at once.
+   */
+  specApproval: z.boolean().default(false),
+  maxOpenPrs: z.int().nonnegative().default(2),
+  maxReviewableLines: z.int().nonnegative().default(1000),
+  maxReviewableFiles: z.int().nonnegative().default(50),
+  intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),
+  ciGraceSeconds: z.int().nonnegative().optional().catch(undefined),
+  mainCiWatchSeconds: z.int().nonnegative().optional().catch(undefined),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
+
+export const NO_SIZE_LIMIT = 4_294_967_295;
+
+const PositiveNumber = z.number().positive();
+const PositiveInt = z.int().positive();
+const LimitsRecord = z.record(z.string(), z.unknown());
+
+export function fromServerLimitNames(raw: unknown): unknown {
+  const saved = LimitsRecord.safeParse(raw);
+  if (!saved.success) return raw;
+  const limits = { ...saved.data };
+  const budget = (name: "dailyBudget" | "itemBudget", value: unknown) => {
+    const usd = PositiveNumber.safeParse(value);
+    if (usd.success)
+      limits[name] = { ...LimitsRecord.catch({}).parse(limits[name]), usd: usd.data };
+  };
+  const count = (name: string, value: unknown) => {
+    const parsed = PositiveInt.safeParse(value);
+    if (parsed.success) limits[name] = parsed.data;
+  };
+  budget("dailyBudget", limits.dailyBudgetUsd);
+  budget("itemBudget", limits.itemBudgetUsd);
+  count("maxConcurrentSessions", limits.maxConcurrentBuilds);
+  count("pauseAfterConsecutiveFailures", limits.consecutiveFailureLimit);
+  return limits;
+}
 
 /**
  * State of a project's factory loop. `draining`: the kill switch's "Finish current work, then

@@ -1,56 +1,34 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { qrPath } from "@/components/common/qr-code";
+import { NetworkPassword } from "@/components/settings/network-password";
 import { deviceName, NetworkSettings } from "@/components/settings/sections-network";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpAuthApi, httpNetworkApi, mockAuthApi } from "@/lib/api/network-api";
+import { messageTimestamp } from "@/lib/format";
 import { viewportFrom } from "@/lib/viewport";
 import { renderWithClient } from "./utils";
 
 const isDisabled = (el: Element) => (el as HTMLButtonElement).disabled;
 
 describe("Settings › Network access", () => {
-  it("needs a password before it can be switched on, then lists addresses with QR codes", async () => {
-    const user = userEvent.setup();
+  it("keeps password access off and says why", async () => {
     renderWithClient(<NetworkSettings />);
     const toggle = await screen.findByTestId("network-toggle");
     expect(isDisabled(toggle)).toBe(true);
-    expect(screen.getByText("Set a password below first.")).toBeTruthy();
-
-    // The rules are explained, and a weak password is refused as you type.
-    const input = screen.getByTestId("network-password-input");
-    await user.type(input, "password1234567");
-    expect(screen.getByRole("alert").textContent).toMatch(/common password/);
+    expect(toggle.getAttribute("data-state")).toBe("unchecked");
+    expect(screen.getAllByText(/Password access is turned off/).length).toBeGreaterThan(0);
+    expect(isDisabled(screen.getByTestId("network-password-input"))).toBe(true);
     expect(isDisabled(screen.getByRole("button", { name: /Set password/ }))).toBe(true);
-    await user.clear(input);
-    await user.type(input, "my cat sleeps on the router");
-    await user.click(screen.getByRole("button", { name: /Set password/ }));
-    await waitFor(() => expect(isDisabled(screen.getByTestId("network-toggle"))).toBe(false));
-
-    await user.click(screen.getByTestId("network-toggle"));
-    await waitFor(() =>
-      expect(screen.getByTestId("network-toggle").getAttribute("data-state")).toBe("checked"),
-    );
-    const addresses = screen.getAllByTestId("network-address");
-    expect(addresses.map((a) => within(a).getByRole("button").textContent)).toEqual([
-      "http://localhost:4317",
-      "http://192.168.1.20:4317",
-      "http://100.101.102.103:4317",
-    ]);
-    // A QR code for each address a phone can use (not for localhost).
-    const codes = screen.getAllByTestId("qr-code");
-    expect(codes.map((c) => c.getAttribute("data-value"))).toEqual([
-      "http://192.168.1.20:4317",
-      "http://100.101.102.103:4317",
-    ]);
+    expect(isDisabled(screen.getByRole("button", { name: /Generate/ }))).toBe(true);
   });
 
   it("shows a generated password once, with a copy button", async () => {
     const user = userEvent.setup();
-    renderWithClient(<NetworkSettings />);
+    renderWithClient(<NetworkPassword passwordSet={false} />);
     await user.click(await screen.findByRole("button", { name: /Generate/ }));
     const box = await screen.findByTestId("generated-password");
     expect(box.querySelector("code")?.textContent).toMatch(/^[a-z]+(-[a-z]+){4}$/);
@@ -82,7 +60,9 @@ describe("Settings › Network access", () => {
       },
     };
     renderWithClient(<NetworkSettings />, remote);
-    expect(await screen.findByText(/computer running AgentFlow/)).toBeTruthy();
+    expect(
+      await screen.findByText("Password access is turned off. Connect your phone over Tailscale."),
+    ).toBeTruthy();
     expect(screen.getByTestId("tailscale-remote-readonly").textContent).toContain(
       "Manage Tailscale pairing locally",
     );
@@ -134,6 +114,44 @@ describe("Settings › Network access", () => {
       expect(screen.getByTestId("tailscale-toggle").getAttribute("data-state")).toBe("unchecked"),
     );
     expect(screen.getByTestId("tailscale-state").textContent).toBe("Off");
+  });
+
+  it("says how long a pairing code works and takes it away when it stops working", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const client = createMockClient();
+      await client.network.tailscale.enable();
+      const first = await client.network.tailscale.pair({ scope: "mobile:standard" });
+      const codes = [5, 10].map((minutes, index) => ({
+        ...first,
+        qrUri: `${first.qrUri}&n=${index}`,
+        expiresAt: new Date(Date.now() + minutes * 60_000).toISOString(),
+      }));
+      const until = messageTimestamp(codes[0]?.expiresAt ?? "", "en");
+      const pair = vi.fn(async () => codes.shift() ?? first);
+      const status = vi.fn(client.network.tailscale.status);
+      client.network.tailscale.pair = pair;
+      client.network.tailscale.status = status;
+      renderWithClient(<NetworkSettings />, client);
+
+      await user.click(await screen.findByTestId("tailscale-pair-button"));
+      expect((await screen.findByTestId("tailscale-pair-expiry")).textContent).toContain(until);
+      await act(async () => void vi.advanceTimersByTime(4 * 60_000));
+      expect(screen.getByTestId("tailscale-pair-uri")).toBeTruthy();
+      await act(async () => void vi.advanceTimersByTime(61_000));
+      expect(screen.queryByTestId("tailscale-pair-uri")).toBeNull();
+      expect(screen.queryByTestId("tailscale-pairing-card")).toBeNull();
+      const expired = screen.getByTestId("tailscale-pairing-expired");
+      await user.click(within(expired).getByRole("button", { name: "Make a new one" }));
+      expect((await screen.findByTestId("tailscale-pair-uri")).textContent).toContain("n=1");
+
+      const before = status.mock.calls.length;
+      await user.click(screen.getByTestId("tailscale-recheck"));
+      expect(status.mock.calls.length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists and revokes paired Tailscale mobile devices without touching LAN devices", async () => {

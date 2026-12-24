@@ -1,9 +1,11 @@
 import {
   AutonomyMode,
   type FactoryAdmitRequest,
-  FactoryDigest,
+  FactoryDigestCreated,
+  type FactoryDigestSummary,
   type FactoryDismissRequest,
   type FactoryFileFollowUpRequest,
+  FactoryFollowUp,
   type FactoryItem,
   FactoryItemResponse,
   FactoryItemStage,
@@ -23,6 +25,7 @@ import {
   FactoryStatus,
   FactoryTuning,
   FactoryWorkItem,
+  fromServerLimitNames,
   GitHubPrRef,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
@@ -40,11 +43,13 @@ import {
   SetAutonomyModeResponse,
   SPOT_CHECK_PENDING_MAX,
   SPOT_CHECK_RECENT_MAX,
+  SpecApproval,
   SpotCheck,
   type SpotCheckEntry,
   spotCheckShare,
   Timestamp,
   VisionResponse,
+  WorkType,
 } from "@codeden/contracts";
 import { z } from "zod";
 import { ApiRequestError, type Fetcher } from "./http";
@@ -93,7 +98,7 @@ export interface FactoryApi {
    */
   runScout(projectId: string): Promise<FactoryStatus>;
   /** Today's digest, now (also raised in the inbox). */
-  digest(projectId: string): Promise<FactoryDigest>;
+  digest(projectId: string): Promise<FactoryDigestSummary>;
   /** Let an issue from an untrusted author in (it is never merged automatically). */
   admit(projectId: string, req: FactoryAdmitRequest): Promise<FactoryItem>;
   /** Move an item that hasn't started to another pipeline. */
@@ -193,39 +198,12 @@ function parseOptionalTimestamp(v: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
+function factoryWip(openPrs: number, { maxOpenPrs }: FactoryLimits) {
+  return { openPrs, limit: Math.max(1, maxOpenPrs), holding: openPrs >= maxOpenPrs };
+}
+
 function adaptFactoryLimits(raw: unknown): FactoryLimits {
-  if (!isRecord(raw)) return FactoryLimits.parse({});
-  if (isRecord(raw.dailyBudget) || isRecord(raw.itemBudget)) {
-    const parsed = FactoryLimits.safeParse(raw);
-    if (parsed.success) return parsed.data;
-  }
-  const dailyUsd =
-    typeof raw.dailyBudgetUsd === "number" && raw.dailyBudgetUsd > 0
-      ? raw.dailyBudgetUsd
-      : undefined;
-  const itemUsd =
-    typeof raw.itemBudgetUsd === "number" && raw.itemBudgetUsd > 0 ? raw.itemBudgetUsd : undefined;
-  const maxConcurrent =
-    typeof raw.maxConcurrentBuilds === "number" &&
-    Number.isInteger(raw.maxConcurrentBuilds) &&
-    raw.maxConcurrentBuilds > 0
-      ? raw.maxConcurrentBuilds
-      : undefined;
-  const failureLimit =
-    typeof raw.consecutiveFailureLimit === "number" &&
-    Number.isInteger(raw.consecutiveFailureLimit) &&
-    raw.consecutiveFailureLimit > 0
-      ? raw.consecutiveFailureLimit
-      : undefined;
-  const parsed = FactoryLimits.safeParse({
-    ...(dailyUsd !== undefined ? { dailyBudget: { usd: dailyUsd } } : {}),
-    ...(itemUsd !== undefined ? { itemBudget: { usd: itemUsd } } : {}),
-    ...(maxConcurrent !== undefined ? { maxConcurrentSessions: maxConcurrent } : {}),
-    ...(failureLimit !== undefined ? { pauseAfterConsecutiveFailures: failureLimit } : {}),
-    ...(Array.isArray(raw.protectedPaths) ? { protectedPaths: raw.protectedPaths } : {}),
-    ...(Array.isArray(raw.trustedAuthors) ? { trustedAuthors: raw.trustedAuthors } : {}),
-    ...(typeof raw.autoMerge === "boolean" ? { autoMerge: raw.autoMerge } : {}),
-  });
+  const parsed = FactoryLimits.safeParse(fromServerLimitNames(raw));
   return parsed.success ? parsed.data : FactoryLimits.parse({});
 }
 
@@ -235,6 +213,17 @@ function mapRustItemStage(rawStage: unknown): FactoryWorkItem["stage"] {
   if (rawStage === "held") return "escalated";
   const parsed = FactoryItemStage.safeParse(rawStage);
   return parsed.success ? parsed.data : "candidate";
+}
+
+function adaptSpecApproval(raw: unknown, updatedAt: unknown): SpecApproval | null {
+  if (!isRecord(raw)) return null;
+  const by = typeof raw.by === "string" ? (raw.by === "auto" ? "auto" : "user") : null;
+  const parsed = SpecApproval.safeParse({
+    ...raw,
+    requestedAt: raw.requestedAt ?? updatedAt,
+    by,
+  });
+  return parsed.success ? parsed.data : null;
 }
 
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
@@ -257,6 +246,10 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     rawIssue.number > 0
       ? rawIssue.number
       : null;
+  const repo =
+    rawIssue && typeof rawIssue.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(rawIssue.repo)
+      ? rawIssue.repo
+      : "local";
   const issue =
     issueNumber !== null && rawIssue
       ? {
@@ -264,7 +257,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
           url:
             typeof rawIssue.url === "string" && /^https?:\/\//.test(rawIssue.url)
               ? rawIssue.url
-              : `https://github.com/local/issues/${issueNumber}`,
+              : `https://github.com/${repo}/issues/${issueNumber}`,
         }
       : null;
   const title =
@@ -289,12 +282,72 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     stage,
     step: rawStage === "ready" ? "merge" : undefined,
     trust,
+    author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
     source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
     reason: typeof stateObj.reason === "string" ? stateObj.reason : null,
     note: typeof stateObj.note === "string" ? stateObj.note : null,
+    specApproval: adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null,
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
   });
   return parsed.success ? parsed.data : null;
+}
+
+function adaptFactoryItemResponse(raw: unknown): FactoryItemResponse {
+  const whole = FactoryItemResponse.safeParse(
+    isRecord(raw) && isRecord(raw.item)
+      ? {
+          ...raw,
+          item: {
+            ...raw.item,
+            stage: mapRustItemStage(raw.item.stage),
+            specApproval: adaptSpecApproval(raw.item.specApproval, raw.updatedAt),
+          },
+        }
+      : raw,
+  );
+  if (whole.success) return whole.data;
+  const work = isRecord(raw) && typeof raw.id === "string" ? adaptRustWorkItem(raw) : null;
+  if (!isRecord(raw) || !isRecord(raw.item) || !work) return FactoryItemResponse.parse(raw);
+  const state = raw.item;
+  const data = isRecord(state.data) ? state.data : {};
+  const previous = isRecord(data.previous) ? data.previous : {};
+  const openPr = data.pr ?? previous.pr;
+  const run = data.run ?? previous.run;
+  const pr = GitHubPrRef.safeParse(isRecord(openPr) ? { ...openPr, state: "open" } : null);
+  const type = WorkType.safeParse(state.work_type);
+  const spotCheck = SpotCheck.safeParse(state.spotCheck);
+  const followUps = z.array(FactoryFollowUp).safeParse(state.followUps);
+  return FactoryItemResponse.parse({
+    item: {
+      ...work,
+      projectId: raw.projectId,
+      summary: "",
+      area: null,
+      acceptanceCriteria: [],
+      type: type.success ? type.data : null,
+      specApproval: adaptSpecApproval(state.specApproval, raw.updatedAt),
+      runId: typeof run === "string" ? run : null,
+      spotCheck: spotCheck.success ? spotCheck.data : null,
+      followUps: followUps.success ? followUps.data : [],
+      pr: pr.success ? pr.data : null,
+      builderSessionId: null,
+      builderProvider: null,
+      reviewerSessionId: null,
+      reviewerProvider: null,
+      reviewerNote: null,
+      review: null,
+      checks: [],
+      attempts: 0,
+      mergeSha: typeof data.merge_sha === "string" ? data.merge_sha : null,
+      revertOf: null,
+      triageRequestedAt: null,
+      createdAt: parseOptionalTimestamp(raw.createdAt) ?? work.updatedAt,
+      mergedAt: null,
+      finishedAt: null,
+    },
+    stageDurations: raw.stageDurations,
+    totalDurationMs: raw.totalDurationMs,
+  });
 }
 
 function adaptRustSpotCheckEntry(raw: unknown): SpotCheckEntry | null {
@@ -334,6 +387,11 @@ function adaptRustSpotChecks(summary: unknown, percent: number) {
     pending: entries(source.pending).slice(0, SPOT_CHECK_PENDING_MAX),
     recent: entries(source.recent).slice(0, SPOT_CHECK_RECENT_MAX),
   };
+}
+
+function latestDigest(digests: unknown): FactoryDigestSummary | null {
+  const parsed = FactoryDigestCreated.safeParse(Array.isArray(digests) ? digests[0] : null);
+  return parsed.success ? parsed.data.digest : null;
 }
 
 function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
@@ -388,6 +446,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   );
   const ignored = items.filter((w) => w.stage === "ignored");
   const limits = adaptFactoryLimits(innerLoop?.limits);
+  const openPrs = items.filter((w) => w.stage === "verifying").length;
 
   const stopReason = typeof innerLoop?.reason === "string" ? innerLoop.reason : null;
   const globalKillSwitch = stopReason === "global_kill_switch";
@@ -409,6 +468,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     globalKillSwitch,
     limits,
     tuning,
+    wip: factoryWip(openPrs, limits),
     spotChecks,
     spendToday,
     startThrottle,
@@ -421,7 +481,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     recent,
     ignored,
     visionExists: innerLoop?.pausedReason !== "vision_required",
-    lastDigest: null,
+    lastDigest: latestDigest(v.digests),
     lastTickAt:
       parseOptionalTimestamp(innerLoop?.lastPassAt) ??
       parseOptionalTimestamp(loopWrapper?.updatedAt),
@@ -443,27 +503,17 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
   throw status.error;
 }
 
-const savedFactoryLimits = FactoryLimits.extend({
+const serverLimits = z.looseObject({
   dailyBudgetUsd: z.number().positive().nullish(),
   itemBudgetUsd: z.number().positive().nullish(),
   maxConcurrentBuilds: z.int().positive().optional(),
   consecutiveFailureLimit: z.int().positive().optional(),
-}).transform(
-  ({ dailyBudgetUsd, itemBudgetUsd, maxConcurrentBuilds, consecutiveFailureLimit, ...limits }) => {
-    if (dailyBudgetUsd != null) limits.dailyBudget.usd = dailyBudgetUsd;
-    if (itemBudgetUsd != null) limits.itemBudget.usd = itemBudgetUsd;
-    if (maxConcurrentBuilds != null) limits.maxConcurrentSessions = maxConcurrentBuilds;
-    if (consecutiveFailureLimit != null) {
-      limits.pauseAfterConsecutiveFailures = consecutiveFailureLimit;
-    }
-    return limits;
-  },
-);
+});
 
 const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
   ok: z.literal(true),
   autonomyMode: AutonomyMode,
-  factoryLimits: savedFactoryLimits.nullable(),
+  factoryLimits: serverLimits.transform(fromServerLimitNames).pipe(FactoryLimits).nullable(),
 });
 
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
@@ -488,7 +538,7 @@ const globalStopSetting = GlobalKillSwitchResponse.transform(({ killSwitch, revi
 export function httpFactoryApi(http: Fetcher): FactoryApi {
   const { get, post, call } = http;
   const p = (id: string) => `/projects/${enc(id)}`;
-  const item = (v: unknown) => FactoryItemResponse.parse(v).item;
+  const item = (v: unknown) => adaptFactoryItemResponse(v).item;
   const getGlobalKillSwitch = async (): Promise<GlobalStopSetting> => {
     try {
       return globalStopSetting.parse(await get("/factory/kill-switch"));
@@ -526,6 +576,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       return FactoryStatus.parse({
         ...parsed,
         limits,
+        wip: factoryWip(parsed.wip.openPrs, limits),
         killSwitch,
         globalKillSwitch,
         loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,
@@ -543,8 +594,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
   };
   return {
     status: async (id) => adaptFactoryStatus(id, await get<unknown>(`${p(id)}/factory`)),
-    item: (id, itemId) =>
-      get(`${p(id)}/factory/items/${enc(itemId)}`, (v) => FactoryItemResponse.parse(v)),
+    item: (id, itemId) => get(`${p(id)}/factory/items/${enc(itemId)}`, adaptFactoryItemResponse),
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
@@ -631,7 +681,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     tick: async (id) => adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/tick`, {})),
     runScout: async (id) =>
       adaptFactoryStatus(id, await post<unknown>(`${p(id)}/factory/scout`, {})),
-    digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
+    digest: (id) =>
+      post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigestCreated.parse(v).digest),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),
     retry: (id, itemId, opts) =>
