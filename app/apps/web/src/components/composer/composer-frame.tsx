@@ -25,7 +25,9 @@ export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) 
 export function ComposerForm({ children, className, ...props }: ComponentProps<"form">) {
   return (
     <form className="message-dock" {...props}>
-      <ComposerFrame className={className}>{children}</ComposerFrame>
+      <ComposerFrame className={className}>
+        <div className="grid min-w-0 grid-cols-1 gap-[var(--s2u)]">{children}</div>
+      </ComposerFrame>
     </form>
   );
 }
@@ -277,7 +279,7 @@ export function ComposerSubmitButton({
       size="icon-sm"
       data-composer-submit=""
       className={cn(
-        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90",
+        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 disabled:bg-[var(--s3)] disabled:text-[var(--fg4)] disabled:opacity-100",
         className,
       )}
       aria-label={label ?? t("role.send")}

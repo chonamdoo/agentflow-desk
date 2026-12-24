@@ -9,10 +9,11 @@ import XCTest
 final class SessionQuestionTests: XCTestCase {
     private let respond = "POST /api/sessions/s1/respond"
     private let detail = "GET /api/sessions/s1"
+    private var provider = "synthetic-future"
 
     private func detailJSON(status: String, answers: String = "", archivedAt: String? = nil) -> String {
         #"""
-        {"session":{"id":"s1","projectId":"p1","title":"배포 대화","status":"running","role":"agent","provider":"synthetic-future","model":"future-1"\#(archivedAt.map { #","archivedAt":"\#($0)""# } ?? "")},
+        {"session":{"id":"s1","projectId":"p1","title":"배포 대화","status":"running","role":"agent","provider":"\#(provider)","model":"future-1"\#(archivedAt.map { #","archivedAt":"\#($0)""# } ?? "")},
          "items":[
           {"sessionId":"s1","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"배포 전에 확인할게요."}},
           {"sessionId":"s1","turnId":"t1","position":2,"item":{"id":"q1","kind":"user_question","requestId":"req-1","status":"\#(status)",
@@ -78,6 +79,28 @@ final class SessionQuestionTests: XCTestCase {
         XCTAssertEqual(item.answers["where"]?.map(item.questions[0].displayAnswer), ["운영"])
         screen.settle()
         XCTAssertNil(screen.element("session-question-send"))
+    }
+
+    func testRegisteredAndUnknownProvidersAnswerTheSameWay() async throws {
+        for name in ["claude", "codex", "agy", "synthetic-future"] {
+            provider = name
+            let desk = try await ScreenActionDesk()
+            let store = await openSession(desk)
+            let screen = screen(store)
+            defer { screen.close() }
+            XCTAssertEqual(store.state.session?.provider, name)
+            desk.server.reply(respond, #"{"ok":true,"sessionId":"s1"}"#)
+            XCTAssertTrue(screen.press("session-question-option-opt-prod"), name)
+            desk.server.reply(detail, detailJSON(status: "completed", answers: #","answers":{"where":["opt-prod"]}"#))
+            XCTAssertTrue(screen.press("session-question-send"), name)
+            await waitForScreen("\(name) 답한 상태") { store.state.userQuestions.first?.status == .answered }
+            let sent = desk.server.requests(respond)
+            XCTAssertEqual(sent.count, 1, name)
+            XCTAssertEqual(
+                try JSONSerialization.jsonObject(with: Data(XCTUnwrap(sent.first).body.utf8)) as? NSDictionary,
+                ["requestId": "req-1", "response": ["kind": "answer", "answers": ["where": ["opt-prod"]]]], name
+            )
+        }
     }
 
     func testReadonlyOfflineAndHaltedPhonesCannotAnswer() async throws {

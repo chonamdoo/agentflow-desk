@@ -208,7 +208,7 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.general",
     descKey: "settings.desc.general",
     keywords:
-      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 general theme language",
+      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 스킬 general theme language skill",
     icon: Settings2,
     render: () => (
       <>

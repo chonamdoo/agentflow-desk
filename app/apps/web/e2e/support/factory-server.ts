@@ -14,7 +14,10 @@ case "$1 $2" in
 esac
 `;
 
-export async function startFactoryServer(issues: readonly object[] = []) {
+export async function startFactoryServer(
+  issues: readonly object[] = [],
+  extraEnv: (base: string) => Record<string, string> = () => ({}),
+) {
   return startE2eServer({
     legacyFixture: true,
     env: (base, env) => {
@@ -28,6 +31,7 @@ export async function startFactoryServer(issues: readonly object[] = []) {
         ...env,
         AF_STUB_HOST_ID: host,
         AFDESK_TEST_GH_BIN: join(gh, "gh"),
+        ...extraEnv(base),
       };
     },
   });
