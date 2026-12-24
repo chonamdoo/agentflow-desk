@@ -360,14 +360,14 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         content: "상태",
       });
       await page.goto(server.launchUrl);
-      for (const path of ["/", `/projects/${project.id}`]) {
+      for (const path of ["/home", `/projects/${project.id}`]) {
         await page.goto(server.url + path);
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
         await expect(model).toHaveCount(1);
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
         const body = page.locator(".message-body");
-        if (path !== "/") {
+        if (path !== "/home") {
           await body.fill("/pm");
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           await body.fill("/project");
@@ -389,7 +389,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
           const send = await readableBox(tools.getByRole("button", { name: /^(Send|전송)$/ }));
           expect(trigger.right).toBeLessThanOrEqual(mic.left);
           expect(mic.right).toBeLessThanOrEqual(send.left);
-          const capture = displayName === "Discovered Claude" && path === "/";
+          const capture = displayName === "Discovered Claude" && path === "/home";
           await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
           if (capture) {
             await page.locator(".message-dock").screenshot({
@@ -450,7 +450,7 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
             await page.keyboard.press("Escape");
             await expect(hint).toHaveCount(0);
           }
-          if (path !== "/") {
+          if (path !== "/home") {
             await expect(
               page
                 .getByRole("main")
@@ -604,7 +604,7 @@ test("#2377 short home screen keeps the suggestion menu on screen with the targe
     });
     await page.goto(server.launchUrl);
     await page.setViewportSize({ width: 320, height: 541 });
-    await page.goto(`${server.url}/`);
+    await page.goto(`${server.url}/home`);
     const composer = page.locator(".voice-composer");
     const field = composer.locator(".message-body");
     await field.fill("/pm");
@@ -752,7 +752,7 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("neutral Home shows 3 cards and produces 0 writes", async () => {
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await expect(page.getByTestId("home-d-guide")).toBeVisible();
         await expect
           .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
@@ -1253,7 +1253,7 @@ for (const theme of ["dark", "light"] as const) {
       });
 
       await test.step("home routes to the selected PM, with durable proof and working links", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         const message = page.getByLabel("메시지", { exact: true });
         const remove = page.getByRole("button", { name: "Remove note.png" });
         await expect(remove).toBeVisible();
@@ -1317,7 +1317,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
       });
       await test.step("Home sends one selected mention to that bot only", async () => {
-        await page.goto(`${server.url}/`);
+        await page.goto(`${server.url}/home`);
         await resize({ width: 360, height: 740 });
         const field = page.getByLabel("메시지", { exact: true });
         await expect(field).toHaveValue("");

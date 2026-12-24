@@ -103,6 +103,7 @@ export function ComposerToolsMenu({
   overflow,
   context,
   alwaysMenu = false,
+  items,
   "data-testid": testId,
 }: {
   onAttach: () => void;
@@ -110,6 +111,7 @@ export function ComposerToolsMenu({
   overflow?: ComposerToolsOverflow;
   context?: ComposerToolsContext;
   alwaysMenu?: boolean;
+  items?: ReactNode;
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
@@ -119,8 +121,8 @@ export function ComposerToolsMenu({
   const openingContextRef = useRef(false);
   const restoreFocusOnPopoverCloseRef = useRef(false);
   const hasContext = Boolean(context);
-  const showMenu = Boolean(alwaysMenu || overflow || context);
-  const triggerDisabled = Boolean(disabled && !hasContext && !overflow);
+  const showMenu = Boolean(alwaysMenu || overflow || context || items);
+  const triggerDisabled = Boolean(disabled && !hasContext && !overflow && !items);
 
   if (!hasContext && contextOpen) {
     setContextOpen(false);
@@ -175,6 +177,7 @@ export function ComposerToolsMenu({
         <Paperclip aria-hidden="true" />
         {t("composer.attachAria")}
       </DropdownMenuItem>
+      {items}
       {overflow ? (
         <DropdownMenuCheckboxItem
           checked={overflow.expanded}
