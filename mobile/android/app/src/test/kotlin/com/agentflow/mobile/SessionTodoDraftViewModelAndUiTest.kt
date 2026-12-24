@@ -164,6 +164,11 @@ class SessionTodoDraftViewModelAndUiTest {
         settle()
     }
 
+    private fun closeSheet() {
+        composeRule.onNodeWithTag("session_todo_close").performClick()
+        settle()
+    }
+
     private fun type(tag: String, text: String) {
         composeRule.onNodeWithTag(tag).performScrollTo().performTextReplacement(text)
         settle()
@@ -216,7 +221,7 @@ class SessionTodoDraftViewModelAndUiTest {
         composeRule.onAllNodesWithTag("session_todo_title_input").assertCountEquals(0)
         click("session_todo_add_btn")
         composeRule.onAllNodesWithText("창에 쓰던 글").assertCountEquals(0)
-        click("session_todo_close")
+        closeSheet()
         assertChecklistDraftKept()
     }
 
@@ -235,7 +240,7 @@ class SessionTodoDraftViewModelAndUiTest {
 
         assertEquals(listOf("체크리스트에 쓰던 글"), workItems.createdTitles)
         assertTodoDraftKept()
-        click("session_todo_close")
+        closeSheet()
         composeRule.onAllNodesWithTag("work_items_title_input").assertCountEquals(0)
     }
 
@@ -252,7 +257,7 @@ class SessionTodoDraftViewModelAndUiTest {
 
         assertEquals(emptyList<String>(), workItems.createdTitles)
         assertTodoDraftKept()
-        click("session_todo_close")
+        closeSheet()
         assertChecklistDraftKept()
     }
 
@@ -273,7 +278,7 @@ class SessionTodoDraftViewModelAndUiTest {
 
         assertEquals(emptyList<String>(), workItems.createdTitles)
         assertTodoDraftKept()
-        click("session_todo_close")
+        closeSheet()
         assertChecklistDraftKept()
     }
 
@@ -291,7 +296,7 @@ class SessionTodoDraftViewModelAndUiTest {
 
         assertEquals(emptyList<String>(), workItems.createdTitles)
         assertTodoDraftKept()
-        click("session_todo_close")
+        closeSheet()
         assertChecklistDraftKept()
     }
 
