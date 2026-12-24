@@ -3363,7 +3363,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let source_owned = trigger_source.to_string();
     let host_mode_dispatch = runtime.state.current_host_mode();
     let data_dir_dispatch = runtime.data_dir.clone();
-    let provider_update_dispatch = Arc::clone(&runtime.state.provider_update);
+    let provider_update_dispatch = Arc::clone(&runtime.state.env.provider_update);
     let (
         run,
         bid,
@@ -3742,6 +3742,7 @@ struct ActiveRoutineRunGuard {
 impl ActiveRoutineRunGuard {
     fn try_register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Option<Self> {
         let inserted = state
+            .bot
             .active_routine_run_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3756,6 +3757,7 @@ impl ActiveRoutineRunGuard {
 impl Drop for ActiveRoutineRunGuard {
     fn drop(&mut self) {
         self.state
+            .bot
             .active_routine_run_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3948,6 +3950,7 @@ pub async fn run_routine_scheduler_tick(
     }
     let live_ids: std::collections::HashSet<String> = runtime
         .state
+        .bot
         .active_routine_run_ids
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4838,7 +4841,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -4994,7 +4997,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -5168,7 +5171,7 @@ mod tests {
         let db = Arc::new(DeskDb::open(&dir.join("desk.db"), None).expect("open db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(fake_codex);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(fake_codex);
 
         let bot = db
             .create_bot(&json!({
@@ -5644,7 +5647,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({

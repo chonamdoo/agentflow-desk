@@ -259,6 +259,7 @@ pub struct TestProviderExecEnv {
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_provider_home_dir(state: &Batch3State) -> Option<PathBuf> {
     state
+        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -326,6 +327,7 @@ impl ProviderCli {
     ) -> Result<Self, CliTurnError> {
         #[cfg(any(test, feature = "test-support"))]
         let test_exec_env = state
+            .env
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1605,6 +1607,7 @@ pub(crate) fn resolve_test_or_system_binary(
     env_path: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(path) = state
+        .env
         .test_provider_bin
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1614,6 +1617,7 @@ pub(crate) fn resolve_test_or_system_binary(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(exec_env) = state
+        .env
         .test_provider_exec_env
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3943,7 +3947,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 .expect("chmod");
         }
         let state = Batch3State::default();
-        *state.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
+        *state.env.test_provider_exec_env.lock().expect("lock") = Some(TestProviderExecEnv {
             bin_dir: dir.clone(),
             home_dir: dir.clone(),
             child_env: BTreeMap::new(),

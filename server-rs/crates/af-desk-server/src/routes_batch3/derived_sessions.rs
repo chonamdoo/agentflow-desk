@@ -836,6 +836,7 @@ async fn run_handoff_or_review(
     let _session_guard = ctx.state.session_lock(sid).lock_owned().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -1044,7 +1045,7 @@ async fn run_handoff_or_review(
     let resolved_model_pre = resolved_model.clone();
     let started_by_pre = derived_started_by.clone();
     let source_workdir_pre = source_workdir.to_string_lossy().into_owned();
-    let provider_update_pre = std::sync::Arc::clone(&ctx.state.provider_update);
+    let provider_update_pre = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let prechecked_autonomy = run_db(ctx.db, move |db| {
         let requested_autonomy =
             resolve_derived_requested_autonomy_on_db(db, &data_dir_pre, &source_pre, kind);
@@ -1343,7 +1344,7 @@ async fn run_handoff_or_review(
     let source_branch_for_sync = should_sync_source_branch.then(|| source_branch.clone());
     let data_dir_derived = ctx.data_dir.to_path_buf();
     let source_id_for_cap = source.id.clone();
-    let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
+    let provider_update_derived = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let commit_result = run_db(ctx.db, move |db| {
         let latest_source = db.get_session(&source_id_for_cap)?;
         if is_session_archived(&latest_source) {
@@ -2163,6 +2164,7 @@ async fn run_restore(
     let _session_guard = lock.lock().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()

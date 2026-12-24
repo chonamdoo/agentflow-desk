@@ -786,7 +786,7 @@ done
     );
     *srv.state
         .batch3_state
-        .test_provider_bin
+        .env.test_provider_bin
         .lock()
         .expect("lock") = Some(fake_agy);
     let (sess_err, _) = db
@@ -930,7 +930,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
             claude_capture.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(claude_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(claude_cli);
 
     let (sess_c, _) = db
         .create_session(
@@ -1012,7 +1012,7 @@ done
             agy_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(agy_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(agy_cli);
     let (sess_a, _) = db
         .create_session(
             &json!({
@@ -1076,7 +1076,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             codex_env_log.display()
         ),
     );
-    *state.test_provider_bin.lock().expect("lock") = Some(codex_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(codex_cli);
     let (sess_x, _) = db
         .create_session(
             &json!({

@@ -98,6 +98,7 @@ impl Drop for ActiveRoomRunGuard {
     fn drop(&mut self) {
         let mut guard = self
             .state
+            .bot
             .active_room_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -113,6 +114,7 @@ impl Drop for ActiveRoomRunGuard {
 /// Returns true if a background multi-bot execution task is currently active for `room_id`.
 pub fn has_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     state
+        .bot
         .active_room_runs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -128,6 +130,7 @@ pub async fn has_blocking_active_room_run(
     loop {
         let mut rx = {
             let guard = state
+                .bot
                 .active_room_runs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -152,6 +155,7 @@ pub async fn has_blocking_active_room_run(
 /// Cancels any currently running multi-bot execution task for `room_id`.
 pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     let mut guard = state
+        .bot
         .active_room_runs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -180,6 +184,7 @@ pub(crate) fn halt_active_room_run(
 pub fn cancel_all_active_room_runs(state: &Batch3State) -> usize {
     let handles: Vec<ActiveRoomRunHandle> = {
         let mut guard = state
+            .bot
             .active_room_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -208,6 +213,7 @@ pub(crate) fn spawn_room_run_with_queue(
     {
         let mut guard = runtime
             .state
+            .bot
             .active_room_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2510,6 +2516,7 @@ async fn run_room_cli_pass(
     let _provider_turn_guard = match params
         .runtime
         .state
+        .env
         .provider_update
         .try_acquire_turn_guard(params.provider)
     {
@@ -2551,7 +2558,7 @@ async fn run_room_cli_pass(
                         },
                         |principal| {
                             crate::routes_batch3::bots_platform::current_room_owner(
-                                &state, &room_id, principal,
+                                &state.bot, &room_id, principal,
                             )
                         },
                     )
@@ -5046,7 +5053,7 @@ async fn execute_room_chain(
                         if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
                             db.pop_verified_room_queue(&rid_queue, |principal| {
                                 crate::routes_batch3::bots_platform::current_room_owner(
-                                    &state, &rid_queue, principal,
+                                    &state.bot, &rid_queue, principal,
                                 )
                             })
                         })
@@ -7538,7 +7545,7 @@ mod tests {
         let state = Batch3State::default();
         let (_activity, activity_rx) = tokio::sync::watch::channel(0u64);
         let (cancel_tx, mut cancelled) = oneshot::channel();
-        state.active_room_runs.lock().unwrap().insert(
+        state.bot.active_room_runs.lock().unwrap().insert(
             "room".to_string(),
             ActiveRoomRunHandle {
                 run_id: "new".to_string(),
@@ -7592,7 +7599,7 @@ mod tests {
         let (tx1, rx1) = tokio::sync::watch::channel(0u64);
         let (cancel_tx1, _cancel_rx1) = oneshot::channel();
         {
-            let mut guard = state.active_room_runs.lock().expect("lock");
+            let mut guard = state.bot.active_room_runs.lock().expect("lock");
             guard.insert(
                 "room-race-1".to_string(),
                 ActiveRoomRunHandle {

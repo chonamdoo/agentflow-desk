@@ -517,7 +517,7 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         .as_ref()
         .expect("server")
         .batch3_state()
-        .active_turns
+        .session.active_turns
         .lock()
         .expect("active_turns lock")
         .get(&af_sess.id)
@@ -568,7 +568,7 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
         .as_ref()
         .expect("server")
         .batch3_state()
-        .active_turns
+        .session.active_turns
         .lock()
         .expect("lock")
         .contains_key(&af_sess.id);
@@ -2213,7 +2213,7 @@ mod c19_estop_hold_resume {
             .expect("create session");
 
         let ctx = TurnToolApprovalContext {
-            broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
+            broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
             db: Arc::clone(&db),
             realtime: Arc::clone(&srv.state.batch4_state),
             session_id: sess.id.clone(),
@@ -2269,7 +2269,7 @@ mod c19_estop_hold_resume {
         db.set_estop(false).expect("estop off");
         srv.state
             .batch3_state
-            .tool_approvals
+            .session.tool_approvals
             .notify_decided(&created.approval_id);
 
         let verdict = req_task.await.expect("join request_approval");
@@ -2320,7 +2320,7 @@ mod c19_estop_hold_resume {
         assert!(bound_sess.is_af_bound());
 
         let ctx = TurnToolApprovalContext {
-            broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
+            broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
             db: Arc::clone(&db),
             realtime: Arc::clone(&srv.state.batch4_state),
             session_id: sess.id.clone(),
@@ -2642,7 +2642,7 @@ mod c19_estop_hold_resume {
             )
             .expect("create session");
         let ctx = TurnToolApprovalContext {
-            broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
+            broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
             db: Arc::clone(&db),
             realtime: Arc::clone(&srv.state.batch4_state),
             session_id: sess.id.clone(),
@@ -2790,7 +2790,7 @@ mod c19_estop_hold_resume {
         .expect("create running automation run");
 
         let ctx = TurnToolApprovalContext {
-            broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
+            broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
             db: Arc::clone(&db),
             realtime: Arc::clone(&srv.state.batch4_state),
             session_id: sess.id.clone(),

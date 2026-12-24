@@ -3268,7 +3268,7 @@ mod tests {
         let mut child_env = BTreeMap::new();
         child_env.insert("PATH".to_string(), bin_dir.display().to_string());
         child_env.insert("HOME".to_string(), home_dir.display().to_string());
-        *state.test_provider_exec_env.lock().expect("lock") =
+        *state.env.test_provider_exec_env.lock().expect("lock") =
             Some(crate::providers::drivers::TestProviderExecEnv {
                 bin_dir,
                 home_dir,

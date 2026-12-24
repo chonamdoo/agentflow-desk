@@ -1981,7 +1981,7 @@ async fn handle_signed_webhook(
         }
     }
     if any_fresh {
-        ctx.state.webhook_wake_notify.notify_one();
+        ctx.state.bot.webhook_wake_notify.notify_one();
     }
     let status = if failed_bots.is_empty() {
         StatusCode::OK

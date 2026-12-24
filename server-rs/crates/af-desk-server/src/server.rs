@@ -744,23 +744,29 @@ impl ServerState {
             }
             _ => None,
         };
+        let env = Arc::new(crate::runtime_state::ExecEnvState {
+            provider_update: Arc::clone(&provider_update),
+            ..Default::default()
+        });
+        let mut bot = crate::runtime_state::BotRuntimeState::new(env);
+        let room_devices = Arc::downgrade(&batch2_state);
+        bot.room_devices = room_devices;
+        bot.direct_api = Arc::clone(&direct_api);
+        let mut session = crate::session_state::SessionRuntimeState::new(Arc::new(bot));
+        session.report_mcp_host = local_mcp_active.then(|| {
+            Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
+                realtime: Arc::clone(&batch4_state),
+                install_token: auth.token.clone(),
+                version: config.version.clone(),
+            })
+        });
+        session.active_account_turns = Arc::clone(&active_account_turns);
+        session.logging_out_accounts = Arc::clone(&logging_out_accounts);
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
-            room_devices: Arc::downgrade(&batch2_state),
-            report_mcp_host: local_mcp_active.then(|| {
-                Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
-                    realtime: Arc::clone(&batch4_state),
-                    install_token: auth.token.clone(),
-                    version: config.version.clone(),
-                })
-            }),
-            provider_update: Arc::clone(&provider_update),
             auth_checks: Arc::clone(&auth_checks),
             usage_cache: Arc::clone(&usage_cache),
-            active_account_turns: Arc::clone(&active_account_turns),
-            logging_out_accounts: Arc::clone(&logging_out_accounts),
-            direct_api: Arc::clone(&direct_api),
-            ..Default::default()
+            ..Batch3State::assemble(Arc::new(session))
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
@@ -844,7 +850,10 @@ impl ServerState {
             .personal
             .attach
             .set(Arc::downgrade(&ssh_attach));
-        let _ = batch3_state.room_attach.set(Arc::downgrade(&ssh_attach));
+        let _ = batch3_state
+            .bot
+            .room_attach
+            .set(Arc::downgrade(&ssh_attach));
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
@@ -1575,12 +1584,12 @@ impl RunningServer {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn notify_workflow_runtime(&self) {
-        self.state.batch3_state.workflow_notify.notify_one();
+        self.state.batch3_state.bot.workflow_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn notify_webhook_wake_worker(&self) {
-        self.state.batch3_state.webhook_wake_notify.notify_one();
+        self.state.batch3_state.bot.webhook_wake_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1638,19 +1647,23 @@ impl RunningServer {
 
     /// Configures an in-process provider CLI binary override for isolated test runs.
     pub fn set_test_provider_bin(&self, bin: Option<PathBuf>) {
-        if let Ok(mut guard) = self.state.batch3_state.test_provider_bin.lock() {
+        if let Ok(mut guard) = self.state.batch3_state.env.test_provider_bin.lock() {
             *guard = bin;
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn subagent_control(&self) -> &Arc<crate::subagent_control::SubagentControlCoordinator> {
-        &self.state.batch3_state.subagent_control
+        &self.state.batch3_state.session.subagent_control
     }
 
     /// Configures an in-process tool approval timeout override for isolated test runs.
     pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
-        self.state.batch3_state.tool_approvals.set_ttl_override(ttl);
+        self.state
+            .batch3_state
+            .session
+            .tool_approvals
+            .set_ttl_override(ttl);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1670,6 +1683,7 @@ impl RunningServer {
         *self
             .state
             .batch3_state
+            .session
             .session_auto_retry_delays
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = delays;
@@ -1683,6 +1697,7 @@ impl RunningServer {
         *self
             .state
             .batch3_state
+            .env
             .test_provider_exec_env
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = env;
@@ -1725,6 +1740,7 @@ impl RunningServer {
         *self
             .state
             .batch3_state
+            .session
             .test_utility_executor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = exec;
@@ -1780,7 +1796,13 @@ impl RunningServer {
 
     /// Configures the periodic progress heartbeat interval for isolated test runs.
     pub fn set_progress_heartbeat_interval(&self, interval: Option<Duration>) {
-        if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
+        if let Ok(mut guard) = self
+            .state
+            .batch3_state
+            .env
+            .progress_heartbeat_interval
+            .lock()
+        {
             *guard = interval;
         }
     }
@@ -1922,6 +1944,7 @@ impl RunningServer {
     pub fn active_turn_count(&self) -> usize {
         self.state
             .batch3_state
+            .session
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4874,7 +4897,7 @@ fn build_http_subagent_control(
         return None;
     }
     Some(crate::subagent_control::HttpSubagentControl::new(
-        Arc::clone(&state.batch3_state.subagent_control),
+        Arc::clone(&state.batch3_state.session.subagent_control),
         principal,
         connection_id,
         true,
@@ -4890,7 +4913,7 @@ fn build_ws_subagent_control(
     mobile_ticket: Option<&str>,
     attach_session: Option<&crate::auth::VerifiedAttachSession>,
 ) -> Option<Arc<crate::subagent_control::WsSubagentControl>> {
-    let coordinator = Arc::clone(&state.batch3_state.subagent_control);
+    let coordinator = Arc::clone(&state.batch3_state.session.subagent_control);
     if let Some(session_id) = mobile_ticket {
         let verified = state
             .batch2_state

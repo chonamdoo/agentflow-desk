@@ -1543,7 +1543,7 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let broker = Arc::clone(&ctx.state.tool_approvals);
+        let broker = Arc::clone(&ctx.state.session.tool_approvals);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
@@ -1600,7 +1600,7 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let broker = Arc::clone(&ctx.state.tool_approvals);
+            let broker = Arc::clone(&ctx.state.session.tool_approvals);
             let res = run_db(ctx.db, move |d| {
                 list_approvals(
                     d,
@@ -1772,6 +1772,7 @@ async fn handle_decision(
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     ctx.state
+        .session
         .tool_approvals
         .notify_decided(&decided.approval_id);
     json_response_opts(
