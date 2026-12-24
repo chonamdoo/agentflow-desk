@@ -2589,16 +2589,18 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    |---|---|---|---|
    | `claude` | 기존 값 유지(무변경) | `true` | `true` |
    | `codex` | 기존 값 유지(무변경) | `true` | `true` |
-   | `agy` | 기존 값 유지(무변경) | `false` | `false` |
+   | `agy` | 기존 값 유지(무변경) | `true` | `false` |
 
    - 두 필드는 "해당 프로바이더 어댑터가 구조화된 TODO·자식 이벤트를 실시간 스트림·재생·스냅샷 계약(`todo_list`·`subagent` 항목)으로 연결하는가"만 선언한다.
    - `read_only` 세션에서 도구가 거절되거나 모델이 도구를 호출하지 않아도 스트림 지원(`true`)과 실제 실행 0건은 충돌하지 않는다.
+   - ACP로 연결한 프로바이더는 표준 `plan`과 `update_steps` 도구 호출을 신호의 모양으로 읽어 `todo_list`로 보낸다. `skipped` 단계는 목록에서 빼고 `failed` 단계는 `pending`으로 보낸다.
 3. **외부 클라이언트 판정표 (`GET /api/snapshot` + `GET /api/sessions/:id/snapshot`).**
 
    | `capabilities.liveTodoStream` / `liveSubagentStream` | 세션 스냅샷 `items` (`todo_list` / `subagent`) | 외부 클라이언트 판정 |
    |---|---|---|
    | 필드 부재(`undefined` / `None` / `null`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
-   | `false` / `false` (`agy`) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
+   | `false` / `false` (두 신호를 모두 잇지 않은 프로바이더) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
+   | `true` / `false` (`agy`) | `subagent` 0건 | 할 일은 **지원**(0건이면 미발행), 자식 작업은 **미지원** |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
    | `true` / `true` (`claude`·`codex`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
@@ -4355,6 +4357,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2828 줄 선 말 지금 보내기
 
 §7.4에 줄 선 말의 `send-now`, 고치기, 지우기를 적었다. 이전에는 줄 선 말의 `send-now`가 늘 `409 unsupported`였고, 휴대폰은 자기가 보낸 말도 지울 수 없었다. 휴대폰이 내용을 고칠 수 없는 것은 그대로다. 웹에서 `capabilities.steer`가 `false`인 프로바이더에는 단추가 보이지 않았다.
+
+### 2026-12-23 · #2680 ACP 프로바이더의 할 일 목록
+
+`§33`의 `agy` `liveTodoStream`을 `true`로 바꾸고, ACP의 표준 `plan`과 `update_steps` 도구 호출을 `todo_list`로 보내는 규칙과 판정표 두 줄을 고쳤다. `agy`가 적은 할 일이 다른 프로바이더와 똑같이 보이게 하기 위함이다. 소유자가 2026-12-23에 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2680#issuecomment-7974843605)). `liveSubagentStream`과 `§33.1`은 그대로이고 정형 모델은 바꾸지 않았다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-22 · #2566 배포 뒤 문제 감지와 되돌리기 계약
 
