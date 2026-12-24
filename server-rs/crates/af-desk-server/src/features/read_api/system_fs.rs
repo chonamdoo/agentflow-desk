@@ -36,7 +36,6 @@ pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
-const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 
 pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -71,17 +70,7 @@ pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str)
     })
 }
 
-pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            let lower = seg.to_string_lossy().to_lowercase();
-            if FORBIDDEN_READ_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
-                return true;
-            }
-        }
-    }
-    crate::policy_shadow::is_forbidden_config_filename(&rel.to_string_lossy())
-}
+pub(crate) use crate::policy_shadow::is_forbidden_config_relative_path;
 
 pub(crate) fn is_forbidden_read_config_target(
     base_dir: &Path,

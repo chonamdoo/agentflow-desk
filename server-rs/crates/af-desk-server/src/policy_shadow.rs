@@ -1597,6 +1597,20 @@ pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option
     af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &guard.into_dirs())
 }
 
+const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
+
+pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_lowercase();
+            if FORBIDDEN_READ_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    is_forbidden_config_filename(&rel.to_string_lossy())
+}
+
 pub(crate) fn is_forbidden_config_filename(path: &str) -> bool {
     let norm = normalize_slash_path(path);
     let name = fold_path_case(norm.rsplit('/').next().unwrap_or_default());

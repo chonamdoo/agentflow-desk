@@ -8,7 +8,7 @@ use super::{
     is_forbidden_config_filename, is_protected_config_write_target_for_policy,
     is_protected_path_for_policy, registered_provider_home_env_vars,
 };
-use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
+use crate::policy_shadow::is_forbidden_config_relative_path;
 use crate::providers::test_descriptors::LOCAL_DESCRIPTOR;
 pub use crate::providers::{ProviderDescriptor, registered_descriptors};
 
