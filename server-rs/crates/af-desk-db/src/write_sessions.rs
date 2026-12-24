@@ -1109,7 +1109,8 @@ fn ensure_session_mutable(
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
         "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
-         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+         autonomy, progress, plan_mode, archived_at, start_meta FROM sessions \
+         WHERE id = ?1 AND deleted_at IS NULL LIMIT 1",
     )?;
     let row = stmt
         .query_row([session_id], |r| {
