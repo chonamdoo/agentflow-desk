@@ -17,8 +17,7 @@ export interface QueueApi {
   edit(sessionId: string, messageId: string, text: string): Promise<QueuedMessage>;
   remove(sessionId: string, messageId: string): Promise<void>;
   /**
-   * Steer the running turn with it now (needs `capabilities.steer`). Rejects with 409
-   * `no_turn` when no turn is running: the queue sends it next, in order.
+   * Stop the running turn, if any, and send this message next. The others keep their order.
    */
   sendNow(sessionId: string, messageId: string): Promise<SendQueuedNowResponse>;
 }
