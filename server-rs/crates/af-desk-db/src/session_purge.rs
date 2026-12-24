@@ -35,6 +35,25 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
+const SESSION_FLAG_NAMES: [&str; 8] = [
+    "session_resume_account",
+    "session_resume_anchor",
+    "session_account_reseed",
+    "session_compact_counts",
+    "session_material_started",
+    "session_worktree_identity",
+    "last_turn_prov",
+    "work_items_compact_pending",
+];
+
+const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
+    "session_login",
+    "codex_cum",
+    "home_bound_turn",
+    "queued_turn_prov",
+    "turn_sender",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedSession {
     pub id: String,
@@ -270,6 +289,7 @@ pub(crate) fn hide_deleted_session_on_conn(
         params![session_id, requested_ms, at],
     )?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
+    delete_session_flags(conn, session_id)?;
     conn.execute(
         "UPDATE completion_check_chains
          SET state = 'reported', status = COALESCE(status, 'not_run'),
@@ -338,6 +358,7 @@ pub(crate) fn purge_session_batch_on_conn(
     }
     delete_session_rows(conn, session_id, &SESSION_BACKGROUND_TABLES)?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
+    delete_session_flags(conn, session_id)?;
     conn.execute(
         "UPDATE history_purge SET done = 1, finished_ms = ?1
          WHERE kind = 'session' AND owner_id = ?2",
@@ -367,9 +388,36 @@ fn delete_session_rows(
     Ok(())
 }
 
+fn delete_session_flags(conn: &Connection, session_id: &str) -> Result<(), DbError> {
+    for name in SESSION_FLAG_NAMES {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [format!("{name}:{session_id}")],
+        )?;
+    }
+    for name in SESSION_SCOPED_FLAG_NAMES {
+        conn.execute(
+            "DELETE FROM desk_flags
+             WHERE key >= ?1 AND key < ?2 AND instr(substr(key, length(?1) + 1), ':') = 0",
+            [
+                format!("{name}:{session_id}:"),
+                format!("{name}:{session_id};"),
+            ],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key IN (
+             SELECT 'completion_check_meta:' || id FROM completion_check_chains
+             WHERE session_id = ?1
+         )",
+        [session_id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::hide_deleted_session_on_conn;
+    use super::{hide_deleted_session_on_conn, purge_session_batch_on_conn};
     use crate::migrate::{DbError, DeskDb};
     use crate::test_support::migrations_dir;
 
@@ -581,5 +629,95 @@ mod tests {
         }
         assert_eq!(left, 0);
         assert!(db.pending_session_purges().expect("pending").is_empty());
+    }
+
+    #[test]
+    fn deleted_conversation_leaves_none_of_its_flags_behind() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO completion_check_chains
+                     (id, project_id, session_id, origin_turn_id, state, commands_hash,
+                      estop_epoch, origin_elevation_grant, origin_autonomy, created_at,
+                      updated_at)
+                 VALUES
+                     ('chain-gone', 'p-1', 's-gone', 't-1', 'check_pending', 'hash', 0, 'owner',
+                      'full', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                     ('chain-kept', 'p-1', 's-gone2', 't-1', 'check_pending', 'hash', 0, 'owner',
+                      'full', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )?;
+            Ok(())
+        })
+        .expect("seed completion checks");
+        let gone = [
+            "session_resume_account:s-gone",
+            "session_resume_anchor:s-gone",
+            "session_account_reseed:s-gone",
+            "session_compact_counts:s-gone",
+            "session_material_started:s-gone",
+            "session_worktree_identity:s-gone",
+            "last_turn_prov:s-gone",
+            "work_items_compact_pending:s-gone",
+            "session_login:s-gone:never-seen-provider",
+            "codex_cum:s-gone:thread-1",
+            "home_bound_turn:s-gone:turn-1",
+            "queued_turn_prov:s-gone:turn-1",
+            "turn_sender:s-gone:turn-1",
+            "completion_check_meta:chain-gone",
+        ];
+        let kept = [
+            "estop",
+            "session_resume_account:s-gone2",
+            "session_login:s-gone2:never-seen-provider",
+            "session_login:s-gone:kept:never-seen-provider",
+            "turn_sender:s-gone:kept:turn-1",
+            "completion_check_meta:chain-kept",
+        ];
+        let write = |keys: &[&str]| {
+            db.with_conn(|conn| {
+                for key in keys {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO desk_flags (key, value, updated_at)
+                         VALUES (?1, '1', 1)",
+                        [key],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("write flags");
+        };
+        let present = |key: &str| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1)",
+                    [key],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .expect("read flag")
+        };
+        write(&gone);
+        write(&kept);
+
+        db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
+            .expect("delete conversation");
+
+        for key in gone {
+            assert!(!present(key), "{key} outlived the delete");
+        }
+        for key in kept {
+            assert!(present(key), "{key} was taken with another conversation");
+        }
+
+        write(&gone);
+        db.with_conn(|conn| purge_session_batch_on_conn(conn, "s-gone", 10, 1))
+            .expect("finish the background purge");
+
+        for key in gone {
+            assert!(!present(key), "{key} outlived the purge");
+        }
+        for key in kept {
+            assert!(present(key), "{key} was taken by the purge");
+        }
     }
 }
