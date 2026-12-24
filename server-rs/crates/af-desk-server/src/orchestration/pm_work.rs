@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
-use super::pm_mcp::{PmAdmissionVerdict, PmToolError};
+use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -382,13 +382,13 @@ impl WorkSupervisor {
                 .await;
             return started.is_ok() || !is_deferred(started.err().as_ref());
         }
-        if backend.admit_work_session(&task.slice).await != PmAdmissionVerdict::Admitted {
+        let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
-        }
+        };
         let first_message = first_message(task, &work, &snapshot.tasks);
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
-        match run_db(&self.db, move |db| {
+        let moved = match run_db(&self.db, move |db| {
             db.start_pm_work_session(&task_id, &done_checks, &first_message)
         })
         .await
@@ -398,7 +398,9 @@ impl WorkSupervisor {
                 true
             }
             Err(_) => false,
-        }
+        };
+        slot.release().await;
+        moved
     }
 
     async fn deliver_next(&self, task: &PmWorkTask) -> bool {
@@ -407,9 +409,9 @@ impl WorkSupervisor {
             return false;
         };
         let backend = self.backend(&task.slice.project_id);
-        if backend.admit_work_session(&task.slice).await != PmAdmissionVerdict::Admitted {
+        let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
-        }
+        };
         let delivered = deliver_work_message_to_session(
             &self.db,
             &self.state,
@@ -419,6 +421,7 @@ impl WorkSupervisor {
             message,
         )
         .await;
+        slot.release().await;
         let task_id = task.slice.slice_id.clone();
         let key = message.key.clone();
         match delivered {
