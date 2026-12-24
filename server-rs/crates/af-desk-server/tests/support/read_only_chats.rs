@@ -436,6 +436,13 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                 sources.push((chat, "read_only", true));
             }
         }
+        let mut untouched = None;
+        if is_read_only_supported {
+            let read_only = harness.start_chat(&project_id, provider, "read_only").await;
+            let full = harness.start_chat(&project_id, provider, "full").await;
+            let full_answer = harness.ask(TEST_TOKEN, &full).await;
+            untouched = Some((read_only, full_answer));
+        }
 
         for (source, inherited, is_read_only_chat) in &sources {
             for (person, token) in [("owner", TEST_TOKEN), ("phone", phone.as_str())] {
@@ -485,9 +492,12 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
                         assert_eq!(status, StatusCode::OK, "{label} {unread}: {patched}");
                         assert_eq!(harness.saved(source).0, "full", "{label} {unread}");
                     }
+                    let (read_only, full_answer) = untouched.as_ref().expect("a read-only chat");
+                    let read_only_answer = harness.ask(token, read_only).await;
+                    assert_ne!(&read_only_answer, full_answer, "{label}");
                     assert_eq!(
                         harness.ask(token, source).await,
-                        inherited_answer,
+                        read_only_answer,
                         "{label}: the chat itself stays read-only"
                     );
                 }
