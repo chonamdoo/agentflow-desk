@@ -1122,6 +1122,13 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 
+def required(sent):
+    if not sent:
+        sys.stderr.write("fake cli: empty input\n")
+        sys.exit(97)
+    return sent
+
+
 def answer(mid, result):
     emit({"jsonrpc": "2.0", "id": mid, "result": result})
 
@@ -1140,7 +1147,9 @@ elif NAME == "claude" and ARGS[:2] == ["auth", "status"]:
     emit({"loggedIn": "canary" not in PLACES[0], "authMethod": "claude.ai", "apiProvider": "firstParty",
           "email": f"{ACCOUNT}@example.com", "orgId": f"org-{ACCOUNT}", "configDirectory": PLACES[0]})
 elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
-    number = record(" ".join(ARGS) + sys.stdin.read())
+    after = ARGS[ARGS.index("-p") + 1:] if "-p" in ARGS else []
+    typed = bool(after) and not after[0].startswith("--")
+    number = record(" ".join(ARGS) + ("" if typed else required(sys.stdin.read())))
     if LOGGED_OUT:
         emit({"type": "assistant", "message": {"id": "m1", "model": "claude", "content": [],
                                                "usage": {"input_tokens": 0, "output_tokens": 0}}})
@@ -1171,7 +1180,7 @@ elif NAME == "codex" and ARGS[:1] == ["app-server"]:
             answer(mid, {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {
                 "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
 elif NAME == "codex" and "exec" in ARGS:
-    number = record(" ".join(ARGS) + (sys.stdin.read() if ARGS[-1] == "-" else ""))
+    number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
     emit({"type": "thread.started", "thread_id": f"codex-{number}"})
     emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "answer"}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})
@@ -1188,6 +1197,7 @@ elif NAME == "agy" and "acp" in ARGS:
             session = message["params"].get("sessionId") or f"agy-{os.getpid()}"
             answer(mid, {"sessionId": session})
         elif method == "session/prompt":
+            required("".join(part.get("text", "") for part in message["params"]["prompt"]))
             record(json.dumps(message["params"]["prompt"], ensure_ascii=False))
             emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
