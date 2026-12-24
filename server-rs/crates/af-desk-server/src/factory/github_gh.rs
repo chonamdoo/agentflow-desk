@@ -33,6 +33,8 @@ const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt
 const PR_JSON_FIELDS: &str =
     "number,url,state,headRefOid,baseRefName,baseRefOid,mergeCommit,mergeable,statusCheckRollup";
 const RUN_JSON_FIELDS: &str = "databaseId,attempt,status,conclusion,headSha";
+const PR_HEAD_JSON_FIELDS: &str = "number,state,headRefName,headRefOid";
+const PR_HEAD_LIST_LIMIT: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct GhCli {
@@ -42,6 +44,34 @@ pub struct GhCli {
     system_dirs: Vec<PathBuf>,
     timeout: Duration,
     issue_page_limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PullRequestHead {
+    pub(crate) number: u64,
+    pub(crate) is_open: bool,
+    pub(crate) branch: String,
+    pub(crate) commit: String,
+}
+
+impl PullRequestHead {
+    fn parse(item: &Value) -> Result<Self, PortError> {
+        let incomplete =
+            || PortError::ParseError("gh pr list returned an incomplete pull request".into());
+        let state = str_field(item, "state", None).ok_or_else(incomplete)?;
+        Ok(Self {
+            number: item["number"].as_u64().ok_or_else(incomplete)?,
+            is_open: !["merged", "closed"]
+                .iter()
+                .any(|ended| state.eq_ignore_ascii_case(ended)),
+            branch: str_field(item, "headRefName", None)
+                .ok_or_else(incomplete)?
+                .to_string(),
+            commit: str_field(item, "headRefOid", None)
+                .ok_or_else(incomplete)?
+                .to_string(),
+        })
+    }
 }
 
 impl Default for GhCli {
@@ -400,6 +430,10 @@ impl GhCli {
         self
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn resolve_binary(&self) -> Result<PathBuf, PortError> {
         let test_bin_env = match &self.test_bin_env_override {
             Some(val) => val.clone(),
@@ -578,6 +612,34 @@ impl GhCli {
             normalize_pr_json,
         )
         .await
+    }
+
+    pub(crate) async fn pull_request_heads(
+        &self,
+        repo: &RepoRef,
+        branch: Option<&str>,
+    ) -> Result<Vec<PullRequestHead>, PortError> {
+        repo.validate()?;
+        let (slug, limit) = (repo.slug(), PR_HEAD_LIST_LIMIT.to_string());
+        let mut args = vec!["pr", "list", "--repo", &slug, "--limit", &limit];
+        args.extend(["--json", PR_HEAD_JSON_FIELDS]);
+        let head = branch
+            .map(|name| validate_safe_cli_value(name, "branch"))
+            .transpose()?;
+        match &head {
+            Some(name) => args.extend(["--state", "all", "--head", name]),
+            None => args.extend(["--state", "open"]),
+        }
+        let raw = self.run_gh_json(&args, "gh pr list").await?;
+        let listed = raw.as_array().ok_or_else(|| {
+            PortError::ParseError("gh pr list output was not a JSON array".into())
+        })?;
+        if listed.len() >= PR_HEAD_LIST_LIMIT {
+            return Err(PortError::ParseError(format!(
+                "gh pr list returned {PR_HEAD_LIST_LIMIT} or more pull requests"
+            )));
+        }
+        listed.iter().map(PullRequestHead::parse).collect()
     }
 
     pub async fn view_pr_details(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {

@@ -632,8 +632,22 @@ if (command === "review") {
       pending_cleanup: [],
     },
   });
+} else if (command === "decl" && args[0] === "check" && args[1] === "composition") {
+  const yaml = readFileSync(required(args[2], "composition path"), "utf8");
+  const approvals = [...yaml.matchAll(/min_approvals:\s*(\d+)/g)].map((match) => Number(match[1]));
+  const errors = approvals.some((count) => count < 2)
+    ? [{ code: "V10", message: "min_approvals must be at least 2" }]
+    : [];
+  output({ ok: errors.length === 0, errors });
+  if (errors.length > 0) process.exitCode = 1;
 } else if (command === "start") {
   start(readBoard());
+} else if (command === "reconcile" && args.includes("--all") && flag("--timeout")) {
+  const waiting = readBoard().projects.some((project) =>
+    project.board.runs.some((run) => run.desired === "aborted" && run.cleanup.pending.length > 0),
+  );
+  output({ ok: true });
+  process.exitCode = waiting ? 4 : 0;
 } else if (command === "reconcile" && args.includes("--all")) {
   const board = readBoard();
   const projectFilter = flag("--project");
