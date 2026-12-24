@@ -1303,7 +1303,7 @@ pub(crate) fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
-fn record_delivered_input(
+pub(crate) fn record_delivered_input(
     tx: &Connection,
     sid: &str,
     thread_id: &str,
@@ -3128,6 +3128,14 @@ impl DeskDb {
                     &json!({ "session": updated_val, "archived": archived }),
                 )?;
                 if archived {
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     return append_session_archived_on_conn(tx, &updated);
                 }
                 Ok(seq)
@@ -3640,6 +3648,14 @@ impl DeskDb {
                         params![sid, now, interrupt_error_json],
                     )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     let new_status = if act == "stop" { "stopped" } else { "idle" };
                     tx.execute(
                         "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -3710,6 +3726,14 @@ impl DeskDb {
 
                 if act == "compact" {
                     let last_open_turn = interrupt_running_turn_on_tx(tx, &sid, &now)?;
+                    crate::completion_checks::record_stop_for_session_on_conn(
+                        tx,
+                        &sid,
+                        crate::completion_checks::STOP_CANCEL,
+                        Some(crate::completion_checks::STOP_CANCEL),
+                        true,
+                        &now,
+                    )?;
                     tx.execute(
                         "UPDATE sessions SET \
                          status = CASE \
@@ -3809,6 +3833,15 @@ impl DeskDb {
                         conflicts::check_initial_turn(tx, &sid, None, None)?;
                     }
                 }
+
+                crate::completion_checks::record_stop_for_session_on_conn(
+                    tx,
+                    &sid,
+                    crate::completion_checks::STOP_USER_MESSAGE,
+                    Some(crate::completion_checks::STOP_USER_MESSAGE),
+                    false,
+                    &now,
+                )?;
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
                     "messages" => {
@@ -4182,9 +4215,14 @@ impl DeskDb {
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
                      AND (?2 IS NULL OR t.id = ?2) \
+                     AND COALESCE(t.kind, '') <> ?3 \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
-                    params![session_id, only],
+                    params![
+                        session_id,
+                        only,
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                    ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -4243,8 +4281,13 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE turns SET status = 'running' \
-                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
-                    params![sid, trid],
+                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
+                       AND COALESCE(kind, '') <> ?3",
+                    params![
+                        sid,
+                        trid,
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                    ],
                 )?;
                 if changed == 0 {
                     return Ok(false);

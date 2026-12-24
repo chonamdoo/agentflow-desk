@@ -168,6 +168,7 @@ pub struct Batch3State {
     pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
+    pub completion_checks: crate::completion_checks::CompletionCheckRuntime,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,

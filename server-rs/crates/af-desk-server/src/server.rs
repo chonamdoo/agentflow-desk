@@ -882,6 +882,19 @@ impl ServerState {
                     Some(shutdown_tx.subscribe()),
                 );
             }
+            if let Some(dir) = &data_dir {
+                let env = crate::completion_checks::CheckEnv {
+                    db: Arc::clone(notify_db),
+                    state: Arc::clone(&batch3_state),
+                    realtime: Arc::clone(&batch4_state),
+                    data_dir: dir.clone(),
+                };
+                if config.host_mode == HostMode::Normal {
+                    crate::completion_checks::reconcile_on_boot(&env).await;
+                } else {
+                    crate::completion_checks::spawn_boot_reconcile_when_normal(env);
+                }
+            }
         }
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
@@ -1727,6 +1740,14 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_completion_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .completion_checks
+            .set_capability_enabled(enabled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_utility_model_outcome(
         &self,
         outcome: Option<Result<String, &'static str>>,
@@ -2470,6 +2491,7 @@ where
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
     }
+    state.batch3_state.completion_checks.shutdown().await;
     if let Some(factory) = &state.factory_supervisor {
         factory.shutdown().await;
     }
@@ -4276,6 +4298,13 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
         .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_completion_checks_state(
+            if state.batch3_state.completion_checks.is_capability_enabled() {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_direct_api(state.direct_api.probe_snapshot(
             state.db.as_deref(),
             state.data_dir.as_deref(),
@@ -4427,9 +4456,13 @@ async fn dispatch_in_request_scope(
             skip_csp,
         )
     {
-        let resp = if capability::match_route(&parts.method, &decoded_path)
-            .is_some_and(|row| row.capability == capability::Capability::PersonalDeviceQuery)
-        {
+        let resp = if capability::match_route(&parts.method, &decoded_path).is_some_and(|row| {
+            matches!(
+                row.capability,
+                capability::Capability::PersonalDeviceQuery
+                    | capability::Capability::SessionsCompletionChecks
+            )
+        }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)
         } else {
             resp

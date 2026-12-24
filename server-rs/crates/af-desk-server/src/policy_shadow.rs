@@ -1053,9 +1053,22 @@ pub fn build_session_autonomy_input(
         &session.provider,
         model_for_bb.as_deref(),
     );
+    let requested =
+        AutonomyLevel::from_str_lossy(Some(requested_raw)).unwrap_or(AutonomyLevel::WorkspaceAuto);
+    let requested = match db.running_auto_turn_origin_autonomy(&session.id) {
+        Ok(None) => requested,
+        Ok(Some(origin)) => {
+            let cap = crate::completion_checks::parse_autonomy_level_fail_closed(&origin);
+            if cap.rank() < requested.rank() {
+                cap
+            } else {
+                requested
+            }
+        }
+        Err(_) => AutonomyLevel::ReadOnly,
+    };
     AutonomyInput {
-        requested: AutonomyLevel::from_str_lossy(Some(requested_raw))
-            .unwrap_or(AutonomyLevel::WorkspaceAuto),
+        requested,
         owner_cap: read_owner_cap_level(settings),
         unattended_cap: read_unattended_cap_level(settings),
         shape_cap,
@@ -2918,6 +2931,7 @@ pub async fn activate_estop_and_sweep(
         state.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
+    crate::completion_checks::abort_running_checks_if_stopped(db, state).await;
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
