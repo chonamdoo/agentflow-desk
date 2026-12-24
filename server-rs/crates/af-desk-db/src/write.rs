@@ -4982,6 +4982,11 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    crate::settings_names::validate_changed_settings(
+        patch,
+        &base,
+        &crate::settings::read_usage_settings_json(data_dir),
+    )?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
@@ -5106,7 +5111,7 @@ fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
-fn is_map_delete_container(path: &[&str]) -> bool {
+pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]
