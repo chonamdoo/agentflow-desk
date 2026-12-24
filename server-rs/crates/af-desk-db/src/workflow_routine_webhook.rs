@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -985,7 +984,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 "summary exceeds maximum allowed bytes",
             ));
         }
-        let dir = self.data_dir().map(Path::to_path_buf);
+        let files = self.file_step_scope();
         let (capped_findings, _, _) =
             cap_value(Value::Array(input.findings.clone()), MAX_FINDINGS_BYTES);
         let (mut capped_output, _, _) = cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES);
@@ -1232,7 +1231,7 @@ impl BotWorkflowModelHandoffStore for DeskDb {
                 if !done {
                     execute_steps(
                         tx,
-                        dir.as_deref(),
+                        files.as_ref(),
                         &claim.workflow_run_id,
                         &steps,
                         completed_at,
