@@ -120,7 +120,11 @@ export function usePendingToolApprovals() {
 
 export function useOpenConflicts() {
   const client = useClient();
-  return useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
+  return useQuery({
+    queryKey: ["conflicts"],
+    queryFn: () => client.listConflicts(),
+    refetchOnWindowFocus: true,
+  });
 }
 
 export function withToolApprovals(
