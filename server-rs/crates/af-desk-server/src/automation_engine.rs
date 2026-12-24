@@ -3980,7 +3980,6 @@ mod tests {
             None,
             Some("s"),
             at_noon,
-            false,
         )
         .await
         .unwrap_or_else(|_| panic!("quiet hours must leave a skipped record"));
