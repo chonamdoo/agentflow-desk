@@ -34,7 +34,7 @@ object DecisionCardCopy {
     const val CODE_EVIDENCE_REJECTED = "(근거 구조 오류로 전체 제외)"
     fun groundingSkippedLabel(count: Int): String = "검사 생략 ${count}건"
     val FORBIDDEN_WORDS: List<String> = listOf("확신", "정답")
-    val FORBIDDEN_TITLE_PHRASES: List<String> = listOf("agentflow 검증 요약", "actiondescriptor")
+    val FORBIDDEN_TITLE_PHRASES: List<String> = listOf("nara 검증 요약", "agentflow 검증 요약", "actiondescriptor")
 
     fun overflowLabel(count: Int): String = "외 ${count}건"
     fun evidenceCheckSummary(verified: Int, failed: Int): String = listOfNotNull(

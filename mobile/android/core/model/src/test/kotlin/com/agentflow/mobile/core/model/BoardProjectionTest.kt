@@ -57,7 +57,7 @@ class BoardProjectionTest {
         val counts = BoardProjection.ongoingCounts(cards)
         assertEquals(2, counts.working)
         assertEquals(2, counts.needsYou)
-        assertEquals("AgentFlow · 3개 실행 중 · 확인 필요 2", BoardProjection.ongoingText(3, 2))
+        assertEquals("Nara · 3개 실행 중 · 확인 필요 2", BoardProjection.ongoingText(3, 2))
     }
 
     @Test

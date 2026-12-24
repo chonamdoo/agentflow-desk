@@ -292,7 +292,7 @@ internal fun PairingEntryScreen(
                     DsCard {
                         Text("Mac에서 주소 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         Text(
-                            "AgentFlow의 모바일 연결 화면을 열어 연결 주소를 확인하세요.",
+                            "Nara의 모바일 연결 화면을 열어 연결 주소를 확인하세요.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg2,
                         )

@@ -65,7 +65,7 @@ data class AuthorityEntry(
 fun AuthoritySummaryCard(
     entries: List<AuthorityEntry>,
     modifier: Modifier = Modifier,
-    headerTitle: String = "AgentFlow 검증 요약",
+    headerTitle: String = "Nara 검증 요약",
     labelWidth: Int = 72,
     footer: (@Composable () -> Unit)? = null,
 ) {

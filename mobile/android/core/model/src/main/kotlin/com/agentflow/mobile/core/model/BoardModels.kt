@@ -87,7 +87,7 @@ object BoardProjection {
     )
 
     fun ongoingText(working: Int, needsYou: Int): String =
-        "AgentFlow · ${working}개 실행 중 · 확인 필요 $needsYou"
+        "Nara · ${working}개 실행 중 · 확인 필요 $needsYou"
 }
 
 @Immutable

@@ -2133,7 +2133,7 @@ private fun BotThreadInlineQaCard(
             ) {
                 Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(14.dp))
                 Text(
-                    text = "AgentFlow가 만든 카드",
+                    text = "Nara가 만든 카드",
                     style = MaterialTheme.typography.labelLarge,
                     color = tokens.fg2,
                 )

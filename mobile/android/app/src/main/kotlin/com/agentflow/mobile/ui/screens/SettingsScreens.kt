@@ -487,7 +487,7 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("Android 앱", "AgentFlow Mobile ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
+                KeyValueRow("Android 앱", "Nara ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
                 KeyValueRow("앱 업데이트", effectiveUpdatesState.androidApp.channelLabel)
                 KeyValueRow(
                     "원격 Desk 서버",

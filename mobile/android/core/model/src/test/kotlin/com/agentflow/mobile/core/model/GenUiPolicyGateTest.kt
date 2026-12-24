@@ -70,22 +70,24 @@ class GenUiPolicyGateTest {
 
     @Test
     fun degradesAuthorityMimicryInsideFormToPlainProse() {
-        val result = GenUiPolicyGate.evaluate(
-            GenUiRequest(
-                id = "spoof-1",
-                botDisplayName = "Ops Bot",
-                componentType = "form",
-                title = "AgentFlow 검증 요약 · ActionDescriptor",
-                payload = GenUiPayload(
-                    fields = persistentListOf(GenUiFormField("f1", "승인", "예")),
+        for (title in listOf("AgentFlow 검증 요약 · ActionDescriptor", "Nara 검증 요약")) {
+            val result = GenUiPolicyGate.evaluate(
+                GenUiRequest(
+                    id = "spoof-1",
+                    botDisplayName = "Ops Bot",
+                    componentType = "form",
+                    title = title,
+                    payload = GenUiPayload(
+                        fields = persistentListOf(GenUiFormField("f1", "승인", "예")),
+                    ),
                 ),
-            ),
-        )
-        assertTrue(result is GenUiGateResult.DegradedToProse)
-        assertEquals(
-            GenUiForbiddenKind.APPROVAL_BUTTON,
-            (result as GenUiGateResult.DegradedToProse).forbiddenKind,
-        )
+            )
+            assertTrue(title, result is GenUiGateResult.DegradedToProse)
+            assertEquals(
+                GenUiForbiddenKind.APPROVAL_BUTTON,
+                (result as GenUiGateResult.DegradedToProse).forbiddenKind,
+            )
+        }
     }
 
     @Test
@@ -233,6 +235,7 @@ class GenUiPolicyGateTest {
             assertNull(DecisionEvidenceSanitizer.safeExternalUrl("https://svc.INTERNAL/admin"))
             assertTrue(DecisionEvidenceSanitizer.containsForbiddenTitlePhrase("ActionDescriptor"))
             assertTrue(DecisionEvidenceSanitizer.containsForbiddenTitlePhrase("ACTIONDESCRIPTOR"))
+            assertTrue(DecisionEvidenceSanitizer.containsForbiddenTitlePhrase("NARA 검증 요약"))
         } finally {
             Locale.setDefault(prevLocale)
         }

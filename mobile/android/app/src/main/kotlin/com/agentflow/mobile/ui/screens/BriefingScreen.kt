@@ -366,7 +366,7 @@ fun BriefingScreen(
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
-            title = "AgentFlow",
+            title = "Nara",
             statusPill = topStatusPill.takeUnless { showConnectionGuide },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
@@ -1207,7 +1207,7 @@ private fun ProjectWelcome(name: String, stacked: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             Text("안녕하세요! ${name} 프로젝트의", modifier = lineHeight, style = titleStyle, color = colors.fg)
-            Text("AgentFlow PM이에요.", modifier = lineHeight, style = titleStyle, color = colors.fg)
+            Text("Nara PM이에요.", modifier = lineHeight, style = titleStyle, color = colors.fg)
         }
         Text("할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.", style = body, color = colors.fg2)
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
@@ -1926,7 +1926,7 @@ internal fun MobileQuickMenuSheet(
             ) {
                 BrandLogo(size = AgentFlowComponentSize.avatarMd)
                 Text(
-                    "AgentFlow",
+                    "Nara",
                     modifier = Modifier.weight(1f).testTag("home-drawer-heading"),
                     style = MaterialTheme.typography.headlineSmall,
                     color = tokens.fg,

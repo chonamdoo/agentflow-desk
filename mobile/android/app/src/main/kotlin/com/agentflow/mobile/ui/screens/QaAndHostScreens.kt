@@ -876,7 +876,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = summaryEntries,
                         )
@@ -945,7 +945,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = listOf(
                                 AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),

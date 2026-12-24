@@ -252,7 +252,7 @@ fun OutboundSendPreviewCard(
     val wellShape = RoundedCornerShape(AgentFlowRadius.md)
     AuthoritySummaryCard(
         modifier = modifier,
-        headerTitle = "AgentFlow 검증 요약 · 외부 전송 미리보기",
+        headerTitle = "Nara 검증 요약 · 외부 전송 미리보기",
         labelWidth = 78,
         entries = buildList {
             add(AuthorityEntry("채널", preview.kind.labelKo))

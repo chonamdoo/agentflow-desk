@@ -111,7 +111,7 @@ private val UpdateClockIcon: ImageVector by lazy {
 }
 
 private val GooglePlayUpdateSteps = listOf(
-    "Google Play에서 AgentFlow를 여세요.",
+    "Google Play에서 Nara를 여세요.",
     "업데이트를 누르고 설치가 끝나면 앱을 다시 여세요.",
     "버튼이 없다면 이 기기에 아직 배포되지 않았을 수 있어요.",
 )
@@ -455,7 +455,7 @@ fun AppReleaseUpdateCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "AgentFlow · Android",
+                text = "Nara · Android",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = AgentFlowTypeScale.uiSize,
                     lineHeight = AgentFlowLegacyTypeScale.lh22,
