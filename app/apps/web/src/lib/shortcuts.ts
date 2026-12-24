@@ -6,7 +6,6 @@ export type ShortcutId =
   | "rightPanel"
   | "inbox"
   | "filterSidebar"
-  | "orchestrator"
   | "settings"
   | "theme"
   | "help"
@@ -34,7 +33,6 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "help", combo: "shift+?", label: "Keyboard shortcuts", group: "General" },
   { id: "theme", combo: "mod+shift+l", label: "Toggle light / dark", group: "General" },
   { id: "settings", combo: "mod+,", label: "Settings", group: "General" },
-  { id: "orchestrator", combo: "alt+o", label: "Go to orchestrator", group: "Navigation" },
   { id: "inbox", combo: "alt+i", label: "Go to inbox", group: "Navigation" },
   { id: "filterSidebar", combo: "mod+1", label: "Focus sidebar filter", group: "Navigation" },
   { id: "sidebar", combo: "mod+b", label: "Toggle sidebar", group: "Panels" },

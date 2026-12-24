@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -361,11 +362,32 @@ fn live_workspace_settings_effect_gate_passes() {
         listed_test_binaries().as_ref(),
     );
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
-    assert_eq!(report.total_keys, 26);
-    assert_eq!(report.verified_count + report.pending_count, 26);
-    assert_eq!(report.verified_count, 26);
+    let registry: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(REGISTRY_PATH)).expect("read registry"))
+            .expect("parse registry");
+    let entries = registry["entries"].as_array().expect("registry entries");
+    let cargo_tests: BTreeSet<[Option<&str>; 4]> = entries
+        .iter()
+        .filter(|entry| entry["behaviorRunner"] == "cargo")
+        .map(|entry| {
+            [
+                "behaviorPackage",
+                "behaviorTargetKind",
+                "behaviorTargetName",
+                "behaviorTestId",
+            ]
+            .map(|field| entry[field].as_str())
+        })
+        .collect();
+    assert!(
+        report.total_keys >= 27,
+        "persisted settings disappeared: {}",
+        report.total_keys
+    );
+    assert_eq!(report.total_keys, entries.len());
+    assert_eq!(report.verified_count, entries.len());
     assert_eq!(report.pending_count, 0);
-    assert_eq!(report.executed_rust_tests, 17);
+    assert_eq!(report.executed_rust_tests, cargo_tests.len());
     assert_eq!(report.executed_js_tests, 0);
 }
 
