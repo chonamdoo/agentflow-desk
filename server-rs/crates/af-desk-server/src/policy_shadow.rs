@@ -2327,9 +2327,12 @@ pub fn bot_requested_harness_and_model(
     bot_id: &str,
 ) -> (Option<String>, Option<String>, Option<String>, bool) {
     let bot_paused = is_bot_scope_paused(db, bot_id);
-    match db.get_bot_provider_preference(bot_id) {
-        Ok(Some(pref)) => (pref.harness, pref.model, pref.account_id, bot_paused),
-        _ => (None, None, None, bot_paused),
+    match db.bot_answer_selection(bot_id) {
+        Ok(answer) => {
+            let pref = answer.into_installed_preference();
+            (pref.harness, pref.model, pref.account_id, bot_paused)
+        }
+        Err(_) => (None, None, None, bot_paused),
     }
 }
 

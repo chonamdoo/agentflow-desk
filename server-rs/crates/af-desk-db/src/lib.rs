@@ -5,6 +5,7 @@ pub mod approved_recall;
 pub mod archived_turns;
 pub mod automation_guards_pr_feedback;
 pub mod automations_schedule;
+pub mod bot_answer_source;
 pub mod bot_approvals;
 pub mod bot_browser_db;
 pub(crate) mod bot_capability_switches;

@@ -3863,6 +3863,45 @@ async fn only_an_unrestricted_connection_can_make_a_new_project() {
 }
 
 #[tokio::test]
+async fn a_binding_preview_names_only_bots_from_the_phone_projects() {
+    let fx = start_scope_fixture("binding-preview").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.upsert_provider_binding(
+        "bind-shared",
+        &json!({"harness": "codex", "model": "model-before"}),
+    )
+    .expect("create binding");
+    for (bot, project) in [
+        ("bot-preview-alpha", "proj-alpha"),
+        ("bot-preview-bravosecret", "proj-bravosecret"),
+    ] {
+        db.create_bot_with_actor(
+            &json!({"botId": bot, "slug": bot, "displayName": bot, "projectId": project, "bindingId": "bind-shared"}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    }
+
+    let (status, answer, raw) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "POST",
+        "/api/bots/provider-bindings/bind-shared/preview",
+        Some(&json!({"harness": "codex", "model": "model-after"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let named: Vec<&str> = answer["answerChanges"]
+        .as_array()
+        .expect("answer changes")
+        .iter()
+        .filter_map(|row| row["botId"].as_str())
+        .collect();
+    assert_eq!(named, ["bot-preview-alpha"], "{raw}");
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn a_project_named_like_the_clone_path_does_not_change_the_refusal() {
     let fx = start_scope_fixture("clone-word").await;
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));

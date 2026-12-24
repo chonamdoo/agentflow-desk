@@ -124,6 +124,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import type { BotAnswerView } from "./bot-answer";
 import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
@@ -332,6 +333,7 @@ export interface BotRosterItem {
   effectiveWriteScope?: BotEffectiveWriteScopeView;
   subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
+  answer?: BotAnswerView;
   modelLabel: string;
   harnessLabel: string;
   instructionsMd?: string | null;
@@ -6775,7 +6777,9 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
+                  answer={activeBot.answer}
                   estopActive={changesLocked}
+                  onAnswerChanged={onRefreshWorkspace}
                 />
 
                 <details
