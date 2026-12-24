@@ -159,6 +159,9 @@ class UsageLimitSettingsTest {
     fun aReadonlyDeviceSeesTheValueAndHowToGetPermission() {
         open(writable = false)
         awaitText("보기 전용")
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasTestTag("usage-limit-resume-switch")).fetchSemanticsNodes().isNotEmpty()
+        }
         switch.assertIsOn().assertIsNotEnabled()
         compose.onNodeWithText("보기만 할 수 있어서 새 대화에 쓸 계정을 고를 수 없어요.", substring = true).assertIsDisplayed()
         compose.onAllNodesWithText("컴퓨터의 AgentFlow 설정에서 켜면", substring = true).assertCountEquals(0)

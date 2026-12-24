@@ -147,7 +147,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             val primaryBtn = composeRule.onNodeWithTag("e810-primary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val secondaryBtn = composeRule.onNodeWithTag("e810-secondary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val dock = composeRule.onNodeWithTag("e810-dock").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val tabHome = composeRule.onAllNodesWithText("대화")[1].assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onAllNodesWithText("대화")[0].assertIsDisplayed().getUnclippedBoundsInRoot()
 
             val headerH = (header.bottom - header.top).value
             val cardTopPad = (cardChild.top - card.top).value

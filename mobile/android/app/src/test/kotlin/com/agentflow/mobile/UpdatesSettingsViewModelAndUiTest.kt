@@ -307,6 +307,42 @@ class UpdatesSettingsViewModelAndUiTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h1400dp-xhdpi")
+    fun theNewTaskWindowHidesTheStartLineWhenTheDeviceBecomesViewOnly() {
+        val host = hostProfile()
+        val snapshot = DeskSnapshot(
+            serverVersion = "1", generatedAt = "", estop = EstopState(false),
+            bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
+            notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("one", "책방", defaultProvider = "claude")),
+        )
+        val workspace = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val scope = mutableStateOf(host.scope)
+        composeRule.setContent {
+            val selection = remember { mutableStateOf<String?>("one") }
+            CompositionLocalProvider(LocalProviderDirectory provides testProviders) {
+                AgentFlowTheme(darkTheme = false) {
+                    WorkspaceScreen(
+                        onOpenDrawer = {},
+                        start = ProjectStart.LIST,
+                        host = host, snapshot = snapshot, online = true, scope = scope.value,
+                        selected = selection.value, onSelectProject = { selection.value = it },
+                        splitProjects = false, workspace = workspace,
+                        onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
+                        onEvidence = {}, onModels = { Result.success(emptyList()) },
+                        onBack = {}, onAllWork = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("새 작업").performScrollTo().performClick()
+        composeRule.onNodeWithTag("new-chat-start-line", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.runOnIdle { scope.value = MobileScope.MOBILE_READONLY.wire }
+        composeRule.onNodeWithText("닫기").assertIsDisplayed()
+        composeRule.onNodeWithTag("new-chat-start-line", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
     fun projectDetailCoversTabsAndBackRestoresFilterAndQuery() {
         checkProjectBack(ProjectStart.LIST)
     }
