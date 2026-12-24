@@ -16,6 +16,8 @@ cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+mkdir "$TMP_DIR/tmpdir"
+export TMPDIR="$TMP_DIR/tmpdir"
 
 shells=(bash)
 if ! [ "$(command -v bash)" -ef /bin/bash ]; then
