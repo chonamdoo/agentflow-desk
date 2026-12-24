@@ -274,6 +274,10 @@ impl ProviderAdapter for CodexAdapter {
             hooks: false,
             skill_switches: true,
         },
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,

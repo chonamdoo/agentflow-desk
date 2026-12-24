@@ -89,7 +89,7 @@ test("UX #1 & UX #3: model picker connect shortcut and inline tool-call error di
 
     await test.step("UX #1: model picker shows connect shortcut for provider needing setup/auth", async () => {
       await page.goto(`${baseUrl}/projects/${project.id}/new`);
-      await page.getByRole("button", { name: /^Provider and model/ }).click();
+      await page.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }).click();
       const picker = page.getByTestId("model-picker");
       await expect(picker).toBeVisible();
 

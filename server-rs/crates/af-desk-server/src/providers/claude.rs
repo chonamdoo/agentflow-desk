@@ -1153,6 +1153,10 @@ impl ProviderAdapter for ClaudeAdapter {
             hooks: true,
             skill_switches: true,
         },
+        skills: super::SkillSpec {
+            project_dir: Some(".claude/skills"),
+            override_store: Some(super::SkillOverrideStore::SettingsJson),
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
