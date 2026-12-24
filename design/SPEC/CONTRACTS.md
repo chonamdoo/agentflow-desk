@@ -728,6 +728,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
+- **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
@@ -4286,6 +4287,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 §25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 처음 계약의 기본 자리 `<데이터 폴더>/projects/<name>`은 비밀 자리 검사에 걸려 지침 파일과 자료 목록을 쓸 수 없었다. 소유자가 같은 날 기본 자리를 `<홈>/AgentFlow/<name>`으로 바꾸는 것을 승인했다(`#2882` 댓글). 비밀 자리 검사는 바꾸지 않는다. 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
 
+### 2026-12-23 · #2777 휴대폰에서 세션 커밋과 푸시하기
+
+`§7.6`에 `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`의 권한을 적었다. 표준 휴대폰(`mobile:standard`)은 기본 브랜치에도 추가 인증 없이 푸시한다. 허용된 프로젝트와 등록된 원격만 확인한다. 강제 푸시와 브랜치 삭제의 동작은 바꾸지 않았다. 소유자가 2026-12-23에 휴대폰의 병합과 푸시에 추가 인증을 받지 않기로 정했다.
+
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
 `§20.1`에 기동 때의 복구를 적고 `boot-hold`의 켜 두는 경로 목록에 더했다. 되돌리는 것은 끝나지 않은 쓰기뿐이라 내용은 마지막으로 끝난 쓰기와 같다. 스냅숏 갱신 규칙은 그대로다. 근거: 소유자 승인(12-23 22:18)과 #3150.
@@ -4307,7 +4312,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-23 · #2715 휴대폰에서도 `af` 승인·결정에 답하기
 
-`§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다: "병렬도 왜 맥에서만 승인야 폰 사용자는?"
+`§19`의 `POST /api/af/act`를 표준 휴대폰(`mobile:standard`)에도 열었다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트에만 답한다. 실행 직전의 보드 대조, `body.argv` 금지, 보기 전용 거절은 그대로다. 소유자가 2026-12-23에 정했다.
 ### 2026-12-23 · #2577 배포 기록을 읽는 위치
 
 §38의 5번에 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`를 적었다. 값이 없으면 표지 `updates.server_deployment`는 전처럼 꺼져 있다. 실제 배포와 권한은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
