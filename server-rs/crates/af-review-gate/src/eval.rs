@@ -7,6 +7,7 @@ use af_arch_lint::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{HunkRange, ItemDisposition, ManifestItem};
+pub use crate::metrics::EvalScore;
 use crate::metrics::RatioMetric;
 use crate::position::{PositionOutcome, verify_finding_in_manifest_item};
 use crate::sha256_hex;
@@ -246,17 +247,6 @@ pub struct EvalCaseResult {
     pub grounded_any_severity_findings: u64,
     #[serde(default)]
     pub noise_cap_exceeded: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvalScore {
-    pub recall: RatioMetric,
-    pub spot_recall: RatioMetric,
-    pub clean_false_alarm_n3: RatioMetric,
-    pub format_compliance: RatioMetric,
-    pub total_cases: u64,
-    pub excluded_from_recall_cases: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
