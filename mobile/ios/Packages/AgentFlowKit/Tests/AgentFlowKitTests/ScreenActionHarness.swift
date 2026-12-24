@@ -141,6 +141,11 @@ final class HostedScreen {
         NSApplication.shared.perform(setter, with: NSNumber(value: enabled), with: "AXEnhancedUserInterface" as NSString)
     }
 
+    func show() {
+        window.makeKeyAndOrderFront(nil)
+        settle()
+    }
+
     func settle() {
         window.contentView?.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))

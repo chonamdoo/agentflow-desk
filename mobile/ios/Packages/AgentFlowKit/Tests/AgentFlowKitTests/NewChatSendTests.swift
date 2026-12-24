@@ -86,6 +86,7 @@ extension ChatStartTests {
         """#
         let (desk, stores, router, screen) = try await openApp(listed)
         defer { screen.close() }
+        screen.show()
         await startNewChat("a", stores, router)
         desk.server.reply(request, #"{"kind":"delivered","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"a","sessionId":"pm-1"}"#)
         let held = "desk.tail.ts.net \(request)"
@@ -125,6 +126,7 @@ extension ChatStartTests {
     func testTheDrawerKeepsProjectsAndSaysWhyWhileTheFirstMessageIsSending() async throws {
         let (desk, stores, router, screen) = try await openApp(picking)
         defer { screen.close() }
+        screen.show()
         await startNewChat("a", stores, router)
         desk.server.reply(request, status: 500, #"{"error":{"code":"internal","message":"잠시 뒤 다시"}}"#)
         let held = "desk.tail.ts.net \(request)"
@@ -325,9 +327,9 @@ extension ChatStartTests {
             router.push(.newProjectSession(projectId: "a", projectName: "독서 모임"))
             await waitForScreen("새 작업의 초안") {
                 screen.settle()
-                return screen.identifiers().contains { $0.hasPrefix("starter-usage-") }
+                return screen.identifiers().contains { $0.hasPrefix("project-start-suggestion-") }
             }
-            let starter = try XCTUnwrap(screen.identifiers().first { $0.hasPrefix("starter-usage-") })
+            let starter = try XCTUnwrap(screen.identifiers().first { $0.hasPrefix("project-start-suggestion-") })
             XCTAssertTrue(screen.press(starter))
             await waitForScreen("새 작업의 보내기 단추") {
                 screen.settle()
