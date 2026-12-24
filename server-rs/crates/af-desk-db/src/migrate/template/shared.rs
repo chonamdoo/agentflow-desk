@@ -9,6 +9,10 @@ use super::{DbError, Image, Migration, PrivateDir, build};
 const DIR_ENV: &str = "AFDESK_TEST_DB_TEMPLATE_DIR";
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
+pub(super) fn configured() -> bool {
+    std::env::var_os(DIR_ENV).is_some()
+}
+
 pub(super) fn from_environment(
     hash: &[u8; 32],
     migrations: Vec<Migration>,

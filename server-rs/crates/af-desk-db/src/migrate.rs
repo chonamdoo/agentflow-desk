@@ -121,16 +121,50 @@ impl DeskDb {
     }
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
+        #[cfg(all(unix, any(test, feature = "test-support")))]
+        if template::shared_folder_configured()
+            && let Ok(db) = Self::open_in_memory_from_template(migrations_dir)
+        {
+            return Ok(db);
+        }
+        Self::open_in_memory_migrating(migrations_dir)
+    }
+
+    pub fn open_in_memory_migrating(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
-        Ok(Self {
+        Ok(Self::from_memory(
+            conn,
+            personal_assist_ready,
+            migrations_dir,
+        ))
+    }
+
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    fn open_in_memory_from_template(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
+        let conn = template::in_memory(migrations_dir)?;
+        configure_connection(&conn)?;
+        let personal_assist_ready = finish_connection(&conn, None)?;
+        Ok(Self::from_memory(
+            conn,
+            personal_assist_ready,
+            migrations_dir,
+        ))
+    }
+
+    fn from_memory(
+        conn: Connection,
+        personal_assist_ready: bool,
+        migrations_dir: Option<&Path>,
+    ) -> Self {
+        Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
-        })
+        }
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
