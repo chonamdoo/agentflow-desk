@@ -1430,6 +1430,9 @@ impl DeskDb {
                     params![sid, now],
                 )?;
                 item["input"] = json!({"text":"","attachments":[],"origin":"owner"});
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove(crate::material_refs::MATERIAL_REF_KEY);
+                }
                 item["status"] = json!("cancelled");
                 record_turn_dequeue(tx, sid, turn_id, "deleted")?;
                 clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
@@ -2743,9 +2746,7 @@ impl DeskDb {
                 })?;
                 let effort =
                     patch_optional_nullable_text(&patch_clone, &["effort"], current.effort, None)?;
-                let patched_autonomy = crate::settings::normalize_autonomy_level(
-                    patch_clone.get("autonomy").and_then(Value::as_str),
-                );
+                let patched_autonomy = crate::settings::requested_autonomy(&patch_clone);
                 let autonomy = patched_autonomy
                     .map(ToString::to_string)
                     .unwrap_or(current.autonomy);
@@ -3861,6 +3862,10 @@ impl DeskDb {
                 )?;
                 if !exclude_memory_ids.is_empty() {
                     item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
+                }
+                if let Some(material) = crate::material_refs::MaterialRef::from_payload(&payload)? {
+                    item_json[crate::material_refs::MATERIAL_REF_KEY] =
+                        serde_json::to_value(&material)?;
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
@@ -5035,8 +5040,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or_else(|| source.title.clone().map(|t| format!("{t} (fork)")));
-        let body_autonomy =
-            crate::settings::normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
+        let body_autonomy = crate::settings::requested_autonomy(body);
         let raw_body_meta = body.get("startMeta").or_else(|| body.get("start_meta"));
         let body_explicit_flag = raw_body_meta
             .and_then(|m| m.get("autonomyExplicit"))
@@ -5345,10 +5349,14 @@ impl DeskDb {
                 if let (Ok(existing_val), Some(merged_obj)) = (
                     serde_json::from_str::<Value>(&existing_raw),
                     merged.as_object_mut(),
-                ) && !merged_obj.contains_key("attachments")
-                    && let Some(existing_att) = existing_val.get("attachments")
-                {
-                    merged_obj.insert("attachments".to_string(), existing_att.clone());
+                ) {
+                    for key in ["attachments", crate::material_refs::MATERIAL_REF_KEY] {
+                        if let Some(kept) = existing_val.get(key) {
+                            merged_obj
+                                .entry(key)
+                                .or_insert_with(|| kept.clone());
+                        }
+                    }
                 }
                 let input_json = serde_json::to_string(&merged)?;
                 tx.execute(
@@ -7576,6 +7584,50 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_saves_only_a_permission_it_can_read() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let providers = crate::settings::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .chain(["acme-local"]);
+        for provider in providers {
+            let (chat, _) = db
+                .create_session(
+                    &json!({ "provider": crate::settings::KNOWN_PROVIDER_IDS[0], "autonomy": "full", "cwd": "/tmp" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create chat");
+            db.with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    [chat.id.as_str(), provider],
+                )?)
+            })
+            .expect("store provider");
+            assert_eq!(
+                db.get_session(&chat.id).expect("read chat").provider,
+                provider
+            );
+            for (written, saved) in [
+                (json!("not-a-level"), "full"),
+                (json!(""), "full"),
+                (json!(null), "full"),
+                (json!(7), "full"),
+                (json!("workspace_auto"), "auto"),
+                (json!("read_only"), "read_only"),
+                (json!("not-a-level"), "read_only"),
+                (json!("supervised"), "supervised"),
+                (json!("full"), "full"),
+            ] {
+                let (patched, _) = db
+                    .update_session(&chat.id, &json!({ "autonomy": written }))
+                    .expect("patch chat");
+                assert_eq!(patched.autonomy, saved, "{provider} {written}");
+            }
+        }
+    }
+
+    #[test]
     fn forking_a_review_or_side_chat_starts_read_only_unless_a_permission_is_written() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let providers = crate::settings::KNOWN_PROVIDER_IDS
@@ -7634,6 +7686,10 @@ mod tests {
                     };
                     assert_eq!(fork(from_settings), expected, "{label}");
                     assert_eq!(fork(json!({ "autonomy": "full" })), "full", "{label}");
+                    let unknown = json!({ "autonomy": "not-a-level" });
+                    assert_eq!(fork(unknown), inherited, "{label}");
+                    let alias = json!({ "autonomy": "workspace_auto" });
+                    assert_eq!(fork(alias), "auto", "{label}");
                 }
             }
         }

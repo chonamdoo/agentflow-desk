@@ -3136,6 +3136,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - 오류 응답은 표준 봉투 `{"error":{"code":"<위 코드>","message":"…"}}`를 따른다(§28).
    - 위 어느 단계에서든 거절되면 서버는 **세션 생성 0건, 전송 실행 0건, DB 메시지 기록 0건, 프로바이더 호출 0건**을 보장한다(`S4`).
    - 클라이언트(Web·GPUI·Android·iOS)는 `403`/`409`/`410` 거절 시 사용자의 입력 초안 텍스트와 첨부를 절대 삭제하지 않고 보존하며(`S5`), 서버 오류 사유와 함께 자료 새로고침·연결 해제·대상 전환 선택지를 제공한다.
+4. **검사한 자료를 모델 입력에 넣기 (소유자 결정 2026-12-23, #2612).**
+   - 서버는 검사를 통과한 자료의 경로, 종류, SHA-256과 본문(최대 `65536`바이트)을 모델에 보내는 글에 넣는다. 본문은 비밀 값 검사를 통과한 것만 넣는다. 잘렸거나 넣지 않았으면 그 사실을 함께 적는다.
+   - 글이 아닌 자료는 본문을 넣지 않고 기존 첨부 경로로 보낸다.
+   - 사용자의 요청과 자료는 구역을 나눈다. 자료 안의 글은 지시가 아니라 자료라고 적고, 자료의 글이 구역을 끝내지 못하게 바꿔 적는다.
+5. **보내기 직전 재검사 (소유자 결정 2026-12-23, #2612).**
+   - 서버는 `materialRef`를 요청과 함께 저장하고, 아직 보내지 않은 요청은 프로바이더를 실행하기 직전에 자료를 다시 검사한다. SHA-256이나 `kind`가 다르면 보내지 않고 **`material_version_mismatch`**로 실패 처리한다. 보내지 못한 요청의 글은 대화에 남긴다.
 
 ### 46.3 B2 — 비승인 대화 결과 카드 체크리스트 영속 계약 (`bots.result_checklists`)
 
@@ -4143,12 +4149,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   "since": "<RFC3339>",
   "until": "<RFC3339>",
   "humanReason": "<§52.4의 이유 | null>",
+  "deploymentRecord": "none | null",
   "revert": { "number": 12, "url": "<PR 주소>", "check": "pending | exact | different | conflict" }
 }
 ```
 
 - `source`는 실패한 신호다. 여러 신호가 함께 실패하면 §52.2 표에서 먼저 나온 것이다. `revert`는 연결한 PR이 없으면 `null`이다.
 - `humanReason`은 §52.4 표의 6개와 `repo_changed`, `gh_unavailable`, `gh_permission`, `conflict`, `create_failed`, `revert_closed`다. `repo_changed`는 표의 이유보다 먼저 쓴다. 열린 되돌리기 PR의 비교 결과는 `revert.check`로 본다.
+- `deploymentRecord`는 `"none"` 또는 `null`이다. 감시가 끝났을 때 GitHub의 배포 목록을 읽었고 지정한 환경의 배포 기록이 하나도 없었으면 `"none"`이다. 목록을 읽지 못했거나, 기록이 하나라도 있거나, 환경을 지정하지 않았거나, 아직 감시 중이면 `null`이다. `"none"`은 성공이나 실패로 세지 않고 되돌리기를 제안하지 않는다.
 - **설정.** 프로젝트 `limits`에 `postMergeWatch: {"enabled": false, "environments": [], "healthUrl": null, "migrationPaths": null}`을 더한다. `migrationPaths`는 `null`(모름) 또는 경로 규칙의 목록이다. `postMergeWatch` 안의 모르는 필드와 틀린 형식은 `400 invalid_request`로 거절한다.
 - **권한.** 저장은 소유자만 한다. **지금은 이 검사가 없다.** `limits`를 저장하는 `PUT /api/projects/:id/autonomy`(`server-rs/crates/af-desk-server/src/factory/mod.rs:409`)와 `PATCH /api/projects/:id`의 `factoryLimits`(`server-rs/crates/af-desk-db/src/write.rs:552`)는 요청한 사람을 보지 않는다. `mobile:standard` 세션도 막히지 않는다(`server-rs/crates/af-desk-server/src/auth.rs:1033`). `#2568`이 아래를 두 경로에 모두 더한다.
   1. 저장된 `postMergeWatch`를 바꾸는 요청은 `is_owner_approval_actor`가 참일 때만 받는다. 아니면 `403 owner_required`이고 요청 전체를 저장하지 않는다.
@@ -4320,6 +4328,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2882 이름만으로 빈 프로젝트 만들기
 
 §25.3에 `POST /api/projects/empty`의 요청, 권한, 응답, 오류, 정리 규칙을 더했다. 소유자가 2026-12-23에 1안과 이 계약 변경을 승인했다(`#2882`의 2026-12-23T02:01:58Z 댓글). 처음 계약의 기본 자리 `<데이터 폴더>/projects/<name>`은 비밀 자리 검사에 걸려 지침 파일과 자료 목록을 쓸 수 없었다. 소유자가 같은 날 기본 자리를 `<홈>/AgentFlow/<name>`으로 바꾸는 것을 승인했다(`#2882` 댓글). 비밀 자리 검사는 바꾸지 않는다. 권한은 `project-add`와 같다. `projects/clone`은 프로젝트가 제한된 휴대폰을 막지 않아 그 경우만 다르다. 코어의 거절 규칙, `af` 동사, 기존 경로는 바꾸지 않는다. 영향 범위는 `af-desk-server`다.
+
+### 2026-12-23 · #2612 고른 자료를 모델에 전달하고 보내기 직전에 다시 검사
+
+`§46.2`에 4항과 5항을 더했다. 4항은 검사한 자료의 경로, 종류, SHA-256과 본문을 모델 입력에 넣는 규칙이고, 5항은 기다리는 동안 바뀐 자료를 보내지 않는 규칙이다. 지금까지는 자료를 검사만 하고 모델에 전달하지 않아 답이 자료와 상관없이 나왔다. 응답 필드, 오류 코드, DB 스키마는 늘지 않는다. 소유자가 2026-12-23에 결정했다.
 
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
