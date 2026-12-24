@@ -14,16 +14,17 @@ use af_desk_db::completion_checks::{
     REASON_RETRY_UNAVAILABLE, REASON_STOPPED, STATE_CHECK_PENDING, STATE_CHECK_RUNNING,
     STATE_REPORTED, STATE_RETRY_QUEUED, STATE_RETRY_RUNNING, STATUS_FAILED, STATUS_NOT_RUN,
     STOP_APPROVAL_CHANGED, STOP_CANCEL, STOP_ESTOP, STOP_FEATURE_DISABLED, STOP_PROJECT_PAUSED,
-    STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT, STOP_USER_MESSAGE, StoredCheckProcessIdentity,
-    TryStartAutoTurnOutcome, TryStartCheckOutcome, build_completion_check_item_json,
-    compute_commands_hash, read_project_completion_checks_setting,
+    STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT, STOP_USER_MESSAGE, SessionRetryChoice,
+    StoredCheckProcessIdentity, TryStartAutoTurnOutcome, TryStartCheckOutcome,
+    build_completion_check_item_json, compute_commands_hash,
+    read_project_completion_checks_setting, session_retry_choice,
 };
-use af_desk_db::models::EventRecord;
+use af_desk_db::models::{EventRecord, SessionCheckUsageSummary, SessionRecord};
 use af_desk_db::project_config::{ProjectCheckConfig, ProjectCheckSpec};
 use af_desk_db::rusqlite::params;
 use af_desk_db::write_sessions::TurnOrigin;
-use af_desk_db::{DbError, DeskDb, UsageInitiatorKind};
-use serde_json::json;
+use af_desk_db::{DbError, DeskDb, RecordTurnUsageInput, UsageInitiatorKind};
+use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -582,10 +583,17 @@ fn boot_recovery_keeps_orphan_identity_for_rule_b_c_and_resets_null_identity_row
         Ok(())
     });
     assert!(usage_sum.is_ok(), "{usage_sum:?}");
-    let summary = db.completion_check_usage_summary(&sid1).expect("summary");
+    let summary = auto_turn_usage(&db, &sid1).expect("summary");
     assert_eq!(summary.turns, 1);
-    assert_eq!(summary.input_tokens, 10);
-    assert_eq!(summary.output_tokens, 20);
+    let totals = summary.totals.expect("known usage");
+    assert_eq!(totals.input_tokens, 10);
+    assert_eq!(totals.output_tokens, 20);
+}
+
+fn auto_turn_usage(db: &DeskDb, session: &str) -> Option<SessionCheckUsageSummary> {
+    db.usage_session(session)
+        .expect("session usage")
+        .completion_checks
 }
 
 struct Seed {
@@ -1480,4 +1488,385 @@ fn an_old_database_upgrades_and_rolls_back_without_touching_other_data() {
             TurnOrigin::Owner,
         )
         .expect("message without the table");
+}
+
+const UNSEEN_PROVIDER: &str = "unseen-local-llm";
+
+fn start_like(db: &DeskDb, source: &str, extra: &Value) -> Result<SessionRecord, DbError> {
+    let source = db.get_session(source).expect("source session");
+    let mut input = json!({
+        "projectId": source.project_id,
+        "role": "agent",
+        "provider": source.provider,
+        "purpose": "another chat",
+        "autonomy": "full",
+        "cwd": source.cwd,
+    });
+    for (key, value) in extra.as_object().expect("extra fields") {
+        input[key] = value.clone();
+    }
+    db.create_session(&input, UsageInitiatorKind::Owner)
+        .map(|(session, _)| session)
+}
+
+fn choice_of(session: &SessionRecord) -> (bool, i64) {
+    let SessionRetryChoice {
+        until_pass,
+        max_returns,
+    } = session_retry_choice(session.checks.as_ref());
+    (until_pass, max_returns)
+}
+
+fn wire_checks(session: &SessionRecord) -> Value {
+    serde_json::to_value(session).expect("session json")["checks"].clone()
+}
+
+fn is_invalid_choice(result: Result<SessionRecord, DbError>) -> bool {
+    matches!(
+        result,
+        Err(DbError::InvalidInput {
+            code: "invalid_session_checks",
+            ..
+        })
+    )
+}
+
+fn set_session_column(db: &DeskDb, session: &str, column: &str, value: &str) {
+    db.with_write_tx(|tx| {
+        tx.execute(
+            &format!("UPDATE sessions SET {column} = ?2 WHERE id = ?1"),
+            [session, value],
+        )?;
+        Ok(())
+    })
+    .expect("update session");
+}
+
+#[test]
+fn a_chat_may_lower_the_automatic_turns_but_never_raise_them() {
+    let root = TempDirGuard::new("choice");
+    let (_, db) = open_db(root.path());
+    let (_, source, _, _) = seed_session(&db, root.path(), "claude");
+    for (extra, expected) in [
+        (json!({}), (true, 3)),
+        (
+            json!({ "untilChecksPass": null, "checkRounds": null }),
+            (true, 3),
+        ),
+        (json!({ "untilChecksPass": true }), (true, 3)),
+        (json!({ "untilChecksPass": false }), (false, 3)),
+        (json!({ "checkRounds": 1 }), (true, 1)),
+        (
+            json!({ "untilChecksPass": true, "checkRounds": 3 }),
+            (true, 3),
+        ),
+        (
+            json!({ "untilChecksPass": true, "checkRounds": 4 }),
+            (true, 3),
+        ),
+        (
+            json!({ "untilChecksPass": true, "checkRounds": 10 }),
+            (true, 3),
+        ),
+    ] {
+        let session = start_like(&db, &source, &extra).expect("start");
+        assert_eq!(choice_of(&session), expected, "{extra}");
+        assert_eq!(wire_checks(&session), Value::Null, "{extra}");
+    }
+
+    let sessions = "SELECT COUNT(*) FROM sessions WHERE ?1 = ?1 AND ?2 = ?2";
+    let before = count_rows(&db, sessions, ["", ""]);
+    let changed = start_like(
+        &db,
+        &source,
+        &json!({ "untilChecksPass": false, "checkRounds": 2 }),
+    )
+    .expect("start");
+    for wrong in [
+        json!({ "untilChecksPass": "yes" }),
+        json!({ "untilChecksPass": 1 }),
+        json!({ "checkRounds": 0 }),
+        json!({ "checkRounds": 11 }),
+        json!({ "checkRounds": 1.5 }),
+        json!({ "checkRounds": "2" }),
+    ] {
+        assert!(
+            is_invalid_choice(start_like(&db, &source, &wrong)),
+            "{wrong}"
+        );
+        let patched = db.update_session(&changed.id, &wrong).map(|(s, _)| s);
+        assert!(is_invalid_choice(patched), "{wrong}");
+    }
+    assert_eq!(count_rows(&db, sessions, ["", ""]), before + 1);
+    let kept = db.get_session(&changed.id).expect("session");
+    assert_eq!(choice_of(&kept), (false, 2));
+
+    let (patched, _) = db
+        .update_session(&changed.id, &json!({ "untilChecksPass": true }))
+        .expect("patch");
+    assert_eq!(choice_of(&patched), (true, 2));
+    let (renamed, _) = db
+        .update_session(&changed.id, &json!({ "title": "renamed" }))
+        .expect("patch");
+    assert_eq!(choice_of(&renamed), (true, 2));
+}
+
+#[test]
+fn a_damaged_choice_returns_no_failure_to_the_agent() {
+    for (stored, expected) in [
+        (json!("broken"), (false, 1)),
+        (json!({}), (false, 1)),
+        (json!({ "untilPass": true }), (true, 1)),
+        (json!({ "untilPass": true, "maxRounds": 99 }), (true, 3)),
+        (json!({ "untilPass": "true", "maxRounds": -1 }), (false, 1)),
+    ] {
+        let choice = session_retry_choice(Some(&stored));
+        assert_eq!(
+            (choice.until_pass, choice.max_returns),
+            expected,
+            "{stored}"
+        );
+    }
+
+    let root = TempDirGuard::new("damaged");
+    let (_, db) = open_db(root.path());
+    for stored in [r#"{"untilPass":true,"maxRou"#, "", "[]", "7"] {
+        let seed = seed_chain(&db, root.path());
+        set_session_column(&db, &seed.session, "checks", stored);
+        let session = db.get_session(&seed.session).expect("session");
+        assert_eq!(choice_of(&session), (false, 1), "{stored}");
+        assert_eq!(wire_checks(&session), Value::Null, "{stored}");
+        start_check(&db, &seed.chain);
+        assert_eq!(result_item(&db, &seed)["maxReturns"], 1, "{stored}");
+    }
+}
+
+fn result_item(db: &DeskDb, seed: &Seed) -> Value {
+    db.with_conn(|conn| {
+        let raw: String = conn.query_row(
+            "SELECT data FROM items WHERE session_id = ?1 AND id = ?2",
+            [&seed.session, &seed.chain],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str::<Value>(&raw)?)
+    })
+    .expect("item")
+}
+
+#[test]
+fn a_fork_starts_with_the_choice_of_its_source() {
+    let root = TempDirGuard::new("fork");
+    let (_, db) = open_db(root.path());
+    let (_, source, _, _) = seed_session(&db, root.path(), "claude");
+    let (_, stranger, _, _) = seed_session(&db, root.path(), "claude");
+    let origin = json!({ "sessionId": source, "kind": "fork" });
+    let earlier = start_like(&db, &source, &json!({ "forkedFrom": origin })).expect("fork");
+    db.update_session(
+        &source,
+        &json!({ "untilChecksPass": false, "checkRounds": 2 }),
+    )
+    .expect("patch");
+    db.show_session_check_commands(&source, &json!([{ "command": "true", "timeoutSec": 30 }]))
+        .expect("show");
+    let (renamed, _) = db
+        .update_session(&earlier.id, &json!({ "title": "renamed" }))
+        .expect("patch");
+    assert_eq!(renamed.checks, None);
+
+    let fork = start_like(&db, &source, &json!({ "forkedFrom": origin })).expect("fork");
+    assert_eq!(choice_of(&fork), (false, 2));
+    assert_eq!(wire_checks(&fork), Value::Null);
+    let switched = start_like(
+        &db,
+        &source,
+        &json!({ "forkedFrom": origin, "untilChecksPass": true }),
+    )
+    .expect("fork");
+    assert_eq!(choice_of(&switched), (true, 2));
+    let elsewhere = start_like(&db, &stranger, &json!({ "forkedFrom": origin })).expect("fork");
+    assert_eq!(choice_of(&elsewhere), (true, 3));
+}
+
+#[test]
+fn chats_show_the_check_commands_only_while_they_are_approved() {
+    let root = TempDirGuard::new("shown");
+    let (_, db) = open_db(root.path());
+    let (project, source, _, _) = seed_session(&db, root.path(), "claude");
+    let commands = json!([{ "command": "pnpm test", "timeoutSec": 600 }]);
+    let updates = |session: &str| {
+        count_rows(
+            &db,
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = ?2",
+            [session, "session.updated"],
+        )
+    };
+    for provider in ["claude", "codex", "agy", UNSEEN_PROVIDER] {
+        let chat = start_like(&db, &source, &json!({ "untilChecksPass": false })).expect("start");
+        set_session_column(&db, &chat.id, "provider", provider);
+        let (chosen, _) = db
+            .update_session(&chat.id, &json!({ "checkRounds": 2 }))
+            .expect("patch");
+        assert_eq!(choice_of(&chosen), (false, 2), "{provider}");
+        let before = updates(&chat.id);
+
+        let shown = db
+            .show_session_check_commands(&chat.id, &commands)
+            .expect("show");
+        assert_eq!(
+            wire_checks(&shown),
+            json!({ "commands": commands, "untilPass": false, "maxRounds": 2 }),
+            "{provider}"
+        );
+        assert_eq!(updates(&chat.id), before + 1, "{provider}");
+        db.show_session_check_commands(&chat.id, &commands)
+            .expect("show again");
+        assert_eq!(updates(&chat.id), before + 1, "{provider}");
+
+        db.show_project_check_commands(Some(&project), &json!([]))
+            .expect("hide");
+        let hidden = db.get_session(&chat.id).expect("session");
+        assert_eq!(wire_checks(&hidden), Value::Null, "{provider}");
+        assert_eq!(choice_of(&hidden), (false, 2), "{provider}");
+        assert_eq!(updates(&chat.id), before + 2, "{provider}");
+    }
+
+    let other_runner = start_like(&db, &source, &json!({})).expect("start");
+    set_session_column(
+        &db,
+        &other_runner.id,
+        "started_by",
+        r#"{"kind":"automation"}"#,
+    );
+    let (_, elsewhere, _, _) = seed_session(&db, root.path(), "claude");
+    db.show_project_check_commands(Some(&project), &commands)
+        .expect("show");
+    assert_eq!(
+        wire_checks(&db.get_session(&source).expect("session"))["commands"],
+        commands
+    );
+    for untouched in [&other_runner.id, &elsewhere] {
+        let session = db.get_session(untouched).expect("session");
+        assert_eq!(session.checks, None);
+    }
+    db.set_session_archived(&source, true).expect("archive");
+    db.show_project_check_commands(None, &json!([]))
+        .expect("hide everywhere");
+    let hidden = db.get_session(&source).expect("session");
+    assert_eq!(wire_checks(&hidden), Value::Null);
+}
+
+#[test]
+fn the_result_item_reports_the_turns_the_chat_allows() {
+    let root = TempDirGuard::new("item");
+    let (_, db) = open_db(root.path());
+    let seed = seed_chain(&db, root.path());
+    let stored_item = || result_item(&db, &seed);
+    let set_rounds = |rounds: i64| {
+        db.update_session(&seed.session, &json!({ "checkRounds": rounds }))
+            .expect("patch");
+    };
+    start_check(&db, &seed.chain);
+    assert_eq!(stored_item()["maxReturns"], 3);
+    set_rounds(2);
+    let first = queue_retry(&db, &seed, 0);
+    assert_eq!(stored_item()["maxReturns"], 2);
+    start_retry(&db, &seed, &first);
+    end_retry(
+        &db,
+        &seed,
+        &first,
+        AutoTurnEnd::Changed {
+            code_fingerprint: "fp-after-0",
+        },
+    );
+    start_check(&db, &seed.chain);
+    let second = queue_retry(&db, &seed, 1);
+    set_rounds(1);
+    start_retry(&db, &seed, &second);
+    let item = stored_item();
+    assert_eq!(item["returnedCount"], 2, "{item}");
+    assert_eq!(item["maxReturns"], 2, "{item}");
+}
+
+#[test]
+fn auto_turn_usage_says_unknown_instead_of_zero() {
+    assert_auto_turn_usage("codex", "gpt-5.4", (0.4, 0));
+    assert_auto_turn_usage(UNSEEN_PROVIDER, "local-model", (0.0, 1));
+}
+
+fn assert_auto_turn_usage(provider: &str, model: &str, (cost, unpriced): (f64, i64)) {
+    let root = TempDirGuard::new("auto-usage");
+    let (_, db) = open_db(root.path());
+    let seed = seed_chain(&db, root.path());
+    set_session_column(&db, &seed.session, "provider", provider);
+    let record = |turn: &str, kind: Option<&str>| {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: seed.session.clone(),
+            turn_id: turn.to_string(),
+            thread_id: format!("th-{turn}"),
+            project_id: Some(seed.project.clone()),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            ts: Some("2026-12-10T10:00:00Z".to_string()),
+            turn_kind: kind.map(ToString::to_string),
+            usage_observed: true,
+            ..Default::default()
+        })
+        .expect("record usage");
+    };
+    let wire =
+        || serde_json::to_value(db.usage_session(&seed.session).expect("usage")).expect("json");
+
+    record("t-user", None);
+    assert!(wire().get("completionChecks").is_none());
+    start_check(&db, &seed.chain);
+    let first = queue_retry(&db, &seed, 0);
+    assert!(wire().get("completionChecks").is_none());
+
+    start_retry(&db, &seed, &first);
+    assert_eq!(
+        wire()["completionChecks"],
+        json!({ "turns": 1, "unknownTurns": 1, "usageStatus": "unknown", "totals": null })
+    );
+
+    record(&first, Some(COMPLETION_CHECK_USAGE_ORIGIN));
+    let known = wire();
+    assert_eq!(known["completionChecks"]["turns"], 1, "{known}");
+    assert_eq!(known["completionChecks"]["unknownTurns"], 0, "{known}");
+    assert_eq!(known["completionChecks"]["usageStatus"], "observed");
+    let totals = &known["completionChecks"]["totals"];
+    assert_eq!(totals["inputTokens"], 100_000, "{known}");
+    assert_eq!(totals["outputTokens"], 10_000, "{known}");
+    assert_eq!(totals["estimatedCostUsd"], cost, "{known}");
+    assert_eq!(totals["unpricedTurns"], unpriced, "{known}");
+    assert_eq!(known["totals"]["turns"], 2, "{known}");
+
+    end_retry(
+        &db,
+        &seed,
+        &first,
+        AutoTurnEnd::Changed {
+            code_fingerprint: "fp-after-0",
+        },
+    );
+    start_check(&db, &seed.chain);
+    let second = queue_retry(&db, &seed, 1);
+    start_retry(&db, &seed, &second);
+    let partial = auto_turn_usage(&db, &seed.session).expect("auto turn usage");
+    assert_eq!((partial.turns, partial.unknown_turns), (2, 1));
+    assert_eq!(partial.usage_status, "partial");
+    assert_eq!(partial.totals.expect("known part").input_tokens, 100_000);
+
+    let on = |day: &str| {
+        db.usage_session_in_range(&seed.session, Some(day), Some(day), 0)
+            .expect("usage in range")
+            .completion_checks
+    };
+    let one_day = on("2026-12-10").expect("auto turn usage");
+    assert_eq!((one_day.turns, one_day.unknown_turns), (1, 0));
+    assert!(on("2026-12-09").is_none());
 }
