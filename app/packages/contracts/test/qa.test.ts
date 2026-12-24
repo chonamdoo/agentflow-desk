@@ -255,12 +255,16 @@ describe("QA contracts", () => {
     roundTrip(QaNodeListResponse, { nodes: [node, wildcard], anyOnline: true });
     roundTrip(QaNodeListResponse, { nodes: [], anyOnline: false });
 
+    const connected = { ...node, sessionId: "session-1", state: "active", lastSeenAt: TS };
+    roundTrip(QaNodeListResponse, { nodes: [connected], anyOnline: true });
+    roundTrip(QaNodeListResponse, { nodes: [{ ...connected, lastSeenAt: null }], anyOnline: true });
+
     const stripped = QaNodeListResponse.parse({
-      nodes: [{ ...node, sessionId: "sess-secret", lastSeenAt: TS }],
+      nodes: [{ ...connected, sessionToken: "secret", deviceName: "ignored" }],
       anyOnline: true,
       extra: "ignored",
     });
-    expect(stripped).toEqual({ nodes: [node], anyOnline: true });
+    expect(stripped).toEqual({ nodes: [connected], anyOnline: true });
 
     const { platforms: _p, ...missingPlatforms } = node;
     const { projectIds: _i, ...missingProjectIds } = node;

@@ -511,7 +511,7 @@ data class RunDiffFile(
 @Serializable
 data class EstopState(
     val active: Boolean,
-    val containmentGrade: String = "D · seatbelt",
+    val containmentGrade: String? = null,
     val updatedAtEpochMs: Long = 0L,
 )
 

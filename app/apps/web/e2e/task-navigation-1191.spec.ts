@@ -1269,6 +1269,13 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const afBeforeCount = readAfCalls().length;
     const ghBeforeCount = readGhCalls().length;
 
+    const withoutRun = await request.get(`${server.url}/api/snapshot`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    const body = await withoutRun.body();
+    await page.route("**/api/snapshot", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body }),
+    );
     seedAfBoard();
     await waitForProjection(true);
     await expect(page.getByTestId("af-run-detail-missing")).toBeVisible();
@@ -1279,6 +1286,7 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
     const retryResp = page.waitForResponse(
       (res) => res.request().method() === "GET" && res.url().includes("/api/snapshot"),
     );
+    await page.unroute("**/api/snapshot");
     await page.getByTestId("af-run-detail-retry").click();
     expect((await retryResp).status()).toBe(200);
     expect(snapshotGets.length).toBeGreaterThan(beforeRetry);
