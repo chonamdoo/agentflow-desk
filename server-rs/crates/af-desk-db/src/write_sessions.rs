@@ -1088,7 +1088,7 @@ fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Res
     Ok(())
 }
 
-fn session_login_on_conn(
+pub(crate) fn session_login_on_conn(
     conn: &Connection,
     session_id: &str,
     provider: &str,
