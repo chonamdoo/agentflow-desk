@@ -1,6 +1,7 @@
 package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ReviewAccountState
 import com.agentflow.mobile.core.model.ReviewAttemptSignal
 import com.agentflow.mobile.core.model.ReviewConfigError
@@ -15,6 +16,7 @@ data class ReviewConfigOverview(
     val capabilityReason: String?,
     val projects: List<ReviewProjectOption>,
     val attempts: Map<String, List<ReviewAttemptSignal>> = emptyMap(),
+    val providers: ProviderDirectory = ProviderDirectory(),
 )
 
 data class ReviewConfigContext(

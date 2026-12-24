@@ -14,7 +14,8 @@ use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
     get_session_on_conn,
 };
-use crate::settings::{is_known_provider_id, normalize_provider_id};
+use crate::role_sessions::open_role_session_ids_newest_first;
+use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
 use crate::worktree_claims::{
     CreatedWorktree, ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
     record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
@@ -628,6 +629,27 @@ pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
+impl DeskDb {
+    pub fn project_id_covering_path(&self, candidate: &str) -> Result<Option<String>, DbError> {
+        let folders = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, path FROM projects \
+                 UNION SELECT project_id, worktree_path FROM sessions \
+                 WHERE project_id IS NOT NULL AND worktree_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(folders
+            .into_iter()
+            .filter(|(_, folder)| project_path_covers_cwd(folder, candidate))
+            .max_by_key(|(_, folder)| Path::new(folder).components().count())
+            .map(|(project_id, _)| project_id))
+    }
+}
+
 pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
@@ -759,6 +781,26 @@ pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
     let normalized = normalize_provider_id(&lower);
     is_known_provider_id(normalized).then(|| normalized.to_string())
+}
+
+pub fn new_session_provider_id(raw: &str) -> Result<String, DbError> {
+    normalize_session_provider_id(raw)
+        .filter(|id| is_registered_provider_id(id))
+        .ok_or_else(|| unknown_session_provider(raw))
+}
+
+pub fn patched_session_provider_id(raw: &str, stored: &str) -> Result<String, DbError> {
+    match normalize_session_provider_id(raw) {
+        Some(id) if normalize_session_provider_id(stored).as_ref() == Some(&id) => Ok(id),
+        _ => new_session_provider_id(raw),
+    }
+}
+
+fn unknown_session_provider(raw: &str) -> DbError {
+    DbError::InvalidInput {
+        code: "unknown_provider",
+        message: format!("Unknown provider: {}", raw.trim()),
+    }
 }
 
 fn patch_optional_nullable_text(
@@ -1437,7 +1479,7 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
                       OR EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
                       OR EXISTS (SELECT 1 FROM inbox_items WHERE inbox_items.session_id = sessions.id AND inbox_items.status = 'open') \
                  THEN 1 ELSE 0 END) DESC, \
-           updated_at DESC, created_at DESC, id DESC",
+           created_at DESC, id DESC",
     )?;
     for (role, project_id) in groups {
         let ids: Vec<String> = member_stmt
@@ -1468,15 +1510,9 @@ fn active_role_session_id_on_conn(
     role: &str,
     project_id: Option<&str>,
 ) -> Result<Option<String>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT id FROM sessions WHERE role = ?1 \
-         AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-         AND archived_at IS NULL \
-         ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
-        params![role, project_id],
-        |r| r.get(0),
-    )
-    .optional()
+    Ok(open_role_session_ids_newest_first(conn, role, project_id)?
+        .into_iter()
+        .next())
 }
 
 fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
@@ -1489,7 +1525,7 @@ fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn derive_first_line_title(text: &str) -> Option<String> {
+pub fn derive_first_line_title(text: &str) -> Option<String> {
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let truncated = crate::validation::truncate_utf8_chars(first_line, 72).trim_end();
     (!truncated.is_empty()).then(|| truncated.to_string())
@@ -1992,8 +2028,7 @@ fn create_session_on_conn_with_git_refs(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| normalize_session_provider_id(s).unwrap_or_else(|| s.to_string()))
-        .unwrap_or_else(|| "codex".to_string());
+        .map_or_else(|| Ok("codex".to_string()), new_session_provider_id)?;
     let model = input
         .get("model")
         .and_then(Value::as_str)
@@ -2571,12 +2606,7 @@ impl DeskDb {
                 let (provider, provider_changed) = match patch_clone.get("provider") {
                     None | Some(Value::Null) => (current.provider, false),
                     Some(Value::String(raw)) => {
-                        let Some(norm) = normalize_session_provider_id(raw) else {
-                            return Err(DbError::InvalidInput {
-                                code: "unknown_provider",
-                                message: format!("Unknown provider: {}", raw.trim()),
-                            });
-                        };
+                        let norm = patched_session_provider_id(raw, &current.provider)?;
                         let changed = norm != current_norm_provider;
                         (norm, changed)
                     }
@@ -5291,8 +5321,46 @@ impl DeskDb {
         status: &str,
         resolution: Option<&Value>,
     ) -> Result<usize, DbError> {
+        self.mutate_inbox_items_in_projects(ids, status, resolution, None)
+    }
+
+    pub fn mutate_inbox_items_in_projects(
+        &self,
+        ids: &[String],
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, None, status, resolution, allowed_project_ids)
+    }
+
+    pub fn dismiss_open_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("open"), "dismissed", None, allowed_project_ids)
+    }
+
+    pub fn reopen_dismissed_inbox_items(
+        &self,
+        ids: &[String],
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
+        self.update_inbox_items(ids, Some("dismissed"), "open", None, allowed_project_ids)
+    }
+
+    fn update_inbox_items(
+        &self,
+        ids: &[String],
+        current: Option<&str>,
+        status: &str,
+        resolution: Option<&Value>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<usize, DbError> {
         let owned_ids = ids.to_vec();
         let target_status = status.to_string();
+        let current_status = current.map(str::to_string);
         let res_str = json_text(resolution);
         let now = now_iso();
         let resolved_at = if matches!(target_status.as_str(), "resolved" | "dismissed") {
@@ -5300,14 +5368,27 @@ impl DeskDb {
         } else {
             None
         };
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
+        let update_sql = format!(
+            "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
+             resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
+            crate::read::row_or_session_in_allowed_projects("inbox_items", 7)
+        );
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut count = 0usize;
                 for item_id in &owned_ids {
                     let changed = tx.execute(
-                        "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
-                         resolved_at = ?4, updated_at = ?5 WHERE id = ?1",
-                        params![item_id, target_status, res_str, resolved_at, now],
+                        &update_sql,
+                        params![
+                            item_id,
+                            target_status,
+                            res_str,
+                            resolved_at,
+                            now,
+                            current_status,
+                            allowed
+                        ],
                     )?;
                     if changed > 0 {
                         count += changed;
@@ -5325,15 +5406,23 @@ impl DeskDb {
         })
     }
 
-    pub fn retry_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
+    pub fn retry_inbox_item(
+        &self,
+        id: &str,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<InboxItemRecord, DbError> {
         let iid = id.to_string();
         let now = now_iso();
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
-                    "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
-                     resolved_at = NULL, updated_at = ?2 WHERE id = ?1",
-                    params![iid, now],
+                    &format!(
+                        "UPDATE inbox_items SET status = 'open', attempts = attempts + 1, \
+                         resolved_at = NULL, updated_at = ?2 WHERE id = ?1 AND {}",
+                        crate::read::row_or_session_in_allowed_projects("inbox_items", 3)
+                    ),
+                    params![iid, now, allowed],
                 )?;
                 if changed == 0 {
                     return Err(DbError::NotFound {
@@ -5421,16 +5510,8 @@ impl DeskDb {
                     )?;
                     return Ok((created, seq, None));
                 }
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM sessions WHERE role = ?1 \
-                     AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                     AND archived_at IS NULL \
-                     ORDER BY updated_at DESC, created_at DESC",
-                )?;
-                let stale_ids: Vec<String> = stmt
-                    .query_map(params![role_owned, pid_owned], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(stmt);
+                let stale_ids =
+                    open_role_session_ids_newest_first(tx, &role_owned, pid_owned.as_deref())?;
                 let archived_primary = stale_ids.first().cloned();
                 for sid in stale_ids {
                     tx.execute(
@@ -5459,15 +5540,21 @@ impl DeskDb {
         })
     }
 
-    pub fn list_notices(&self, project_id: Option<&str>) -> Result<Vec<Value>, DbError> {
-        let pid = project_id.map(ToString::to_string);
+    pub fn list_notices(
+        &self,
+        project_id: Option<&str>,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let allowed = crate::read::allowed_projects_param(allowed_project_ids);
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, type, target, project_id, session_id, notice, created_at, delivered_at, not_before \
-                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) ORDER BY created_at DESC LIMIT 200",
-            )?;
+                 FROM notices WHERE (?1 IS NULL OR project_id = ?1) AND {} \
+                 ORDER BY created_at DESC LIMIT 200",
+                crate::read::row_or_session_in_allowed_projects("notices", 2)
+            ))?;
             let rows = stmt
-                .query_map([pid.as_deref()], |r| {
+                .query_map(params![project_id, allowed], |r| {
                     let notice_raw: String = r.get(5)?;
                     let notice_json: Value =
                         serde_json::from_str(&notice_raw).unwrap_or(Value::String(notice_raw));
@@ -5655,9 +5742,11 @@ impl DeskDb {
 mod tests {
     use std::path::PathBuf;
 
+    use af_protocol::providers::ProviderId;
     use serde_json::json;
 
     use crate::DeskDb;
+    use crate::migrate::DbError;
     use crate::write_sessions::TurnOrigin;
 
     fn migrations_dir() -> PathBuf {
@@ -5878,6 +5967,67 @@ mod tests {
             assert_eq!(loaded.model.as_deref(), Some(model));
             assert_eq!(loaded.effort.as_deref(), Some(effort));
             assert_eq!(loaded.account_id.as_deref(), Some(account_id));
+        }
+    }
+
+    #[test]
+    fn a_new_session_needs_a_registered_provider_and_a_stored_retired_one_stays_readable() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let create = |provider: &str| {
+            db.create_session(
+                &json!({ "provider": provider, "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+        };
+        let is_unknown = |err: &DbError| {
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "unknown_provider",
+                    ..
+                }
+            )
+        };
+
+        for provider in ProviderId::ALL {
+            let (created, _) = create(provider.id()).expect("registered provider");
+            assert_eq!(created.provider, provider.id());
+        }
+        for name in ["cursor", "gemini", "never-registered"] {
+            let refused = create(name).expect_err(name);
+            assert!(is_unknown(&refused), "{name}: {refused:?}");
+        }
+
+        for retired in ["cursor", "gemini"] {
+            let (session, _) = create("claude").expect("create session");
+            let refused = db
+                .update_session(&session.id, &json!({ "provider": retired }))
+                .expect_err(retired);
+            assert!(is_unknown(&refused), "{retired}: {refused:?}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                    rusqlite::params![session.id, retired],
+                )
+                .map_err(DbError::from)
+            })
+            .expect("store retired provider");
+
+            let (kept, _) = db
+                .update_session(
+                    &session.id,
+                    &json!({ "provider": retired, "title": "kept" }),
+                )
+                .expect("patch a stored retired session");
+            assert_eq!(
+                (kept.provider.as_str(), kept.title.as_deref()),
+                (retired, Some("kept"))
+            );
+            assert_eq!(db.get_session(&session.id).expect("read").provider, retired);
+            let (moved, _) = db
+                .update_session(&session.id, &json!({ "provider": "codex" }))
+                .expect("move to a registered provider");
+            assert_eq!(moved.provider, "codex");
         }
     }
 
@@ -7396,10 +7546,21 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
             .create_session(
-                &json!({ "provider": "first-seen-provider", "cwd": "/tmp/ws" }),
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET provider = 'first-seen-provider' WHERE id = ?1",
+                [&session.id],
+            )?)
+        })
+        .expect("store unregistered provider");
+        assert_eq!(
+            db.get_session(&session.id).expect("session").provider,
+            "first-seen-provider"
+        );
 
         let finished = db
             .append_session_turn_message(
@@ -8585,7 +8746,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions().unwrap();
+        let resumable = db.list_resumable_sessions(None).unwrap();
         assert!(
             resumable
                 .iter()
@@ -8906,5 +9067,56 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bulk_dismiss_and_restore_leave_finished_notices_alone() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        db.with_conn(|conn| {
+            for (id, status) in [("open", "open"), ("done", "resolved"), ("gone", "dismissed")] {
+                conn.execute(
+                    "INSERT INTO inbox_items (id, kind, status, title, created_at, updated_at) VALUES (?1, 'message', ?2, ?1, '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+                    [id, status],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = ["open", "done", "gone"].map(str::to_string);
+        let states = || ids.clone().map(|id| db.get_inbox_item(&id).unwrap().status);
+        let changed_ids = |after: i64| {
+            db.list_events_after(after, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_type == "inbox.updated")
+                .map(|event| (event.seq, event.payload["id"].as_str().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(db.dismiss_open_inbox_items(&ids, None).unwrap(), 1);
+        assert_eq!(states(), ["dismissed", "resolved", "dismissed"]);
+        let dismissed = changed_ids(0);
+        assert_eq!(
+            dismissed
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
+
+        let after = dismissed.last().unwrap().0;
+        assert_eq!(
+            db.reopen_dismissed_inbox_items(&["open".into(), "done".into()], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(states(), ["open", "resolved", "dismissed"]);
+        assert_eq!(
+            changed_ids(after)
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
     }
 }

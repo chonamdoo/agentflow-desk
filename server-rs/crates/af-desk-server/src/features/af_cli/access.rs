@@ -268,7 +268,7 @@ async fn require_allowed(
     }
 }
 
-fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
+pub(crate) fn project_forbidden(ctx: &Batch2Context<'_>) -> Refusal {
     error(
         StatusCode::FORBIDDEN,
         "project_forbidden",

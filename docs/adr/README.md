@@ -22,7 +22,7 @@
 | [0016](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md) | PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계 | accepted | PM 봇용 읽기 전용 MCP와 Code Mode 실험 경계 | — |
 | [0017](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md) | 운영 진단 경계, 아키텍처 CI 강제, 프롬프트 캐시 위생, QA 노드 격리 및 스킬 평가 상한 | accepted | 읽기 전용 진단, CI Stage 9 아키텍처 검사, 캐시 위생, 평가 상한 | — |
 | [0018](0018-live-mobile-qa-pairing.md) | 모바일 연결 QA는 두 네이티브 앱에서 실제 Desk 프로젝트를 조회해야 통과한다 | accepted | 모바일 QA는 실기기·실제 조회로만 통과 | — |
-| [0019](0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md) | 플랫폼 공식 기술 스택 확정(Rust · GPUI · Web · 네이티브 모바일) 및 제품 Python 금지 정책 | accepted | 공식 스택 확정, 제품 Python 0건·개발용 `.py`는 정확한 경로만 허용 | — |
+| [0019](0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md) | 플랫폼 공식 기술 스택 확정(Rust · GPUI · Web · 네이티브 모바일) 및 제품 Python 금지 정책 | accepted | 공식 스택 확정, 제품 Python 금지(`deploy/vm/`의 인라인 `python3` 잔여분은 ADR §2.2)·개발용 `.py`는 정확한 경로만 허용 | — |
 | [0020](0020-production-runtime-stability-and-release-verification.md) | 프로덕션 런타임 안정성, 이식 가능한 최적화, 경계·장애 시험 및 통합 후 릴리스 검증 관문 | accepted | 패닉 금지, 이식 가능한 최적화, 장애 시험, 릴리스 검증 | — |
 | [0021](0021-bot-and-room-deep-drill-policy.md) | 봇 & 그룹 대화 딥 드릴(Deep Drill) 공통 UI 및 엣지 케이스 정책 | 채택 (Accepted) | 봇·룸 딥 드릴 UI와 엣지 케이스 | — |
 | [0022](0022-context-compaction-multisession-and-efficiency-gates.md) | 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책 | 채택 (Accepted) | 컨텍스트 압축, 멀티 세션 경계, 선결 검증 게이트 | — |
