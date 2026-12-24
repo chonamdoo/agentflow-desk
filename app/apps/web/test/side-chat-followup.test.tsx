@@ -1,4 +1,4 @@
-import type { Session, SessionSnapshot } from "@codeden/contracts";
+import type { Session, SessionSnapshot, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createBrowserHistory,
@@ -20,7 +20,7 @@ import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { useSession, useTranscript } from "@/lib/queries";
+import { snapshotKey, useSession, useTranscript } from "@/lib/queries";
 import { useSideChatClosedNote } from "@/lib/side-chat";
 import { ProjectPage } from "@/routes/project";
 import { useComposerStore } from "@/stores/composer";
@@ -241,6 +241,36 @@ describe("which side chats count as asked", () => {
     list(client, parent.id);
     await waitFor(() => expect(titles()).toEqual(["먼저"]));
     expect(reads).toEqual([]);
+  });
+
+  it("keeps an asked chat listed while it is being read again", async () => {
+    const { client, parent } = await world((p) => [
+      { chat: sideChat(p, "asked-later", { title: "물어본 것", updatedAt: day(3) }), turns: 1 },
+    ]);
+    let calls = 0;
+    const { queryClient } = list(
+      {
+        ...client,
+        getSessionSnapshot: (id, query) =>
+          calls++ === 0 ? client.getSessionSnapshot(id, query) : new Promise(() => {}),
+      },
+      parent.id,
+    );
+    await waitFor(() => expect(titles()).toEqual(["물어본 것"]));
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (old) =>
+        old
+          ? {
+              ...old,
+              sessions: old.sessions.map((s) =>
+                s.id === "asked-later" ? { ...s, updatedAt: day(4) } : s,
+              ),
+            }
+          : old,
+      );
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    expect(titles()).toEqual(["물어본 것"]);
   });
 
   it("keeps a chat listed when its conversation cannot be read", async () => {
@@ -507,10 +537,48 @@ describe("/btw shows the side chat it starts", () => {
     });
     await act(async () => answer());
     expect(router.state.location.pathname).toBe(`/projects/${PROJECT}/factory/view`);
-    expect(useLayoutStore.getState().sideChat).toEqual({ parentSessionId: PM, sessionId: SIDE });
+    expect(useLayoutStore.getState().sideChat).toBeNull();
   });
 
-  it("moves to the chat when the answer menu asks from the factory view", async () => {
+  it("leaves another chat's screen as it is", async () => {
+    const { client, startSideChat, answer } = await started();
+    const other = (await client.getSnapshot()).sessions.find(
+      (s) => s.role === "agent" && s.projectId === PROJECT && !s.archivedAt && !s.forkedFrom,
+    ) as Session;
+    const { router } = renderApp(client, `/sessions/${PM}`);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    await act(async () => {
+      router.history.push(`/sessions/${other.id}`);
+    });
+    await waitFor(() => expect(useLayoutStore.getState().activeRightSessionId).toBe(other.id));
+    const before = useLayoutStore.getState();
+    await act(async () => answer());
+    expect(router.state.location.pathname).toBe(`/sessions/${other.id}`);
+    expect(useLayoutStore.getState()).toMatchObject({
+      sideChat: null,
+      activeRightSessionId: other.id,
+      rightTab: before.rightTab,
+      rightOpen: before.rightOpen,
+      rightSheetOpen: before.rightSheetOpen,
+    });
+  });
+
+  it("shows it when the user moved to another screen of the same chat", async () => {
+    const { client, startSideChat, answer } = await started();
+    const { router } = renderApp(client, `/projects/${PROJECT}`);
+    await askBtw();
+    await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+    await act(async () => {
+      router.history.push(`/sessions/${PM}`);
+    });
+    await waitFor(() => expect(useLayoutStore.getState().shellSessionId).toBe(PM));
+    act(() => answer());
+    expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(`/sessions/${PM}`);
+  });
+
+  it("moves to the chat when the answer menu asks from a factory view opened from it", async () => {
     const { client, startSideChat, answer } = await started();
     const { router } = renderApp(client, `/sessions/${PM}`);
     await waitFor(() => expect(useLayoutStore.getState().activeRightSessionId).toBe(PM));
