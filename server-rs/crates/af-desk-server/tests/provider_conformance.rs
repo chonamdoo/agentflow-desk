@@ -266,7 +266,7 @@ fn assert_instructions_delivered(
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
             let spec = transport.spawn_spec();
-            let last_arg = spec.args.last().expect("codex prompt arg");
+            let last_arg = spec.input.as_deref().expect("codex prompt input");
             if is_resume {
                 assert!(
                     !last_arg.contains(needle),
@@ -1983,9 +1983,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         .position(|a| a == "--disable")
         .expect("--disable present");
     assert!(i_pos < disable_pos);
+    assert_eq!(codex_fresh_args.last().map(String::as_str), Some("-"));
     assert!(
-        codex_fresh_args
-            .last()
+        codex_fresh
+            .spawn_spec()
+            .input
+            .as_deref()
             .expect("prompt")
             .contains(&png_path.display().to_string())
     );
@@ -2082,11 +2085,12 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         }),
         "claude NoTools with attachments must not grant bare unscoped Read: {claude_args:?}"
     );
-    let claude_prompt = claude_args
-        .windows(2)
-        .find(|w| w[0] == "-p")
-        .map(|w| w[1].as_str())
-        .expect("-p prompt");
+    assert!(claude_args.iter().any(|arg| arg == "-p"));
+    let claude_prompt = claude_no_tools
+        .spawn_spec()
+        .input
+        .as_deref()
+        .expect("prompt");
     assert!(claude_prompt.contains("[Attached files]"));
     assert!(claude_prompt.contains(&png_path.display().to_string()));
 
