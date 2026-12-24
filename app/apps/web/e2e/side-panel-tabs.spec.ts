@@ -4,7 +4,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const ANSWER = "정원에서 신청한 사람 수를 빼요.";
-const HELPER_SAID = "명단 파일을 읽었어요.";
+const HELPER_SUMMARY = "조사를 마쳤어요";
 
 const SCRIPTED_CLI = `#!/bin/sh
 case "$1" in
@@ -16,8 +16,8 @@ case " $* " in
     while IFS= read -r line; do :; done
     echo '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_helper","name":"Agent","input":{"description":"자료 조사","subagent_type":"research","prompt":"work"}}]}}'
     echo '{"type":"system","subtype":"task_started","task_id":"task-helper","tool_use_id":"toolu_helper","task_type":"local_agent","description":"자료 조사"}'
-    echo '{"type":"assistant","parent_tool_use_id":"toolu_helper","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"${HELPER_SAID}"}]}}'
-    echo '{"type":"system","subtype":"task_notification","task_id":"task-helper","tool_use_id":"toolu_helper","status":"completed","summary":"조사를 마쳤어요"}'
+    echo '{"type":"assistant","parent_tool_use_id":"toolu_helper","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"명단 파일을 읽었어요."}]}}'
+    echo '{"type":"system","subtype":"task_notification","task_id":"task-helper","tool_use_id":"toolu_helper","status":"completed","summary":"${HELPER_SUMMARY}"}'
     echo '{"type":"assistant","message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"${ANSWER}"}]}}'
     echo '{"type":"result","subtype":"success","is_error":false,"result":"${ANSWER}"}' ;;
 esac
@@ -82,16 +82,18 @@ test("the tab picked in the PM chat panel is the one shown", async ({ page }, in
 
     await main.getByTestId("subagent-card").first().getByRole("button").first().click();
     const panel = page.locator("aside").filter({ has: page.getByRole("tablist") });
-    await expect(panel.getByText(HELPER_SAID)).toBeVisible();
+    const brief = panel.getByTestId("child-thread-brief");
+    await expect(brief).toContainText("완료");
+    await expect(brief).toContainText(HELPER_SUMMARY);
     await expect(side).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("subagent-tab.png") });
 
     await panel.getByRole("tab", { name: "잠깐 물어보기" }).click();
     await expect(side).toBeVisible();
-    await expect(panel.getByText(HELPER_SAID)).toHaveCount(0);
+    await expect(brief).toHaveCount(0);
 
     await panel.getByRole("tab", { name: "서브에이전트" }).click();
-    await expect(panel.getByText(HELPER_SAID)).toBeVisible();
+    await expect(brief).toContainText(HELPER_SUMMARY);
     await expect(side).toHaveCount(0);
   } finally {
     await server.stop();
@@ -146,6 +148,7 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
       await page.getByRole("button", { name: "다시 열기", exact: true }).click();
       await expect(side).toBeVisible();
       await expect(page.locator('[role="dialog"]')).toHaveCount(2);
+      await expect(page.locator('[aria-label="받아쓰기 취소"]')).toHaveCount(0);
     }
   } finally {
     await server.stop();

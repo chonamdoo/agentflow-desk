@@ -16,6 +16,7 @@ import { AppShell } from "@/components/shell/app-shell";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
 import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
@@ -624,6 +625,45 @@ it("shows the tab picked between the side chat and a subagent", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
   expect(await screen.findByText(helper.title)).toBeTruthy();
   expect(panel()).toBeNull();
+});
+
+it("shows the summary of a subagent that wrote no text", async () => {
+  const { client, parent } = await world(askedChat);
+  const helper = {
+    id: "t-quiet",
+    sessionId: PM,
+    parentThreadId: parent.rootThreadId,
+    parentItemId: "i-quiet",
+    title: "자료 조사 맡은 일",
+    agentType: null,
+    createdAt: day(2),
+  };
+  const task = {
+    sessionId: PM,
+    threadId: parent.rootThreadId,
+    turnId: "turn-quiet",
+    position: 0,
+    item: {
+      id: "i-quiet",
+      kind: "subagent" as const,
+      status: "completed" as const,
+      childThreadId: helper.id,
+      summary: "신청한 사람은 12명이에요.",
+    },
+    createdAt: day(2),
+    updatedAt: day(2),
+  };
+  const read = await client.getSessionSnapshot(PM);
+  useTranscriptsStore.getState().load({
+    ...read,
+    threads: [...read.threads, helper],
+    items: [...read.items, task],
+  });
+  renderWithClient(<ChildThreadPanel sessionId={PM} threadId={helper.id} />, client, {
+    withRouter: true,
+  });
+
+  expect(await screen.findByText("신청한 사람은 12명이에요.")).toBeTruthy();
 });
 
 it("opens a closed side chat again from its note and keeps the factory PM chat open", async () => {
