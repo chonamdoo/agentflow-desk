@@ -11,6 +11,9 @@ import "./focused-deeplink-setup";
 
 const hunk = "@@ -1,1 +1,1 @@\n-const total = 0;\n+const total = 1;\n";
 
+const oneFile = (name: string) =>
+  `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n${hunk}`;
+
 const file = (path: string, change: DiffFile["change"], patch: string): DiffFile => ({
   path,
   change,
@@ -32,6 +35,9 @@ it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
         file("src/total.ts", "modify", hunk),
         file("src/empty.ts", "add", ""),
         file("src/bare.ts", "add", "+export const bare = true;"),
+        file("src/two.ts", "modify", oneFile("a.ts") + oneFile("b.ts")),
+        file("src/blank.ts", "modify", `--- \n+++ \n${hunk}`),
+        file("src/query.sql", "modify", "--- old comment\n+++ new value"),
         file("", "modify", "@@ -1,1 +1,1 @@\n-old unnamed line\n+new unnamed line\n"),
       ],
     }),
@@ -53,14 +59,18 @@ it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
   );
 
   await waitFor(() => expect(card("src/total.ts")).not.toBeNull(), { timeout: 10_000 });
-  await waitFor(() =>
-    expect(
-      card("src/total.ts")?.querySelector("diffs-container")?.shadowRoot?.textContent,
-    ).toContain("src/total.ts"),
-  );
+  const drawn = (path: string) =>
+    card(path)?.querySelector("diffs-container")?.shadowRoot?.textContent;
+  await waitFor(() => expect(drawn("src/total.ts")).toContain("const total = 1;"));
+  expect(drawn("src/total.ts")).toContain("src/total.ts");
+  await waitFor(() => expect(drawn("src/blank.ts")).toContain("src/blank.ts"));
   expect(screen.getByText(/the checkout e2e test fails about 1 in 5 runs/)).toBeTruthy();
   expect(card("src/empty.ts")?.textContent).toContain("src/empty.ts");
   expect(card("src/bare.ts")?.textContent).toContain("+export const bare = true;");
+  expect(card("src/two.ts")?.textContent).toContain("+const total = 1;");
+  expect(card("src/two.ts")?.textContent).not.toContain("+++ b/a.ts");
+  expect(card("src/query.sql")?.textContent).toContain("--- old comment");
+  expect(card("src/query.sql")?.textContent).toContain("+++ new value");
   expect(card("")?.textContent).toContain("-old unnamed line");
   expect(card("")?.textContent).toContain("+new unnamed line");
 });

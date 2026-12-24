@@ -455,8 +455,8 @@ function FilePatch({
     },
     [sessionId, scopeKey, file.path, file.patch],
   );
-  const patch = useMemo(() => drawablePatch(file), [file]);
-  const pickLines = commentable && !file.binary && open && patch !== null;
+  const patch = useMemo(() => (open ? drawablePatch(file) : null), [file, open]);
+  const pickLines = commentable && !file.binary && patch !== null;
   const actions =
     pickLines || onRestore ? (
       <div className="flex items-center gap-1">
