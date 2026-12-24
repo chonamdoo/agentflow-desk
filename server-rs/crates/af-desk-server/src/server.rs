@@ -4459,6 +4459,14 @@ async fn dispatch_in_request_scope(
 
     if !proxy_only
         && state.db.is_some()
+        && parts.method == Method::POST
+        && decoded_path == "/api/af/gc"
+    {
+        state.af_cli_probe.refresh().await;
+    }
+
+    if !proxy_only
+        && state.db.is_some()
         && let Some(resp) = capability::gate(
             &parts.method,
             &decoded_path,
