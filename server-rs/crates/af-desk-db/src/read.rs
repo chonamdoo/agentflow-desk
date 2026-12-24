@@ -17,12 +17,13 @@ use crate::models::{
     AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
+    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
+use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
     DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
     read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
@@ -768,26 +769,13 @@ impl DeskDb {
 
     pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, role, project_id FROM sessions
-                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
             let mut orchestrator = None;
             let mut pms = BTreeMap::new();
-            for row in rows {
-                let (id, role, project_id) = row?;
-                if role == "orchestrator" {
-                    orchestrator = Some(id);
-                } else if let Some(pid) = project_id {
-                    pms.insert(pid, id);
+            for session in open_role_sessions_newest_first(conn)? {
+                if session.role == "orchestrator" {
+                    orchestrator.get_or_insert(session.id);
+                } else if let Some(project_id) = session.project_id {
+                    pms.entry(project_id).or_insert(session.id);
                 }
             }
             Ok((orchestrator, pms))
@@ -884,6 +872,23 @@ impl DeskDb {
 
     pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
         self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> Result<SessionDetail, DbError> {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            Ok(SessionDetail {
+                session,
+                threads: list_threads_on_conn(&read, session_id)?,
+                turns: list_turns_on_conn(&read, session_id)?,
+                items: list_items_on_conn(&read, session_id)?,
+                queued_messages: crate::write_sessions::load_queued_messages_on_conn(
+                    &read, session_id,
+                )?,
+            })
+        })
     }
 
     pub fn session_snapshot(
@@ -1977,7 +1982,11 @@ impl DeskDb {
 
             finalize_summary(&mut totals, total_sessions.len());
             let by_day = map_session_buckets(day_map, None);
-            let by_provider = map_session_buckets(provider_map, None);
+            let provider_names: HashMap<String, String> = provider_map
+                .keys()
+                .map(|id| (id.clone(), usage_provider_label(id).to_string()))
+                .collect();
+            let by_provider = map_session_buckets(provider_map, Some(&provider_names));
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -4862,7 +4871,7 @@ fn usage_provider_label(provider: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
-        "agy" => "AGY",
+        "agy" => "Antigravity",
         _ => provider,
     }
 }

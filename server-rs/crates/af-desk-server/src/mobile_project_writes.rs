@@ -51,13 +51,14 @@ pub(crate) enum WriteCheck {
     },
 }
 
-const FIXED_PATH_WORDS: [&str; 30] = [
+const FIXED_PATH_WORDS: [&str; 31] = [
     "backups",
     "board",
     "clone",
     "config-schema",
     "create-options",
     "draft",
+    "empty",
     "estop",
     "events",
     "export",
@@ -93,7 +94,7 @@ enum Item {
     Automation,
     AutomationRun,
     BotOwned(BotOwned),
-    InboxItem,
+    Inbox,
     Ticket,
     ToolApproval,
 }
@@ -123,7 +124,7 @@ impl NamedItem {
                 format!("No automation run {id}"),
             ),
             ["automations", "triage", id, ..] => Self::new(
-                Item::InboxItem,
+                Item::Inbox,
                 id,
                 "inbox_not_found",
                 format!("No inbox item {id}"),
@@ -244,7 +245,7 @@ impl WriteScope<'_> {
                 let ticket = db.load_bot_action_ticket(id)?;
                 return self.bot_item(ticket.map(|ticket| ticket.bot_id));
             }
-            Item::InboxItem => found(db.get_inbox_item(id))?
+            Item::Inbox => found(db.get_inbox_item(id))?
                 .map(|row| inbox_item_in_scope(db, aliases, scope, &row))
                 .transpose()?,
             Item::ToolApproval => db
@@ -486,7 +487,7 @@ mod tests {
             ),
             (
                 "/api/automations/triage/i1/accept",
-                Some((Item::InboxItem, "i1")),
+                Some((Item::Inbox, "i1")),
             ),
             (
                 "/api/tool-approvals/t1/decision",
