@@ -7019,6 +7019,8 @@ pub(crate) async fn persist_usage_snapshot(
                     (reported_cost_usd, _) => (reported_cost_usd, None),
                 };
             let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
+            let usage_turn_kind =
+                crate::completion_checks::usage_origin_for_turn_on_conn(tx, &session_id, &turn_id);
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -7037,7 +7039,7 @@ pub(crate) async fn persist_usage_snapshot(
                 reasoning_tokens: snapshot.reasoning_tokens,
                 reported_cost_usd,
                 ts: None,
-                turn_kind: None,
+                turn_kind: usage_turn_kind,
                 api_request_count: snapshot.api_request_count(),
                 last_context_tokens: snapshot.last_context_tokens(),
                 cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
@@ -9068,6 +9070,17 @@ pub fn spawn_session_turn_with_provenance(
             is_queued_recovery,
             turn_wake,
         } = params;
+        let mut auto_turn_end = crate::completion_checks::AutoTurnEndGuard::for_turn(
+            crate::completion_checks::CheckEnv {
+                db: Arc::clone(&db),
+                state: Arc::clone(&state),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+            },
+            &session.id,
+            &thread_id,
+            &turn_id,
+        );
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
             session_id: session.id.clone(),
@@ -9082,23 +9095,36 @@ pub fn spawn_session_turn_with_provenance(
                 slot_guard.leave_to_next_turn();
                 return;
             }
-            let sid = session.id.clone();
-            let tid = thread_id.clone();
-            let trid = turn_id.clone();
-            let started = run_db(&db, move |d| {
-                let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
-                crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
-                Ok(started)
-            })
+            let cc_decision = crate::completion_checks::before_auto_turn_start(
+                &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
+            )
             .await;
-            if started.is_ok() {
-                state.take_queued_turn_wake(&session.id, &turn_id);
-            }
-            if !started.unwrap_or(false) {
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::Denied {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
+            }
+            if cc_decision == crate::completion_checks::AutoTurnStartDecision::NotAutoTurn {
+                let sid = session.id.clone();
+                let tid = thread_id.clone();
+                let trid = turn_id.clone();
+                let started = run_db(&db, move |d| {
+                    let started = d.start_queued_session_turn(&sid, &tid, &trid)?;
+                    crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                    Ok(started)
+                })
+                .await;
+                if started.is_ok() {
+                    state.take_queued_turn_wake(&session.id, &turn_id);
+                }
+                if !started.unwrap_or(false) {
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
+                    return;
+                }
             }
             let sid_refresh = session.id.clone();
             if let Ok(fresh) = run_db(&db, move |d| d.get_session(&sid_refresh)).await {
@@ -9138,13 +9164,14 @@ pub fn spawn_session_turn_with_provenance(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if Box::pin(route_session_bot_mention(
-            &bot_runtime,
-            &turn,
-            provenance,
-            &mut cancel_rx,
-        ))
-        .await
+        if !auto_turn_end.is_auto_turn()
+            && Box::pin(route_session_bot_mention(
+                &bot_runtime,
+                &turn,
+                provenance,
+                &mut cancel_rx,
+            ))
+            .await
         {
             return;
         }
@@ -9388,6 +9415,18 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
         )
         .await;
+        let completion_check_start_fp = crate::completion_checks::on_turn_start(
+            &db,
+            &state,
+            &data_dir,
+            &session,
+            Path::new(&preferred_cwd),
+        )
+        .await;
+        auto_turn_end.record_start(
+            Path::new(&preferred_cwd),
+            completion_check_start_fp.as_ref(),
+        );
         let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
         {
             Ok(cli) => {
@@ -10181,10 +10220,11 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         };
-        let headroom_confirmed = crate::provider_headroom::session_has_headroom_selection_confirmed(
-            session.start_meta.as_ref(),
-        );
-        if !headroom_confirmed && let Some(ref fallback_session) = active_claude_auto_fallback {
+        let selection_pinned = auto_turn_end.is_auto_turn()
+            || crate::provider_headroom::session_has_headroom_selection_confirmed(
+                session.start_meta.as_ref(),
+            );
+        if !selection_pinned && let Some(ref fallback_session) = active_claude_auto_fallback {
             let fallback_base = crate::approved_recall::memory_free_fallback_base(
                 &active_transport,
                 first_launch_prompt.is_some(),
@@ -10297,7 +10337,7 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if !headroom_confirmed
+            if !selection_pinned
                 && should_retry_session_not_found(
                     &ev_snapshot,
                     err.code,
@@ -10489,8 +10529,7 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !headroom_confirmed && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry
-        {
+        if !selection_pinned && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -10801,7 +10840,7 @@ pub fn spawn_session_turn_with_provenance(
                     (switched.origin, switched.origin_reset),
                 )
             };
-            if headroom_confirmed {
+            if selection_pinned {
                 let (sid, prov, acct, rst, sc) = (
                     session.id.clone(),
                     provider.id().to_string(),
@@ -11263,6 +11302,21 @@ pub fn spawn_session_turn_with_provenance(
                             Some(&turn_id),
                         )
                         .await;
+                            crate::completion_checks::on_turn_completed(
+                                crate::completion_checks::TurnCompletedContext {
+                                    db: &db,
+                                    state: &state,
+                                    realtime: &realtime,
+                                    data_dir: &data_dir,
+                                    session: &session,
+                                    thread_id: &thread_id,
+                                    turn_id: &turn_id,
+                                    provenance,
+                                    cwd: Path::new(&preferred_cwd),
+                                    start_fingerprint: completion_check_start_fp,
+                                },
+                            )
+                            .await;
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),
@@ -11475,7 +11529,7 @@ pub fn spawn_session_turn_with_provenance(
                 let has_limit_resume = final_error_code == USAGE_LIMIT_CODE;
                 let limit_resume = has_limit_resume.then(|| PendingLimitResume {
                     data_dir: data_dir.clone(),
-                    is_excluded: headroom_confirmed || is_compacted_turn(&session, &prompt),
+                    is_excluded: selection_pinned || is_compacted_turn(&session, &prompt),
                     resets_at: limit_failover_terminal
                         .as_ref()
                         .and_then(|(_, _, reset)| reset.clone())

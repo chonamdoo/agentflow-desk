@@ -93,6 +93,7 @@ dependencies = [
  "af-journey-runner",
  "af-policy",
  "af-protocol",
+ "af-qa-node",
  "af-redact",
  "af-review-gate",
  "af-skill-bundle",

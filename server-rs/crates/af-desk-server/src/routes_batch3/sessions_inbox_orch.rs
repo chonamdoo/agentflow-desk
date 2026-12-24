@@ -1342,6 +1342,7 @@ async fn dispatch_session_turn_action_locked(
             }
         }
         sync_db_events_and_notify(env.db, env.realtime).await;
+        crate::completion_checks::abort_running_checks_if_stopped(env.db, env.state).await;
         if action == "compact" && stopped_a_turn {
             crate::session_runner::drain_next_queued_turn(
                 env.db,
@@ -3870,6 +3871,10 @@ pub async fn handle(
                         return Some(db_error_response(err, &b1));
                     }
                 };
+                if archive {
+                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state)
+                        .await;
+                }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
                     ArchivedWorktree::Skipped { reason, message } => {
