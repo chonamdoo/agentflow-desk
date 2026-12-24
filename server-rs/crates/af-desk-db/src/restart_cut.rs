@@ -7,17 +7,25 @@ pub(crate) const CUT_BY_RESTART_SQL: &str = "(NOT EXISTS (\
          WHERE turns.session_id = sessions.id \
            AND (turns.status IN ('running', 'starting') \
                 OR (turns.status = 'queued' AND turns.kind = 'resume_recovery'))) \
-     AND COALESCE((\
-         SELECT CASE WHEN json_valid(turns.error) THEN json_extract(turns.error, '$.code') END \
-         FROM turns \
-         WHERE turns.session_id = sessions.id AND turns.status != 'queued' \
+     AND EXISTS (\
+         SELECT 1 FROM turns AS cut \
+         WHERE cut.session_id = sessions.id \
+           AND CASE WHEN json_valid(cut.error) THEN json_extract(cut.error, '$.code') END = 'server_restarted' \
            AND NOT EXISTS (\
-               SELECT 1 FROM items \
-               WHERE items.session_id = turns.session_id \
-                 AND items.thread_id = turns.thread_id \
-                 AND items.turn_id = turns.id \
-                 AND items.kind = 'user_message' AND items.status = 'cancelled') \
-         ORDER BY turns.completed_at DESC, turns.rowid DESC LIMIT 1), '') = 'server_restarted')";
+               SELECT 1 FROM turns AS later \
+               WHERE later.session_id = cut.session_id AND later.status != 'queued' \
+                 AND COALESCE(CASE WHEN json_valid(later.error) THEN json_extract(later.error, '$.code') END, '') != 'server_restarted' \
+                 AND (later.started_at >= cut.completed_at \
+                      OR EXISTS (\
+                          SELECT 1 FROM items \
+                          WHERE items.session_id = later.session_id AND items.thread_id = later.thread_id \
+                            AND items.turn_id = later.id AND items.kind = 'user_message' \
+                            AND items.updated_at >= cut.completed_at)) \
+                 AND NOT EXISTS (\
+                     SELECT 1 FROM items \
+                     WHERE items.session_id = later.session_id AND items.thread_id = later.thread_id \
+                       AND items.turn_id = later.id AND items.kind = 'user_message' \
+                       AND items.status = 'cancelled'))))";
 
 impl DeskDb {
     pub fn session_cut_by_restart(&self, session_id: &str) -> Result<bool, DbError> {
@@ -112,5 +120,36 @@ mod tests {
 
         send(&db, &sid, "messages");
         assert!(!db.session_cut_by_restart(&sid).expect("cut"));
+
+        for drained in [false, true] {
+            let (db, sid) = chat();
+            send(&db, &sid, "messages");
+            db.append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({"text": "from the manager"}),
+                TurnOrigin::Host,
+            )
+            .expect("queue a message the user did not send");
+            restart(&db);
+            if drained {
+                let (thread_id, turn_id, ..) = db
+                    .next_queued_session_turn_with_attachments(&sid)
+                    .expect("queue")
+                    .expect("waiting turn");
+                assert!(
+                    db.start_queued_session_turn(&sid, &thread_id, &turn_id)
+                        .expect("start waiting turn")
+                );
+            }
+            db.append_session_turn_message(&sid, "interrupt", &json!({}), TurnOrigin::Owner)
+                .expect("stop");
+
+            assert_eq!(
+                db.session_cut_by_restart(&sid).expect("cut"),
+                !drained,
+                "drained: {drained}"
+            );
+        }
     }
 }

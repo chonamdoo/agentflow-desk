@@ -2,20 +2,25 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use af_desk_db::UsageInitiatorKind;
-use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_server::features::af_cli::attach_plan::exec_args_has_non_interactive_permission;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::SupportedProvider;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
+#[path = "common/codemode.rs"]
+pub mod codemode;
 mod fourth_provider;
 
 use fourth_provider::{Install, call};
 
 const NEW: SupportedProvider = SupportedProvider::Synthetic;
+const RESTART_NOTICE: &str = "The server stopped before the previous turn finished.";
 
 #[tokio::test]
 async fn a_fourth_provider_goes_from_registration_to_its_first_answer() {
@@ -71,57 +76,189 @@ async fn a_removed_fourth_provider_stays_refused_after_a_restart() {
     let _ = fs::remove_dir_all(&install.root);
 }
 
-#[tokio::test]
-async fn a_fourth_provider_chat_cut_by_a_restart_is_resumed_with_the_check_first_notice() {
-    let install = Install::existing_before_the_provider_was_registered(NEW, "cut");
-    install.boot().await.shutdown().await;
-    let db = install.open_db();
-    let (session, _) = db
-        .create_session(
-            &json!({"provider": NEW.id(), "cwd": install.root.join("repo").display().to_string()}),
-            UsageInitiatorKind::Unknown,
-        )
-        .expect("create session");
-    db.append_session_turn_message(
-        &session.id,
-        "messages",
-        &json!({"text": "send the report"}),
-        TurnOrigin::Owner,
-    )
-    .expect("turn left running");
-    drop(db);
-
-    let srv = install.boot().await;
-    let (_, resumable) = call(
-        srv.port(),
-        Method::GET,
-        "/api/sessions/resumable",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(resumable["sessions"][0]["id"], session.id, "{resumable}");
-    let (status, body) = call(
-        srv.port(),
-        Method::POST,
-        &format!("/api/sessions/{}/resume-recovery", session.id),
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(install.root.join("argv").exists()
-        && install.turn_args().iter().any(|arg| {
-            arg.contains("The server stopped before the previous turn finished.")
-                && arg.contains("Last request:\nsend the report")
-        }))
-    {
-        assert!(tokio::time::Instant::now() < deadline, "no resumed turn");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+fn collect_text(value: &Value, found: &mut String) {
+    match value {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(inner @ (Value::Object(_) | Value::Array(_))) => collect_text(&inner, found),
+            _ => {
+                found.push_str(text);
+                found.push('\n');
+            }
+        },
+        Value::Array(items) => items.iter().for_each(|item| collect_text(item, found)),
+        Value::Object(map) => map.values().for_each(|item| collect_text(item, found)),
+        _ => {}
     }
+}
 
-    srv.shutdown().await;
-    let _ = fs::remove_dir_all(&install.root);
+fn install_recording_cli_that_can_hang(root: &Path) -> PathBuf {
+    let recorder = root.join("recorder");
+    fs::copy(env!("CARGO_BIN_EXE_fake_provider"), &recorder).expect("copy fake provider");
+    fs::write(
+        recorder.with_extension("json"),
+        json!({
+            "provider": "probe",
+            "record": root.join("record.json"),
+            "responses": codemode::agy_measured_acp_responses()
+        })
+        .to_string(),
+    )
+    .expect("configure fake provider");
+    let cli = root.join("cli");
+    fs::write(
+        &cli,
+        format!(
+            r#"#!/bin/sh
+if [ -e "{root}/hang" ]; then
+  case " $* " in
+    *" -p "*|*" exec "*|*" acp "*) printf '%s\n' "$$" >> "{root}/hung"; exec /bin/sleep 120 ;;
+  esac
+fi
+exec "{root}/recorder" "$@"
+"#,
+            root = root.display()
+        ),
+    )
+    .expect("write cli");
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
+    cli
+}
+
+async fn boot_process(root: &Path, cli: &Path) -> codemode::ChildServer {
+    let home = root.join("home");
+    codemode::spawn_server_subprocess(
+        root,
+        Some(cli),
+        &[("HOME", home.to_str()), ("PATH", Some("/usr/bin:/bin"))],
+    )
+    .await
+}
+
+async fn request(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    codemode::http_req_with_bearer(port, method, path, codemode::TEST_TOKEN, body)
+        .await
+        .expect("request")
+}
+
+async fn start_chat(port: u16, root: &Path, provider: &str, text: &str) -> String {
+    let (status, created) = request(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": provider,
+            "input": { "text": text },
+            "cwd": root.join("repo").display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
+    created["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string()
+}
+
+async fn snapshot(port: u16, sid: &str) -> Value {
+    let path = format!("/api/sessions/{sid}/snapshot");
+    request(port, Method::GET, &path, None).await.1
+}
+
+async fn times_listed(port: u16, sid: &str) -> usize {
+    let (_, resumable) = request(port, Method::GET, "/api/sessions/resumable", None).await;
+    resumable["sessions"]
+        .as_array()
+        .expect("resumable sessions")
+        .iter()
+        .filter(|row| row["id"] == sid)
+        .count()
+}
+
+#[tokio::test]
+async fn a_chat_cut_by_a_restart_is_listed_once_and_resumed_with_the_notice_on_every_provider() {
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        let root = codemode::unique_temp_dir("restart-cut");
+        for dir in ["repo", "home", "data"] {
+            fs::create_dir_all(root.join(dir)).expect("case dir");
+        }
+        fs::write(
+            root.join("data/settings.json"),
+            json!({"providers": {"allowlist": [
+                {"provider": id, "model": "default", "account": "default"}
+            ]}})
+            .to_string(),
+        )
+        .expect("write settings");
+        let cli = install_recording_cli_that_can_hang(&root);
+        fs::write(root.join("hang"), "").expect("hang marker");
+
+        let server = boot_process(&root, &cli).await;
+        let sid = start_chat(server.port, &root, id, "send the report").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !root.join("hung").exists() {
+            assert!(tokio::time::Instant::now() < deadline, "{id}: no turn");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(server);
+        for pid in fs::read_to_string(root.join("hung")).expect("pids").lines() {
+            let _ = Command::new("kill")
+                .args(["-9", pid])
+                .stderr(Stdio::null())
+                .status();
+        }
+        fs::remove_file(root.join("hang")).expect("stop hanging");
+
+        let server = boot_process(&root, &cli).await;
+        assert_eq!(times_listed(server.port, &sid).await, 1, "{id}");
+        let other = start_chat(server.port, &root, id, "another chat").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while snapshot(server.port, &other).await["session"]["status"] != "idle" {
+            assert!(tokio::time::Instant::now() < deadline, "{id}: still busy");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let turns = snapshot(server.port, &sid).await["turns"].clone();
+        assert_eq!(turns.as_array().map(Vec::len), Some(1), "{id}: {turns}");
+
+        let path = format!("/api/sessions/{sid}/resume-recovery");
+        let (status, body) = request(server.port, Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let delivered = loop {
+            let mut found = String::new();
+            if let Ok(raw) = fs::read_to_string(root.join("record.json")) {
+                collect_text(&serde_json::from_str(&raw).expect("record"), &mut found);
+            }
+            if found.contains(RESTART_NOTICE) {
+                break found;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{id}: {found}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(
+            delivered.matches(RESTART_NOTICE).count(),
+            1,
+            "{id}: {delivered}"
+        );
+        assert_eq!(
+            delivered.matches("send the report").count(),
+            1,
+            "{id}: {delivered}"
+        );
+        assert!(
+            delivered.contains("Last request:\nsend the report"),
+            "{id}: {delivered}"
+        );
+        assert_eq!(times_listed(server.port, &sid).await, 0, "{id}");
+
+        drop(server);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[test]

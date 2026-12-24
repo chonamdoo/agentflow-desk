@@ -3474,9 +3474,6 @@ enum ServerEnd {
     Terminated,
 }
 
-const RESTART_CASES: [(ServerEnd, bool); 2] =
-    [(ServerEnd::Killed, false), (ServerEnd::Terminated, true)];
-
 struct CutChat {
     root: PathBuf,
     server: ChildServer,
@@ -3668,46 +3665,6 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
         fs::read_to_string(self.root.join("calls").join(next.to_string())).expect("resume input")
     }
 
-    async fn snapshot(&self) -> Value {
-        let (st, snap) = http_req(
-            self.server.port,
-            Method::GET,
-            &format!("/api/sessions/{}/snapshot", self.sid),
-            None,
-        )
-        .await
-        .expect("snapshot");
-        assert_eq!(st, StatusCode::OK);
-        snap
-    }
-
-    async fn turns(&self) -> usize {
-        self.snapshot().await["turns"]
-            .as_array()
-            .expect("turns")
-            .len()
-    }
-
-    async fn finish_a_turn_in_another_chat(&self) {
-        let cut = self.snapshot().await;
-        let (st, created) = http_req(
-            self.server.port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "projectId": cut["session"]["projectId"],
-                "provider": "claude",
-                "input": { "text": "3210 다른 대화" },
-                "cwd": self.root.join("repo").display().to_string()
-            })),
-        )
-        .await
-        .expect("create another session");
-        assert_eq!(st, StatusCode::CREATED, "{created}");
-        let other = created["sessionId"].as_str().expect("other sid");
-        wait_for_session_idle(self.server.port, other, 1).await;
-    }
-
     fn finish(self) {
         drop(self.server);
         let _ = fs::remove_dir_all(&self.root);
@@ -3715,45 +3672,14 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
 }
 
 #[tokio::test]
-async fn server_restart_lists_the_cut_chat_once() {
-    for (end, after_a_finished_turn) in RESTART_CASES {
-        let mut chat = CutChat::start(after_a_finished_turn, false).await;
-        let (calls, turns) = (chat.calls(), chat.turns().await);
-        chat.restart(end).await;
-
-        assert_eq!(chat.listed().await, 1, "{end:?}");
-        chat.finish_a_turn_in_another_chat().await;
-        assert_eq!(chat.calls(), calls + 1, "{end:?}");
-        assert_eq!(chat.turns().await, turns, "{end:?}");
-        chat.resume(2 + usize::from(after_a_finished_turn)).await;
-        assert_eq!(chat.listed().await, 0, "{end:?}");
-        chat.finish();
-    }
-}
-
-#[tokio::test]
-async fn resume_after_server_restart_does_not_send_the_bare_request_again() {
-    for (end, after_a_finished_turn) in RESTART_CASES {
-        let mut chat = CutChat::start(after_a_finished_turn, false).await;
-        chat.restart(end).await;
-        let resumed = chat.resume(2 + usize::from(after_a_finished_turn)).await;
-
-        assert_ne!(resumed, chat.cut_input, "{end:?}");
-        assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
-        assert!(resumed.contains("Last request:"), "{resumed}");
-        assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
-        chat.finish();
-    }
-}
-
-#[tokio::test]
 async fn a_chat_cut_twice_carries_the_notice_once() {
-    let mut chat = CutChat::start(false, false).await;
-    chat.restart(ServerEnd::Killed).await;
+    let mut chat = CutChat::start(true, false).await;
+    chat.restart(ServerEnd::Terminated).await;
+    assert_eq!(chat.listed().await, 1);
     fs::write(chat.root.join("hang"), RESTART_NOTICE).expect("hang marker");
     chat.post("resume-recovery", json!({})).await;
     chat.restart(ServerEnd::Killed).await;
-    let resumed = chat.resume(3).await;
+    let resumed = chat.resume(4).await;
 
     assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
     assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
