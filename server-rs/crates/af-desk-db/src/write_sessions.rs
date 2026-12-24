@@ -1430,6 +1430,9 @@ impl DeskDb {
                     params![sid, now],
                 )?;
                 item["input"] = json!({"text":"","attachments":[],"origin":"owner"});
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove(crate::material_refs::MATERIAL_REF_KEY);
+                }
                 item["status"] = json!("cancelled");
                 record_turn_dequeue(tx, sid, turn_id, "deleted")?;
                 clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
@@ -3860,6 +3863,10 @@ impl DeskDb {
                 if !exclude_memory_ids.is_empty() {
                     item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
                 }
+                if let Some(material) = crate::material_refs::MaterialRef::from_payload(&payload)? {
+                    item_json[crate::material_refs::MATERIAL_REF_KEY] =
+                        serde_json::to_value(&material)?;
+                }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {
@@ -5342,10 +5349,14 @@ impl DeskDb {
                 if let (Ok(existing_val), Some(merged_obj)) = (
                     serde_json::from_str::<Value>(&existing_raw),
                     merged.as_object_mut(),
-                ) && !merged_obj.contains_key("attachments")
-                    && let Some(existing_att) = existing_val.get("attachments")
-                {
-                    merged_obj.insert("attachments".to_string(), existing_att.clone());
+                ) {
+                    for key in ["attachments", crate::material_refs::MATERIAL_REF_KEY] {
+                        if let Some(kept) = existing_val.get(key) {
+                            merged_obj
+                                .entry(key)
+                                .or_insert_with(|| kept.clone());
+                        }
+                    }
                 }
                 let input_json = serde_json::to_string(&merged)?;
                 tx.execute(
