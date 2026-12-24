@@ -335,7 +335,6 @@ class ShellNavigationTest {
             AppDestination.BotThread("a"),
             AppDestination.RoomThread("a"),
             AppDestination.QaDetail("a", "b"),
-            AppDestination.StopHandoff("a"),
         )
         fun stack() = mutableListOf<NavKey>(AppDestination.Projects(), *bound.toTypedArray(), AppDestination.Settings())
         for (next in listOf(second, null, first.copy(pairedAtEpochMs = 3))) {

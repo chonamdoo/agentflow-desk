@@ -247,6 +247,37 @@ async fn probe_hidden_folder(port: u16, repo: &Path) {
     );
 }
 
+async fn probe_lost_settings_folder(port: u16, home: &Path) {
+    let folder = home.join(".codex");
+    let _ = fs::remove_dir_all(&folder);
+    std::os::unix::fs::symlink(&folder, &folder).expect("self link");
+    for (endpoint, refusal) in [
+        (
+            "/api/agent-config/file",
+            "Credential or daemon state files cannot be modified",
+        ),
+        (
+            "/api/files",
+            "Writing protected or credential files is not allowed",
+        ),
+    ] {
+        let (status, written) = call(
+            port,
+            Method::PUT,
+            endpoint,
+            Some(json!({ "root": "codex", "path": "notes.md", "content": "lost" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{endpoint}: {written}");
+        let written: Value = serde_json::from_str(&written).expect("error json");
+        assert_eq!(
+            (&written["error"]["code"], &written["error"]["message"]),
+            (&json!("forbidden_file"), &json!(refusal)),
+            "{endpoint}"
+        );
+    }
+}
+
 async fn probe_spelled_folders(port: u16, home: &Path, root: &Path) {
     let home = fs::canonicalize(home).expect("canonicalize home");
     let root = fs::canonicalize(root).expect("canonicalize root");
@@ -418,6 +449,7 @@ async fn probe_running_server(root: &Path) {
     probe_linked_login_folder(port, &home, root).await;
     #[cfg(target_os = "macos")]
     probe_hidden_folder(port, &repo).await;
+    probe_lost_settings_folder(port, &home).await;
     server.shutdown().await;
 }
 
@@ -1058,6 +1090,7 @@ async fn run_session_in(
     port: u16,
     root: &Path,
     provider: &str,
+    project_id: Option<&str>,
     autonomy: Option<&str>,
     cwd: &Path,
 ) -> (Vec<PathBuf>, Value) {
@@ -1070,6 +1103,7 @@ async fn run_session_in(
         Some(json!({
             "provider": provider,
             "role": "worker",
+            "projectId": project_id,
             "autonomy": autonomy,
             "text": "home folder",
             "cwd": cwd
@@ -1116,7 +1150,7 @@ async fn probe_home_sessions(root: &Path) {
     for supported in SupportedProvider::ALL {
         let provider = supported.id();
         for cwd in &home_folders {
-            let (runs, _) = run_session_in(port, root, provider, None, cwd).await;
+            let (runs, _) = run_session_in(port, root, provider, None, None, cwd).await;
             assert!(
                 !runs.is_empty()
                     && runs
@@ -1126,13 +1160,13 @@ async fn probe_home_sessions(root: &Path) {
                 cwd.display()
             );
         }
-        let (runs, error) = run_session_in(port, root, provider, None, &repo).await;
+        let (runs, error) = run_session_in(port, root, provider, None, None, &repo).await;
         assert!(
             !runs.is_empty() && runs.iter().all(|run| *run == repo),
             "{provider}: {runs:?} {error}"
         );
         let linked = links.join("repo-again");
-        let (runs, error) = run_session_in(port, root, provider, None, &linked).await;
+        let (runs, error) = run_session_in(port, root, provider, None, None, &linked).await;
         assert!(
             runs.iter().all(|run| *run == repo),
             "{provider}: {runs:?} {error}"
@@ -1143,10 +1177,41 @@ async fn probe_home_sessions(root: &Path) {
         #[cfg(target_os = "macos")]
         if supported.descriptor().capabilities.read_only == ReadOnlySupport::Native {
             let hidden = spelled_by_inode(&repo);
-            let (runs, error) =
-                run_session_in(port, root, provider, Some("read_only"), &hidden).await;
-            assert!(runs.is_empty(), "{provider}: {runs:?}");
-            assert_eq!(error["code"], "invalid_session_cwd", "{provider}: {error}");
+            let id = format!("hidden-{provider}");
+            let (status, project) = call(
+                port,
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "id": id, "name": id, "path": hidden })),
+            )
+            .await;
+            assert!(status.is_success(), "{project}");
+            let project: Value = serde_json::from_str(&project).expect("project json");
+            let project_id = project["project"]["id"].as_str().expect("project id");
+            for (project_id, cwd) in [
+                (None, hidden.as_path()),
+                (Some(project_id), hidden.as_path()),
+                (Some(project_id), Path::new(".")),
+            ] {
+                let (runs, error) =
+                    run_session_in(port, root, provider, project_id, Some("read_only"), cwd).await;
+                assert!(runs.is_empty(), "{provider} {project_id:?}: {runs:?}");
+                assert_eq!(
+                    error["code"], "invalid_session_cwd",
+                    "{provider} {project_id:?}: {error}"
+                );
+                let advice = if project_id.is_some() {
+                    "다시 추가"
+                } else {
+                    "다시 골라"
+                };
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(advice)),
+                    "{provider} {project_id:?}: {error}"
+                );
+            }
         }
     }
     assert_eq!(
@@ -1154,7 +1219,124 @@ async fn probe_home_sessions(root: &Path) {
         [("claude", json!("claude_isolation_path_rejected"))]
     );
     probe_spelled_folders(port, &home, root).await;
+    probe_pm_history(port, root).await;
     server.shutdown().await;
+}
+
+async fn settled_turns(port: u16, session_id: &str, count: usize) -> Vec<Value> {
+    let path = format!("/api/sessions/{session_id}/snapshot");
+    for _ in 0..400 {
+        let (status, snapshot) = call(port, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let snapshot: Value = serde_json::from_str(&snapshot).expect("snapshot json");
+        if let Some(turns) = snapshot["turns"].as_array()
+            && turns.len() >= count
+            && turns
+                .iter()
+                .all(|turn| matches!(turn["status"].as_str(), Some("completed" | "failed")))
+        {
+            return turns.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("turn {count} stayed open in {session_id}");
+}
+
+async fn say(port: u16, session_id: &str, seen: usize) -> Vec<Value> {
+    let (status, sent) = call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{session_id}/messages"),
+        Some(json!({ "text": "again" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    settled_turns(port, session_id, seen + 1).await
+}
+
+async fn probe_pm_history(port: u16, root: &Path) {
+    for supported in SupportedProvider::ALL {
+        let provider = supported.id();
+        let folder = root.join(format!("pm-folder-{provider}"));
+        let link = root.join(format!("pm-link-{provider}"));
+        fs::create_dir_all(&folder).expect("mkdir pm folder");
+        std::os::unix::fs::symlink(&folder, &link).expect("symlink");
+        let id = format!("pm-history-{provider}");
+        let (status, project) = call(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "id": id, "name": id, "path": link })),
+        )
+        .await;
+        assert!(status.is_success(), "{project}");
+        let needs_sandbox = matches!(
+            supported.descriptor().capabilities.read_only,
+            ReadOnlySupport::Locked(_)
+        );
+        if needs_sandbox {
+            let (status, saved) = call(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {saved}");
+        }
+        let (status, created) = call(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": id, "provider": provider, "role": "pm", "text": "plan" })),
+        )
+        .await;
+        if needs_sandbox && !cfg!(target_os = "macos") {
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{provider}: {created}"
+            );
+            continue;
+        }
+        assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
+        let created: Value = serde_json::from_str(&created).expect("session json");
+        let session_id = created["session"]["id"].as_str().expect("session id");
+        let mut turns = settled_turns(port, session_id, 1).await;
+        fs::remove_dir_all(&folder).expect("remove the link target");
+        turns = say(port, session_id, turns.len()).await;
+        fs::remove_file(&link).expect("remove the link");
+        turns = say(port, session_id, turns.len()).await;
+        assert!(
+            turns
+                .iter()
+                .all(|turn| turn["error"]["code"] != "invalid_session_cwd"),
+            "{provider}: {turns:?}"
+        );
+        std::os::unix::fs::symlink(&link, &link).expect("self link");
+        let after = say(port, session_id, turns.len()).await;
+        let refused = &after[after.len() - 1]["error"];
+        assert_eq!(
+            refused["code"], "invalid_session_cwd",
+            "{provider}: {after:?}"
+        );
+        assert!(
+            refused["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("다시 추가")),
+            "{provider}: {refused}"
+        );
+        let history = |list: &[Value]| {
+            list.iter()
+                .map(|turn| (turn["id"].clone(), turn["status"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            history(&after[..turns.len()]),
+            history(&turns),
+            "{provider}"
+        );
+    }
 }
 
 #[test]

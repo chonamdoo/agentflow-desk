@@ -7,13 +7,21 @@ SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 SERVER_CRATE="server-rs/crates/$SERVER_PKG"
 MERGED_BIN="all"
-MERGED_FILE="$SERVER_CRATE/tests/suite/$MERGED_BIN.rs"
 NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
 FALLBACK_CPUS=4
 COUNT_PATTERN='^[1-9][0-9]*$'
 HASH_PATTERN='^[0-9a-f]{40}$'
+MEMORY_DISK_NAME="afm"
+MEMORY_DISK_DIR=/var/tmp
+MEMORY_DISK_MIN_GB=5
+MEMORY_DISK_MAX_GB=6
+MEMORY_DISK_DEVICE_PATTERN='^/dev/disk[0-9]+$'
+VOLUMES_DIR=/Volumes
+MEMORY_VOLUME_PATTERN='^/dev/disk[0-9]+s[0-9]+$'
+GIT_SHIM=/usr/bin/git
+XCRUN_BIN=/usr/bin/xcrun
 NEXTEST_EXTRA_TESTS=(
   "af-protocol lib feature_discovery::tests::ts_gen_declarations_emit_expected_types"
 )
@@ -78,7 +86,8 @@ signal_groups() {
 cleanup() {
   local waited=0 limit="${SERVER_TESTS_STOP_SECONDS:-30}" job group
   local -a groups=()
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
+  echo > /dev/null
   for group in $(jobs -p); do
     groups+=("$group")
   done
@@ -95,14 +104,132 @@ cleanup() {
     sleep 0.2
     waited=$((waited + 1))
   done
+  drop_memory_disk
   rm -rf "$WORK_DIR"
 }
 
+drop_memory_disk() {
+  if [ -n "$MEMORY_DISK" ]; then
+    hdiutil detach "$MEMORY_DISK" -force > /dev/null 2>&1 \
+      || echo "경고: 메모리 디스크를 떼지 못했습니다. 직접 떼려면: hdiutil detach $MEMORY_DISK -force" >&2 \
+      || true
+    MEMORY_DISK=""
+  fi
+  [ -z "$MEMORY_POINT" ] || rmdir "$MEMORY_POINT" 2>/dev/null || true
+  [ -z "$MEMORY_ROOT" ] || rmdir "$MEMORY_ROOT" 2>/dev/null || true
+  MEMORY_POINT=""
+}
+
+mounted_device() {
+  mount | awk -v want="$1" '
+    { point = $0; sub(/^[^ ]+ on /, "", point); sub(/ \([^()]*\)$/, "", point) }
+    point == want && !found { print $1; found = 1 }
+  '
+}
+
+process_gone() {
+  local message
+  message="$(LC_ALL=C kill -0 "$1" 2>&1)" && return 1
+  case "$message" in *"No such process"*) return 0 ;; esac
+  return 1
+}
+
+claim_memory_root() {
+  [ ! -L "$1" ] || return 1
+  [ -d "$1" ] || mkdir -m 700 "$1" 2>/dev/null || return 1
+  [ ! -L "$1" ] && [ -d "$1" ] && [ -O "$1" ] && [ "$(ls -ld "$1" | cut -c1-10)" = drwx------ ]
+}
+
+drop_left_memory_disks() {
+  local root="$1" point pid physical device
+  for point in "$root"/*; do
+    pid="${point#"$root/"}"
+    [ -d "$point" ] && [ ! -L "$point" ] && [ -O "$point" ] && [[ "$pid" =~ $COUNT_PATTERN ]] || continue
+    [ "$pid" = "$$" ] || process_gone "$pid" || continue
+    physical="$(cd "$point" && pwd -P)" || continue
+    device="$(mounted_device "$physical")" || continue
+    [ -n "$device" ] || device="$(mounted_device "$VOLUMES_DIR/$MEMORY_DISK_NAME-$pid")" || continue
+    [ -z "$device" ] || hdiutil detach "$device" -force > /dev/null 2>&1 || continue
+    rmdir "$point" 2>/dev/null || true
+  done
+}
+
+mount_memory_disk() {
+  local size="$1" name="$2" point="$3" volume taken
+  [ ! -e "$VOLUMES_DIR/$name" ] || return 1
+  taken="$(mounted_device "$VOLUMES_DIR/$name")" && [ -z "$taken" ] || return 1
+  MEMORY_DISK="$(hdiutil attach -nomount "ram://$((size * 2097152))" 2>/dev/null | awk 'NR == 1 { print $1 }')" \
+    || return 1
+  if ! [[ "$MEMORY_DISK" =~ $MEMORY_DISK_DEVICE_PATTERN ]]; then
+    MEMORY_DISK=""
+    return 1
+  fi
+  diskutil eraseDisk APFS "$name" "$MEMORY_DISK" > /dev/null 2>&1 || return 1
+  volume="$(mounted_device "$VOLUMES_DIR/$name")" || return 1
+  [[ "$volume" =~ $MEMORY_VOLUME_PATTERN ]] || return 1
+  diskutil unmount "$volume" > /dev/null 2>&1 || return 1
+  diskutil mount nobrowse -mountPoint "$point" "$volume" > /dev/null 2>&1 || return 1
+  MEMORY_DISK="$volume"
+  chmod 700 "$point" && : > "$point/.metadata_never_index"
+}
+
+use_memory_disk() {
+  local limit="${SERVER_TESTS_MEMORY_DISK_GB:-$MEMORY_DISK_MAX_GB}" root="$MEMORY_DISK_DIR/$MEMORY_DISK_NAME-$UID" bytes size name point
+  TEST_TMP_DIR=""
+  if [ "$(uname -s)" = Darwin ]; then
+    [ "$limit" = 0 ] || [[ "$limit" =~ $COUNT_PATTERN ]] \
+      || die "SERVER_TESTS_MEMORY_DISK_GB 는 0 이상의 정수여야 합니다: '$limit'"
+    if claim_memory_root "$root"; then
+      MEMORY_ROOT="$root"
+      drop_left_memory_disks "$root"
+    fi
+  fi
+  if [ "$(uname -s)" = Darwin ] && [ "$limit" != 0 ]; then
+    bytes="$(sysctl -n hw.memsize 2>/dev/null)" || bytes=0
+    size=$((bytes / 1073741824 / 4))
+    [ "$size" -le "$limit" ] || size="$limit"
+    name="$MEMORY_DISK_NAME-$$"
+    point="$root/$$"
+    if [ -n "$MEMORY_ROOT" ] && [ "$size" -ge "$MEMORY_DISK_MIN_GB" ] && mkdir -m 700 "$point" 2>/dev/null; then
+      MEMORY_POINT="$point"
+      if mount_memory_disk "$size" "$name" "$point"; then
+        TEST_TMP_DIR="$point"
+        echo "==> [+${SECONDS}s] 시험 임시 폴더: ${size}GB 메모리 디스크 $TEST_TMP_DIR"
+      fi
+    fi
+    if [ -z "$TEST_TMP_DIR" ]; then
+      drop_memory_disk
+      echo "경고: 메모리 디스크를 만들지 못해 디스크를 씁니다." >&2
+    fi
+  fi
+  [ -n "$TEST_TMP_DIR" ] || echo "==> [+${SECONDS}s] 시험 임시 폴더: 보통 디스크"
+}
+
+use_direct_git() {
+  local real linked direct
+  [ "$(command -v git)" = "$GIT_SHIM" ] && [ -x "$XCRUN_BIN" ] || return 0
+  real="$("$XCRUN_BIN" -f git 2>/dev/null)" || return 0
+  [ "$real" != "$GIT_SHIM" ] && [ -x "$real" ] || return 0
+  mkdir -m 700 "$WORK_DIR/git-bin"
+  ln -s "$real" "$WORK_DIR/git-bin/git"
+  if linked="$("$WORK_DIR/git-bin/git" --exec-path 2>/dev/null)" \
+    && direct="$("$real" --exec-path 2>/dev/null)" \
+    && [ "$linked" = "$direct" ]; then
+    export PATH="$WORK_DIR/git-bin:$PATH"
+  else
+    rm -rf "$WORK_DIR/git-bin"
+  fi
+}
+
+MEMORY_DISK=""
+MEMORY_POINT=""
+MEMORY_ROOT=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap 'trap "" PIPE; exit 141' PIPE
 
 LINE_PKGS=()
 LINE_CARGO_FLAGS=()
@@ -111,6 +238,8 @@ SERVER_PKGS=()
 SERVER_TARGETS=()
 SERVER_EXPR=""
 MERGED_NAMES=" "
+SUITE_PKGS=" "
+OTHER_SUITES=""
 OTHER_PKGS=()
 OTHER_EXPR=""
 NESTED_EXPR=""
@@ -138,10 +267,11 @@ add_server_target() {
   esac
 }
 
-load_merged() {
-  local names gated guarded name file
+load_suite() {
+  local pkg="$1" crate="server-rs/crates/$1" names guarded name file
+  local merged="server-rs/crates/$1/tests/suite/$MERGED_BIN.rs"
   local -a sources=()
-  [ -f "$MERGED_FILE" ] || die "합친 시험 목록이 없습니다: $MERGED_FILE"
+  [ -f "$merged" ] || die "합친 시험 목록이 없습니다: $merged"
   names="$(awk '
     function bad() { print "FAIL: " FILENAME ":" NR ": " $0 > "/dev/stderr"; failed = 1; exit 1 }
     /^$/ { if (path != "") bad(); next }
@@ -165,17 +295,30 @@ load_merged() {
     }
     { bad() }
     END { if (failed || path != "") exit 1 }
-  ' "$MERGED_FILE")" || die "$MERGED_FILE 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
+  ' "$merged")" || die "$merged 의 줄 형식이 다릅니다. '#[path = \"../<이름>.rs\"]' 다음 줄에 'mod <이름>;' 을 씁니다."
 
   for name in $names; do
-    file="$SERVER_CRATE/tests/$name.rs"
-    [ -f "$file" ] || die "$MERGED_FILE 가 없는 시험 파일을 가리킵니다: $file"
+    file="$crate/tests/$name.rs"
+    [ -f "$file" ] || die "$merged 가 없는 시험 파일을 가리킵니다: $file"
     sources+=("$file")
-    MERGED_NAMES="$MERGED_NAMES$name "
+    MERGED_NAMES="$MERGED_NAMES$pkg/$name "
   done
 
-  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$SERVER_CRATE"/tests/*/*.rs || true)"
-  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $MERGED_FILE 에서 빼세요: $guarded"
+  guarded="$(grep -lF -- '"--exact"' ${sources[@]+"${sources[@]}"} "$crate"/tests/*/*.rs || true)"
+  [ -z "$guarded" ] || die "자기 실행 파일을 --exact 로 다시 부르는 파일은 합치면 0건이 통과로 보입니다. $merged 에서 빼세요: $guarded"
+  SUITE_PKGS="$SUITE_PKGS$pkg "
+}
+
+load_package_suite() {
+  [ -f "server-rs/crates/$1/tests/suite/$MERGED_BIN.rs" ] || return 0
+  case "$SUITE_PKGS" in *" $1 "*) return 0 ;; esac
+  load_suite "$1"
+  OTHER_SUITES=1
+}
+
+load_merged() {
+  local gated name file
+  load_suite "$SERVER_PKG"
 
   gated=" $(awk '
     function flush() { if (in_test && gated) print name; name = ""; gated = 0 }
@@ -191,7 +334,7 @@ load_merged() {
     name="${file##*/}"
     name="${name%.rs}"
     case "$MERGED_NAMES$gated" in
-      *" $name "*) ;;
+      *" $SERVER_PKG/$name "* | *" $name "*) ;;
       *) add_server_target "$name" ;;
     esac
   done
@@ -202,6 +345,7 @@ add_line() {
   local -a flags=() cargo_flags=() kinds=() filters=() tests=() merged=() separate=() extra=()
   local i=0 flag after_dashes=0 has_feature=0 expr selected pattern
   checked_name "$pkg"
+  [ "$pkg" = "$SERVER_PKG" ] || load_package_suite "$pkg"
   case "$spec" in
     flags:*) spec="${spec#flags:}" ;;
     *) die "SSOT 줄의 형식을 모릅니다: $pkg $spec" ;;
@@ -223,16 +367,13 @@ add_line() {
           i=$((i + 1))
           checked_name "${flags[$i]:-}"
           cargo_flags+=("$flag" "${flags[$i]}")
-          if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
-            case "$MERGED_NAMES" in
-              *" ${flags[$i]} "*) merged+=("${flags[$i]}") ;;
-              *)
-                separate+=("${flags[$i]}")
-                kinds+=("(kind(test) & binary(=${flags[$i]}))")
-                ;;
-            esac
+          if [ "$flag" = "--test" ] && [[ "$MERGED_NAMES" == *" $pkg/${flags[$i]} "* ]]; then
+            merged+=("${flags[$i]}")
           else
             kinds+=("(kind(${flag#--}) & binary(=${flags[$i]}))")
+            if [ "$pkg" = "$SERVER_PKG" ] && [ "$flag" = "--test" ]; then
+              separate+=("${flags[$i]}")
+            fi
           fi
           ;;
         --features)
@@ -319,10 +460,30 @@ load_nested() {
   NESTED_EXPR="package(=$NESTED_CARGO_PKG) & kind(test) & ($names)"
 }
 
+select_other_targets() {
+  local metadata="$WORK_DIR/cargo.json" names name
+  [ -s "$metadata" ] \
+    || cargo metadata --format-version 1 --locked --manifest-path "$MANIFEST" > "$metadata" \
+    || return 1
+  names="$(jq -r --arg packages " ${OTHER_PKGS[*]} " --arg merged "$MERGED_NAMES" '
+    [.packages[] | .name as $pkg | select($packages | contains(" \($pkg) ")) | .targets[]
+      | select(.kind == ["test"] and ((.["required-features"] // []) | length) == 0)
+      | .name as $name | select($merged | contains(" \($pkg)/\($name) ") | not) | $name] | unique[]
+  ' "$metadata")" || return 1
+  [ -n "$names" ] || return 1
+  SELECT+=(--lib --bins)
+  for name in $names; do
+    SELECT+=(--test "$name")
+  done
+}
+
 group_select() {
   case "$1" in
     server) SELECT=("${SERVER_PKGS[@]}" --features "$SERVER_PKG/$SERVER_FEATURE" "${SERVER_TARGETS[@]}") ;;
-    *) SELECT=("${OTHER_PKGS[@]}") ;;
+    *)
+      SELECT=("${OTHER_PKGS[@]}")
+      [ -z "$OTHER_SUITES" ] || select_other_targets || return 1
+      ;;
   esac
 }
 
@@ -337,7 +498,7 @@ group_expr() {
 nextest_group() {
   local group="$1" action="$2"
   shift 2
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
@@ -346,13 +507,13 @@ nextest_names() {
   nextest_group "$group" list --message-format oneline --color never > "$raw" \
     || die "cargo nextest list 가 실패했습니다 ($group)."
   [ -s "$raw" ] || die "nextest 가 고른 시험이 0건입니다 ($group)."
-  awk -v server="$SERVER_PKG" -v suite="$MERGED_BIN" '{
+  awk -v suites="$SUITE_PKGS" -v suite="$MERGED_BIN" '{
     id = $1
     name = substr($0, length(id) + 2)
     at = index(id, "::")
     pkg = at ? substr(id, 1, at - 1) : id
     target = at ? substr(id, at + 2) : "lib"
-    if (pkg == server && target == suite) {
+    if (target == suite && index(suites, " " pkg " ")) {
       at = index(name, "::")
       if (!at) { print "FAIL: 파일 이름이 없는 합친 시험: " name > "/dev/stderr"; exit 1 }
       target = substr(name, 1, at - 1)
@@ -520,7 +681,7 @@ use_plain_server_bin() {
 
 build_group() {
   local group="$1" built="$WORK_DIR/$1.binaries.json"
-  group_select "$group"
+  group_select "$group" || return 1
   cargo nextest list --locked --manifest-path "$MANIFEST" "${SELECT[@]}" \
     --list-type binaries-only --message-format json > "$built" || return 1
   [ -s "$built" ] || { echo "FAIL: nextest 묶음 $group 의 시험 실행 파일 목록이 비었습니다." >&2; return 1; }
@@ -539,6 +700,7 @@ run_once() {
 
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
+  [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
   cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
     --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
     --profile "$group" --retries 0 --no-tests fail --test-threads "$threads" || rc=$?
@@ -566,7 +728,11 @@ job_server_build() {
 }
 
 job_server_warm() {
-  warm_group server "$(group_expr server)"
+  local rc=0
+  run_once "$TARGET_DIR/debug/$SERVER_PKG" &
+  warm_group server "$(group_expr server)" || rc=$?
+  wait
+  return "$rc"
 }
 
 job_server() {
@@ -671,7 +837,7 @@ job_gate() {
       ;;
     server)
       case "$STATE_server_build" in
-        ok) if first_runs_done; then GATE=start; fi ;;
+        ok) case "$STATE_server_warm" in ok | fail) GATE=start ;; esac ;;
         fail | skipped) GATE=skip ;;
       esac
       ;;
@@ -767,6 +933,37 @@ work_tree_hash() (
   "${safe_git[@]}" write-tree
 )
 
+prune_objects() (
+  trap - EXIT INT TERM HUP
+  target="$1"
+  errors="$2"
+  dir="$target/debug/deps"
+  [ "$target" = "$TARGET_DIR" ] || [ ! -L "$target" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$target/debug" ] || return 0
+  rc=0
+  find "$dir" -maxdepth 1 -type f -name '*.rcgu.o' -cmin +60 -print -delete 2> "$errors" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -s "$errors" ]; then
+    echo "경고: 오래된 *.rcgu.o 를 다 지우지 못했습니다: $dir" >&2
+    sed -n '1,3p' "$errors" >&2
+  fi
+)
+
+prune_old_objects() {
+  local target pid index=0 matched failed
+  local -a pids=()
+  for target in "$TARGET_DIR" "$PLAIN_TARGET_DIR" "$NESTED_TARGET_DIR"; do
+    prune_objects "$target" "$WORK_DIR/unpruned.$index" > "$WORK_DIR/pruned.$index" &
+    pids+=("$!")
+    index=$((index + 1))
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+  matched="$(cat "$WORK_DIR"/pruned.* | wc -l)"
+  failed="$(cat /dev/null "$WORK_DIR"/unpruned.* 2>/dev/null | wc -l)" || true
+  echo "==> [+${SECONDS}s] 오래된 *.rcgu.o 삭제: $((matched - failed))개"
+}
+
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   resolve_threads
@@ -774,11 +971,14 @@ run_all() {
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."
   echo "==> [+${SECONDS}s] 작업 폴더 tree: $TREE_HASH"
+  prune_old_objects
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
-  mkdir -m 700 "$WORK_DIR/db-template"
-  export AFDESK_TEST_DB_TEMPLATE_DIR="$WORK_DIR/db-template"
+  use_memory_disk
+  mkdir -m 700 "${TEST_TMP_DIR:-$WORK_DIR}/db-template"
+  export AFDESK_TEST_DB_TEMPLATE_DIR="${TEST_TMP_DIR:-$WORK_DIR}/db-template"
+  use_direct_git
   [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
 
   while :; do
