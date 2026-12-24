@@ -17,9 +17,13 @@ test("home navigation and starter controls retain their size in the shipped styl
           expect(setup.ok()).toBeTruthy();
         }
         await page.goto(server.launchUrl);
-        const home = page.getByTestId("sidebar-home").first().locator("xpath=ancestor::a[1]");
-        await expect(home).toBeVisible();
-        await expect(home).toHaveCSS("min-height", hasTouch ? "44px" : "38px");
+        await page.goto(`${server.url}/home`);
+        const inbox = page.getByTestId("sidebar-inbox").first().locator("xpath=ancestor::a[1]");
+        await expect(inbox).toBeVisible();
+        await expect(inbox).toHaveCSS("min-height", hasTouch ? "44px" : "38px");
+        await expect(
+          page.getByTestId("app-sidebar").locator('a[href="/"], a[href="/home"]'),
+        ).toHaveCount(0);
         const arrows = page.getByTestId("home-d-guide").locator(".request-example-arrow");
         await expect(arrows).toHaveCount(3);
         for (const arrow of await arrows.all()) {

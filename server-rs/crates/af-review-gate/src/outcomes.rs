@@ -1,5 +1,5 @@
 use crate::attribute::is_class_b_disabled_from_env;
-use crate::eval::EvalScore;
+use crate::metrics::EvalScore;
 use crate::sha256_hex;
 use af_protocol::review_outcomes::ProjectReviewOutcomes;
 use serde_json::{Value, json};

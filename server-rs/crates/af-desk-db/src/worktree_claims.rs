@@ -198,6 +198,13 @@ pub struct WorktreeRetirementClaim {
     pub peer_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreePublication {
+    pub branches: Vec<String>,
+    pub base_branch: Option<String>,
+    pub pull_requests: Vec<(String, u64)>,
+}
+
 impl WorktreeRetirementClaim {
     fn requires_desk_created(&self) -> bool {
         matches!(
@@ -1254,6 +1261,41 @@ impl DeskDb {
         Ok(claim)
     }
 
+    pub fn worktree_publication(
+        &self,
+        claim: &WorktreeRetirementClaim,
+    ) -> Result<WorktreePublication, DbError> {
+        self.with_conn(|conn| {
+            let mut branch_of = conn.prepare("SELECT branch FROM sessions WHERE id = ?1")?;
+            let mut pulls_of = conn.prepare(
+                "SELECT repository, pr_number FROM session_pr_links WHERE session_id = ?1",
+            )?;
+            let mut publication = WorktreePublication {
+                base_branch: conn
+                    .query_row(
+                        "SELECT base_branch FROM sessions WHERE id = ?1",
+                        [&claim.session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                ..WorktreePublication::default()
+            };
+            for id in std::iter::once(&claim.session_id).chain(&claim.peer_ids) {
+                let branch: Option<Option<String>> =
+                    branch_of.query_row([id], |row| row.get(0)).optional()?;
+                publication.branches.extend(branch.flatten());
+                let pulls = pulls_of.query_map([id], |row| {
+                    Ok((row.get(0)?, u64::from(row.get::<_, u32>(1)?)))
+                })?;
+                for pull in pulls {
+                    publication.pull_requests.push(pull?);
+                }
+            }
+            Ok(publication)
+        })
+    }
+
     pub fn claim_worktree_retirement(
         &self,
         session_id: &str,
@@ -1772,6 +1814,59 @@ mod tests {
         assert!(unarchived.0.worktree_removed_at.is_none());
         turn().expect("turn after release");
         assert!(fixture.claim_inactive(&owner).is_none());
+    }
+
+    #[test]
+    fn worktree_claim_keeps_a_waiting_message_from_being_sent_now() {
+        let fixture = Fixture::new();
+        let owner = fixture.desk_created_session();
+        let elsewhere = fixture.root.join("elsewhere").display().to_string();
+        let chat = fixture.try_session(&elsewhere, None).expect("chat");
+        let add = |text: &str| {
+            fixture
+                .db
+                .append_session_turn_message(
+                    &chat,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Owner,
+                )
+                .expect("append")
+        };
+        let running = add("one");
+        let waiting = add("two");
+        assert_eq!(waiting["status"], "queued");
+        let turn = |sent: &Value| sent["turnId"].as_str().expect("turn").to_string();
+        let send_now = || {
+            fixture
+                .db
+                .put_queued_owner_turn_first(&chat, &turn(&waiting))
+        };
+        let status = |sent: &Value| {
+            fixture
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT status FROM turns WHERE id = ?1",
+                        [turn(sent)],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .expect("turn status")
+        };
+
+        fixture.archive(&owner);
+        let claim = fixture.claim(&owner).expect("claim");
+        fixture.set_worktree_path(&chat, &fixture.path());
+        let before = status(&running);
+        assert!(is_retiring(send_now()));
+        assert_eq!(status(&running), before);
+        assert_eq!(status(&waiting), "queued");
+
+        drop(claim);
+        assert!(send_now().is_ok());
+        assert_eq!(status(&running), "interrupted");
+        assert_eq!(status(&waiting), "queued");
     }
 
     #[test]

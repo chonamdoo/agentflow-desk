@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
@@ -132,6 +133,8 @@ export function AutonomyPicker({
   disabled?: boolean;
 }) {
   const { t } = useI18n();
+  const cap = useOwnerCap();
+  const capNote = useCapNote(cap);
   const a = AUTONOMY[value];
   return (
     <DropdownMenu>
@@ -156,6 +159,7 @@ export function AutonomyPicker({
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];
           const unavailable = level === "read_only" && !readOnlySupported;
+          const lowered = capNote(level);
           return (
             <DropdownMenuItem
               key={level}
@@ -165,15 +169,23 @@ export function AutonomyPicker({
             >
               <o.icon className={cn("mt-0.5 size-4", o.tone)} />
               <span className="min-w-0 flex-1">
-                <span className="block text-[13px]">{t(`composer.level.${level}`)}</span>
+                <span className="block text-[length:var(--t-ui)]">
+                  {t(`composer.level.${level}`)}
+                </span>
                 <span className="block text-2xs text-muted-foreground">
                   {unavailable ? t("composer.noReadOnly") : t(`composer.levelHint.${level}`)}
                 </span>
+                {lowered && <span className="block text-2xs text-muted-foreground">{lowered}</span>}
               </span>
               {level === value && <Check className="mt-0.5 size-3.5" />}
             </DropdownMenuItem>
           );
         })}
+        {cap !== "full" && (
+          <p className="px-2 py-1.5 text-2xs text-muted-foreground" data-testid="permissions-cap">
+            {t("composer.capNote", { level: t(`composer.level.${cap}`) })}
+          </p>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
