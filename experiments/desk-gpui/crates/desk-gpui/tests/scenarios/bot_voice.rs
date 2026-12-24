@@ -19,6 +19,12 @@ sleep "$2"
 printf '{"text":"%s"}\n' "$1"
 "#;
 
+fn spoken(text: &str, delay: &str) -> std::process::Command {
+    let mut helper = std::process::Command::new("/bin/sh");
+    helper.args(["-c", HELPER, "helper", text, delay]);
+    helper
+}
+
 fn with_pane<R>(
     cx: &mut AsyncApp,
     win: &LiveGpuiWindow,
@@ -46,8 +52,7 @@ async fn record(
     text: &str,
     delay: &str,
 ) -> Result<(), String> {
-    let mut helper = std::process::Command::new("/bin/sh");
-    helper.args(["-c", HELPER, "helper", text, delay]);
+    let mut helper = spoken(text, delay);
     win.handle
         .update(cx, |_, _, cx| {
             let pane = win.app.read(cx).bots_pane.clone();
@@ -134,6 +139,23 @@ pub(super) async fn run(
     connect(&win, base_url, owner_token)?;
 
     open(cx, &win, BackendMsg::SelectBot(first.clone())).await?;
+    let card_left_open = win
+        .handle
+        .update(cx, |_, _, cx| {
+            let pane = win.app.read(cx).bots_pane.clone();
+            pane.update(cx, |pane, cx| {
+                pane.context_panel_for = Some(first.clone());
+                dictation::start_with(pane, &mut spoken(LATE, "0"), cx)
+                    .map_err(|e| e.to_string())?;
+                let left_open = pane.context_panel_for.is_some();
+                dictation::dictate(pane, Action::Cancel, cx);
+                Ok::<_, String>(left_open)
+            })
+        })
+        .map_err(|e| e.to_string())??;
+    if card_left_open {
+        return Err("starting dictation left the context usage card open".to_owned());
+    }
     let before = sends_started(cx, &win)?.0;
     speak(cx, &win, SENT, "0", Action::Send).await?;
     sent(cx, &win, before).await?;

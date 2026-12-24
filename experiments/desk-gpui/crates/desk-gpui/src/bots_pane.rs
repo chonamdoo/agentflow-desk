@@ -2887,7 +2887,7 @@ pub struct BotsPane {
     usage: crate::composer_usage::SessionUsageReading,
     usage_conversation_id: Option<String>,
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
-    context_panel_for: Option<String>,
+    pub(crate) context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
