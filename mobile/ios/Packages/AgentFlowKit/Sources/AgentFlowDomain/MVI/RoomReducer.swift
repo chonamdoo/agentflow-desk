@@ -82,6 +82,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var sendingRoomIds: Set<String>
     public var stoppingRoomIds: Set<String>
     public var committingCardIdsByRoomId: [String: Set<String>]
+    public var settledElsewhereCardIds: Set<String> = []
     public var inFlightSendDraftsByRoomId: [String: RoomComposerDraft]
     public var loadOlderRequestToken: Int
     public var activeLoadOlderRequestToken: Int?
@@ -229,6 +230,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     )
     case ownerCardCommitted(cardId: String, result: RoomCardCommitResult, roomId: String? = nil)
     case ownerCardCommitSettledRemotely(cardId: String, status: RoomOwnerCardStatus, message: String, roomId: String? = nil)
+    case ownerCardAlreadySettled(cardId: String, roomId: String)
     case ownerCardCommitFailed(cardId: String, message: String, roomId: String? = nil)
     case consumeBotHandoff
     case dismissCommitHandoff
@@ -379,6 +381,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isLoading = false
+            next.settledElsewhereCardIds = []
             next.roomId = room.id
             let mergedRoom = Self.mergeIncomingRoom(
                 room,
@@ -412,6 +415,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isLoading = false
+            next.settledElsewhereCardIds = []
             next.roomId = room.id
             let pagedRoom = room.withMessages(page.messages)
             let resolvedRoom: RoomSummary
@@ -1006,7 +1010,8 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             let roomCommitting = next.committingCardIdsByRoomId[roomId] ?? []
-            guard !next.committingCardIds.contains(cardId), !roomCommitting.contains(cardId) else {
+            guard !next.committingCardIds.contains(cardId), !roomCommitting.contains(cardId),
+                  !next.settledElsewhereCardIds.contains(cardId) else {
                 return ReduceResult(state: next)
             }
             if let existingCard = next.room?.ownerCards.first(where: { $0.cardId == cardId }),
@@ -1129,6 +1134,16 @@ public struct RoomDetailReducer: MviReducer {
             }
             let effects: [RoomDetailEffect] = next.roomId.map { [.fetchRoom(roomId: $0)] } ?? []
             return ReduceResult(state: next, effects: effects)
+
+        case .ownerCardAlreadySettled(let cardId, let targetRoomId):
+            Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
+            guard next.roomId == targetRoomId else {
+                return ReduceResult(state: next)
+            }
+            next.committingCardIds.remove(cardId)
+            next.settledElsewhereCardIds.insert(cardId)
+            next.errorMessage = "이미 처리된 카드입니다."
+            return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
 
         case .ownerCardCommitFailed(let cardId, let message, let explicitRoomId):
             let targetRoomId = explicitRoomId ?? next.roomId
