@@ -6122,7 +6122,7 @@ function mountAccountDesk(mobile,web){
   if(!mobile&&e.target.id==='acProject'){project=Number(e.target.value);refresh();host().querySelector('select').focus()}
  },true)
  window.addEventListener('af-accounts',()=>refresh(notice))
- window.afAccountDesk={panel,evaluation,add:()=>show(mobile?'연결 안내':'계정 추가',sub('서비스를 선택하세요.')+list.filter(p=>!free(p)).map(p=>button('add:'+p,mark(p)+p,'ac-help')).join(''),button('close','닫기')),updates:()=>{mode='updates';refresh()}}
+ window.afAccountDesk={panel,evaluation,add:()=>show(mobile?'연결 안내':'계정 추가',sub('서비스를 선택하세요.')+list().filter(p=>!free(p)).map(p=>button('add:'+p,mark(p)+p,'ac-help')).join(''),button('close','닫기')),updates:()=>{mode='updates';refresh()}}
 }
 
 const accountStyles=`#acView,#acDialog{--ac-hit:var(--af-control_md);--ac-border:var(--af-border_hairline) solid var(--af-line);font:inherit;font-size:var(--af-type_body);line-height:var(--af-line_body);color:var(--af-fg);text-align:left;letter-spacing:normal;word-break:keep-all;overflow-wrap:anywhere}

@@ -149,6 +149,10 @@ const providers = device => async page => {
   assert.match(text, /공식 새 도구 & 하나 CLI/, device);
   same(text.includes("Antigravity"), false, `${device} the guide names the chosen tool`);
   await dialog.locator('[data-ac="close"]').first().click();
+  await frame.locator("body").evaluate(() => window.afAccountDesk.add());
+  same(await dialog.locator('[data-ac="add:새 도구 & 하나"]').count(), 1, `${device} the add dialog lists an unknown tool`);
+  same(await dialog.locator('[data-ac="add:로컬 모델"], [data-ac="add:새 로컬 도구"]').count(), 0, `${device} the add dialog skips tools without a login`);
+  await dialog.locator('[data-ac="close"]').first().click();
   await view.locator('[data-ac="tab:updates"]').click();
   same(await view.getByText("로컬 모델").count(), 0, `${device} a tool without a CLI has no update row`);
 };
