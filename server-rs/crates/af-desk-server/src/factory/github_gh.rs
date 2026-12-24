@@ -689,6 +689,29 @@ impl GhCli {
         Ok(pr)
     }
 
+    pub async fn view_pr_diff(&self, repo: &RepoRef, number: u64) -> Result<Value, PortError> {
+        let pull = format!("repos/{}/pulls/{number}", repo.slug());
+        let head = self.run_gh_json(&["api", &pull], "gh pr rest").await?;
+        let mut files: Vec<Value> = Vec::new();
+        for page in 1..=PR_FILE_PAGE_LIMIT {
+            let path = format!("{pull}/files?per_page=100&page={page}");
+            let raw = self.run_gh_json(&["api", &path], "gh pr files").await?;
+            let rows = raw
+                .as_array()
+                .ok_or_else(|| PortError::ParseError("gh pr files is not a list".into()))?;
+            files.extend(rows.iter().filter_map(pr_diff_file));
+            if rows.len() < 100 {
+                break;
+            }
+        }
+        let changed = head["changed_files"].as_u64().unwrap_or(files.len() as u64);
+        Ok(serde_json::json!({
+            "headSha": head["head"]["sha"].as_str(),
+            "changedFiles": changed,
+            "files": files
+        }))
+    }
+
     pub(crate) async fn view_pr_author_association(
         &self,
         repo: &RepoRef,
@@ -947,6 +970,44 @@ impl GhCli {
             Err(err) => Err(err),
         }
     }
+}
+
+const PR_FILE_PAGE_LIMIT: usize = 30;
+
+fn pr_diff_file(row: &Value) -> Option<Value> {
+    let path = row["filename"].as_str()?;
+    let previous = row["previous_filename"].as_str();
+    let status = row["status"].as_str().unwrap_or("modified");
+    let old = previous.unwrap_or(path);
+    let old_header = if status == "added" {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{old}")
+    };
+    let new_header = if status == "removed" {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{path}")
+    };
+    let mode = match status {
+        "added" => "new file mode 100644\n",
+        "removed" => "deleted file mode 100644\n",
+        _ => "",
+    };
+    let patch = row["patch"].as_str().map(|hunks| {
+        format!("diff --git a/{old} b/{path}\n{mode}--- {old_header}\n+++ {new_header}\n{hunks}\n")
+    });
+    let mut file = serde_json::json!({
+        "path": path,
+        "status": status,
+        "additions": row["additions"].as_u64().unwrap_or(0),
+        "deletions": row["deletions"].as_u64().unwrap_or(0),
+        "patch": patch
+    });
+    if let Some(previous) = previous {
+        file["previousPath"] = Value::String(previous.to_string());
+    }
+    Some(file)
 }
 
 pub fn resolve_gh_binary_with_env(
