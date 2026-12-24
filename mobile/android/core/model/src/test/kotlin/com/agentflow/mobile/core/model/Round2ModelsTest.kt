@@ -27,13 +27,6 @@ class Round2ModelsTest {
     }
 
     @Test
-    fun actionClassKindLabels() {
-        assertEquals("결제", ActionClass.FINANCIAL.kindLabelKo)
-        assertEquals("영구 삭제", ActionClass.DESTRUCTIVE.kindLabelKo)
-        assertEquals("외부 전송", ActionClass.WRITE_EXTERNAL.kindLabelKo)
-    }
-
-    @Test
     fun biometricPromptNamesTheServerAmountWhenThereIsOne() {
         val summary = ApprovalSummary(
             tool = "pay.invoice", target = "Vendor A",

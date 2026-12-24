@@ -445,7 +445,7 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
         http_req(
             port,
             Method::POST,
-            &format!("{edit}/send-now"),
+            &format!("{delete}/send-now"),
             Some(json!({}))
         )
         .await

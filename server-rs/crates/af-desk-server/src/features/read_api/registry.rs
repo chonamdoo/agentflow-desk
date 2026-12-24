@@ -206,6 +206,10 @@ impl Registry {
         }
     }
 
+    pub fn storage_ids(&self) -> &HashMap<String, String> {
+        &self.storage
+    }
+
     pub fn stored_id<'a>(&'a self, id: &'a str) -> &'a str {
         self.storage.get(id).map_or(id, String::as_str)
     }

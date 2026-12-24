@@ -562,10 +562,13 @@ impl DirectApiExecutor for DirectApiCallExecutor {
                 initiator_kind: call.initiator_kind,
             };
             match self.db.settle_direct_api_call(&permit_id, &settlement) {
-                Ok(DirectApiSettleOutcome::Settled(_)) => Ok(DirectApiCallOutcome::Executed {
-                    response: parsed,
-                    turn_pin,
-                }),
+                Ok(DirectApiSettleOutcome::Settled(_)) => {
+                    crate::budget_alerts::check(&self.db).await;
+                    Ok(DirectApiCallOutcome::Executed {
+                        response: parsed,
+                        turn_pin,
+                    })
+                }
                 Ok(DirectApiSettleOutcome::OverrunLocked(rec)) => {
                     Ok(DirectApiCallOutcome::OverrunLocked(rec))
                 }

@@ -36,13 +36,13 @@ for (const { width, height } of [
         }
       };
       const at = new Date().toISOString();
-      const addItem = (id: string, kind: string, notify: string, title: string) =>
+      const addItem = (id: string, kind: string, notify: string, title: string, status = "open") =>
         write((db) =>
           db
             .prepare(
-              "INSERT INTO inbox_items (id, kind, notify, status, title, body, project_id, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)",
+              "INSERT INTO inbox_items (id, kind, notify, status, title, body, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
-            .run(id, kind, notify, title, `Details of ${id}`, project.id, at, at),
+            .run(id, kind, notify, status, title, `Details of ${id}`, project.id, at, at),
         );
       write((db) =>
         db
@@ -78,10 +78,11 @@ for (const { width, height } of [
       await expect(page.getByText("future_kind")).toHaveCount(0);
       await page.screenshot({ path: info.outputPath(`inbox-${width}.png`), fullPage: true });
 
-      addItem("future-2", "future_kind", "future_notify", "Arrived while the page was open");
+      const arrived = "Arrived while the page was open";
+      addItem("future-2", "future_kind", "future_notify", arrived, "dismissed");
       await post("/inbox/restore", { ids: ["future-2"] });
       const live = page.locator("#inbox-item-future-2");
-      await expect(live.getByText("Arrived while the page was open")).toBeVisible();
+      await expect(live.getByText(arrived)).toBeVisible();
       await expect(page.getByText(/^(기타 알림|Other notices) · 2$/)).toBeVisible();
       await expect(known).toBeVisible();
 

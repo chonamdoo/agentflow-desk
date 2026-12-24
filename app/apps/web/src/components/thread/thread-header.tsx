@@ -42,6 +42,7 @@ import { useProject, useSession } from "@/lib/queries";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
@@ -134,6 +135,7 @@ export function ThreadHeader({
     sheetPanels: viewport.sheetPanels,
   });
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
+  const togglePanel = useToggleRightPanel();
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).
@@ -232,7 +234,7 @@ export function ThreadHeader({
                 variant="ghost"
                 size="icon-sm"
                 className={cn("text-muted-foreground", panelOpen && "bg-accent text-foreground")}
-                onClick={() => layout.toggleRight(!panelOpen, session.id)}
+                onClick={() => togglePanel(!panelOpen, session.id)}
                 aria-label={t("thread.toggleRightPanel")}
               >
                 <PanelRight />
