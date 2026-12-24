@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -435,6 +435,48 @@ fn can_bring_back(top: &Path, origin: &str, renamed: &str) -> bool {
         })
 }
 
+async fn still_mostly_itself(
+    top: &Path,
+    envs: &[(&str, &str)],
+    raw_change: &str,
+) -> Result<bool, String> {
+    let mut cols = raw_change.trim_start_matches(':').split(' ');
+    let (Some(now_mode), Some(was_mode), Some(now_blob), Some(was_blob)) =
+        (cols.next(), cols.next(), cols.next(), cols.next())
+    else {
+        return Ok(false);
+    };
+    let mut trees = Vec::new();
+    for (name, mode, blob) in [("now", now_mode, now_blob), ("was", was_mode, was_blob)] {
+        git_stdout(top, envs, &["read-tree", "--empty"], None).await?;
+        let entry = format!("{mode},{blob},{name}");
+        git_stdout(
+            top,
+            envs,
+            &["update-index", "--add", "--cacheinfo", &entry],
+            None,
+        )
+        .await?;
+        let tree = git_stdout(top, envs, &["write-tree"], None).await?;
+        trees.push(String::from_utf8_lossy(&tree).trim().to_string());
+    }
+    let paired = git_stdout(
+        top,
+        envs,
+        &[
+            "diff",
+            "--name-status",
+            "--find-renames",
+            "--no-rename-empty",
+            &trees[0],
+            &trees[1],
+        ],
+        None,
+    )
+    .await?;
+    Ok(paired.starts_with(b"R"))
+}
+
 async fn rename_origins(
     top: &Path,
     session_id: &str,
@@ -454,7 +496,8 @@ async fn rename_origins(
         &envs,
         &[
             "diff",
-            "--name-status",
+            "--raw",
+            "--no-abbrev",
             "-z",
             "--no-renames",
             current,
@@ -463,46 +506,13 @@ async fn rename_origins(
         None,
     )
     .await?;
-    let mut replaced = HashSet::new();
+    let mut replaced = HashMap::new();
     let mut fields = changed.split(|b| *b == 0);
-    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        if !matches!(status, b"A" | b"D") {
-            replaced.insert(path);
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        if !change.ends_with(b" A") && !change.ends_with(b" D") {
+            replaced.insert(path, String::from_utf8_lossy(change));
         }
     }
-    let mut unlisted = Vec::new();
-    for path in &replaced {
-        unlisted.extend_from_slice(path);
-        unlisted.push(0);
-    }
-    git_stdout(top, &envs, &["read-tree", current], None).await?;
-    git_stdout(
-        top,
-        &envs,
-        &["update-index", "--force-remove", "-z", "--stdin"],
-        Some(&unlisted),
-    )
-    .await?;
-    let without_replaced =
-        String::from_utf8_lossy(&git_stdout(top, &envs, &["write-tree"], None).await?)
-            .trim()
-            .to_string();
-    let renames = git_stdout(
-        top,
-        &envs,
-        &[
-            "diff",
-            "--name-status",
-            "-z",
-            "--find-renames",
-            "--no-rename-empty",
-            "--diff-filter=R",
-            without_replaced.as_str(),
-            commit,
-        ],
-        None,
-    )
-    .await?;
     let asked: Vec<PathBuf> = paths
         .iter()
         .map(|p| {
@@ -513,28 +523,73 @@ async fn rename_origins(
         })
         .collect();
     let is_asked = |path: &str| asked.iter().any(|a| Path::new(path).starts_with(a));
-    let mut origins = Vec::new();
-    let mut fields = renames.split(|b| *b == 0);
-    while let (Some(_), Some(renamed), Some(origin)) = (fields.next(), fields.next(), fields.next())
-    {
-        let (renamed_path, origin_path) = (
-            String::from_utf8_lossy(renamed),
-            String::from_utf8_lossy(origin),
-        );
-        if !is_asked(&renamed_path) || is_asked(&origin_path) {
-            continue;
+    'pairing: loop {
+        let mut unlisted = Vec::new();
+        for path in replaced.keys() {
+            unlisted.extend_from_slice(path);
+            unlisted.push(0);
         }
-        if replaced.contains(origin)
-            || !is_safe_repo_rel_path(&origin_path)
-            || !can_bring_back(top, &origin_path, &renamed_path)
+        git_stdout(top, &envs, &["read-tree", current], None).await?;
+        git_stdout(
+            top,
+            &envs,
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            Some(&unlisted),
+        )
+        .await?;
+        let without_replaced =
+            String::from_utf8_lossy(&git_stdout(top, &envs, &["write-tree"], None).await?)
+                .trim()
+                .to_string();
+        let renames = git_stdout(
+            top,
+            &envs,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                "--no-rename-empty",
+                "--diff-filter=R",
+                without_replaced.as_str(),
+                commit,
+            ],
+            None,
+        )
+        .await?;
+        let mut pairs = Vec::new();
+        let mut fields = renames.split(|b| *b == 0);
+        while let (Some(_), Some(renamed), Some(origin)) =
+            (fields.next(), fields.next(), fields.next())
         {
-            return Err(format!(
-                "Cannot restore {renamed_path}: its old name {origin_path} is taken by another file"
-            ));
+            let renamed_path = String::from_utf8_lossy(renamed);
+            let origin_path = String::from_utf8_lossy(origin);
+            if is_asked(&renamed_path) && !is_asked(&origin_path) {
+                pairs.push((renamed_path, origin, origin_path));
+            }
         }
-        origins.push(origin_path.into_owned());
+        for &(_, origin, _) in &pairs {
+            if let Some(change) = replaced.get(origin)
+                && still_mostly_itself(top, &envs, change).await?
+            {
+                replaced.remove(origin);
+                continue 'pairing;
+            }
+        }
+        let mut origins = Vec::new();
+        for (renamed_path, origin, origin_path) in pairs {
+            if replaced.contains_key(origin)
+                || !is_safe_repo_rel_path(&origin_path)
+                || !can_bring_back(top, &origin_path, &renamed_path)
+            {
+                return Err(format!(
+                    "Cannot restore {renamed_path}: its old name {origin_path} is taken by another file"
+                ));
+            }
+            origins.push(origin_path.into_owned());
+        }
+        return Ok(origins);
     }
-    Ok(origins)
 }
 
 async fn restore_commit_into_workdir(

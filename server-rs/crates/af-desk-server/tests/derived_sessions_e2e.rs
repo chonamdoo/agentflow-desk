@@ -491,6 +491,29 @@ async fn restoring_a_renamed_file_never_overwrites_a_file_at_its_old_name() {
 }
 
 #[tokio::test]
+async fn restoring_a_new_copy_of_an_edited_file_deletes_only_the_copy() {
+    let harness = DerivedHarness::start("restore-copy").await;
+    let sid = start_restore_session(&harness).await;
+    let repo = &harness.repo_dir;
+    let edited = "pub fn v() -> i32 { 1 }\npub fn w() {}\n";
+    fs::copy(repo.join("src/lib.rs"), repo.join("copy.rs")).expect("copy");
+    fs::write(repo.join("src/lib.rs"), edited).expect("edit original");
+    let (st, restored) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["copy.rs"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert!(!repo.join("copy.rs").exists(), "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).expect("read original"),
+        edited
+    );
+}
+
+#[tokio::test]
 async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     let harness = DerivedHarness::start("git-flow").await;
     harness.install_provider(SupportedProvider::Codex);
