@@ -42,6 +42,7 @@ pub mod migrate;
 pub mod mobile_push;
 pub mod models;
 pub mod multi_account;
+pub mod outbound_send_outcomes;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
@@ -77,6 +78,7 @@ pub mod storage_maintenance;
 pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod tool_call_items;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
