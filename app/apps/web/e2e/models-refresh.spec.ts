@@ -1,14 +1,14 @@
 import { writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { withClaudeDiscovery } from "./support/claude-discovery";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 test("a provider's models are loaded again from settings, and a failure is told", async ({
   page,
 }, info) => {
   let base = "";
   let environment: NodeJS.ProcessEnv = {};
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (dir, env) => {
       base = dir;
       environment = env;
@@ -32,10 +32,13 @@ test("a provider's models are loaded again from settings, and a failure is told"
     await expect(listed.getByText("Fable 5.2", { exact: true })).toBeVisible();
 
     withClaudeDiscovery(base, environment, "Fable 5.2 새 이름");
-    await page.route("**/api/snapshot*", (route) => route.fulfill({ status: 503, body: "{}" }));
+    const allowSnapshot = server.onPageRequest("/api/snapshot", () => ({
+      status: 503,
+      body: "{}",
+    }));
     await refresh.click();
     await expect(listed.getByText("Fable 5.2 새 이름", { exact: true })).toBeVisible();
-    await page.unroute("**/api/snapshot*");
+    allowSnapshot();
     await expect(refresh).toBeEnabled();
     await refresh.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath("models.png") });

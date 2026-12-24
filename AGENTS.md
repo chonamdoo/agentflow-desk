@@ -15,7 +15,7 @@
 6. **리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 모든 리뷰 루프는 최대 3라운드(초기 1 + 재리뷰 2)로 제한하며, 3라운드 미수렴 시 패치를 멈추고 **step back and reconsider the approach**로 사람에게 에스컬레이션한다.
 7. **삭제 전제 하네스 (`ADR-0002 §2.3`)**: 영구 코어(Class A)와 삭제 가능 보완(Class B)을 분리해 단일 경계로 격리하고 Unship 조건을 ADR에 남긴다.
 8. **추론 금지 · 대안 비교**: 확인한 `파일:라인`·커밋·실측 출력만 사실로 쓰고 미확인 항목은 `[미확인]`으로 분리하며, 대안은 영향 범위·장단점·근거와 함께 비교한다.
-9. **듀얼 병렬 리뷰 & 정리**: Class A 코어·계약·보안·다중 크레이트 등 주요 변경은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
+9. **듀얼 병렬 리뷰 & 정리**: 코드나 계약이 바뀌는 모든 PR은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
 10. **컨텍스트 스코핑 · CLI 위임 · 주기적 Unship (`ADR-0023`)**: 루트 지침은 포인터만 유지하고 절차는 읽기 전용 스킬과 프로바이더 CLI 네이티브 기능(하위 지침·훅·LSP·`.ignore`/`permissions.deny`)에 위임하며, 스킬 스캔은 작업 `cwd` 기준으로 분리한다.
 
 11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증, 에뮬레이터와 공유 자원 사용은 단독 실행한다.

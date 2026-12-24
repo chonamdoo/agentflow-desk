@@ -254,14 +254,16 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     auth: mockAuthApi(),
     loginCommand: (tool) => {
       if (tool === "codex") codexFixed = true;
-      const command = {
+      const commands: Readonly<Record<string, string>> = {
         claude: "claude auth login",
         codex: "codex login",
         agy: "agy acp --login",
         opencode: "opencode auth login",
         cursor: "agent login",
         gh: "gh auth login",
-      }[tool];
+      };
+      const command = commands[tool];
+      if (!command) return Promise.reject(new Error("Unknown tool"));
       const [bin = tool, ...args] = command.split(" ");
       return delay({ tool, command: bin, args });
     },
