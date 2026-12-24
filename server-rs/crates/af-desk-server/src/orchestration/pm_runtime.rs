@@ -3017,6 +3017,42 @@ mod tests {
     }
 
     #[test]
+    fn role_scope_wrap_keeps_the_turn_input() {
+        let scope = RoleScopeExec {
+            af_bin: PathBuf::from("/bin/af"),
+            provider_bin: PathBuf::from("/bin/claude"),
+            role: ScopeExecRole::Pm,
+            project: "proj-1".to_string(),
+        };
+        let cli = ProviderCli {
+            binary: PathBuf::from("/bin/claude"),
+            path: String::new(),
+            cwd: std::env::temp_dir(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        };
+        let transport = TurnTransport::OneShotCli {
+            spawn: crate::providers::ProcessSpec {
+                input: Some("  task\n".to_string()),
+                args: vec!["-p".to_string()],
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+            },
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            startup_timeout: crate::providers::StartupTimeout::Standard,
+            interactive_control: None,
+        };
+        let Some((wrapped_cli, TurnTransport::OneShotCli { spawn, .. })) =
+            scope.wrap(&cli, &transport)
+        else {
+            panic!("wrapped one-shot transport");
+        };
+        assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
+        assert_eq!(spawn.input.as_deref(), Some("  task\n"));
+    }
+
+    #[test]
     fn card_lookup_scopes_to_the_pm_project() {
         let board = BoardSnapshot {
             projects: vec![
