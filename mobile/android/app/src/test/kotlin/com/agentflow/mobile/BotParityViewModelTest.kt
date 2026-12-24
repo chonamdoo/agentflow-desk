@@ -673,7 +673,7 @@ class BotParityViewModelTest {
         vm.confirmDecision(shownDecisions(vm).first())
         advanceUntilIdle()
 
-        assertEquals("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.", vm.state.value.dashboardError)
+        assertEquals(UnauthorizedSessionException().message, vm.state.value.dashboardError)
         assertEquals("open", shownDecisions(vm).single().status)
         assertFalse(vm.state.value.mutatingDashboard)
     }
