@@ -764,6 +764,61 @@ pub(crate) async fn deliver_user_message_to_session(
     session_id: &str,
     message: &str,
 ) -> Result<Value, (String, String)> {
+    let body = json!({ "input": { "text": message } });
+    deliver_host_turn(
+        db,
+        state,
+        realtime,
+        data_dir,
+        (session_id, "messages"),
+        body,
+    )
+    .await
+}
+
+pub(crate) async fn deliver_work_message_to_session(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    message: &af_desk_db::WorkMessage,
+) -> Result<Value, (String, String)> {
+    let body = json!({
+        "input": { "text": message.text },
+        "clientMessageId": message.key,
+        "whenBusy": "reject",
+    });
+    deliver_host_turn(
+        db,
+        state,
+        realtime,
+        data_dir,
+        (session_id, "messages"),
+        body,
+    )
+    .await
+}
+
+pub(crate) async fn interrupt_work_session(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<Value, (String, String)> {
+    let action = (session_id, "interrupt");
+    deliver_host_turn(db, state, realtime, data_dir, action, json!({})).await
+}
+
+async fn deliver_host_turn(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch3State>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    (session_id, action): (&str, &str),
+    body: Value,
+) -> Result<Value, (String, String)> {
     let env = TurnDispatchEnv {
         db,
         state,
@@ -796,8 +851,8 @@ pub(crate) async fn deliver_user_message_to_session(
     dispatch_session_turn_action_locked(
         &env,
         sid,
-        "messages".to_string(),
-        json!({ "input": { "text": message } }),
+        action.to_string(),
+        body,
         (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
         PendingUploads::default(),
         (None, false, TurnOrigin::Host),
@@ -2110,6 +2165,7 @@ pub async fn handle(
                 provider: slice.provider,
                 model: slice.model,
                 effort: slice.effort,
+                work: crate::orchestration::pm_work_plan::PmWorkFields::default(),
             })
             .collect();
         let mut id = project.to_string();
@@ -3731,8 +3787,19 @@ pub async fn handle(
                     _ => None,
                 };
             }
+            if let Some(rest) = action
+                .strip_prefix("work-tasks")
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
+                return super::work_tasks::handle_work_tasks(method, &sid, rest, ctx).await;
+            }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
+                if archive
+                    && let Some(reply) = super::work_tasks::stop_before_archive(&sid, ctx).await
+                {
+                    return Some(reply);
+                }
                 let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
                 let sid_role_check = sid.clone();
                 let registry = match run_db(ctx.db, move |db| {
@@ -5186,6 +5253,12 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            if force_new
+                && let Some(reply) =
+                    super::work_tasks::stop_before_fresh_start(&project_id, ctx).await
+            {
+                return Some(reply);
+            }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
             let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(

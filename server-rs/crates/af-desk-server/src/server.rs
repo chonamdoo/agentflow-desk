@@ -84,6 +84,7 @@ use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
+use crate::routes_batch3::work_tasks::stop_before_project_removal;
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3_with_headers};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
@@ -525,7 +526,11 @@ impl ServerState {
                 );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
-                    opened.recover_pm_swarm_slices_on_restart()?;
+                    if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(dir)) {
+                        opened.recover_pm_work_tasks_on_restart()?;
+                    } else {
+                        opened.recover_pm_swarm_slices_on_restart()?;
+                    }
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
@@ -1023,6 +1028,19 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+            }
+            if config.legacy_upstream.is_none()
+                && let Some(work_db) = &db
+            {
+                crate::orchestration::pm_work::spawn_work_supervisor(
+                    crate::orchestration::pm_work::WorkSupervisor {
+                        db: Arc::clone(work_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                        shutdown: shutdown_tx.subscribe(),
+                    },
+                );
             }
             if config.host_mode == HostMode::Normal
                 && let Some(fleet_db) = &db
@@ -2467,6 +2485,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch3_state.work_tasks().stopped().await;
     state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
@@ -4673,6 +4692,7 @@ async fn dispatch_in_request_scope(
             capability_probe: capability_probe(state),
             recall_scope: batch1_recall_scope,
             subagent_control: batch1_subagent_control,
+            work_tasks: Some(Arc::clone(state.batch3_state.work_tasks())),
         };
         if let Some(resp) = try_handle_batch1(
             &parts.method,
@@ -4723,6 +4743,33 @@ async fn dispatch_in_request_scope(
                 .and_then(|val| val.to_str().ok()),
             body: &body_bytes,
         };
+        let batch3_ctx = Batch3Context {
+            model_discovery: &state.model_discovery,
+            db,
+            b2: &state.batch2_state,
+            state: &state.batch3_state,
+            realtime: &state.batch4_state,
+            data_dir,
+            host_state: &state.host_state,
+            ingress_mode: &ingress_mode,
+            actor: &actor,
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: csp_host_ref,
+            skip_csp,
+            bearer_token,
+            raw_query: parts.uri.query(),
+            body: &body_bytes,
+        };
+        if let Some(resp) =
+            stop_before_project_removal(&parts.method, &decoded_path, &batch3_ctx).await
+        {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                false,
+            ));
+        }
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
             if matches!(
                 parts.method,
@@ -4743,25 +4790,6 @@ async fn dispatch_in_request_scope(
                 parts.method == Method::HEAD,
             ));
         }
-        let batch3_ctx = Batch3Context {
-            model_discovery: &state.model_discovery,
-            db,
-            b2: &state.batch2_state,
-            state: &state.batch3_state,
-            realtime: &state.batch4_state,
-            data_dir,
-            host_state: &state.host_state,
-            ingress_mode: &ingress_mode,
-            actor: &actor,
-            install_token: &state.auth.token,
-            version: &state.config.version,
-            port: state.auth.port,
-            csp_host: csp_host_ref,
-            skip_csp,
-            bearer_token,
-            raw_query: parts.uri.query(),
-            body: &body_bytes,
-        };
         let request_grant = parts
             .extensions
             .get::<crate::personal_access::PersonalAssistGrant>()

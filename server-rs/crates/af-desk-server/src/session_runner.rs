@@ -820,18 +820,21 @@ pub fn format_session_turn_context_for_date(
     role: &str,
     project_names: &[String],
     utc_date: chrono::NaiveDate,
-    fleet_counter: Option<&str>,
+    host_counter: Option<&str>,
 ) -> Option<String> {
     match role.trim().to_ascii_lowercase().as_str() {
-        "pm" => Some(format!(
-            "[Turn Context]\n{}",
-            format_utc_date_instruction(utc_date)
-        )),
+        "pm" => {
+            let date = format_utc_date_instruction(utc_date);
+            Some(match host_counter {
+                Some(counter) => format!("[Turn Context]\n{date}\n\n{counter}"),
+                None => format!("[Turn Context]\n{date}"),
+            })
+        }
         "orchestrator" => Some(
             crate::orchestration::home_binding::format_home_turn_context(
                 utc_date,
                 project_names,
-                fleet_counter,
+                host_counter,
             ),
         ),
         _ => None,
@@ -4811,6 +4814,19 @@ pub async fn prepare_session_turn_context(
     .await
 }
 
+async fn session_host_counter(
+    state: &Arc<Batch3State>,
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Option<String> {
+    if session.role == "pm" {
+        crate::orchestration::pm_work::work_digest(state, db, data_dir, &session.id).await
+    } else {
+        crate::orchestration::fleet_runtime::home_counter_line(state.orchestration())
+    }
+}
+
 /// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
 pub async fn prepare_session_turn_context_for_permission(
     db: &Arc<DeskDb>,
@@ -4819,7 +4835,7 @@ pub async fn prepare_session_turn_context_for_permission(
     cwd: &str,
     prompt: &str,
     permission: ResolvedPermission,
-    fleet_counter: Option<String>,
+    host_counter: Option<String>,
 ) -> PreparedSessionTurnContext {
     prepare_session_turn_context_with_options(
         db,
@@ -4833,7 +4849,7 @@ pub async fn prepare_session_turn_context_for_permission(
             skill_mcp_permission: Some(permission),
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
-            fleet_counter,
+            host_counter,
         },
     )
     .await
@@ -4869,7 +4885,7 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
             skill_mcp_permission: Some(skill_mcp.permission),
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
             skill_mcp_class_b_off: skill_mcp.afdesk_b_off || skill_mcp.af_b_off,
-            fleet_counter: None,
+            host_counter: None,
         },
     )
     .await
@@ -4881,7 +4897,7 @@ struct TurnContextResolveOptions {
     skill_mcp_permission: Option<ResolvedPermission>,
     skill_mcp_af_bin_override: Option<PathBuf>,
     skill_mcp_class_b_off: bool,
-    fleet_counter: Option<String>,
+    host_counter: Option<String>,
 }
 
 async fn prepare_session_turn_context_inner(
@@ -4904,7 +4920,7 @@ async fn prepare_session_turn_context_inner(
             skill_mcp_permission: None,
             skill_mcp_af_bin_override: None,
             skill_mcp_class_b_off: crate::skill_mcp::is_skill_mcp_class_b_off(),
-            fleet_counter: None,
+            host_counter: None,
         },
     )
     .await
@@ -5039,7 +5055,7 @@ async fn prepare_session_turn_context_with_options(
         &role_lower,
         &orchestrator_projects,
         utc_date,
-        options.fleet_counter.as_deref(),
+        options.host_counter.as_deref(),
     );
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
@@ -5089,6 +5105,16 @@ async fn prepare_session_turn_context_with_options(
                         role: "pm",
                         project_name: project_meta.project_name.as_deref(),
                         cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
+                    })
+                    .map(|role| {
+                        if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+                            format!(
+                                "{role} {}",
+                                crate::orchestration::pm_work_plan::PM_WORK_TASKS_GUIDANCE
+                            )
+                        } else {
+                            role
+                        }
                     });
                     (
                         role,
@@ -9584,7 +9610,7 @@ pub fn spawn_session_turn_with_provenance(
             &preferred_cwd,
             &prompt,
             permission,
-            crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+            session_host_counter(&state, &db, &data_dir, &session).await,
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
@@ -9740,10 +9766,15 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         let session_work_items_mcp = if let Some(scope) =
-            crate::work_items::SessionMcpScope::resolve(
+            crate::work_items::SessionMcpScope::for_session(
+                &db,
+                &data_dir,
+                &session.id,
                 should_attach_session_work_items_mcp(&session, permission),
                 !session_autonomy_input.attended,
-            ) {
+            )
+            .await
+        {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
@@ -10293,7 +10324,7 @@ pub fn spawn_session_turn_with_provenance(
                     &preferred_cwd,
                     &prompt,
                     permission,
-                    crate::orchestration::fleet_runtime::home_counter_line(state.orchestration()),
+                    session_host_counter(&state, &db, &data_dir, &session).await,
                 )
                 .await;
                 instructions = reseed_prepared.instructions;
@@ -11941,7 +11972,7 @@ async fn execute_session_failover_attempt(
         ctx.preferred_cwd,
         ctx.prompt,
         attempt_permission,
-        crate::orchestration::fleet_runtime::home_counter_line(ctx.state.orchestration()),
+        session_host_counter(ctx.state, ctx.db, ctx.data_dir, &attempt_session).await,
     )
     .await;
     let backup_skill_mcp = prepared.skill_mcp.clone();
@@ -12007,10 +12038,15 @@ async fn execute_session_failover_attempt(
         env: account_env,
         env_remove: account_env_remove,
     };
-    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::resolve(
+    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::for_session(
+        ctx.db,
+        ctx.data_dir,
+        &attempt_session.id,
         should_attach_session_work_items_mcp(&attempt_session, attempt_permission),
         !ctx.autonomy_input.attended,
-    ) {
+    )
+    .await
+    {
         crate::work_items::maybe_prepare_session_work_items_mcp(
             ctx.db,
             ctx.data_dir,
@@ -19537,7 +19573,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: false,
-                    fleet_counter: None,
+                    host_counter: None,
                 },
             )
             .await;
@@ -19568,7 +19604,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
                     skill_mcp_class_b_off: true,
-                    fleet_counter: None,
+                    host_counter: None,
                 },
             )
             .await;

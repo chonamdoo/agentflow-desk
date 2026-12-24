@@ -331,6 +331,24 @@ pub(crate) fn close_limit_resume_on_conn(
     Ok(closed > 0)
 }
 
+pub(crate) fn end_limit_resume_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    reason: LimitResumeReason,
+) -> Result<(), DbError> {
+    if !close_limit_resume_on_conn(conn, session_id, reason)? {
+        return Ok(());
+    }
+    let session = get_session_on_conn(conn, session_id)?;
+    append_event_on_conn(
+        conn,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": serialize_session_record_value(&session)? }),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn stop_limit_resumes_on_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     let scheduled = conn
         .prepare("SELECT session_id FROM session_limit_resumes WHERE resume_at IS NOT NULL")?
@@ -409,17 +427,28 @@ impl DeskDb {
     }
 
     pub fn next_limit_resume(&self) -> Result<Option<LimitResumeReservation>, DbError> {
+        self.next_limit_resume_except(&[])
+    }
+
+    pub fn next_limit_resume_except(
+        &self,
+        skipped: &[(String, String)],
+    ) -> Result<Option<LimitResumeReservation>, DbError> {
         self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    &format!(
-                        "SELECT {RESERVATION_COLUMNS} FROM session_limit_resumes \
-                         WHERE resume_at IS NOT NULL ORDER BY resume_at, session_id LIMIT 1"
-                    ),
-                    [],
-                    row_to_reservation,
-                )
-                .optional()?)
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RESERVATION_COLUMNS} FROM session_limit_resumes \
+                 WHERE resume_at IS NOT NULL ORDER BY resume_at, session_id"
+            ))?;
+            for row in statement.query_map([], row_to_reservation)? {
+                let reservation = row?;
+                let is_skipped = skipped.iter().any(|(session_id, turn_id)| {
+                    *session_id == reservation.session_id && *turn_id == reservation.failed_turn_id
+                });
+                if !is_skipped {
+                    return Ok(Some(reservation));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -448,19 +477,10 @@ impl DeskDb {
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                if reservation_on_conn(tx, session_id, failed_turn_id)?.is_none()
-                    || !close_limit_resume_on_conn(tx, session_id, reason)?
-                {
+                if reservation_on_conn(tx, session_id, failed_turn_id)?.is_none() {
                     return Ok(());
                 }
-                let session = get_session_on_conn(tx, session_id)?;
-                append_event_on_conn(
-                    tx,
-                    Some(session_id),
-                    "session.updated",
-                    &json!({ "session": serialize_session_record_value(&session)? }),
-                )?;
-                Ok(())
+                end_limit_resume_on_conn(tx, session_id, reason)
             })
         })
     }

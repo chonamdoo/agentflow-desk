@@ -381,6 +381,15 @@ pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut Inbo
     if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
         return;
     }
+    if item.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+        item.questions = crate::pm_swarm::work::work_request_questions_on_conn(conn, &item.id)
+            .ok()
+            .flatten()
+            .and_then(|questions| {
+                crate::bot_approvals::canonicalize_hydrated_questions(&questions, None)
+            });
+        return;
+    }
     let (Some(sid), Some(item_id), Some(req_id)) = (
         item.session_id.as_deref(),
         item.item_id.as_deref(),
