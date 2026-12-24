@@ -24,13 +24,14 @@ import json, os, sys
 argv = sys.argv[1:]
 with open("__LOG__", "a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n")
+text = sys.stdin.readline() if "--input-format" in argv else sys.stdin.read()
+if "check the project" not in text:
+    sys.exit(3)
 if "exec" in argv:
     print(json.dumps({"type": "thread.started", "thread_id": "codex-login-dirs"}))
     print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "ok"}}))
     print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
     sys.exit(0)
-if "--input-format" in argv:
-    sys.stdin.readline()
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "claude-login-dirs"}))
 print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}))
 print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-login-dirs", "result": "ok"}))
