@@ -1,5 +1,5 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
 import { BotConnectorBindings } from "@/components/channels/bot-connector-bindings";
@@ -293,6 +293,35 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       expect(screen.getByTestId("binding-error-banner").textContent).toContain(
         "A bot that uses a subscription login cannot turn off “Only I can message the bot”.",
       );
+    });
+  });
+
+  it("says who can talk is unconfirmed without a value and shows why a removal failed", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+        init?.method === "DELETE"
+          ? new Response(JSON.stringify({ error: { code: "internal", message: "Ledger busy" } }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            })
+          : new Response(
+              JSON.stringify({
+                bindings: [{ botId: "bot-1", connectorId: "slack-primary", mode: "owner_chat" }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+      ),
+    );
+
+    renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+
+    const row = (await screen.findByText("slack-primary")).closest("div") as HTMLElement;
+    expect(row.textContent).toContain("Chat and replies · Not confirmed");
+
+    fireEvent.click(within(row).getByRole("button"));
+    await waitFor(() => {
+      expect(screen.getByTestId("binding-error-banner").textContent).toContain("Ledger busy");
     });
   });
 
