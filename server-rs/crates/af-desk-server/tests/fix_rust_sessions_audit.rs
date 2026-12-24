@@ -1491,7 +1491,27 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
 
     db.update_provider_account(&acct_a_id, &json!({ "enabled": false }))
         .expect("disable acct a");
-    let _ = acct_b_id;
+    let (st_refused, refused) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "SECOND_TURN_PROMPT" })),
+    )
+    .await;
+    assert_eq!(st_refused, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "account_unavailable");
+    assert!(
+        !calls_dir.join("call-2.env").exists(),
+        "a disabled account must not hand the chat to acct-b by itself"
+    );
+    let (st_pick, picked) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "accountId": acct_b_id })),
+    )
+    .await;
+    assert_eq!(st_pick, StatusCode::OK, "{picked}");
 
     let (st_m2, _) = http_req(
         port,

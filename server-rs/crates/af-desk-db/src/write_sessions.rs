@@ -887,6 +887,7 @@ pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     &'b PriorFlagNarrow<'c>,
     Option<SessionTurnPublishHook<'d>>,
+    bool,
 );
 
 struct InitialTurnConflict<'a> {
@@ -900,6 +901,7 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<SessionTurnPublishHook<'d>>,
     Option<InitialTurnConflict<'a>>,
     Option<&'a str>,
+    bool,
 );
 
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
@@ -982,6 +984,10 @@ pub struct ChatTurnModel {
 }
 
 impl ChatTurnModel {
+    pub fn picks_host_login(&self) -> bool {
+        self.account_id.is_none() && !self.preserve_account_if_same_provider
+    }
+
     pub fn account_after<'a>(
         &'a self,
         provider: &str,
@@ -991,14 +997,21 @@ impl ChatTurnModel {
         self.account_id.as_deref().or(account_id.filter(|_| keeps))
     }
 
-    fn apply(&self, conn: &Connection, session_id: &str) -> Result<(), DbError> {
+    fn apply(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+        keeps_chat_account: bool,
+    ) -> Result<(), DbError> {
         let clear_flag: i64 = if self.effort.is_none() && self.clear_effort {
             1
         } else {
             0
         };
-        let preserve_account_flag: i64 =
-            i64::from(self.preserve_account_if_same_provider && self.account_id.is_none());
+        let preserve_account_flag: i64 = i64::from(
+            keeps_chat_account
+                || (self.preserve_account_if_same_provider && self.account_id.is_none()),
+        );
         let prev_identity: Option<(String, Option<String>)> = conn
             .query_row(
                 "SELECT provider, account_id FROM sessions WHERE id = ?1 LIMIT 1",
@@ -1086,6 +1099,25 @@ fn write_session_login_on_conn(conn: &Connection, key: &str, login: &str) -> Res
         params![key, login, now_iso()],
     )?;
     Ok(())
+}
+
+fn has_completed_turn_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'completed')",
+        [session_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn remember_picked_host_login_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    provider: &str,
+) -> Result<(), DbError> {
+    let kept = has_completed_turn_on_conn(conn, session_id)?;
+    let login = json!({ "accountId": null, "answered": kept });
+    let key = session_login_key(session_id, provider);
+    write_session_login_on_conn(conn, &key, &login.to_string())
 }
 
 pub(crate) fn session_login_on_conn(
@@ -1733,7 +1765,7 @@ pub fn derive_first_line_title(text: &str) -> Option<String> {
     (!truncated.is_empty()).then(|| truncated.to_string())
 }
 
-fn extract_message_text(body: &Value) -> String {
+pub fn extract_message_text(body: &Value) -> String {
     body.get("input")
         .and_then(|v| v.get("text"))
         .or_else(|| body.get("text"))
@@ -3504,7 +3536,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None, None, None),
+            (role_guard, None, None, None, None, false),
             origin,
         )
     }
@@ -3528,6 +3560,7 @@ impl DeskDb {
                 None,
                 Some(InitialTurnConflict { force, owner }),
                 None,
+                false,
             ),
             TurnOrigin::Owner,
         )
@@ -3539,7 +3572,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): SessionTurnNarrowContext<'_, '_, '_, '_>,
+        (role_guard, prior, publish, calls_bot): SessionTurnNarrowContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
@@ -3547,7 +3580,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, Some(prior), publish, None, None),
+            (role_guard, Some(prior), publish, None, None, calls_bot),
             origin,
         )
     }
@@ -3564,7 +3597,7 @@ impl DeskDb {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, None, None, None, Some(failed_turn_id)),
+            (None, None, None, None, Some(failed_turn_id), false),
             origin,
         )
     }
@@ -3575,14 +3608,10 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish, initial_conflict, resumed_turn_id): SessionTurnInnerContext<
-            '_,
-            '_,
-            '_,
-            '_,
-        >,
+        context: SessionTurnInnerContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
+        let (role_guard, prior, publish, initial_conflict, resumed_turn_id, calls_bot) = context;
         Self::validate_session_turn_action(action)?;
         let sid = session_id.to_string();
         let act = action.to_string();
@@ -4007,7 +4036,7 @@ impl DeskDb {
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {
-                        selected.apply(tx, &sid)?;
+                        selected.apply(tx, &sid, calls_bot)?;
                     }
                 } else if *effort_patch != TurnEffortPatch::Unchanged {
                     item_json["turnEffortPatch"] = serde_json::to_value(effort_patch)?;
@@ -4282,6 +4311,25 @@ impl DeskDb {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<bool, DbError> {
+        self.start_queued_turn_for(session_id, thread_id, turn_id, false)
+    }
+
+    pub fn start_queued_bot_call(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, DbError> {
+        self.start_queued_turn_for(session_id, thread_id, turn_id, true)
+    }
+
+    fn start_queued_turn_for(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        calls_bot: bool,
+    ) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
         let trid = turn_id.to_string();
@@ -4302,7 +4350,10 @@ impl DeskDb {
                     return Ok(false);
                 }
                 if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
-                    selected.apply(tx, &sid)?;
+                    selected.apply(tx, &sid, calls_bot)?;
+                    if !calls_bot && selected.picks_host_login() {
+                        remember_picked_host_login_on_conn(tx, &sid, &selected.provider)?;
+                    }
                 } else {
                     let patch = turn_effort_patch_on_conn(tx, &sid, &trid)?;
                     patch.apply(tx, &sid)?;
@@ -5109,6 +5160,24 @@ impl DeskDb {
             };
             let login = json!({ "accountId": account_id, "answered": answered });
             write_session_login_on_conn(tx, &key, &login.to_string())
+        })
+    }
+
+    pub fn use_picked_host_login(&self, session_id: &str, provider: &str) -> Result<(), DbError> {
+        self.with_write_tx(|tx| remember_picked_host_login_on_conn(tx, session_id, provider))
+    }
+
+    pub fn session_has_client_message(
+        &self,
+        session_id: &str,
+        body: &Value,
+    ) -> Result<bool, DbError> {
+        let Some(client_message_id) = extract_client_message_id(body)? else {
+            return Ok(false);
+        };
+        self.with_conn(|conn| {
+            find_turn_by_client_message_id_on_conn(conn, session_id, &client_message_id)
+                .map(|found| found.is_some())
         })
     }
 
@@ -8435,6 +8504,41 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_default_login_stays_after_a_failed_login_once_the_chat_has_an_answer() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for (turn_status, kept) in [("completed", true), ("failed", false)] {
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let sid = session.id.as_str();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO turns (id, thread_id, session_id, status, started_at) \
+                     VALUES ('one', ?1, ?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![sid, turn_status],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            db.set_session_login_in_use(sid, "codex", Some("acc-used"))
+                .unwrap();
+            db.confirm_session_login(sid, "codex").unwrap();
+            db.use_picked_host_login(sid, "codex").unwrap();
+            assert_eq!(db.session_login_in_use(sid, "codex").unwrap(), Some(None));
+            db.set_session_login_in_use(sid, "codex", None).unwrap();
+            db.release_unproven_session_login(sid, "codex").unwrap();
+            assert_eq!(
+                db.session_login_in_use(sid, "codex").unwrap(),
+                kept.then_some(None),
+                "{turn_status}"
+            );
+        }
+    }
+
+    #[test]
     fn each_provider_keeps_its_own_login_when_messages_change_the_provider() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
@@ -8454,7 +8558,8 @@ mod tests {
                 subscription_only: false,
                 preserve_account_if_same_provider: true,
             };
-            db.with_conn(|conn| selection.apply(conn, sid)).unwrap();
+            db.with_conn(|conn| selection.apply(conn, sid, false))
+                .unwrap();
         };
         db.set_session_resume_token_if_identity_matches(sid, "claude-token", "claude", None)
             .unwrap();
@@ -8648,7 +8753,7 @@ mod tests {
             preserve_account_if_same_provider: true,
         };
         db.with_conn(|conn| {
-            preserve_same.apply(conn, &session.id)?;
+            preserve_same.apply(conn, &session.id, false)?;
             Ok(())
         })
         .unwrap();
@@ -8660,7 +8765,7 @@ mod tests {
             ..preserve_same
         };
         db.with_conn(|conn| {
-            explicit_change.apply(conn, &session.id)?;
+            explicit_change.apply(conn, &session.id, false)?;
             Ok(())
         })
         .unwrap();
