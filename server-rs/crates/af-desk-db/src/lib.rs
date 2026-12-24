@@ -197,11 +197,11 @@ pub use multi_account::{
     default_account_display_label,
 };
 pub use pm_swarm::work::{
-    NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER,
-    PmAnswerSummary, PmWorkPlanInput, PmWorkTask, START_FAILED, WORK_REQUEST_PREFIX,
-    WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption, WorkOwnerMessage, WorkRequest,
-    WorkRequestPhase, WorkRequestType, WorkSendChannel, WorkSendOutcome, WorkSessionNotes,
-    WorkTurn,
+    DeleteWork, NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART,
+    PAUSED_BY_USER, PmAnswerSummary, PmWorkPlanInput, PmWorkTask, START_FAILED,
+    WORK_REQUEST_PREFIX, WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption,
+    WorkOwnerMessage, WorkRequest, WorkRequestPhase, WorkRequestType, WorkSendChannel,
+    WorkSendOutcome, WorkSessionNotes, WorkTurn,
 };
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
