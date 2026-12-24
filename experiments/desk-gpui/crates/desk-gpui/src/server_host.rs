@@ -986,7 +986,7 @@ fn resolve_server_entry_with(
     }
 
     bail!(
-        "could not locate Desk server entry (checked ../Resources/desk-server/cli.js and app/apps/cli/dist/cli.js); build with `pnpm --dir app build`, pass --server-entry <PATH>, or set AFDESK_SERVER_ENTRY"
+        "could not locate Nara server entry (checked ../Resources/desk-server/cli.js and app/apps/cli/dist/cli.js); build with `pnpm --dir app build`, pass --server-entry <PATH>, or set AFDESK_SERVER_ENTRY"
     )
 }
 
