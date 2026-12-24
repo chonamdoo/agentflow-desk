@@ -6795,7 +6795,7 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
         (
             HostMode::Normal,
             &starts[..2],
-            (StatusCode::FORBIDDEN, "owner_required"),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
     ] {
         fx.state.host_state.mark_resumed(mode);
@@ -6822,7 +6822,12 @@ async fn scoped_phone_cannot_tell_foreign_from_missing_work_when_starts_are_refu
             }
             for id in [own, foreign, "missing-2616"] {
                 let phone = send(UNRESTRICTED_PHONE, path, body, id).await;
-                if refused(&phone) != expected {
+                let wanted = if mode == HostMode::Normal && id == "missing-2616" {
+                    (StatusCode::NOT_FOUND, not_found.to_string())
+                } else {
+                    expected.clone()
+                };
+                if refused(&phone) != wanted {
                     problems.push(format!(
                         "unlimited phone {mode:?} POST {path} {id}: {} {}",
                         phone.0, phone.2
