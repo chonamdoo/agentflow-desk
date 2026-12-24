@@ -1246,11 +1246,8 @@ fn turn_off_claude_auto_memory(transport: &mut TurnTransport) -> Result<(), Prov
         })
         .collect::<Vec<_>>()
         .join(",");
-    let known = spawn
-        .args
-        .iter()
-        .position(|arg| arg == "--disallowedTools")
-        .and_then(|at| spawn.args.get_mut(at + 1));
+    let known = claude_option_value_at(&spawn.args, "--disallowedTools")
+        .and_then(|at| spawn.args.get_mut(at));
     match known {
         Some(rules) => {
             rules.push(',');
@@ -3473,6 +3470,16 @@ mod tests {
                     "--disallowedTools".to_string(),
                     format!("Edit(//work/.git),{rules}"),
                     "--no-chrome".into(),
+                ],
+            ),
+            (
+                vec!["--append-system-prompt", "--disallowedTools", "--no-chrome"],
+                vec![
+                    "--append-system-prompt".to_string(),
+                    "--disallowedTools".into(),
+                    "--no-chrome".into(),
+                    "--disallowedTools".into(),
+                    rules.into(),
                 ],
             ),
         ] {
