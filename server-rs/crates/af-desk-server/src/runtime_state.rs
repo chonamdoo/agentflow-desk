@@ -167,14 +167,14 @@ pub struct BotRuntimeState {
     pub env: Arc<ExecEnvState>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub active_bot_turns: Mutex<ActiveBotTurnMap>,
-    pub(crate) room_devices: Weak<dyn RoomDeviceRoster>,
-    pub(crate) room_attach: OnceLock<Weak<crate::ssh_attach::SshAttachManager>>,
+    pub room_devices: Weak<dyn RoomDeviceRoster>,
+    pub room_attach: OnceLock<Weak<crate::ssh_attach::SshAttachManager>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pub active_routine_run_ids: Mutex<HashSet<String>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
-    pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
+    pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
 impl BotRuntimeState {
@@ -253,7 +253,7 @@ impl BotRuntimeState {
     }
 }
 
-pub(crate) fn current_room_owner(state: &BotRuntimeState, room: &str, principal: &str) -> bool {
+pub fn current_room_owner(state: &BotRuntimeState, room: &str, principal: &str) -> bool {
     let matches = |actor: &str, session: Option<&str>| {
         serde_json::to_vec(&("room-send-v1", actor, session, room))
             .is_ok_and(|b| af_desk_db::write::sha256_lower_hex(&b) == principal)

@@ -29,8 +29,8 @@ use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
     ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
 };
-#[cfg(all(unix, test))]
-pub(crate) use crate::process_group::is_process_group_alive;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use crate::process_group::is_process_group_alive;
 pub use crate::process_group::is_safe_child_pgid;
 #[cfg(unix)]
 pub use crate::process_group::reap_process_group_async;
@@ -62,10 +62,10 @@ pub use crate::turn_files::FileEvidence;
 
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const PIPE_READ_CHUNK_BYTES: usize = 8_192;
-pub(crate) const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_USAGE_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_USAGE_MULTILINE_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) trait JsonStreamIngestor: Send {
+pub trait JsonStreamIngestor: Send {
     fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value);
     fn observe_evidence_record(&mut self, _evidence: &mut TurnExecutionEvidence, _val: &Value) {}
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot);
@@ -138,23 +138,23 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StreamTerminal {
-    pub(crate) text: Option<String>,
+pub struct StreamTerminal {
+    pub text: Option<String>,
     pub(crate) fatal_error: Option<String>,
-    pub(crate) transient_error: Option<String>,
+    pub transient_error: Option<String>,
     pub(crate) saw_text: bool,
-    pub(crate) completed: bool,
-    pub(crate) saw_json_record: bool,
+    pub completed: bool,
+    pub saw_json_record: bool,
 }
 
 impl StreamTerminal {
-    pub(crate) fn record_text(&mut self, text: &str) {
+    pub fn record_text(&mut self, text: &str) {
         self.text = Some(cap_stream_terminal_text(text, MAX_CLI_STDOUT_BYTES));
         self.saw_text = true;
         self.completed = false;
     }
 
-    pub(crate) fn record_fatal_error(&mut self, record: &Value) {
+    pub fn record_fatal_error(&mut self, record: &Value) {
         if self.fatal_error.is_none() {
             self.fatal_error = Some(cap_stream_terminal_text(
                 &record.to_string(),
@@ -163,14 +163,14 @@ impl StreamTerminal {
         }
     }
 
-    pub(crate) fn record_transient_error(&mut self, record: &Value) {
+    pub fn record_transient_error(&mut self, record: &Value) {
         self.transient_error = Some(cap_stream_terminal_text(
             &record.to_string(),
             MAX_CLI_STDERR_BYTES,
         ));
     }
 
-    pub(crate) fn error_record(&self) -> Option<&str> {
+    pub fn error_record(&self) -> Option<&str> {
         self.fatal_error
             .as_deref()
             .or(self.transient_error.as_deref())
@@ -192,15 +192,15 @@ fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
     finalize_capped_stream_bytes(text.as_bytes(), cap, text.len() > cap, "stdout")
 }
 
-pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
+pub type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
 
-pub(crate) type LaunchGateFuture<'a> = std::pin::Pin<
+pub type LaunchGateFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<tokio::process::Child, CliTurnError>> + Send + 'a>,
 >;
 
-pub(crate) type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
+pub type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync + 'a;
 
-pub(crate) struct TurnHandles<'a> {
+pub struct TurnHandles<'a> {
     pub provider_label: &'a str,
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
@@ -242,7 +242,7 @@ pub(crate) fn apply_isolated_env_clear(cmd: &mut Command) {
     }
 }
 
-pub(crate) fn isolated_bin_dir_from_env() -> Option<PathBuf> {
+pub fn isolated_bin_dir_from_env() -> Option<PathBuf> {
     resolve_isolated_bin_dir(
         std::env::var(AFDESK_TEST_ENV_VAR).ok().as_deref(),
         std::env::var(AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
@@ -261,7 +261,7 @@ pub struct TestProviderExecEnv {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn test_provider_home_dir(state: &ExecEnvState) -> Option<PathBuf> {
+pub fn test_provider_home_dir(state: &ExecEnvState) -> Option<PathBuf> {
     state
         .test_provider_exec_env
         .lock()
@@ -271,11 +271,11 @@ pub(crate) fn test_provider_home_dir(state: &ExecEnvState) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn test_provider_home_dir(_state: &ExecEnvState) -> Option<PathBuf> {
+pub fn test_provider_home_dir(_state: &ExecEnvState) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
+pub fn resolve_agy_home_and_env_with_isolated_home(
     isolated_home: Option<&Path>,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
@@ -290,7 +290,7 @@ pub(crate) fn resolve_agy_home_and_env_with_isolated_home(
     (resolve_user_home_dir(data_dir), env_agy_home)
 }
 
-pub(crate) fn resolve_provider_agy_home_and_env(
+pub fn resolve_provider_agy_home_and_env(
     state: &ExecEnvState,
     data_dir: &Path,
 ) -> (PathBuf, Option<String>) {
@@ -304,14 +304,14 @@ pub struct ProviderCli {
     pub binary: PathBuf,
     pub path: String,
     pub cwd: PathBuf,
-    pub(crate) sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
-    pub(crate) clear_inherited_env: bool,
+    pub sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext,
+    pub clear_inherited_env: bool,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) test_exec_env: Option<TestProviderExecEnv>,
+    pub test_exec_env: Option<TestProviderExecEnv>,
 }
 
 impl ProviderCli {
-    pub(crate) fn resolve(
+    pub fn resolve(
         state: &ExecEnvState,
         provider: SupportedProvider,
         data_dir: &Path,
@@ -321,7 +321,7 @@ impl ProviderCli {
         Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
     }
 
-    pub(crate) fn resolve_named(
+    pub fn resolve_named(
         state: &ExecEnvState,
         provider_label: &str,
         bin_name: &str,
@@ -430,7 +430,7 @@ impl ProviderCli {
     }
 }
 
-pub(crate) async fn run_turn<F>(
+pub async fn run_turn<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -442,7 +442,7 @@ where
     run_turn_with_evidence(cli, transport, handles, None, on_progress).await
 }
 
-pub(crate) async fn run_turn_with_evidence<F>(
+pub async fn run_turn_with_evidence<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -457,9 +457,9 @@ where
 }
 
 #[derive(Clone)]
-pub(crate) struct LiveProgressStreamConfig {
-    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
-    pub(crate) initial_todos: Vec<NormalizedTodoEntry>,
+pub struct LiveProgressStreamConfig {
+    pub tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    pub initial_todos: Vec<NormalizedTodoEntry>,
 }
 
 pub(crate) struct OneShotControlOptions<'a> {
@@ -504,10 +504,10 @@ where
     .await
 }
 
-pub(crate) struct TurnExecutionControl {
-    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
-    pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    pub(crate) live_progress: Option<LiveProgressStreamConfig>,
+pub struct TurnExecutionControl {
+    pub evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub live_progress: Option<LiveProgressStreamConfig>,
     pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
 }
 
@@ -538,7 +538,7 @@ where
     .await
 }
 
-pub(crate) async fn run_turn_with_live_progress_and_control<F>(
+pub async fn run_turn_with_live_progress_and_control<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -559,7 +559,7 @@ where
     .await
 }
 
-pub(crate) async fn run_turn_with_auth_records<F>(
+pub async fn run_turn_with_auth_records<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
@@ -682,18 +682,18 @@ where
     }
 }
 
-pub(crate) struct OneShotProcessOutput {
-    pub(crate) status: std::process::ExitStatus,
-    pub(crate) stdout: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr_bytes: Vec<u8>,
-    pub(crate) usage: Option<CliUsageSnapshot>,
+pub struct OneShotProcessOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr_bytes: Vec<u8>,
+    pub usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
-    pub(crate) streamed_files: Option<bool>,
+    pub stream_terminal: StreamTerminal,
+    pub streamed_files: Option<bool>,
 }
 
-pub(crate) async fn execute_managed_one_shot<F>(
+pub async fn execute_managed_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
     startup_timeout_policy: StartupTimeout,
@@ -909,8 +909,8 @@ where
     })
 }
 
-#[cfg(test)]
-pub(crate) async fn run_one_shot<F>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_one_shot<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
     dialect: StreamDialect,
@@ -933,7 +933,7 @@ where
     .await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run_one_shot_with_evidence<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -1438,14 +1438,14 @@ fn starts_with_host_turn_section(prompt: &str) -> bool {
     })
 }
 
-pub(crate) fn is_safe_effort_token(s: &str) -> bool {
+pub fn is_safe_effort_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 32
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub(crate) fn resolve_account_env_for_spec(
+pub fn resolve_account_env_for_spec(
     spec: AccountEnvSpec,
     data_dir: &Path,
     profile_dir: Option<&str>,
@@ -1469,7 +1469,7 @@ pub(crate) fn resolve_account_env_for_spec(
     env
 }
 
-pub(crate) fn bind_api_key_env_for_spec(
+pub fn bind_api_key_env_for_spec(
     env: &mut BTreeMap<String, String>,
     env_remove: &mut Vec<String>,
     spec: ApiKeyEnv,
@@ -1602,7 +1602,7 @@ fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     probe_executable(bin_name, [dir.to_path_buf()], ProbeRules::HOST).executable
 }
 
-pub(crate) fn resolve_test_or_system_binary(
+pub fn resolve_test_or_system_binary(
     state: &ExecEnvState,
     bin_name: &str,
     home_dir: &Path,
@@ -1660,7 +1660,7 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a `SupportedProvider` CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
-pub(crate) fn resolve_provider_binary(
+pub fn resolve_provider_binary(
     provider: SupportedProvider,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
@@ -1697,14 +1697,14 @@ pub fn resolve_provider_binary_with_system_dirs(
     )
 }
 
-pub(crate) fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
+pub fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
 
-pub(crate) fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+pub fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
     for key in keys {
         if let Some(v) = obj.get(*key) {
             if let Some(i) = v.as_i64() {
@@ -1723,7 +1723,7 @@ pub(crate) fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
     None
 }
 
-pub(crate) fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+pub fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(v) = obj.get(*key)
             && let Some(f) = v.as_f64()
@@ -1735,7 +1735,7 @@ pub(crate) fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-pub(crate) fn parse_single_json_payload(stdout: &str) -> Option<Value> {
+pub fn parse_single_json_payload(stdout: &str) -> Option<Value> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
@@ -1777,7 +1777,7 @@ pub(crate) fn extract_codex_item_text(item: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
+pub fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1803,7 +1803,7 @@ pub(crate) fn parse_json_values_fwd(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
+pub fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1883,7 +1883,7 @@ pub(crate) fn is_cli_error_output_for_dialect(dialect: StreamDialect, stdout: &s
         && non_empty_trimmed(primary.get("text")).is_none()
 }
 
-pub(crate) fn parse_captured_output_for_dialect(
+pub fn parse_captured_output_for_dialect(
     dialect: StreamDialect,
     stdout: &str,
     truncated: bool,
@@ -1947,16 +1947,16 @@ enum StreamFrame {
     },
 }
 
-pub(crate) struct StreamingUsageTracker {
+pub struct StreamingUsageTracker {
     ingestor: Box<dyn JsonStreamIngestor>,
     snapshot: CliUsageSnapshot,
     frame: StreamFrame,
     record: Vec<u8>,
     nesting: JsonNestingScanner,
-    pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
+    pub claude_terminal: Option<Value>,
+    pub stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
-    pub(crate) file_sink: Option<FileEvidenceSink>,
+    pub file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) live_progress_tx:
@@ -1984,7 +1984,7 @@ impl StreamingUsageTracker {
         tracker
     }
 
-    pub(crate) fn with_ingestor(
+    pub fn with_ingestor(
         ingestor: Box<dyn JsonStreamIngestor>,
         sink: Option<UsageSnapshotSink>,
     ) -> Self {
@@ -2015,7 +2015,7 @@ impl StreamingUsageTracker {
         self.sink = sink;
     }
 
-    pub(crate) fn feed_bytes(&mut self, chunk: &[u8]) {
+    pub fn feed_bytes(&mut self, chunk: &[u8]) {
         for line in chunk.split_inclusive(|&byte| byte == b'\n') {
             self.feed_line_piece(line);
         }
@@ -2373,7 +2373,7 @@ impl StreamingUsageTracker {
         self.sync_sink();
     }
 
-    pub(crate) fn flush_remaining(&mut self) {
+    pub fn flush_remaining(&mut self) {
         let frame = std::mem::take(&mut self.frame);
         let open_record = self.nesting.depth != 0 || self.nesting.in_string;
         self.nesting.reset();
@@ -2428,10 +2428,7 @@ impl Drop for StreamingUsageTracker {
     }
 }
 
-pub(crate) fn extract_usage_for_dialect(
-    dialect: StreamDialect,
-    stdout: &str,
-) -> Option<CliUsageSnapshot> {
+pub fn extract_usage_for_dialect(dialect: StreamDialect, stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
     }
@@ -2651,24 +2648,24 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-pub(crate) struct ChildCollectConfig {
-    pub(crate) child_pgid: Option<u32>,
-    pub(crate) reap_grace: Duration,
-    pub(crate) stdout_cap: usize,
-    pub(crate) stderr_cap: usize,
-    pub(crate) heartbeat_interval: Duration,
-    pub(crate) startup_timeout: Option<Duration>,
-    pub(crate) inactivity_timeout: Option<Duration>,
+pub struct ChildCollectConfig {
+    pub child_pgid: Option<u32>,
+    pub reap_grace: Duration,
+    pub stdout_cap: usize,
+    pub stderr_cap: usize,
+    pub heartbeat_interval: Duration,
+    pub startup_timeout: Option<Duration>,
+    pub inactivity_timeout: Option<Duration>,
 }
 
-pub(crate) struct CollectedChildOutput {
-    pub(crate) status: std::process::ExitStatus,
-    pub(crate) stdout: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr: Vec<u8>,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) claude_terminal: Option<Value>,
-    pub(crate) stream_terminal: StreamTerminal,
+pub struct CollectedChildOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr: Vec<u8>,
+    pub usage: Option<CliUsageSnapshot>,
+    pub claude_terminal: Option<Value>,
+    pub stream_terminal: StreamTerminal,
 }
 
 pub(crate) enum ChildCollectOutcome {
@@ -2772,8 +2769,8 @@ type PendingControlApprovalFut = Pin<
     Box<dyn Future<Output = (String, Value, crate::tool_approvals::ToolApprovalVerdict)> + Send>,
 >;
 
-#[cfg(test)]
-pub(crate) async fn collect_child_output_with_limits<F>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn collect_child_output_with_limits<F>(
     child: &mut tokio::process::Child,
     cfg: ChildCollectConfig,
     tracker: StreamingUsageTracker,
@@ -3357,7 +3354,7 @@ fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<St
     }
 }
 
-pub(crate) fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
+pub fn extract_live_tool_activity_label(value: &Value) -> Option<String> {
     if let Some(arr) = value.as_array() {
         return arr.iter().rev().find_map(extract_live_tool_activity_label);
     }

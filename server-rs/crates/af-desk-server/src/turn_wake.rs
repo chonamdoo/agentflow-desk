@@ -7,7 +7,7 @@ use crate::af_exec::{ScopeExecRole, resolve_af_executable_with_default_xdg, role
 use crate::providers::TurnTransport;
 use crate::providers::drivers::ProviderCli;
 
-pub(crate) const GLOBAL_ROLE_PROJECT: &str = "global";
+pub const GLOBAL_ROLE_PROJECT: &str = "global";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleTarget {
@@ -67,14 +67,14 @@ pub struct TurnWake {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeGrant {
-    pub(crate) home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
-    pub(crate) target: RoleTarget,
-    pub(crate) provenance: WakeProvenance,
-    pub(crate) estop_epoch: i64,
-    pub(crate) binding_id: Option<String>,
-    pub(crate) pending_consume: Option<String>,
-    pub(crate) turn_index: i64,
-    pub(crate) may_start_sessions: bool,
+    pub home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
+    pub target: RoleTarget,
+    pub provenance: WakeProvenance,
+    pub estop_epoch: i64,
+    pub binding_id: Option<String>,
+    pub pending_consume: Option<String>,
+    pub turn_index: i64,
+    pub may_start_sessions: bool,
 }
 
 impl WakeGrant {

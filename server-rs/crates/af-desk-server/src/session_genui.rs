@@ -362,7 +362,7 @@ fn cap_unverified_text(text: String) -> String {
     }
 }
 
-pub(crate) fn redact_block_strings(value: &mut Value) {
+pub fn redact_block_strings(value: &mut Value) {
     match value {
         Value::String(s) => *s = redact_clean_text(s),
         Value::Array(items) => items.iter_mut().for_each(redact_block_strings),
@@ -371,7 +371,7 @@ pub(crate) fn redact_block_strings(value: &mut Value) {
     }
 }
 
-pub(crate) fn has_unredacted_secret_object_key(value: &Value) -> bool {
+pub fn has_unredacted_secret_object_key(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(has_unredacted_secret_object_key),
         Value::Object(map) => map.iter().any(|(key, val)| {
@@ -558,13 +558,13 @@ fn strip_invalid_form_surfaces(block: &mut Value) -> (usize, usize) {
     (surviving, total_seen)
 }
 
-pub(crate) enum BotModelSurfaceCheck {
+pub enum BotModelSurfaceCheck {
     Absent,
     Valid,
     Invalid(&'static str),
 }
 
-pub(crate) fn inspect_bot_model_surfaces(block: &Value) -> BotModelSurfaceCheck {
+pub fn inspect_bot_model_surfaces(block: &Value) -> BotModelSurfaceCheck {
     let mut total = 0usize;
     let mut valid = 0usize;
     fn walk(value: &Value, total: &mut usize, valid: &mut usize) {
@@ -599,7 +599,7 @@ pub(crate) fn inspect_bot_model_surfaces(block: &Value) -> BotModelSurfaceCheck 
     }
 }
 
-pub(crate) fn compile_express_source_surface(source: &str, surface_id: &str) -> Option<Value> {
+pub fn compile_express_source_surface(source: &str, surface_id: &str) -> Option<Value> {
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
     let compiled = compile_a2ui_express(source, &options).ok()?;
     let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;

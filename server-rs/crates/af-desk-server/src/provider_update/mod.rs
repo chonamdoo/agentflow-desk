@@ -882,7 +882,7 @@ impl ProviderUpdateManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_timeout_override(&self, timeout: Option<Duration>) {
+    pub fn set_timeout_override(&self, timeout: Option<Duration>) {
         *self
             .timeout_override
             .lock()
@@ -899,12 +899,12 @@ impl ProviderUpdateManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_lookup_cache_config_for_test(&self, config: LookupCacheConfig) {
+    pub fn set_lookup_cache_config_for_test(&self, config: LookupCacheConfig) {
         self.lookup_cache.set_config(config);
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_lookup_clock_for_test(&self, clock: Arc<dyn LookupClock>) {
+    pub fn set_lookup_clock_for_test(&self, clock: Arc<dyn LookupClock>) {
         self.lookup_cache.set_clock(clock);
     }
 

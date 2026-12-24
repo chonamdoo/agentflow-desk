@@ -1516,7 +1516,7 @@ fn parse_project_config_diagnostics_uri(uri: &str) -> Option<String> {
     Some(project_id.to_string())
 }
 
-fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+pub fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(format!("unknown argument `{key}`")),
         None => Ok(()),

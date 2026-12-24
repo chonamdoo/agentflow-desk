@@ -6,9 +6,9 @@ use af_desk_db::read_bots::BotProviderPreference;
 use af_desk_db::{DbError, DeskDb, normalize_provider_id, read_disabled_providers};
 use serde_json::{Value, json};
 
-use crate::cli_turn_types::{CliTurnError, ToolProfile};
+pub use crate::cli_turn_types::{CliTurnError, ToolProfile};
 use crate::http_primitives::run_db;
-use crate::providers::drivers::{bind_api_key_env_for_spec, resolve_account_env_for_spec};
+pub use crate::providers::drivers::{bind_api_key_env_for_spec, resolve_account_env_for_spec};
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotTurnContext, ResolvedPermission,
     SupportedProvider,

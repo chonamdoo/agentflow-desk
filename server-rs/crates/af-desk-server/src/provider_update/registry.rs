@@ -5,7 +5,7 @@ use crate::provider_update::version::parse_strict_cli_version;
 use crate::providers::{
     CliInstallMethod, CliInstallMethodSpec, CliUpdateSpec, OfficialVersionSource, SupportedProvider,
 };
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 pub const CLAUDE_INSTALL_METHODS: &[CliInstallMethodSpec] = &[
     CliInstallMethodSpec {

@@ -23,7 +23,7 @@ use crate::providers::{
 };
 mod bot_skill_host;
 use crate::http_primitives::run_db;
-pub(crate) use bot_skill_host::BotSkillContext;
+pub use bot_skill_host::BotSkillContext;
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
@@ -535,7 +535,7 @@ pub(crate) fn reviewed_session_skill(
     (!release.raw_skill_md.is_empty() && release.release.tree.sha256 == tree).then_some(release)
 }
 
-pub(crate) fn behavior_qa_procedure(skill: &ResolvedAutoSkill) -> Option<String> {
+pub fn behavior_qa_procedure(skill: &ResolvedAutoSkill) -> Option<String> {
     if skill.id != "qa" {
         return None;
     }

@@ -131,7 +131,7 @@ macro_rules! supported_providers {
                 self.try_launch_in(None, request)
             }
 
-            pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+            pub fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => $adapter.checked_launch(request)),+
@@ -249,7 +249,7 @@ fn lock_state_for_support(
     )
 }
 
-pub(crate) fn lock_state_for_probe(
+pub fn lock_state_for_probe(
     support: ReadOnlySupport,
     probe: &crate::capability::ProbeCtx<'_>,
 ) -> Option<ReadOnlyLockState> {
@@ -1509,7 +1509,7 @@ const _: () = {
     }
 };
 
-pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+pub fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
     let registered = SupportedProvider::ALL
         .into_iter()
         .map(SupportedProvider::descriptor);
@@ -2090,7 +2090,7 @@ impl EffectiveInstructions {
         }
     }
 
-    pub(crate) fn empty_for_compat() -> Self {
+    pub fn empty_for_compat() -> Self {
         Self {
             rendered: None,
             prior_units: Vec::new(),
@@ -2153,8 +2153,8 @@ impl TurnInstructions {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(role_prompt: Option<&str>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(role_prompt: Option<&str>) -> Self {
         Self::compose(
             role_prompt.map(ToOwned::to_owned),
             EffectiveInstructions::empty_for_compat(),
@@ -2614,8 +2614,8 @@ pub enum TurnTransport {
 
 impl TurnTransport {
     /// Returns `true` when this turn runs over a persistent ACP stdio connection.
-    #[cfg(test)]
-    pub(crate) const fn is_acp(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn is_acp(&self) -> bool {
         match self {
             Self::OneShotCli { .. } => false,
             Self::AcpSession { .. } => true,
@@ -2757,7 +2757,7 @@ pub fn should_retry_bot_session_not_found(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_descriptors {
+pub mod test_descriptors {
     use super::*;
 
     pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
@@ -2787,7 +2787,7 @@ pub(crate) mod test_descriptors {
         ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
     };
 
-    pub(crate) static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "synthetic-local",
         aliases: &[],
         cli_sync: None,

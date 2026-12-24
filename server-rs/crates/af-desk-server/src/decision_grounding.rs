@@ -9,7 +9,7 @@ use crate::conversation_grounding::{
     CODE_INVALID_EVIDENCE, ConversationRefVerifier, ConversationScope, RefVerdict,
 };
 
-use crate::agy_routing::ActionProposalSpec;
+pub use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceItem, GENUI_CONTAINER_PATHS, MAX_EVIDENCE_JSON_BYTES,
     MAX_UNVERIFIED_ITEMS, OptionClaims, Recommendation, UnverifiedItem,
@@ -511,7 +511,7 @@ impl RoomGroundingScope {
         })
     }
 
-    pub(crate) async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {
+    pub async fn ground(&self, spec: &mut ActionProposalSpec) -> GroundingSummary {
         if spec.grounded {
             return GroundingSummary::default();
         }
@@ -551,7 +551,7 @@ fn ground_file_line_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agy_routing::{redact_clean_text, validate_action_proposal};
+    pub use crate::agy_routing::{redact_clean_text, validate_action_proposal};
     use crate::decision_evidence::normalize_genui_block_agent_input;
     use crate::decision_grounding_scalars::MAX_GROUNDING_FILES_PER_TURN;
     use crate::file_line_check::MAX_EVIDENCE_CHECK_FILE_BYTES;
@@ -594,7 +594,7 @@ mod tests {
         }
     }
 
-    fn ground(
+    pub fn ground(
         claims: Vec<EvidenceClaim>,
         rec_evidence: Option<Vec<EvidenceItem>>,
         root: &Path,

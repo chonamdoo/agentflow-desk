@@ -52,7 +52,7 @@ impl ReportServerStarter for ReportMcpHost {
 }
 
 impl ReportMcpServer {
-    pub(crate) async fn start(
+    pub async fn start(
         db: Arc<DeskDb>,
         host: Arc<ReportMcpHost>,
         token: &str,

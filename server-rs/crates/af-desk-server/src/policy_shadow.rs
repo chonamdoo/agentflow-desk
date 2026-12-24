@@ -1113,7 +1113,7 @@ pub struct ShadowDiff {
     pub mismatches: Vec<&'static str>,
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+pub fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 

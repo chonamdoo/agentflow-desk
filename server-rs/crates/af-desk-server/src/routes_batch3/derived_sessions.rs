@@ -330,7 +330,7 @@ struct ReviewBrief {
 }
 
 impl ReviewBrief {
-    fn instructions(&self, base: &str, head: &str, token: &str) -> String {
+    pub fn instructions(&self, base: &str, head: &str, token: &str) -> String {
         let cap = af_protocol::MAX_REVIEW_ROUNDS;
         let mut lines = vec![
             format!("Round {} of {cap}", self.round),

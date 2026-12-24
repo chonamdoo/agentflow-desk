@@ -34,7 +34,7 @@ use rt::GMAIL_READ_SCOPE as READ;
 const TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
-enum Error {
+pub enum Error {
     Invalid,
     Missing,
     Changed,
@@ -259,7 +259,7 @@ struct Start {
     connection_id: Option<String>,
 }
 
-async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
+pub async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
     let input: Start = serde_json::from_slice(ctx.body).map_err(|_| Error::Invalid)?;
     if !input.personal {
         return Err(Error::Invalid);

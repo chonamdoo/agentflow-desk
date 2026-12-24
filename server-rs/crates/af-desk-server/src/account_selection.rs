@@ -6,16 +6,14 @@ use af_desk_db::normalize_provider_id;
 use af_desk_db::write::new_uuid;
 use serde_json::Value;
 
-use crate::provider_secrets_store::{AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, read_probes_map};
+pub use crate::provider_secrets_store::{
+    AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, read_probes_map,
+};
 use crate::providers::SupportedProvider;
 
-pub(crate) static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+pub static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-pub(crate) fn persist_probe_entry(
-    data_dir: &Path,
-    account_id: &str,
-    snapshot: &AccountProbeSnapshot,
-) {
+pub fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &AccountProbeSnapshot) {
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -34,7 +32,7 @@ pub(crate) fn persist_probe_entry(
     }
 }
 
-pub(crate) fn normalize_account_provider_kind(raw: &str) -> &str {
+pub fn normalize_account_provider_kind(raw: &str) -> &str {
     match SupportedProvider::from_id(raw) {
         Ok(provider) => provider.id(),
         Err(_) => normalize_provider_id(raw),
@@ -49,7 +47,7 @@ fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> boo
             .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
 }
 
-pub(crate) fn select_active_account_for_provider(
+pub fn select_active_account_for_provider(
     accounts: &[Value],
     provider: &str,
     requested_account_id: Option<&str>,
@@ -74,11 +72,7 @@ pub(crate) fn select_active_account_for_provider(
         .cloned()
 }
 
-pub(crate) fn write_private_json_file(
-    data_dir: &Path,
-    file_name: &str,
-    encoded: &[u8],
-) -> Result<(), ()> {
+pub fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {
     fs::create_dir_all(data_dir).map_err(|_| ())?;
     let file = data_dir.join(file_name);
     let tmp = file.with_extension(format!("{}.tmp", new_uuid()));

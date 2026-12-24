@@ -123,7 +123,7 @@ pub(crate) enum SessionMcpScope {
 }
 
 impl SessionMcpScope {
-    pub(crate) fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
+    pub fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
         match (
             work_items,
             unattended && !crate::mcp_schema_compat::is_class_b_off(),

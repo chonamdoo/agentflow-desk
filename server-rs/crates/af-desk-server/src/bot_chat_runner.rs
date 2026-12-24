@@ -25,12 +25,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agent_instructions::RepoInstructionFiles;
-use crate::agy_routing::{RoutingCall, RoutingToolset};
+pub use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
-use crate::providers::claude::ingest_claude_value;
+pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
     execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
@@ -6850,7 +6850,7 @@ async fn run_direct_api_executor_call(
     cancel_watch_tx: &tokio::sync::watch::Sender<bool>,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::direct_api::DirectApiCallOutcome, crate::direct_api::DirectApiError> {
-    use crate::direct_api::DirectApiExecutor as _;
+    pub use crate::direct_api::DirectApiExecutor as _;
     if tokio::time::Instant::now() >= deadline {
         return Err(direct_api_timeout_error());
     }
@@ -6964,7 +6964,7 @@ async fn run_direct_api_turn(
     tool_events: &mut Vec<Value>,
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
-    use crate::direct_api::DirectApiErrorDetails as _;
+    pub use crate::direct_api::DirectApiErrorDetails as _;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
         DirectApiStopReason, DirectApiToolResult,
@@ -12798,8 +12798,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_pre_cancelled_oneshot_does_not_panic() {
-        use crate::direct_api::DirectApiErrorDetails as _;
-        use crate::direct_api::LoopbackTransportBuilder as _;
+        pub use crate::direct_api::DirectApiErrorDetails as _;
+        pub use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =
@@ -12922,8 +12922,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
     #[tokio::test]
     async fn run_direct_api_executor_call_in_flight_deadline_marks_unknown_outcome() {
-        use crate::direct_api::DirectApiErrorDetails as _;
-        use crate::direct_api::LoopbackTransportBuilder as _;
+        pub use crate::direct_api::DirectApiErrorDetails as _;
+        pub use crate::direct_api::LoopbackTransportBuilder as _;
         use af_desk_db::DirectApiCallLedger as _;
 
         let (root, data_dir, db, state) =

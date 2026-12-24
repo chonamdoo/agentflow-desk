@@ -900,7 +900,7 @@ fn digest_page(lines: Vec<String>) -> Value {
     })
 }
 
-fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), PmToolError> {
+pub fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), PmToolError> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(PmToolError::invalid(format!(
             "unknown argument `{}`",

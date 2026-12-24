@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::providers::{ProviderDescriptor, registered_descriptors};
+pub use crate::providers::{ProviderDescriptor, registered_descriptors};
 
 /// Top-level repository directories permanently blocked from swarm slice ownership.
 pub static PROTECTED_ROOT_DIRS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
@@ -957,19 +957,19 @@ fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<String> {
     out
 }
 
-pub(crate) struct PorcelainV1ZEntry {
+pub struct PorcelainV1ZEntry {
     pub index: char,
     pub working_tree: char,
     pub path: String,
     pub orig_path: Option<String>,
 }
 
-pub(crate) struct PorcelainV1ZParsed {
+pub struct PorcelainV1ZParsed {
     pub branch_header: Option<String>,
     pub entries: Vec<PorcelainV1ZEntry>,
 }
 
-pub(crate) fn parse_porcelain_v1_z_entries(bytes: &[u8]) -> PorcelainV1ZParsed {
+pub fn parse_porcelain_v1_z_entries(bytes: &[u8]) -> PorcelainV1ZParsed {
     let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
     let mut branch_header: Option<String> = None;
     let mut entries = Vec::new();

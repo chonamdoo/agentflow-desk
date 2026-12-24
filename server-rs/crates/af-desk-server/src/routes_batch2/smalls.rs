@@ -18,16 +18,16 @@ use tokio::process::Command;
 
 pub use crate::chat_attachments::decode_base64_relaxed;
 use crate::features::read_api::system_fs::{artifact_local_date, evaluate_codex_image_engine};
-use crate::model_discovery::read_json_line_matching;
+pub use crate::model_discovery::read_json_line_matching;
 use crate::providers::SupportedProvider;
 pub use crate::providers::codex::initialize_codex_metadata;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::{has_configured_secret, read_secrets_map};
+pub use crate::routes_batch2::providers_secrets::{has_configured_secret, read_secrets_map};
 use crate::routes_batch2::{
     Batch2Context, Batch2State, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const CLAUDE_SDK_PACKAGE: &str = "@anthropic-ai/claude-agent-sdk";
 const CLAUDE_SDK_VERSION: &str = "0.3.330";

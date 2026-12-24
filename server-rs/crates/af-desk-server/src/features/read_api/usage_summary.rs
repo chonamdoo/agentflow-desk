@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::account_auth_runtime::UsageQueryCache;
-use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
+pub use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
 use crate::providers::{QuotaRefreshPolicy, SupportedProvider};
 use crate::quota_summary::{
     EnrichedRateLimitWindow, WindowScopeMeta, enrich_windows, peek_usage_snapshot,

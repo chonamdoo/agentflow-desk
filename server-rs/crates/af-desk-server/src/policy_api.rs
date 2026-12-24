@@ -76,7 +76,7 @@ enum Runtime {
 }
 
 impl Runtime {
-    fn resolve(raw: &str) -> Result<Self, DbError> {
+    pub fn resolve(raw: &str) -> Result<Self, DbError> {
         if let Ok(provider) = SupportedProvider::from_id(raw) {
             return Ok(Self::Installed(provider));
         }
@@ -339,7 +339,7 @@ impl Context<'_> {
             if matches!(decision, PolicyDecision::Allow { .. })
                 && let Some(model) = model_clean
             {
-                use crate::direct_api::DirectApiErrorDetails as _;
+                pub use crate::direct_api::DirectApiErrorDetails as _;
                 let pricing_err = match (
                     crate::direct_api::DirectApiRuntime::from_harness(runtime_id),
                     self.direct_api.pricing,

@@ -35,7 +35,7 @@ use crate::decision_evidence::{
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
-use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
+pub use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
     ProfileDirEnv, SupportedProvider, TurnInstructions, TurnRequest,

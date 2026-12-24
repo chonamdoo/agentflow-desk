@@ -424,7 +424,7 @@ struct ScopedUsageProjects<'a> {
 }
 
 impl<'a> ScopedUsageProjects<'a> {
-    fn resolve(
+    pub fn resolve(
         db: &af_desk_db::DeskDb,
         scope: &RecallProjectScope,
         requested: Option<&'a str>,

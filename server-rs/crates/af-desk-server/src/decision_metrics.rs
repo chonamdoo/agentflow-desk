@@ -7,7 +7,7 @@ use af_desk_db::write::now_millis;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::agy_routing::ActionProposalSpec;
+pub use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS,
     RecommendationOutcome, evidence_rejected_card, genui_block_kind, resolve_genui_options_key,
@@ -225,7 +225,7 @@ impl CardMetrics {
         Some(assemble(normalization, grounding, shape))
     }
 
-    pub(crate) fn from_proposal(spec: &ActionProposalSpec) -> Self {
+    pub fn from_proposal(spec: &ActionProposalSpec) -> Self {
         let mut shape = CardShape {
             option_count: spec.options.len(),
             ..CardShape::default()

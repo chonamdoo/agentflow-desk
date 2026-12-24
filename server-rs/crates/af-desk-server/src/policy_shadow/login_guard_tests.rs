@@ -10,7 +10,7 @@ use super::{
 };
 use crate::features::read_api::system_fs::is_forbidden_config_relative_path;
 use crate::providers::test_descriptors::LOCAL_DESCRIPTOR;
-use crate::providers::{ProviderDescriptor, registered_descriptors};
+pub use crate::providers::{ProviderDescriptor, registered_descriptors};
 
 #[test]
 fn config_api_filename_guard_covers_every_provider_credential_file() {

@@ -54,7 +54,7 @@ pub(crate) struct AfCliCapabilities {
 }
 
 impl AfCliCapabilities {
-    pub(crate) fn summary(&self) -> AfCliCapabilitySummary {
+    pub fn summary(&self) -> AfCliCapabilitySummary {
         AfCliCapabilitySummary {
             stage_models: self.stage_models,
             parallel_review: self.parallel_review,

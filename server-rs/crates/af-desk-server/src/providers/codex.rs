@@ -939,7 +939,7 @@ impl QuotaProbe for CodexAdapter {
     }
 }
 
-pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
+pub fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
     let mut windows = Vec::new();
     if let Some(view) = result
         .pointer("/rateLimitsByLimitId/codex")
@@ -1622,7 +1622,7 @@ async fn discover_codex_models(
 
 const CODEX_ARCHIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) struct CodexThreadArchiveOutcome {
+pub struct CodexThreadArchiveOutcome {
     pub hidden: Vec<String>,
     pub missing: Vec<String>,
     pub failed: Vec<Value>,
@@ -1636,7 +1636,7 @@ pub(crate) fn is_codex_archived_thread_error(message: &str) -> bool {
             || lower.contains("-32600"))
 }
 
-pub(crate) async fn set_codex_threads_archived(
+pub async fn set_codex_threads_archived(
     mut cmd: Command,
     thread_ids: &[String],
     archived: bool,

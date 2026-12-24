@@ -274,7 +274,7 @@ impl StderrTailBuffer {
         }
     }
 
-    fn snapshot(&self) -> Option<String> {
+    pub fn snapshot(&self) -> Option<String> {
         let trimmed = self.buf.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }

@@ -4,7 +4,9 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
 
-use crate::cli_turn_types::{CliRateLimitWindow, CliTurnError, ToolProfile, TurnPermissionPolicy};
+pub use crate::cli_turn_types::{
+    CliRateLimitWindow, CliTurnError, ToolProfile, TurnPermissionPolicy,
+};
 use crate::providers::SupportedProvider;
 use crate::providers::drivers::{
     json_f64, json_i64, json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
@@ -16,7 +18,7 @@ pub const CODEX_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Codex client startup wait timeout; strictly greater than `CODEX_SERVER_STARTUP_TIMEOUT`.
 pub const CODEX_CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MIN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
-pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
+pub const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 /// Hard byte cap for buffered provider CLI stdout (1 MiB).
 pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
 /// Hard byte cap for buffered provider CLI stderr (64 KiB).
@@ -102,7 +104,7 @@ fn sanitize_activity_text(raw: &str, max_chars: usize) -> String {
     truncate_utf8_chars(&collapsed, max_chars).to_owned()
 }
 
-pub(crate) fn push_activity_event(out: &mut Vec<Value>, kind: &str, name: &str, detail: &str) {
+pub fn push_activity_event(out: &mut Vec<Value>, kind: &str, name: &str, detail: &str) {
     if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
         return;
     }
@@ -221,7 +223,7 @@ fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
     }
 }
 
-pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
+pub fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
     if depth >= 6 || out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
         return;
     }
@@ -596,7 +598,7 @@ fn parse_generic_rate_limits_with_scale(
     }
 }
 
-pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
+pub fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
     if let Some(info) = val.get("rate_limit_info") {
         parse_claude_rate_limit_info(info, out);
     } else if val.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
@@ -985,7 +987,7 @@ fn classify_error_from_parts(
     }
 }
 
-pub(crate) fn classify_cli_turn_error(
+pub fn classify_cli_turn_error(
     provider: &str,
     stdout: &str,
     stderr: &str,
@@ -1093,7 +1095,7 @@ pub(crate) fn codex_startup_timeout_duration() -> Duration {
     CODEX_CLIENT_STARTUP_TIMEOUT
 }
 
-pub(crate) fn validate_codex_startup_timeouts(
+pub fn validate_codex_startup_timeouts(
     client: Duration,
     server: Duration,
 ) -> Result<(), &'static str> {

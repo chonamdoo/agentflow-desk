@@ -266,7 +266,7 @@ impl TargetAddress {
         }
     }
 
-    async fn resolve(self, port: u16, policy: &ProxyPolicy) -> io::Result<Vec<SocketAddr>> {
+    pub async fn resolve(self, port: u16, policy: &ProxyPolicy) -> io::Result<Vec<SocketAddr>> {
         match self {
             Self::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
             Self::Domain(host) if policy.allows_hostname(&host) => {

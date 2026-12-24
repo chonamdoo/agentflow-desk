@@ -659,7 +659,7 @@ pub(crate) fn resolve_test_power_state_file(
         .map(std::path::PathBuf::from)
 }
 
-pub(crate) fn test_power_state_file_from_env() -> Option<std::path::PathBuf> {
+pub fn test_power_state_file_from_env() -> Option<std::path::PathBuf> {
     let flag = std::env::var(crate::providers::drivers::AFDESK_TEST_ENV_VAR).ok();
     resolve_test_power_state_file(
         flag.as_deref(),

@@ -17,7 +17,7 @@ use crate::agy_account::{
 };
 use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::ProviderDescriptor;
-use crate::providers::drivers::{json_f64, non_empty_trimmed};
+pub use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
 /// Enables live `agy --version` and `agy usage --json` Class B probing by default.
@@ -702,7 +702,7 @@ impl AgyQuotaProbeCache {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HostAgyObservation {
+pub struct HostAgyObservation {
     pub key: AgyQuotaCacheKey,
     pub checked: Instant,
     pub observed_at: String,
@@ -716,7 +716,7 @@ impl HostAgyObservation {
     }
 }
 
-pub(crate) fn host_usage_for_limits(
+pub fn host_usage_for_limits(
     data_dir: &Path,
     setup: &crate::setup_status::SetupStatusCache,
 ) -> Option<HostAgyObservation> {
@@ -743,7 +743,7 @@ pub(crate) fn host_usage_for_limits(
     Some(observation)
 }
 
-pub(crate) fn append_host_usage(
+pub fn append_host_usage(
     limits: &mut af_desk_db::RateLimitsResponse,
     db: &af_desk_db::DeskDb,
     observation: HostAgyObservation,

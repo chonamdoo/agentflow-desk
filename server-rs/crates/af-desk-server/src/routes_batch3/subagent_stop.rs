@@ -212,7 +212,7 @@ struct CallerCredentials {
 }
 
 impl CallerCredentials {
-    fn resolve(&self) -> Result<LiveCallerAuth, Box<Response<Full<Bytes>>>> {
+    pub fn resolve(&self) -> Result<LiveCallerAuth, Box<Response<Full<Bytes>>>> {
         let scope =
             match recall_scope_for_bearer(&self.actor, self.bearer_token.as_deref(), |token| {
                 self.b2.verify_cds_token(token)

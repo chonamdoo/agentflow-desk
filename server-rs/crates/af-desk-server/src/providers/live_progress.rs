@@ -30,7 +30,7 @@ impl StructuredProgressSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedTodoStatus {
+pub enum NormalizedTodoStatus {
     Pending,
     InProgress,
     Completed,
@@ -47,7 +47,7 @@ impl NormalizedTodoStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedItemStatus {
+pub enum NormalizedItemStatus {
     InProgress,
     Completed,
     Failed,
@@ -66,7 +66,7 @@ impl NormalizedItemStatus {
         }
     }
 
-    pub(crate) const fn is_terminal(self) -> bool {
+    pub const fn is_terminal(self) -> bool {
         match self {
             Self::InProgress => false,
             Self::Completed | Self::Failed | Self::Declined | Self::Cancelled => true,
@@ -75,14 +75,14 @@ impl NormalizedItemStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedTodoEntry {
-    pub(crate) id: Option<String>,
-    pub(crate) text: String,
-    pub(crate) status: NormalizedTodoStatus,
+pub struct NormalizedTodoEntry {
+    pub id: Option<String>,
+    pub text: String,
+    pub status: NormalizedTodoStatus,
 }
 
 impl NormalizedTodoEntry {
-    pub(crate) fn to_wire_json(&self) -> Value {
+    pub fn to_wire_json(&self) -> Value {
         let mut obj = Map::new();
         if let Some(id) = &self.id {
             obj.insert("id".to_string(), Value::String(id.clone()));
@@ -97,10 +97,10 @@ impl NormalizedTodoEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct NormalizedSubagentStats {
-    pub(crate) total_tokens: Option<u64>,
-    pub(crate) tool_uses: Option<u64>,
-    pub(crate) duration_ms: Option<u64>,
+pub struct NormalizedSubagentStats {
+    pub total_tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    pub duration_ms: Option<u64>,
 }
 
 impl NormalizedSubagentStats {
@@ -108,7 +108,7 @@ impl NormalizedSubagentStats {
         self.total_tokens.is_none() && self.tool_uses.is_none() && self.duration_ms.is_none()
     }
 
-    pub(crate) fn to_wire_json(&self) -> Option<Value> {
+    pub fn to_wire_json(&self) -> Option<Value> {
         if self.is_empty() {
             return None;
         }
@@ -127,7 +127,7 @@ impl NormalizedSubagentStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NormalizedProgressEvent {
+pub enum NormalizedProgressEvent {
     TodoList {
         provider_item_id: Option<String>,
         status: NormalizedItemStatus,
@@ -178,8 +178,8 @@ pub(crate) struct LiveProgressParser {
 }
 
 impl LiveProgressParser {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(dialect: StreamDialect) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(dialect: StreamDialect) -> Self {
         Self::new_with_initial_todos(dialect, Vec::new())
     }
 
@@ -1065,7 +1065,7 @@ impl LiveProgressParser {
     }
 }
 
-pub(crate) fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
+pub fn parse_persisted_todo_entries(item: &Value) -> Vec<NormalizedTodoEntry> {
     item.get("todos")
         .and_then(Value::as_array)
         .map(|arr| parse_todo_entries(arr))

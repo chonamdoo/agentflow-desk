@@ -12,12 +12,12 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::agy_account::resolve_user_home_dir;
-use crate::providers::agy_usage_probe::HostAgyObservation;
+pub use crate::providers::agy_usage_probe::HostAgyObservation;
 use crate::providers::drivers::build_enriched_path_with_system_dirs;
 use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
-pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
@@ -266,7 +266,7 @@ impl SetupStatusCache {
         guard.stale_providers.clear();
     }
 
-    pub(crate) fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
+    pub fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
         let guard = self
             .inner
             .lock()
@@ -384,7 +384,7 @@ impl SetupStatusCache {
             .cloned()
     }
 
-    pub(crate) fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
+    pub fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
         let guard = self.inner.lock().ok()?;
         let (_, status) = guard.cached.as_ref()?;
         let check = status
@@ -422,7 +422,7 @@ pub fn login_command_spec(tool: &str) -> Option<(&'static str, Vec<&'static str>
     }
 }
 
-pub(crate) fn login_command_refusal(provider: &str, unknown: &str) -> String {
+pub fn login_command_refusal(provider: &str, unknown: &str) -> String {
     SupportedProvider::from_id(provider).map_or_else(
         |_| unknown.to_string(),
         |known| {
@@ -764,7 +764,7 @@ fn git_install_command(os: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
+pub fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
     probe_search_path(bin_name, env).executable
 }
 

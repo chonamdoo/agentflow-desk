@@ -9,7 +9,7 @@ mod tests {
 
     use super::*;
 
-    fn attachment(config: Option<&str>) -> PmSwarmMcpAttachment {
+    pub fn attachment(config: Option<&str>) -> PmSwarmMcpAttachment {
         PmSwarmMcpAttachment {
             url: "http://127.0.0.1:1/mcp".to_string(),
             token: "tok".to_string(),

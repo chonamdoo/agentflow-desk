@@ -2471,7 +2471,7 @@ async fn handle_harness_qa_evidence(
 #[cfg(test)]
 mod sensitive_untracked_path_tests {
     use super::is_sensitive_untracked_git_status_path;
-    use crate::providers::registered_descriptors;
+    pub use crate::providers::registered_descriptors;
 
     #[test]
     fn every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible() {

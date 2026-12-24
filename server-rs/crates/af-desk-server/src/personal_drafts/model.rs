@@ -2,14 +2,14 @@ use super::{
     Arc, Cancel, DRAFT_LIFETIME_MS, DeskDb, DraftAccess, DraftCompletion, DraftJob, invalidated,
     now, verify,
 };
-use crate::providers::drivers::LaunchGateFuture;
+pub use crate::providers::drivers::LaunchGateFuture;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::bot_genui_skills::HostTextOnlyModelExecutor;
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, TextOnlyProviderTarget,
     provider_capabilities_for_harness,
 };
-use crate::session_runner::CliTurnError;
+pub use crate::session_runner::CliTurnError;
 use af_desk_db::{
     DbError, DefaultProviderKind, read_settings_json, resolve_default_provider_for_kind,
 };

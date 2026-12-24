@@ -190,7 +190,7 @@ impl<'a> ProbeCtx<'a> {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) fn with_settings(self, settings: &'a serde_json::Value) -> Self {
+    pub fn with_settings(self, settings: &'a serde_json::Value) -> Self {
         self.with_settings_inner(settings)
     }
 

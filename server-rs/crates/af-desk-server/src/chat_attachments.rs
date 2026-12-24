@@ -1602,7 +1602,7 @@ impl PendingUploads {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) fn files(&self) -> &[SavedChatAttachment] {
+    pub fn files(&self) -> &[SavedChatAttachment] {
         self.files_inner()
     }
 
@@ -1620,7 +1620,7 @@ impl PendingUploads {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
-    pub(crate) fn publish_room(
+    pub fn publish_room(
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
@@ -1874,7 +1874,7 @@ pub fn prepare_room_uploads(
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) fn prepare_room_uploads(
+pub fn prepare_room_uploads(
     data_dir: &Path,
     room_id: &str,
     body: &Value,

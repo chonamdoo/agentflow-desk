@@ -329,7 +329,7 @@ enum CronTimezone {
 }
 
 impl CronTimezone {
-    fn resolve(tz_name: Option<&str>) -> Self {
+    pub fn resolve(tz_name: Option<&str>) -> Self {
         let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
         if let Some(name) = trimmed {
             if let Ok(tz) = name.parse::<chrono_tz::Tz>() {

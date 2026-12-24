@@ -55,7 +55,7 @@ use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
-use crate::turn_wake::GLOBAL_ROLE_PROJECT;
+pub use crate::turn_wake::GLOBAL_ROLE_PROJECT;
 pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
@@ -3144,7 +3144,7 @@ mod tests {
         drop(permit);
     }
 
-    fn start(
+    pub fn start(
         rt: &OrchestrationRuntime,
         project_id: &str,
         request_id: &str,

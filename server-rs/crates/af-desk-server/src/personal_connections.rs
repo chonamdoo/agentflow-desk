@@ -223,7 +223,7 @@ enum RevokeOutcome {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
+pub struct Request {
     connector_id: String,
     request_id: String,
     operation: Operation,
@@ -360,7 +360,7 @@ impl ReadService {
         })
     }
 
-    fn start(
+    pub fn start(
         &self,
         request: &Request,
         who: &ReadPrincipal,

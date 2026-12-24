@@ -15,7 +15,7 @@ use crate::agy_account::{
 };
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
-use crate::cli_output::extract_claude_or_agy_tool_events;
+pub use crate::cli_output::extract_claude_or_agy_tool_events;
 use crate::cli_turn_types::{
     CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
     UsageSnapshotSink, pgid_reap_grace_duration,
@@ -1213,11 +1213,11 @@ impl JsonStreamIngestor for AgyStreamIngestor {
     }
 }
 
-pub(crate) fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
+pub fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
     StreamingUsageTracker::with_ingestor(Box::new(AgyStreamIngestor), sink)
 }
 
-pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
+pub fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
     }
@@ -1226,7 +1226,7 @@ pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapsho
     tracker.finish()
 }
 
-pub(crate) fn parse_agy_captured_output(
+pub fn parse_agy_captured_output(
     stdout: &str,
     truncated: bool,
     streamed_files: Option<bool>,

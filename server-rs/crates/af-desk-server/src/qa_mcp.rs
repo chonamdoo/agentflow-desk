@@ -34,10 +34,7 @@ fn disabled() -> bool {
         || std::env::var("AFDESK_QA_MCP_OFF").as_deref() == Ok("1")
 }
 
-pub(crate) fn attachment(
-    scope: &ExternalMcpScope<'_>,
-    class_b_off: bool,
-) -> Option<ExternalMcpServer> {
+pub fn attachment(scope: &ExternalMcpScope<'_>, class_b_off: bool) -> Option<ExternalMcpServer> {
     if class_b_off
         || disabled()
         || scope.isolation != IsolationScope::Session
@@ -84,7 +81,7 @@ fn surface_env() -> std::collections::BTreeMap<String, String> {
     env
 }
 
-fn snapshot(s: CompactSnapshot) -> Value {
+pub fn snapshot(s: CompactSnapshot) -> Value {
     json!({"snapshot":s.snapshot,"nodeCount":s.node_count,"foldedCount":s.folded_count})
 }
 

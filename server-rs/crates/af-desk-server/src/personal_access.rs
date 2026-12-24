@@ -421,7 +421,7 @@ fn invalid() -> DbError {
     }
 }
 
-fn resolve(
+pub fn resolve(
     grant: &PersonalAssistGrant,
     method: &Method,
     device: Option<&str>,

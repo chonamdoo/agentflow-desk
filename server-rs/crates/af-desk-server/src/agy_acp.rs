@@ -577,7 +577,7 @@ pub fn classify_acp_error_code(raw: &str) -> &'static str {
     classify_acp_error_text(raw).code
 }
 
-pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
+pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
     let reason = if reason.is_empty() {

@@ -30,7 +30,7 @@ use hyper::Response;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::agy_routing::ALLOWED_ACTION_KINDS;
+pub use crate::agy_routing::ALLOWED_ACTION_KINDS;
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, prepare_room_uploads,
@@ -2417,7 +2417,7 @@ pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSen
     })
 }
 
-pub(crate) use crate::runtime_state::current_room_owner;
+pub use crate::runtime_state::current_room_owner;
 
 impl RoomSender {
     fn normalize(
@@ -5205,7 +5205,7 @@ pub async fn handle(
             return Some(match res {
                 Ok(Ok(v)) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Ok(Err(err)) => {
-                    use crate::direct_api::DirectApiErrorDetails as _;
+                    pub use crate::direct_api::DirectApiErrorDetails as _;
                     json_error_opts(
                         StatusCode::SERVICE_UNAVAILABLE,
                         err.code(),

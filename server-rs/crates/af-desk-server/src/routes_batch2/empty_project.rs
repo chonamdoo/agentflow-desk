@@ -49,7 +49,7 @@ const FIRST_COMMIT_AUTHOR: [(&str, &str); 4] = [
 
 type Failure = (StatusCode, &'static str, String);
 
-struct NewFolder {
+pub struct NewFolder {
     path: PathBuf,
     keep: bool,
 }
@@ -98,7 +98,7 @@ pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
+pub async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
     let folder = NewFolder::create(target_dir(body)?)?;
     run_git(&folder.path, &INIT, &[]).await?;
     run_git(&folder.path, &FIRST_COMMIT, &FIRST_COMMIT_AUTHOR).await?;

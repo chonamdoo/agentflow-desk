@@ -10,7 +10,7 @@ pub use crate::pm_swarm_argv::codex::{PM_MCP_TOKEN_ENV_VAR, append_pm_swarm_mcp_
 mod tests {
     use super::*;
 
-    fn attachment() -> PmSwarmMcpAttachment {
+    pub fn attachment() -> PmSwarmMcpAttachment {
         PmSwarmMcpAttachment {
             url: "http://127.0.0.1:1/mcp".to_string(),
             token: "tok".to_string(),

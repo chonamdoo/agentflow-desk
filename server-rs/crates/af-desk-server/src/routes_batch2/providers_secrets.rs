@@ -27,9 +27,7 @@ use url::Url;
 use crate::account_selection::{
     PROBE_CACHE_LOCK, normalize_account_provider_kind, write_private_json_file,
 };
-pub(crate) use crate::account_selection::{
-    persist_probe_entry, select_active_account_for_provider,
-};
+pub use crate::account_selection::{persist_probe_entry, select_active_account_for_provider};
 use crate::agy_account::{
     AgyDir, is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir,
     valid_isolated_agy_profile,
@@ -38,13 +36,13 @@ use crate::provider_secrets_store::{
     AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, account_vault_secret_key, read_probes_map,
     read_secrets_map_strict,
 };
-pub(crate) use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
-use crate::providers::drivers::isolated_bin_dir_from_env;
+pub use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
+pub use crate::providers::drivers::isolated_bin_dir_from_env;
 use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 fn direct_api_account_rejection(
     kind: Option<&Value>,
@@ -132,7 +130,7 @@ fn is_direct_api_account(account: &Value) -> bool {
         .is_some_and(|kind| crate::capability::Capability::for_direct_api_runtime(kind).is_some())
 }
 
-mod direct_api;
+pub mod direct_api;
 
 pub async fn handle(
     method: &Method,
@@ -2954,7 +2952,7 @@ struct AccountStatusContext {
     direct_ready: HashSet<String>,
     probes_map: BTreeMap<String, AccountProbeSnapshot>,
     windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
-    window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
+    pub window_meta: HashMap<(String, String, String), crate::quota_summary::WindowScopeMeta>,
     usage_snapshots: HashMap<String, crate::account_auth_runtime::UsagePolicySnapshot>,
     account_generations: HashMap<String, (String, i64)>,
 }
@@ -4302,7 +4300,7 @@ async fn refresh_account_quota(
     probe_account_quota(provider, id, Some(account), ctx, manual_refresh).await
 }
 
-async fn probe_account_quota(
+pub async fn probe_account_quota(
     provider: SupportedProvider,
     id: &str,
     account: Option<&Value>,
@@ -5434,7 +5432,7 @@ fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::select_active_account_for_provider;
+    pub use super::select_active_account_for_provider;
     use serde_json::json;
 
     #[test]

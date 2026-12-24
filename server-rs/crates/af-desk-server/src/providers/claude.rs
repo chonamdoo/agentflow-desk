@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::cli_output::extract_claude_or_agy_tool_events;
+pub use crate::cli_output::extract_claude_or_agy_tool_events;
 use crate::cli_turn_types::{
     CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
     TurnPermissionPolicy,
@@ -697,7 +697,7 @@ mod auto_mode_fallback {
     }
 
     /// Records an explicit `--permission-mode auto` rejection in the process-local short-TTL cache.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_claude_auto_mode_rejection(
         account_id: Option<&str>,
         cli_version: &str,
@@ -722,7 +722,7 @@ mod auto_mode_fallback {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn apply_cached_claude_auto_fallback_with_class_b_off(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -742,7 +742,7 @@ mod auto_mode_fallback {
     }
 
     /// Rewrites `transport` to `--permission-mode acceptEdits` up front when `(account_id, cli_version, model)` is in the short-TTL rejection cache.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_cached_claude_auto_fallback(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -1051,7 +1051,7 @@ pub use auto_mode_fallback::{
     probe_claude_subagent_stop_support_for_fingerprint, record_claude_cli_version,
     record_claude_subagent_stop_version_output, transport_with_claude_accept_edits_fallback,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub use auto_mode_fallback::{
     apply_cached_claude_auto_fallback, record_claude_auto_mode_rejection,
 };
@@ -1895,7 +1895,7 @@ impl QuotaProbe for ClaudeAdapter {
     }
 }
 
-pub(crate) fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
+pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
     let values = parse_json_values_fwd(stdout);
     let mut tool_events = Vec::new();
     for val in &values {
@@ -2415,11 +2415,7 @@ fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
         })
 }
 
-pub(crate) fn ingest_claude_value(
-    val: &Value,
-    snapshot: &mut CliUsageSnapshot,
-    saw_result: &mut bool,
-) {
+pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: &mut bool) {
     if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
         snapshot.model = non_empty_trimmed(val.get("model"));
     }
@@ -3645,7 +3641,7 @@ mod tests {
             .expect("claude workspace auto decision")
         }
 
-        fn start(&self) -> (TurnTransport, super::ClaudeAutoFallbackSession) {
+        pub fn start(&self) -> (TurnTransport, super::ClaudeAutoFallbackSession) {
             let (transport, session) = self.decide().apply(sample_claude_auto_transport());
             (transport, session.expect("fallback session"))
         }

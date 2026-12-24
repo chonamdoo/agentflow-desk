@@ -22,7 +22,7 @@ use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::account_selection::select_active_account_for_provider;
+pub use crate::account_selection::select_active_account_for_provider;
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
@@ -37,14 +37,14 @@ use crate::bot_chat_runner::{
     mentions_estopped_bot, model_context_window_for_id, prepare_bot_chat_turn,
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
-use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
+pub use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
 };
-use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
+pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
     self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
     run_turn_with_live_progress_and_control,
@@ -79,7 +79,7 @@ pub use crate::cli_turn_types::{
     CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
     SessionCostTotal, ToolProfile, TurnPermissionPolicy,
 };
-pub(crate) use crate::cli_turn_types::{
+pub use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
 };
 pub use crate::providers::drivers::{
@@ -2184,7 +2184,7 @@ fn claude_preflight_probe_env(
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn claude_preflight_probe_env(
-    _state: &SessionRuntimeState,
+    _state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
@@ -4592,7 +4592,7 @@ pub fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput
 
 #[cfg(test)]
 mod file_stream_tests {
-    use super::FileEvidenceSink;
+    pub use super::FileEvidenceSink;
     use crate::providers::StreamDialect;
     use crate::providers::drivers::{
         MAX_USAGE_LINE_BYTES, MAX_USAGE_MULTILINE_BYTES, StreamingUsageTracker,
@@ -5960,7 +5960,7 @@ struct GatedSessionAttemptCtx<'a> {
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
-    activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
 }
@@ -6583,8 +6583,8 @@ struct LiveTurnProgressProjector {
 }
 
 impl LiveTurnProgressProjector {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
+    #[cfg(test)]
+    fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
         Self::with_control(session_id, root_thread_id, turn_id, None)
     }
 
@@ -16844,7 +16844,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
         }
 
-        async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
+        pub async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
             let current = self.db.get_session(&self.session_id).expect("get session");
             let turn_val = self
                 .db

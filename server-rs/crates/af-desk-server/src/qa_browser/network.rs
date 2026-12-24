@@ -191,7 +191,7 @@ impl TargetAddress {
         }
     }
 
-    async fn resolve(self, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub async fn resolve(self, port: u16) -> io::Result<Vec<SocketAddr>> {
         match self {
             Self::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
             Self::Domain(host) if allowed_hostname(&host) => {

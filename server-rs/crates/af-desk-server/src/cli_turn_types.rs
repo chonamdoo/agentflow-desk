@@ -147,11 +147,11 @@ pub struct ParsedCliOutput {
 }
 
 #[derive(Debug)]
-pub(crate) struct CliTurnError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) resets_at: Option<String>,
-    pub(crate) usage: Option<Box<CliUsageSnapshot>>,
+pub struct CliTurnError {
+    pub code: &'static str,
+    pub message: String,
+    pub resets_at: Option<String>,
+    pub usage: Option<Box<CliUsageSnapshot>>,
 }
 
 impl CliTurnError {
@@ -172,7 +172,7 @@ impl CliTurnError {
     }
 }
 
-pub(crate) fn turn_timeout_duration() -> Duration {
+pub fn turn_timeout_duration() -> Duration {
     let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -189,25 +189,25 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
     millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
 }
 
-pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
-pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
+pub type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
+pub type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
-pub(crate) struct ProviderCliOutput {
-    pub(crate) parsed: ParsedCliOutput,
-    pub(crate) machine_fallback: bool,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
+pub struct ProviderCliOutput {
+    pub parsed: ParsedCliOutput,
+    pub machine_fallback: bool,
+    pub usage: Option<CliUsageSnapshot>,
+    pub routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
 }
 
 /// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CliProgressSignal {
-    pub(crate) heartbeat: bool,
-    pub(crate) has_output: bool,
+pub struct CliProgressSignal {
+    pub heartbeat: bool,
+    pub has_output: bool,
 }
 
 impl CliProgressSignal {
-    pub(crate) const PHASE_START: Self = Self {
+    pub const PHASE_START: Self = Self {
         heartbeat: false,
         has_output: false,
     };
