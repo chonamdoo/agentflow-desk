@@ -2768,6 +2768,13 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         ],
     )
     .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the retried task calls af start");
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert!(
