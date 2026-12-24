@@ -1697,40 +1697,66 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
         assert_eq!(rig.listed_bots(&standard, path).await, everyone);
         assert_eq!(rig.listed_bots(&limited, path).await, ["bot-allowed"]);
     }
-    assert!(
-        rig.listed_bots(&limited, "/api/bots/bot-other/approvals")
-            .await
-            .is_empty()
-    );
+    let (st, hidden) = http_req(
+        rig.port,
+        &limited,
+        Method::GET,
+        "/api/bots/bot-other/approvals",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{hidden}");
+    assert_eq!(hidden["error"]["code"], "bot_not_found", "{hidden}");
 
-    for (bot, approval) in [("bot-other", &for_other), ("bot-free", &for_free)] {
+    for (bot, approval, status, by_bot, by_approval, text_status, text_code) in [
+        (
+            "bot-other",
+            &for_other,
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "approval_not_found",
+            StatusCode::NOT_FOUND,
+            Some("bot_not_found"),
+        ),
+        (
+            "bot-free",
+            &for_free,
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "project_forbidden",
+            StatusCode::OK,
+            None,
+        ),
+    ] {
         let (st, refused) = rig.activate(&limited, bot).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{refused}");
-        assert_eq!(refused["error"]["code"], "project_forbidden", "{refused}");
+        assert_eq!(st, status, "{refused}");
+        assert_eq!(refused["error"]["code"], by_bot, "{refused}");
         let (st, text) = rig
             .activate_skill(&limited, bot, "sk-text", &rig.text_skill_dir)
             .await;
-        assert_eq!(st, StatusCode::OK, "a skill without scripts: {text}");
+        assert_eq!(st, text_status, "a skill without scripts: {text}");
+        assert_eq!(text["error"]["code"].as_str(), text_code, "{text}");
         let id = approval["approvalId"].as_str().expect("approvalId");
-        for route in ["approve", "execute", "deny"] {
-            let path = format!("/api/bots/{bot}/approvals/{id}/{route}");
-            rig.assert_refused(&limited, &path, json!({}), "project_forbidden")
-                .await;
+        let on_bot = |route: &str| format!("/api/bots/{bot}/approvals/{id}/{route}");
+        for (path, body, code) in [
+            (on_bot("approve"), json!({}), by_bot),
+            (on_bot("execute"), json!({}), by_bot),
+            (on_bot("deny"), json!({}), by_bot),
+            (
+                format!("/api/bots/approvals/{id}/deny"),
+                json!({}),
+                by_approval,
+            ),
+            (
+                "/api/bots/tickets/issue".to_string(),
+                ticket_request(approval, "approve"),
+                by_approval,
+            ),
+        ] {
+            let (st, refused) = http_req(rig.port, &limited, Method::POST, &path, Some(body)).await;
+            assert_eq!(st, status, "{path}: {refused}");
+            assert_eq!(refused["error"]["code"], code, "{path}: {refused}");
         }
-        rig.assert_refused(
-            &limited,
-            &format!("/api/bots/approvals/{id}/deny"),
-            json!({}),
-            "project_forbidden",
-        )
-        .await;
-        rig.assert_refused(
-            &limited,
-            "/api/bots/tickets/issue",
-            ticket_request(approval, "approve"),
-            "project_forbidden",
-        )
-        .await;
     }
     let allowed_id = for_allowed["approvalId"].as_str().expect("approvalId");
     let other_id = for_other["approvalId"].as_str().expect("approvalId");
