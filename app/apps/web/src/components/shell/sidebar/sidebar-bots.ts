@@ -136,7 +136,7 @@ export function withToolApprovals(
   return dedupeApprovalInboxItems([
     ...inbox,
     ...approvals.map((rec) =>
-      sessionToolApprovalToInboxItem(rec, projects.get(rec.sessionId) ?? null),
+      sessionToolApprovalToInboxItem(rec, rec.projectId ?? projects.get(rec.sessionId) ?? null),
     ),
   ]);
 }
