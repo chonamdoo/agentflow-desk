@@ -366,6 +366,72 @@ test("send now stops the current answer and sends the chosen message first", asy
   }
 });
 
+test("messages left by archiving are sent or deleted one at a time after unarchiving", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const started = await api<{ status: string; sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "worker",
+      autonomy: "supervised",
+      workKey: `e2e:queued-left-${Date.now()}`,
+      purpose: "Send a message left by archiving",
+      input: { text: "AFX-LEFTHOLD" },
+    });
+    expect(started.status).toBe("started");
+    const session = `/sessions/${started.sessionId}`;
+    await page.goto(`${url}${session}`);
+    await expect.poll(hits, { timeout: 15_000 }).toEqual(["LEFTHOLD"]);
+    for (const text of ["Drop AFX-DROPPED", "Send AFX-CHOSEN"]) {
+      expect((await send(page, text)).status).toBe("queued");
+    }
+
+    await api(`${session}/archive`, {});
+    await api(`${session}/unarchive`, {});
+    await page.reload();
+    await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.getByRole("button", { name: "Send now" })).toHaveCount(2);
+    for (const [lang, width] of [
+      ["ko", 1440],
+      ["en", 390],
+    ] as const) {
+      if (!process.env.AF_EVIDENCE_DIR) break;
+      await api("/settings", { appearance: { language: lang } }, "PATCH");
+      await page.setViewportSize({ width, height: 900 });
+      await page.reload();
+      await expect(page.getByTestId("queued-message")).toHaveCount(2);
+      await page.screenshot({
+        path: join(process.env.AF_EVIDENCE_DIR, `left-messages-${lang}-${width}.png`),
+      });
+    }
+
+    await rows.nth(0).getByRole("button", { name: "Delete" }).click();
+    await expect(rows).toHaveCount(1);
+    await page.reload();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("AFX-CHOSEN");
+    expect(hits()).toEqual(["LEFTHOLD"]);
+
+    await rows.nth(0).getByRole("button", { name: "Send now" }).click();
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN"]);
+    await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible({
+      timeout: 30_000,
+    });
+    await page.reload();
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible();
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await close();
+  }
+});
+
 test("steering interrupts a held turn and delivers the steered message", async ({ page }) => {
   test.setTimeout(90_000);
   const { setup, api, model, url, hits, close } = await sessionFixture(page);
