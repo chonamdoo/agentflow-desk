@@ -1849,7 +1849,7 @@ impl RunningServer {
     #[cfg(feature = "test-support")]
     pub fn allow_test_bot_fixture_port(&self, port: u16) {
         if let Some(manager) = &self.state.live_browser {
-            manager.allow_test_bot_fixture_port(port);
+            manager.allow_fixture_port(port);
         }
     }
 

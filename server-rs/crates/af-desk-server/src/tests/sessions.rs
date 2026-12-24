@@ -462,7 +462,7 @@ fn running_server_guards_every_provider_login_path() {
     child
         .args([
             "--exact",
-            "cross_layer_tests::sessions::running_server_guards_every_provider_login_path",
+            "tests::sessions::running_server_guards_every_provider_login_path",
             "--nocapture",
         ])
         .env(CHILD_ROOT_ENV, &root)
