@@ -11,7 +11,9 @@ import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SideChatRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.ui.screens.sideChatBlockedReason
 import com.agentflow.mobile.viewmodel.SideChatUiState
 import com.agentflow.mobile.viewmodel.SideChatViewModel
@@ -52,6 +54,8 @@ class SideChatViewModelTest {
     private var roles = listOf(BotChatRole.USER)
     private var loads = 0
     private var loadFailure: Throwable? = null
+    private var sendFailure: Throwable? = null
+    private val expiry = SessionExpiry()
     private var started: suspend () -> Result<String> = { Result.success("side") }
 
     private val sideChats = object : SideChatRepository {
@@ -69,7 +73,8 @@ class SideChatViewModelTest {
             )
         }
 
-        override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) = Result.success("accepted")
+        override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+            sendFailure?.let { Result.failure(it) } ?: Result.success("accepted")
         override suspend fun sendMessage(
             sessionId: String,
             text: String,
@@ -82,7 +87,7 @@ class SideChatViewModelTest {
         override suspend fun interruptSession(sessionId: String): Result<String> = error("unexpected")
         override suspend fun stopSubagent(sessionId: String, itemId: String, controlId: String): Result<SubagentStopResult> = error("unexpected")
     }
-    private val model = SideChatViewModel(sideChats, sessions)
+    private val model = SideChatViewModel(sideChats, sessions, expiry)
 
     @Before
     fun setUp() = Dispatchers.setMain(dispatcher)
@@ -141,6 +146,28 @@ class SideChatViewModelTest {
         advanceUntilIdle()
         assertNull(model.state.value.error)
         assertEquals(2, model.state.value.messages.size)
+    }
+
+    @Test
+    fun aRevokedTokenOnAFollowUpExpiresTheConnection() = runTest(dispatcher) {
+        status = "idle"
+        roles = listOf(BotChatRole.USER, BotChatRole.ASSISTANT)
+        ask()
+        advanceUntilIdle()
+        assertFalse(expiry.isExpired(host))
+        sendFailure = UnauthorizedSessionException()
+        model.edit("다시")
+        model.ask {}
+        advanceUntilIdle()
+        assertTrue(expiry.isExpired(host))
+    }
+
+    @Test
+    fun aRevokedTokenWhileReadingTheAnswerExpiresTheConnection() = runTest(dispatcher) {
+        loadFailure = UnauthorizedSessionException()
+        ask()
+        advanceUntilIdle()
+        assertTrue(expiry.isExpired(host))
     }
 
     @Test

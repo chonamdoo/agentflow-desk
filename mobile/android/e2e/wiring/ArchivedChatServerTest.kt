@@ -52,7 +52,7 @@ class ArchivedChatServerTest : PhoneServerCase() {
         call("POST", "/api/sessions/$stored/archive", "{}")
         assertEquals("archived", status())
 
-        assertEquals("이 기기에는 권한이 없습니다.", readonlyRestore(stored).exceptionOrNull()?.message)
+        assertEquals("이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.", readonlyRestore(stored).exceptionOrNull()?.message)
         assertEquals("archived", status())
 
         fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()

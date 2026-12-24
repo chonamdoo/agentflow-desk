@@ -211,6 +211,48 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
+    fun anUnavailableNoticeAndAConnectionErrorNeverShowTogether() = runTest(testDispatcher) {
+        var failure: Throwable? = null
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                failure?.let { return Result.failure(it) }
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "p", title = "계획", status = "idle"),
+                        messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "저장된 내용")).toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("Unexpected sendMessage($sessionId)")
+        }
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("s-1", projectName = "p")
+        runCurrent()
+
+        failure = java.io.IOException("연결이 끊겼습니다")
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        failure = ConversationUnavailableException()
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isUnavailable)
+        assertFalse(vm.state.value.isConnectionLost)
+        assertNull(vm.state.value.errorMessage)
+
+        failure = java.io.IOException("연결이 끊겼습니다")
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isUnavailable)
+        assertTrue(vm.state.value.isConnectionLost)
+        vm.closeSession("s-1")
+        runCurrent()
+    }
+
+    @Test
     fun sendMessagePreservesNewDraftTypedWhileWaitingAndIgnoresOtherSessionDraft() = runTest(testDispatcher) {
         val gate = CompletableDeferred<Result<String>>()
         val repo = object : TestProjectSessionRepository {
