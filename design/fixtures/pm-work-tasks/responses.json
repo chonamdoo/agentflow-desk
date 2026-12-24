@@ -1,0 +1,752 @@
+{
+  "details": {
+    "approvalDone": {
+      "request": null,
+      "result": {
+        "choice": null,
+        "content": {
+          "content": "**내일** 신청하세요",
+          "format": "markdown",
+          "summary": null
+        },
+        "title": "문구를 확인해 주세요",
+        "type": "result"
+      },
+      "task": {
+        "activity": "문구를 확인해 주세요",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": false,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "slice-copy",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": null,
+        "ref": "copy",
+        "request": null,
+        "runId": null,
+        "sessionId": "session-copy",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "done",
+        "title": "광고 문구",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "approvalOpen": {
+      "request": {
+        "content": {
+          "content": "**내일** 신청하세요",
+          "format": "markdown",
+          "summary": null
+        },
+        "createdAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "wreq-copy",
+        "options": [],
+        "sessionId": "session-copy",
+        "title": "문구를 확인해 주세요",
+        "type": "result"
+      },
+      "result": null,
+      "task": {
+        "activity": "문구를 확인해 주세요",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-copy",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "result",
+        "ref": "copy",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-copy",
+          "options": [],
+          "sessionId": "session-copy",
+          "title": "문구를 확인해 주세요",
+          "type": "result"
+        },
+        "runId": null,
+        "sessionId": "session-copy",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "광고 문구",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "choiceDone": {
+      "request": null,
+      "result": {
+        "choice": {
+          "id": "option-2",
+          "title": "차가운 색"
+        },
+        "content": {
+          "options": [
+            {
+              "content": "<svg xmlns='http://www.w3.org/2000/svg'/>",
+              "format": "svg",
+              "id": "option-1",
+              "title": "따뜻한 색"
+            },
+            {
+              "content": "<p>차가운 색</p>",
+              "format": "html",
+              "id": "option-2",
+              "title": "차가운 색"
+            }
+          ],
+          "summary": "두 가지 색으로 그렸어요"
+        },
+        "title": "시안을 골라 주세요",
+        "type": "result"
+      },
+      "task": {
+        "activity": "차가운 색",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": false,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_choice",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "slice-poster",
+        "kind": "design",
+        "model": "model",
+        "provider": "claude",
+        "reason": null,
+        "ref": "poster",
+        "request": null,
+        "runId": null,
+        "sessionId": "session-poster",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "done",
+        "title": "포스터 시안",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "choiceOpen": {
+      "request": {
+        "content": {
+          "options": [
+            {
+              "content": "<svg xmlns='http://www.w3.org/2000/svg'/>",
+              "format": "svg",
+              "id": "option-1",
+              "title": "따뜻한 색"
+            },
+            {
+              "content": "<p>차가운 색</p>",
+              "format": "html",
+              "id": "option-2",
+              "title": "차가운 색"
+            }
+          ],
+          "summary": "두 가지 색으로 그렸어요"
+        },
+        "createdAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "wreq-poster",
+        "options": [
+          {
+            "id": "option-1",
+            "title": "따뜻한 색"
+          },
+          {
+            "id": "option-2",
+            "title": "차가운 색"
+          }
+        ],
+        "sessionId": "session-poster",
+        "title": "시안을 골라 주세요",
+        "type": "result"
+      },
+      "result": null,
+      "task": {
+        "activity": "시안을 골라 주세요",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_choice",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-poster",
+        "kind": "design",
+        "model": "model",
+        "provider": "claude",
+        "reason": "result",
+        "ref": "poster",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-poster",
+          "options": [
+            {
+              "id": "option-1",
+              "title": "따뜻한 색"
+            },
+            {
+              "id": "option-2",
+              "title": "차가운 색"
+            }
+          ],
+          "sessionId": "session-poster",
+          "title": "시안을 골라 주세요",
+          "type": "result"
+        },
+        "runId": null,
+        "sessionId": "session-poster",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "포스터 시안",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "questionOpen": {
+      "request": {
+        "content": {
+          "context": "두 곳의 자료가 있어요"
+        },
+        "createdAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "wreq-survey",
+        "options": [
+          {
+            "id": "option-1",
+            "title": "서울"
+          },
+          {
+            "id": "option-2",
+            "title": "부산"
+          }
+        ],
+        "sessionId": "session-survey",
+        "title": "어느 지역을 볼까요?",
+        "type": "question"
+      },
+      "result": null,
+      "task": {
+        "activity": "어느 지역을 볼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-survey",
+        "kind": "research",
+        "model": "model",
+        "provider": "claude",
+        "reason": "question",
+        "ref": "survey",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-survey",
+          "options": [
+            {
+              "id": "option-1",
+              "title": "서울"
+            },
+            {
+              "id": "option-2",
+              "title": "부산"
+            }
+          ],
+          "sessionId": "session-survey",
+          "title": "어느 지역을 볼까요?",
+          "type": "question"
+        },
+        "runId": null,
+        "sessionId": "session-survey",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "경쟁 상품 조사",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "sendCheckDone": {
+      "request": null,
+      "result": {
+        "choice": null,
+        "content": {
+          "accountLabel": "홍보 채널",
+          "body": "내일 10시에 신청을 엽니다.",
+          "botId": "publisher",
+          "connectorId": "team-channel",
+          "kind": "slack",
+          "recipients": [
+            "#launch"
+          ],
+          "subject": null,
+          "threadId": null
+        },
+        "title": "보냈는지 확인해 주세요: 홍보 채널(으)로 보낼까요?",
+        "type": "send_check"
+      },
+      "task": {
+        "activity": "보냈는지 확인해 주세요: 홍보 채널(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": false,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "slice-notice",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": null,
+        "ref": "notice",
+        "request": null,
+        "runId": null,
+        "sessionId": "session-notice",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "done",
+        "title": "채널 공지",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "sendCheckOpen": {
+      "request": {
+        "content": {
+          "accountLabel": "홍보 채널",
+          "body": "내일 10시에 신청을 엽니다.",
+          "botId": "publisher",
+          "connectorId": "team-channel",
+          "kind": "slack",
+          "recipients": [
+            "#launch"
+          ],
+          "subject": null,
+          "threadId": null
+        },
+        "createdAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "wreq-notice-check",
+        "options": [
+          {
+            "id": "sent",
+            "title": "보내졌어요"
+          },
+          {
+            "id": "not_sent",
+            "title": "보내지지 않았어요"
+          }
+        ],
+        "sessionId": "session-notice",
+        "title": "보냈는지 확인해 주세요: 홍보 채널(으)로 보낼까요?",
+        "type": "send_check"
+      },
+      "result": null,
+      "task": {
+        "activity": "보냈는지 확인해 주세요: 홍보 채널(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-notice",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "send_check",
+        "ref": "notice",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-notice-check",
+          "options": [
+            {
+              "id": "sent",
+              "title": "보내졌어요"
+            },
+            {
+              "id": "not_sent",
+              "title": "보내지지 않았어요"
+            }
+          ],
+          "sessionId": "session-notice",
+          "title": "보냈는지 확인해 주세요: 홍보 채널(으)로 보낼까요?",
+          "type": "send_check"
+        },
+        "runId": null,
+        "sessionId": "session-notice",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "채널 공지",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "sendDone": {
+      "request": null,
+      "result": {
+        "choice": null,
+        "content": {
+          "accountLabel": "홍보 메일",
+          "body": "내일 10시에 신청을 엽니다.",
+          "botId": "publisher",
+          "connectorId": "team-mail",
+          "kind": "gmail",
+          "recipients": [
+            "press@example.com",
+            "partner@example.com"
+          ],
+          "subject": "신청 안내",
+          "threadId": "thread-1"
+        },
+        "title": "홍보 메일(으)로 보낼까요?",
+        "type": "send"
+      },
+      "task": {
+        "activity": "홍보 메일(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": false,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "slice-mail",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": null,
+        "ref": "mail",
+        "request": null,
+        "runId": null,
+        "sessionId": "session-mail",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "done",
+        "title": "안내 메일",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
+    "sendOpen": {
+      "request": {
+        "content": {
+          "accountLabel": "홍보 메일",
+          "body": "내일 10시에 신청을 엽니다.",
+          "botId": "publisher",
+          "connectorId": "team-mail",
+          "kind": "gmail",
+          "recipients": [
+            "press@example.com",
+            "partner@example.com"
+          ],
+          "subject": "신청 안내",
+          "threadId": "thread-1"
+        },
+        "createdAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "wreq-mail",
+        "options": [],
+        "sessionId": "session-mail",
+        "title": "홍보 메일(으)로 보낼까요?",
+        "type": "send"
+      },
+      "result": null,
+      "task": {
+        "activity": "홍보 메일(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-mail",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "send",
+        "ref": "mail",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-mail",
+          "options": [],
+          "sessionId": "session-mail",
+          "title": "홍보 메일(으)로 보낼까요?",
+          "type": "send"
+        },
+        "runId": null,
+        "sessionId": "session-mail",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "안내 메일",
+        "todo": null,
+        "waitingFor": []
+      }
+    }
+  },
+  "event": {
+    "action": "updated",
+    "at": "2026-12-23T05:00:00.000000+00:00",
+    "projectId": "project-1",
+    "revision": "0123456789abcdef",
+    "sessionId": "session-pm",
+    "type": "work_tasks"
+  },
+  "list": {
+    "pm": {
+      "answerCount": 0,
+      "latestAnswerAt": null
+    },
+    "projectId": "project-1",
+    "revision": "0123456789abcdef",
+    "schema": "desk-work-tasks/1",
+    "sessionId": "session-pm",
+    "tasks": [
+      {
+        "activity": "시안을 골라 주세요",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_choice",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-poster",
+        "kind": "design",
+        "model": "model",
+        "provider": "claude",
+        "reason": "result",
+        "ref": "poster",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-poster",
+          "options": [
+            {
+              "id": "option-1",
+              "title": "따뜻한 색"
+            },
+            {
+              "id": "option-2",
+              "title": "차가운 색"
+            }
+          ],
+          "sessionId": "session-poster",
+          "title": "시안을 골라 주세요",
+          "type": "result"
+        },
+        "runId": null,
+        "sessionId": "session-poster",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "포스터 시안",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": "문구를 확인해 주세요",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-copy",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "result",
+        "ref": "copy",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-copy",
+          "options": [],
+          "sessionId": "session-copy",
+          "title": "문구를 확인해 주세요",
+          "type": "result"
+        },
+        "runId": null,
+        "sessionId": "session-copy",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "광고 문구",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": "어느 지역을 볼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-survey",
+        "kind": "research",
+        "model": "model",
+        "provider": "claude",
+        "reason": "question",
+        "ref": "survey",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-survey",
+          "options": [
+            {
+              "id": "option-1",
+              "title": "서울"
+            },
+            {
+              "id": "option-2",
+              "title": "부산"
+            }
+          ],
+          "sessionId": "session-survey",
+          "title": "어느 지역을 볼까요?",
+          "type": "question"
+        },
+        "runId": null,
+        "sessionId": "session-survey",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "경쟁 상품 조사",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": "홍보 메일(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-mail",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "send",
+        "ref": "mail",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-mail",
+          "options": [],
+          "sessionId": "session-mail",
+          "title": "홍보 메일(으)로 보낼까요?",
+          "type": "send"
+        },
+        "runId": null,
+        "sessionId": "session-mail",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "안내 메일",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": "홍보 채널(으)로 보낼까요?",
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": null,
+        "id": "slice-notice",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": "send",
+        "ref": "notice",
+        "request": {
+          "createdAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "wreq-notice",
+          "options": [],
+          "sessionId": "session-notice",
+          "title": "홍보 채널(으)로 보낼까요?",
+          "type": "send"
+        },
+        "runId": null,
+        "sessionId": "session-notice",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "needs_review",
+        "title": "채널 공지",
+        "todo": null,
+        "waitingFor": []
+      },
+      {
+        "activity": null,
+        "attempt": 1,
+        "batchId": "plan",
+        "canPause": true,
+        "canResume": false,
+        "changedFiles": null,
+        "completion": "checks",
+        "effort": null,
+        "elapsedMs": null,
+        "endedAt": null,
+        "id": "slice-page",
+        "kind": "dev",
+        "model": "model",
+        "provider": "claude",
+        "reason": "dependency",
+        "ref": "page",
+        "request": null,
+        "runId": null,
+        "sessionId": null,
+        "startedAt": null,
+        "status": "waiting",
+        "title": "신청 화면",
+        "todo": null,
+        "waitingFor": [
+          {
+            "ref": "poster",
+            "title": "포스터 시안"
+          },
+          {
+            "ref": "copy",
+            "title": "광고 문구"
+          }
+        ]
+      }
+    ]
+  }
+}
