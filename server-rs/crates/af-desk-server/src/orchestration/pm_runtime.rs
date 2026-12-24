@@ -2440,9 +2440,13 @@ impl DeskPmBackend {
 
     pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
         let rt = self.state.orchestration();
+        let slice_id = slice.slice_id.clone();
+        let current = run_db(&self.db, move |db| db.pm_work_session_provider(&slice_id))
+            .await
+            .ok()?;
         let start = QueuedAdmission {
             request_id: slice.slice_id.clone(),
-            provider: slice.pinned_provider.clone(),
+            provider: current.unwrap_or_else(|| slice.pinned_provider.clone()),
         };
         let (verdict, permit) =
             admit_slice_start(rt, &self.db, &self.data_dir, WORK_SESSION_POOL, &start)
@@ -4335,10 +4339,8 @@ mod tests {
             .expect("pm session")
             .0
             .id;
-        let tasks: Vec<NewPmWorkTask> = providers
-            .iter()
-            .enumerate()
-            .map(|(n, provider)| work_task(n, provider))
+        let tasks: Vec<NewPmWorkTask> = (0..providers.len().max(2))
+            .map(|n| work_task(n, "claude"))
             .collect();
         db.create_pm_work_plan(&PmWorkPlanInput {
             parent_session_id: &pm,
@@ -4353,11 +4355,14 @@ mod tests {
             .expect("approve");
         let sessions = tasks
             .iter()
-            .map(|task| {
+            .zip(providers)
+            .map(|(task, provider)| {
                 let started = db
                     .start_pm_work_session(&task.slice.slice_id, &[], "start")
                     .expect("work session");
                 let session_id = started.session_id.expect("session");
+                db.update_session(&session_id, &json!({ "provider": provider }))
+                    .expect("switch provider");
                 running_turn(&db, &session_id);
                 session_id
             })
@@ -4585,6 +4590,34 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switched_work_session_takes_the_slot_of_its_current_provider() {
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+        {
+            let (db, sessions) = work_desk(&[provider; 2]);
+            end_turns(&db);
+            running_turn(&db, &sessions[0]);
+            let rt = capped_runtime(0, 1, 0);
+            let (_state, backend) = backend_over(&db, rt, Path::new("/nonexistent"));
+            let idle = db
+                .get_pm_swarm_slice("work-1")
+                .expect("read")
+                .expect("slice");
+
+            assert!(
+                backend.admit_work_session(&idle).await.is_none(),
+                "{provider}: its one slot is taken"
+            );
+            end_turns(&db);
+            assert!(
+                backend.admit_work_session(&idle).await.is_some(),
+                "{provider}: the slot is free"
+            );
         }
     }
 
