@@ -737,17 +737,14 @@ fn effective_parent_session_id_of(
     }
 }
 
-pub(crate) fn is_read_only_chat(forked_from: Option<&Value>) -> bool {
-    matches!(
-        forked_from
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str),
-        Some("review" | "side_chat")
-    )
+pub(crate) fn raises_read_only_chat(session: &SessionRecord, requested: Option<&str>) -> bool {
+    af_desk_db::models::is_read_only_chat(session.forked_from.as_ref())
+        && AutonomyLevel::from_str_lossy(af_desk_db::normalize_autonomy_level(requested))
+            .is_some_and(|level| level > AutonomyLevel::ReadOnly)
 }
 
 fn session_shape_cap(role: &str, plan_mode: bool, forked_from: Option<&Value>) -> AutonomyLevel {
-    if is_read_only_chat(forked_from)
+    if af_desk_db::models::is_read_only_chat(forked_from)
         || plan_mode
         || crate::session_runner::tool_profile_for_session_role(role)
             != crate::session_runner::ToolProfile::WriteWorker
@@ -3684,6 +3681,43 @@ mod tests {
                     expected,
                     "{provider} {origin}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_review_or_side_chat_set_above_read_only_counts_as_a_raise() {
+        let (_dir, db) = temp_db();
+        let levels = ["read_only", "supervised", "auto", "full"];
+        let providers = crate::providers::SupportedProvider::ALL
+            .iter()
+            .map(|provider| provider.id())
+            .chain(["acme-local"]);
+        for provider in providers {
+            for kind in ["review", "side_chat", "fork", "handoff"] {
+                for saved in levels {
+                    let chat = create_stored_session(
+                        &db,
+                        &json!({
+                            "provider": provider,
+                            "role": "agent",
+                            "cwd": "/tmp",
+                            "autonomy": saved,
+                            "forkedFrom": { "sessionId": "source", "kind": kind },
+                        }),
+                    );
+                    assert_eq!(chat.provider, provider);
+                    assert_eq!(chat.autonomy, saved);
+                    for requested in levels {
+                        assert_eq!(
+                            raises_read_only_chat(&chat, Some(requested)),
+                            matches!(kind, "review" | "side_chat") && requested != "read_only",
+                            "{provider} {kind} {saved} to {requested}"
+                        );
+                    }
+                    assert!(!raises_read_only_chat(&chat, None));
+                    assert!(!raises_read_only_chat(&chat, Some("not-a-level")));
+                }
             }
         }
     }
