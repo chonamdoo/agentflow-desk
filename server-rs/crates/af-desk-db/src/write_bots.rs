@@ -1547,8 +1547,10 @@ impl<'a> BotChatSettingsPatch<'a> {
                 });
             }
         };
+        if let Some(text) = instructions {
+            check_secret_verdict(inspect_chat_markdown_for_persistence(text))?;
+        }
         for value in [
-            instructions,
             tool_profile.flatten(),
             project_id.flatten(),
             harness.flatten(),
@@ -13252,6 +13254,86 @@ mod bot_name_dedup_tests {
                 .as_i64()
                 .expect("revoked page updatedAt")
         );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_instructions_keep_json_examples_and_still_reject_secrets_and_broken_json() {
+        let (dir, db) = open_temp_db();
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let saved = "출력 예시: {\"ok\": true}\n{\"ok\": true}\n그리고 짧게 답해요.";
+
+        let bot = db
+            .create_bot(&json!({ "displayName": "예시 봇", "instructionsMd": saved }))
+            .expect("create with JSON examples followed by text");
+        let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+        let stored = || {
+            db.get_bot_instructions_md(&bot_id)
+                .expect("read instructions")
+        };
+        assert_eq!(stored().as_deref(), Some(saved));
+
+        let updated = "{\"count\": 1} 뒤에 설명이 있어요.";
+        db.update_bot(&bot_id, &json!({ "instructionsMd": updated }))
+            .expect("update with a JSON example followed by text");
+        assert_eq!(stored().as_deref(), Some(updated));
+        let bots_before = db.list_bots().expect("list bots").len();
+
+        for (instructions, expected) in [
+            (
+                format!("예시: {{\"note\": \"{token}\"}} 뒤의 글"),
+                "secret_detected",
+            ),
+            (
+                r#"예시: {"token": "test-only-value"} 뒤의 글"#.to_string(),
+                "secret_detected",
+            ),
+            (
+                format!("예시: {{\"ok\": true}}\n토큰: {token}"),
+                "secret_detected",
+            ),
+            (
+                format!("{{\"ok\": true}}\n{{\"ok\": true}}\n토큰: {token}"),
+                "secret_detected",
+            ),
+            (
+                r#"{"ok": true} Bearer test_only_credential"#.to_string(),
+                "secret_detected",
+            ),
+            (
+                r#"예시: {"ok": true} 뒤 {"next": "unfinished"#.to_string(),
+                "secret_inspection_indeterminate",
+            ),
+            (
+                r#"{"next": "unfinished"#.to_string(),
+                "secret_inspection_indeterminate",
+            ),
+        ] {
+            let input = json!({ "displayName": "거절 봇", "instructionsMd": instructions });
+            for result in [db.create_bot(&input), db.update_bot(&bot_id, &input)] {
+                match result {
+                    Err(crate::DbError::InvalidInput { code, .. }) => {
+                        assert_eq!(code, expected, "{instructions}");
+                    }
+                    other => panic!("{instructions} must be rejected, got {other:?}"),
+                }
+            }
+        }
+
+        for field in ["projectId", "model"] {
+            let input = json!({ "displayName": "다른 칸", (field): updated });
+            match db.create_bot(&input) {
+                Err(crate::DbError::InvalidInput { code, .. }) => {
+                    assert_eq!(code, "secret_inspection_indeterminate", "{field}");
+                }
+                other => panic!("{field} keeps the plain text check, got {other:?}"),
+            }
+        }
+
+        assert_eq!(stored().as_deref(), Some(updated));
+        assert_eq!(db.list_bots().expect("list bots").len(), bots_before);
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
