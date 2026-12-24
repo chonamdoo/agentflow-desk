@@ -12,7 +12,6 @@ import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
-import com.agentflow.mobile.core.network.dto.AfActionDto
 import com.agentflow.mobile.core.network.dto.AfCardDto
 import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
@@ -111,7 +110,7 @@ class DeskMappersTest {
                     AfRunDto(
                         run = "run_142",
                         cardState = "READY_TO_MERGE",
-                        actions = listOf(AfActionDto(op = "approve")),
+                        actions = listOf(Json.parseToJsonElement("""{"op":"approve","argv":["continue","--run","run_142"]}""")),
                         waiting = AfWaitingDto(kind = "ci"),
                     ),
                     AfRunDto(
