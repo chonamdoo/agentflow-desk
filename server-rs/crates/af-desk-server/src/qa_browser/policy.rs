@@ -4,7 +4,7 @@ use url::{Host, Url};
 
 use super::{QaError, QaResult};
 
-pub(crate) const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub(super) fn browser_url(raw: &str) -> QaResult<Url> {
     let (scheme, rest) = raw
@@ -92,7 +92,7 @@ impl Viewport {
 const IPHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 const ANDROID_UA: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-pub(crate) fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
+pub fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
     let groups = encoded.as_bytes().chunks_exact(4);
     if !groups.remainder().is_empty() {
         return None;

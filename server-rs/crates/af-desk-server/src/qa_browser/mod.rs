@@ -1,11 +1,11 @@
 mod cdp;
 mod diagnostics;
-pub(crate) mod mobile;
+pub mod mobile;
 mod network;
-pub(crate) mod png_diff;
-pub(crate) mod policy;
+pub mod png_diff;
+pub mod policy;
 mod process;
-pub(crate) mod routes;
+pub mod routes;
 mod session;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
+use crate::capability_status::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
 use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;
@@ -43,7 +43,7 @@ impl SessionEntry {
 }
 pub(crate) type QaResult<T> = Result<T, QaError>;
 
-pub(crate) struct QaBrowserManager {
+pub struct QaBrowserManager {
     profiles: PathBuf,
     browser: RwLock<Option<PathBuf>>,
     sessions: Mutex<BTreeMap<Uuid, SessionEntry>>,
@@ -72,7 +72,7 @@ impl QaBrowserManager {
         network::insert_protected_port(&self.protected_ports, port);
     }
 
-    pub(crate) fn has_browser_binary(&self) -> bool {
+    pub fn has_browser_binary(&self) -> bool {
         self.browser.try_read().is_ok_and(|binary| binary.is_some())
     }
 
@@ -238,7 +238,7 @@ impl QaBrowserManager {
 }
 
 #[derive(Debug)]
-pub(crate) struct QaError {
+pub struct QaError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
