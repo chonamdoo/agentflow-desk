@@ -10,7 +10,7 @@ use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 
 const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
-const SESSION_ID: &str = "session-demo";
+pub(super) const SESSION_ID: &str = "session-demo";
 
 fn expected_composer_actions() -> Vec<String> {
     super::sv(&["svg-button:thread-attach-btn", "svg-button:thread-send-btn"])
@@ -95,7 +95,7 @@ fn earlier_draft(fx: &mut FixtureCx) -> GalleryView {
     Box::new(move || pane.clone().into_any_element())
 }
 
-fn session(
+pub(super) fn session(
     fx: &mut FixtureCx,
     prepare: fn(&mut ThreadPane, &Sent, &mut Context<ThreadPane>),
 ) -> GalleryView {
