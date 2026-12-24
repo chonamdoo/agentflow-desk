@@ -170,9 +170,15 @@ export interface BotCardViewProps {
   card: BotCardItem;
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
   gateBlocked?: boolean;
+  error?: string;
 }
 
-export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: BotCardViewProps) {
+export function BotCardView({
+  card,
+  onDispatchTicket,
+  gateBlocked = false,
+  error,
+}: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
@@ -421,6 +427,15 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
           ))
         )}
       </div>
+      {error ? (
+        <p
+          role="alert"
+          className="text-[length:var(--t-2xs)] font-semibold break-words"
+          style={{ color: TONE_VARS.failed }}
+        >
+          {error}
+        </p>
+      ) : null}
     </article>
   );
 }
