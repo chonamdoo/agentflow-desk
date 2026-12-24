@@ -20,7 +20,8 @@ export interface TrailStep {
 /**
  * Each step of the item's pipeline marked done, current or still to come, from the step the
  * status reports (the one the board draws it on):
- * - a queued item is classified and waits for a free agent on its first step;
+ * - a queued item is classified and waits for a free agent on Implement, so the steps between
+ *   intake and Implement are not done;
  * - right after an automatic merge (`watching`) Merge stays current while CI on the default
  *   branch is watched; only a merged item has every step done;
  * - a stopped item (failed, rejected) has no current step.
@@ -38,12 +39,14 @@ export function stepTrail(item: {
     at = steps.indexOf("merge");
     note = "Merged; watching CI on the default branch";
   } else if (item.step === "queued") {
-    at = 1;
+    at = steps.indexOf("implement");
     note = "Waiting for a free agent";
   } else if (item.step === "stopped" || item.step === "ignored") at = -1;
   else at = steps.indexOf(item.step);
   return steps.map((step, i) => {
-    const mark: StepMark = at === -1 ? "next" : i < at ? "done" : i === at ? "current" : "next";
+    const skipped = item.step === "queued" && step !== "intake";
+    const mark: StepMark =
+      at === -1 ? "next" : i === at ? "current" : i < at && !skipped ? "done" : "next";
     return { step, mark, note: mark === "current" ? note : null };
   });
 }

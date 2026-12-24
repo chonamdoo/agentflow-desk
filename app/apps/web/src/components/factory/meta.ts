@@ -250,7 +250,8 @@ const STOP_REASON_KEYS: Partial<Record<FactoryItemStage, Record<string, MessageK
 };
 
 export function stopReasonText(stage: FactoryItemStage, reason: string | null): string | null {
-  if (!reason || /\s/.test(reason)) return reason;
+  if (!reason) return null;
+  if (/\s/.test(reason)) return reason;
   const keys = STOP_REASON_KEYS[stage];
   const key = keys && Object.hasOwn(keys, reason) ? keys[reason] : undefined;
   if (key) return t(key);

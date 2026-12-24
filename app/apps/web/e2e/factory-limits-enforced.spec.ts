@@ -235,7 +235,9 @@ test("limits saved in the settings change what the factory lets through", async 
       },
       "chore",
     );
+    seed(76, { stage: "failed", code: "run_aborted", aborted_by_human: true });
     await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(page.getByTestId("factory-item-why")).toHaveText("Stopped by a person");
     const lane = (name: string) =>
       page.getByTestId("pipeline-diagram").locator(`[data-lane="${name}"]`);
     await expect(lane("feature").locator('[data-node="Review feature"]')).toContainText("#71");

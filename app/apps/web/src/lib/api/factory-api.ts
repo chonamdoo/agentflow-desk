@@ -46,6 +46,7 @@ import {
   SpecApproval,
   SpotCheck,
   type SpotCheckEntry,
+  specHeld,
   spotCheckShare,
   Timestamp,
   VisionResponse,
@@ -290,6 +291,11 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   const type = WorkType.safeParse(workType);
   const previous = isRecord(dataObj.previous) ? dataObj.previous : {};
   const stepStage = rawStage === "held" ? previous.stage : rawStage;
+  const specState = adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null;
+  const designing =
+    type.data === "feature" &&
+    stepStage === "building" &&
+    specHeld({ specApproval: specState === null ? null : { state: specState } });
   const parsed = FactoryWorkItem.safeParse({
     id: entry.id,
     title,
@@ -299,15 +305,18 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     score: null,
     sessionId: null,
     stage,
-    step: typeof stepStage === "string" ? RUST_STEPS[stepStage] : undefined,
+    step: designing ? "analyze" : typeof stepStage === "string" ? RUST_STEPS[stepStage] : undefined,
     type: type.success ? type.data : null,
     workType,
     trust,
     author: rawIssue && typeof rawIssue.author === "string" ? rawIssue.author : null,
     source: workKey.startsWith("issue:") || workKey.startsWith("issue-") ? "issue" : "discovery",
-    reason: typeof stateObj.reason === "string" ? stateObj.reason : rustStopReason(dataObj),
+    reason:
+      typeof stateObj.reason === "string" && stateObj.reason
+        ? stateObj.reason
+        : rustStopReason(dataObj),
     note: typeof stateObj.note === "string" ? stateObj.note : null,
-    specApproval: adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null,
+    specApproval: specState,
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
   });
   return parsed.success ? parsed.data : null;
