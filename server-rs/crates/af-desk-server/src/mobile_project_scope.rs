@@ -2123,6 +2123,9 @@ pub(crate) fn inbox_item_in_scope(
     item: &InboxItemRecord,
 ) -> Result<bool, DbError> {
     let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
+    if item.id.starts_with("budget:") {
+        return Ok(scope.allows(project_id, aliases));
+    }
     record_in_scope(db, aliases, scope, project_id, session_id)
 }
 
