@@ -871,7 +871,7 @@ fn resolve_push_target_device_id(
 
 async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let caller_id = verified_mobile_session_id(ctx);
-    let is_scoped = crate::mobile_project_guard::request_read_scope(ctx).is_restricted();
+    let is_scoped = crate::routes_batch3::request_read_scope(ctx).is_restricted();
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
@@ -1038,8 +1038,12 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .unwrap_or(true);
     if enabled {
         ctx.b2.personal_device_queries.revoke_all();
-        return match crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
-            .await
+        return match crate::policy_shadow::activate_estop_and_sweep(
+            ctx.db,
+            &ctx.state.session,
+            ctx.realtime,
+        )
+        .await
         {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),

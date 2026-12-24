@@ -2667,19 +2667,19 @@ pub async fn await_cancelled_turn_exits(
 
 pub async fn activate_estop_and_sweep(
     db: &Arc<DeskDb>,
-    state: &crate::routes_batch3::Batch3State,
+    state: &crate::session_state::SessionRuntimeState,
     realtime: &Arc<crate::event_hub::Batch4State>,
 ) -> Result<Value, DbError> {
     let (res, expired_tool_approval_ids) =
         crate::routes_batch1::run_db(db, |d| d.set_estop_with_expired_approvals(true)).await?;
     for aid in &expired_tool_approval_ids {
-        state.session.tool_approvals.notify_decided(aid);
+        state.tool_approvals.notify_decided(aid);
     }
     state.notify_estop_sweep();
     let (cancelled_session_ids, done_waiters) =
         crate::session_runner::cancel_non_af_active_turns_on_estop(state);
-    crate::bot_chat_runner::cancel_all_active_bot_turns(state);
-    crate::room_runner::cancel_all_active_room_runs(state);
+    crate::bot_chat_runner::cancel_all_active_bot_turns(&state.bot);
+    crate::room_runner::cancel_all_active_room_runs(&state.bot);
     realtime.computer_use.terminate_all_helpers().await;
     state
         .env

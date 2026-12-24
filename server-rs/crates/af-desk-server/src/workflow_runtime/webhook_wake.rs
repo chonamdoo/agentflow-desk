@@ -454,7 +454,7 @@ pub fn spawn_webhook_wake_worker(
     let make_real_runner = || {
         Arc::new(RealBotWebhookWakeRunner::new(BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: data_dir.clone(),
         })) as Arc<dyn WebhookWakeRunner>

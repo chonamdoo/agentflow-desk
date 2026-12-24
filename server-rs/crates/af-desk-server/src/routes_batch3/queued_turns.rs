@@ -109,7 +109,7 @@ async fn refuse_other_senders(
     if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
         return owner_required();
     }
-    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+    let scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
@@ -238,12 +238,12 @@ pub(super) async fn send_now(
             "status": "running",
         },
     });
-    cancel_active_turn(ctx.state, &sid);
+    cancel_active_turn(&ctx.state.session, &sid);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     crate::session_runner::spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(ctx.db),
-            state: Arc::clone(ctx.state),
+            state: Arc::clone(&ctx.state.session),
             realtime: Arc::clone(ctx.realtime),
             data_dir: ctx.data_dir.to_path_buf(),
             session,

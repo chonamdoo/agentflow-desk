@@ -485,7 +485,7 @@ async fn g49_automations_enabled_master_switch_gates_routine_scheduler() {
 
     let runtime = BotChatRuntime {
         db: Arc::clone(&db),
-        state: Arc::new(Batch3State::default()),
+        state: Arc::clone(&Batch3State::default().bot),
         realtime: Arc::new(Batch4State::default()),
         data_dir: data_dir.clone(),
     };

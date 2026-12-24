@@ -33,9 +33,9 @@ use crate::mobile_project_scope::{
 };
 use crate::power_gate::PowerGate;
 use crate::qa_browser::policy::decode_base64;
-use crate::routes_batch3::Batch3State;
 use crate::schedule::ParsedCron;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
+use crate::session_state::SessionRuntimeState;
 
 const AUTOMATION_SCHEDULER_TICK_SECS: u64 = 15;
 const RUN_WATCHER_TIMEOUT_SECS: u64 = 600;
@@ -50,7 +50,7 @@ const MAX_IMPORT_ZIP_ENTRIES: usize = 200;
 #[derive(Clone)]
 pub struct AutomationRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
@@ -93,10 +93,9 @@ impl From<DbError> for AutomationExecuteError {
 
 fn lock_admission<'a>(
     db: &DeskDb,
-    state: &'a Batch3State,
+    state: &'a SessionRuntimeState,
 ) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
     let guard = state
-        .session
         .automation_admission
         .lock()
         .map_err(|_| DbError::Poisoned)?;
@@ -3728,7 +3727,7 @@ pub(crate) async fn dispatch_automation_event_with_outcome(
 
 pub fn spawn_automation_scheduler(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
@@ -3819,7 +3818,7 @@ mod tests {
             .expect("create project");
         let runtime = AutomationRuntime {
             db,
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().session),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };
@@ -5635,7 +5634,7 @@ mod tests {
             } else {
                 af_protocol::host_mode::HostMode::Normal
             };
-            runtime.state.set_host_mode(Some(
+            runtime.state.env.set_host_mode(Some(
                 crate::routes_wave0::HostRuntimeState::new(mode).mode_handle(),
             ));
         })

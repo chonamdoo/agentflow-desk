@@ -26,8 +26,8 @@ use crate::providers::{
     SupportedProvider, TurnInstructions, TurnRequest,
     drivers::{ProviderCli, TurnHandles, run_turn},
 };
-use crate::routes_batch3::Batch3State;
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+use crate::session_state::SessionRuntimeState;
 
 const DEFAULT_UTILITY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 512;
@@ -460,12 +460,12 @@ pub(crate) trait UtilityModelExecutor: Send + Sync {
 
 pub(crate) struct HostUtilityModelExecutor {
     db: Arc<DeskDb>,
-    state: Weak<Batch3State>,
+    state: Weak<SessionRuntimeState>,
     data_dir: PathBuf,
 }
 
 impl HostUtilityModelExecutor {
-    pub(crate) fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf) -> Self {
+    pub(crate) fn new(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>, data_dir: PathBuf) -> Self {
         Self {
             db,
             state: Arc::downgrade(&state),
@@ -476,11 +476,11 @@ impl HostUtilityModelExecutor {
 
 pub(crate) fn make_utility_executor(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     data_dir: PathBuf,
 ) -> Arc<dyn UtilityModelExecutor> {
     #[cfg(any(test, feature = "test-support"))]
-    if let Ok(guard) = state.session.test_utility_executor.lock()
+    if let Ok(guard) = state.test_utility_executor.lock()
         && let Some(exec) = guard.as_ref()
     {
         return Arc::clone(exec);
@@ -547,7 +547,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     )
                 })?;
             let cwd_guard = TempUtilityCwd::create();
-            let cli = ProviderCli::resolve(&state, provider, &self.data_dir, cwd_guard.path())
+            let cli = ProviderCli::resolve(&state.env, provider, &self.data_dir, cwd_guard.path())
                 .map_err(|_| UtilityModelError::Failed("provider_cli_unavailable".to_string()))?;
             let env_res = resolve_account_runtime_env(
                 &self.db,

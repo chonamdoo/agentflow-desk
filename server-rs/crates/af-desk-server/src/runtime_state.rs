@@ -195,6 +195,26 @@ impl BotRuntimeState {
         }
     }
 
+    pub fn current_host_mode(&self) -> af_protocol::host_mode::HostMode {
+        self.env.current_host_mode()
+    }
+
+    pub fn progress_heartbeat_interval(&self) -> Duration {
+        self.env.progress_heartbeat_interval()
+    }
+
+    pub fn subscribe_estop_sweep(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.env.subscribe_estop_sweep()
+    }
+
+    pub fn vault(&self) -> Option<Arc<crate::vault::ServerVault>> {
+        self.env.vault()
+    }
+
+    pub fn lsp_manager(&self) -> Option<Arc<crate::lsp_manager::LspManager>> {
+        self.env.lsp_manager()
+    }
+
     pub fn room_lock(&self, room_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .room_locks

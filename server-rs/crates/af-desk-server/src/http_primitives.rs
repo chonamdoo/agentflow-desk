@@ -274,3 +274,33 @@ pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub struct RouteRequest<'a> {
+    pub db: &'a std::sync::Arc<af_desk_db::DeskDb>,
+    pub realtime: &'a std::sync::Arc<crate::event_hub::Batch4State>,
+    pub data_dir: &'a std::path::Path,
+    pub host_state: &'a crate::routes_wave0::HostRuntimeState,
+    pub actor: &'a str,
+    pub body: &'a [u8],
+    pub raw_query: Option<&'a str>,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+}
+
+impl RouteRequest<'_> {
+    pub fn parse_json(&self) -> Result<serde_json::Value, Box<Response<Full<Bytes>>>> {
+        parse_json_body_opts(self.body, self.csp_host, self.skip_csp)
+    }
+
+    pub fn parse_json_or_empty(&self) -> Result<serde_json::Value, Box<Response<Full<Bytes>>>> {
+        parse_json_body_or_empty_obj_opts(self.body, self.csp_host, self.skip_csp)
+    }
+
+    pub fn err(&self, status: http::StatusCode, code: &str, msg: &str) -> Response<Full<Bytes>> {
+        crate::routes_wave0::json_error_opts(status, code, msg, self.csp_host, self.skip_csp)
+    }
+
+    pub fn db_error(&self, err: af_desk_db::DbError) -> Response<Full<Bytes>> {
+        db_error_response_opts(err, self.csp_host, self.skip_csp)
+    }
+}

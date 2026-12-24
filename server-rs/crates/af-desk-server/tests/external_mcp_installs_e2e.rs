@@ -786,7 +786,8 @@ done
     );
     *srv.state
         .batch3_state
-        .env.test_provider_bin
+        .env
+        .test_provider_bin
         .lock()
         .expect("lock") = Some(fake_agy);
     let (sess_err, _) = db
@@ -809,7 +810,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&srv.state.batch3_state),
+        state: Arc::clone(&srv.state.batch3_state.session),
         realtime: Arc::clone(&srv.state.batch4_state),
         data_dir: srv.data_dir.clone(),
         session: sess_err.clone(),
@@ -952,7 +953,7 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_c.clone(),
@@ -1033,7 +1034,7 @@ done
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_a.clone(),
@@ -1097,7 +1098,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         .expect("append turn");
     spawn_session_turn(SpawnTurnParams {
         db: Arc::clone(&db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.session),
         realtime: Arc::clone(&realtime),
         data_dir: dir.clone(),
         session: sess_x.clone(),

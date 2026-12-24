@@ -43,7 +43,7 @@ use crate::providers::{
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
 use crate::routes_batch1::run_db;
-use crate::routes_batch3::Batch3State;
+use crate::runtime_state::BotRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
@@ -864,7 +864,7 @@ pub fn bot_direct_message_provider_rejection(
 #[derive(Clone)]
 pub struct BotChatRuntime {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<BotRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
 }
@@ -2498,14 +2498,14 @@ impl BotCliTurn {
                     &turn,
                 )
                 .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
-                ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
+                ProviderCli::resolve(&runtime.state.env, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
                 let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
                     return Err(unsupported_or_retired_provider_error(&spec.provider));
                 };
                 ProviderCli::resolve_named(
-                    &runtime.state,
+                    &runtime.state.env,
                     legacy.id(),
                     legacy.id(),
                     &runtime.data_dir,
@@ -2529,7 +2529,7 @@ impl BotCliTurn {
         {
             Some(
                 resolve_agy_env_for_session(
-                    &runtime.state,
+                    &runtime.state.env,
                     &runtime.db,
                     &runtime.data_dir,
                     spec.account_id.as_deref(),
@@ -6750,7 +6750,7 @@ async fn resolve_bot_execution_target(
     turn: &BotChatTurn,
 ) -> Result<BotExecutionTarget, CliTurnError> {
     let bot_id = turn.bot_id().to_owned();
-    let direct_api = Arc::clone(&runtime.state.bot.direct_api);
+    let direct_api = Arc::clone(&runtime.state.direct_api);
     let data_dir = runtime.data_dir.clone();
     let is_direct_origin = matches!(turn.origin, BotChatOrigin::Direct);
     let is_owner = turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
@@ -7001,15 +7001,14 @@ async fn run_direct_api_turn(
     }
     let executor = runtime
         .state
-        .bot
         .direct_api
         .build_executor(
             Arc::clone(&runtime.db),
             runtime.data_dir.clone(),
             runtime.state.current_host_mode(),
-            runtime.state.bot.direct_api.keystore(),
-            runtime.state.bot.direct_api.account_lock(),
-            Arc::clone(&runtime.state.bot.direct_api),
+            runtime.state.direct_api.keystore(),
+            runtime.state.direct_api.account_lock(),
+            Arc::clone(&runtime.state.direct_api),
         )
         .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
 
@@ -8185,7 +8184,7 @@ pub(crate) async fn execute_bot_turn(
 static NEXT_BOT_TURN_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct BotConversationTurnGuard {
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     conversation_id: String,
     token_id: u64,
 }
@@ -8194,7 +8193,6 @@ impl Drop for BotConversationTurnGuard {
     fn drop(&mut self) {
         let mut map = self
             .state
-            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8208,14 +8206,13 @@ impl Drop for BotConversationTurnGuard {
 }
 
 pub(crate) fn register_active_bot_turn(
-    state: &Arc<Batch3State>,
+    state: &Arc<BotRuntimeState>,
     conversation_id: String,
 ) -> (BotConversationTurnGuard, oneshot::Receiver<()>) {
     let token_id = NEXT_BOT_TURN_CANCEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {
         let mut map = state
-            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8233,10 +8230,9 @@ pub(crate) fn register_active_bot_turn(
     )
 }
 
-pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversation_id: &str) {
+pub(crate) fn cancel_active_bot_conversation_turns(state: &BotRuntimeState, conversation_id: &str) {
     let senders = {
         let mut map = state
-            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8247,10 +8243,9 @@ pub(crate) fn cancel_active_bot_conversation_turns(state: &Batch3State, conversa
     }
 }
 
-pub(crate) fn cancel_all_active_bot_turns(state: &Batch3State) {
+pub(crate) fn cancel_all_active_bot_turns(state: &BotRuntimeState) {
     let senders: Vec<oneshot::Sender<()>> = {
         let mut map = state
-            .bot
             .active_bot_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8984,7 +8979,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let active_dir = dir.join("active");
@@ -9033,7 +9028,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             let turn = turn.expect("turn");
             let runtime = BotChatRuntime {
                 db: Arc::clone(&db),
-                state: Arc::clone(&state),
+                state: Arc::clone(&state.bot),
                 realtime: Arc::clone(&realtime),
                 data_dir: dir.clone(),
             };
@@ -9106,7 +9101,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let cli = dir.join("slow-deleg-cli.sh");
@@ -9136,7 +9131,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -10870,7 +10865,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let direct_ready = dir.join("direct_ready");
@@ -10926,7 +10921,7 @@ done
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -11027,7 +11022,7 @@ done
         fs::create_dir_all(repo.join(".git/objects")).expect("repo");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let spawned_marker = dir.join("spawned.marker");
         let cli = dir.join("agy-probe");
         fs::write(
@@ -11039,7 +11034,7 @@ done
         *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -11136,14 +11131,14 @@ done
         fs::create_dir_all(&dir).expect("dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let cli = dir.join("claude-probe");
         fs::write(&cli, "#!/bin/sh\nexit 1\n").expect("write probe");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod probe");
         *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -11195,7 +11190,7 @@ done
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let spawned_marker = dir.join("spawned.marker");
@@ -11226,7 +11221,7 @@ done
         let turn = turn.expect("turn");
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -11372,11 +11367,11 @@ done
             }))
             .expect("create bot");
         let bot_id = bot["botId"].as_str().expect("botId").to_string();
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.bot),
             realtime,
             data_dir: data_dir.clone(),
         };
@@ -11565,13 +11560,13 @@ done
         .expect("prepare default turn");
         let turn_default = turn_default.expect("turn");
         assert_eq!(turn_default.direct_cwd, None);
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::new(
                 DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db2"),
             ),
-            state,
+            state: Arc::clone(&state.bot),
             realtime,
             data_dir: data_dir.clone(),
         };
@@ -11656,7 +11651,7 @@ done
         let turn = turn.expect("turn");
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: std::env::temp_dir(),
         };
@@ -11895,7 +11890,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let bot_id = bot["botId"].as_str().expect("botId").to_string();
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::new(Batch3State::default()),
+            state: Arc::clone(&crate::routes_batch3::Batch3State::default().bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir: data_dir.clone(),
         };
@@ -12009,7 +12004,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let started_flag = dir.join("head-started.flag");
@@ -12066,7 +12061,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -12261,7 +12256,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
 
         let started_flag = dir.join("started.flag");
@@ -12313,7 +12308,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
 
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
@@ -12677,7 +12672,12 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         model: &str,
         account_id: &str,
         bot_id: &str,
-    ) -> (PathBuf, PathBuf, Arc<DeskDb>, Arc<Batch3State>) {
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<DeskDb>,
+        Arc<crate::routes_batch3::Batch3State>,
+    ) {
         use af_desk_db::DirectApiCallLedger as _;
         use af_desk_db::direct_api_binding::{DirectApiBindingStore as _, direct_api_vault_ref};
 
@@ -12750,7 +12750,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         db.set_direct_api_budget(bot_id, 5_000_000, true, 0)
             .expect("set budget");
 
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         state.bot.direct_api.mark_boot_reconciled(true);
         state.bot.direct_api.refresh_schema_ready(&db);
         state.bot.direct_api.set_test_vault_accessible(Some(true));
@@ -13009,7 +13009,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             seed_direct_api_unit_fixture("sub-conf", "gpt-5", "acc-sc", "bot-sc");
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::new(Batch4State::default()),
             data_dir,
         };
@@ -13094,7 +13094,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::routes_batch3::Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
         let cli = dir.join("fake-codex.sh");
         std::fs::write(
@@ -13122,7 +13122,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
         let turn = turn.expect("turn");
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state: Arc::clone(&state),
+            state: Arc::clone(&state.bot),
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };

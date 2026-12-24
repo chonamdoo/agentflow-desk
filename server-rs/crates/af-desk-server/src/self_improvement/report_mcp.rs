@@ -16,6 +16,7 @@ pub(crate) struct ReportMcpHost {
     pub(crate) realtime: Arc<Batch4State>,
     pub(crate) install_token: String,
     pub(crate) version: String,
+    pub(crate) batch3: std::sync::OnceLock<std::sync::Weak<Batch3State>>,
 }
 
 pub(crate) struct ReportMcpServer {
@@ -41,10 +42,14 @@ struct ReportTurn {
 impl ReportMcpServer {
     pub(crate) async fn start(
         db: Arc<DeskDb>,
-        batch3: Arc<Batch3State>,
         host: Arc<ReportMcpHost>,
         token: &str,
     ) -> std::io::Result<Self> {
+        let batch3 = host
+            .batch3
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| std::io::Error::other("host state is gone"))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let mut headers = HeaderMap::new();

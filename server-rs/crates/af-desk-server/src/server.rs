@@ -390,7 +390,7 @@ impl ServerState {
         supervisor.set_attach_supervisor(self.af_attach.clone());
         supervisor.set_utility_executor(Some(crate::utility_model::make_utility_executor(
             Arc::clone(db),
-            Arc::clone(&self.batch3_state),
+            Arc::clone(&self.batch3_state.session),
             dir.clone(),
         )));
         supervisor.spawn();
@@ -758,6 +758,7 @@ impl ServerState {
                 realtime: Arc::clone(&batch4_state),
                 install_token: auth.token.clone(),
                 version: config.version.clone(),
+                batch3: Default::default(),
             })
         });
         session.active_account_turns = Arc::clone(&active_account_turns);
@@ -768,6 +769,9 @@ impl ServerState {
             usage_cache: Arc::clone(&usage_cache),
             ..Batch3State::assemble(Arc::new(session))
         });
+        if let Some(host) = &batch3_state.session.report_mcp_host {
+            let _ = host.batch3.set(Arc::downgrade(&batch3_state));
+        }
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
@@ -985,7 +989,7 @@ impl ServerState {
                 }
                 crate::schedule::spawn_routine_scheduler(
                     Arc::clone(sched_db),
-                    Arc::clone(&batch3_state),
+                    Arc::clone(&batch3_state.bot),
                     Arc::clone(&batch4_state),
                     dir.clone(),
                     Arc::clone(&power_gate),
@@ -994,7 +998,7 @@ impl ServerState {
                 if std::env::var("AFDESK_DISABLE_AUTOMATION_SCHEDULER").as_deref() != Ok("1") {
                     crate::automation_engine::spawn_automation_scheduler(
                         Arc::clone(sched_db),
-                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch3_state.session),
                         Arc::clone(&batch4_state),
                         dir.clone(),
                         Arc::clone(&power_gate),
@@ -1025,7 +1029,7 @@ impl ServerState {
                 {
                     crate::session_pr_feedback::spawn_session_pr_feedback_poller(
                         Arc::clone(sched_db),
-                        Arc::clone(&batch3_state),
+                        Arc::clone(&batch3_state.session),
                         Arc::clone(&batch4_state),
                         dir.clone(),
                         shutdown_tx.subscribe(),
@@ -1041,7 +1045,7 @@ impl ServerState {
                     batch3_state.orchestration(),
                     crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
                         db: Arc::clone(fleet_db),
-                        state: Arc::clone(&batch3_state),
+                        state: Arc::clone(&batch3_state.session),
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
                     },
@@ -1596,7 +1600,7 @@ impl RunningServer {
     fn test_bot_chat_runtime(&self) -> Option<crate::bot_chat_runner::BotChatRuntime> {
         Some(crate::bot_chat_runner::BotChatRuntime {
             db: Arc::clone(self.state.db.as_ref()?),
-            state: Arc::clone(&self.state.batch3_state),
+            state: Arc::clone(&self.state.batch3_state.bot),
             realtime: Arc::clone(&self.state.batch4_state),
             data_dir: self.state.data_dir.as_ref()?.clone(),
         })
@@ -1755,11 +1759,11 @@ impl RunningServer {
             .as_deref()
             .unwrap_or(&self.state.config.lock_home);
         let (home_dir, _) = crate::providers::drivers::resolve_provider_agy_home_and_env(
-            &self.state.batch3_state,
+            &self.state.batch3_state.env,
             data_dir,
         );
         crate::providers::drivers::resolve_test_or_system_binary(
-            &self.state.batch3_state,
+            &self.state.batch3_state.env,
             bin_name,
             &home_dir,
             Some("/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin"),
@@ -1772,7 +1776,7 @@ impl RunningServer {
         let data_dir = self.state.data_dir.as_deref().expect("sandbox data_dir");
         let (session_env, _, _) =
             crate::session_runner::resolve_session_account_isolation_for_state(
-                &self.state.batch3_state,
+                &self.state.batch3_state.env,
                 db,
                 data_dir,
                 crate::providers::SupportedProvider::Agy.id(),
@@ -1782,7 +1786,7 @@ impl RunningServer {
             .await
             .expect("resolve agy session account isolation");
         let bot_room_env = crate::session_runner::resolve_agy_env_for_session(
-            &self.state.batch3_state,
+            &self.state.batch3_state.env,
             db,
             data_dir,
             None,
@@ -3795,7 +3799,7 @@ async fn handle_http_request(
         && !crate::mobile_project_guard::is_project_scoped(
             &parts,
             &auth_parts.actor,
-            &state.batch2_state,
+            state.batch2_state.as_ref(),
         )
         && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
     {
@@ -4320,7 +4324,7 @@ async fn dispatch_authenticated(
             actor: &args.actor,
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),
-            b2: &state.batch2_state,
+            b2: state.batch2_state.as_ref(),
             data_dir: state.data_dir.as_deref(),
             starts_held: is_boot_hold_blocked(
                 state,

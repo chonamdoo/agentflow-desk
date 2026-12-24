@@ -2301,7 +2301,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             .unwrap();
         spawn_session_turn(SpawnTurnParams {
             db: db.clone(),
-            state: state.clone(),
+            state: state.session.clone(),
             realtime: realtime.clone(),
             data_dir: root.clone(),
             session: db.get_session(&sid).unwrap(),

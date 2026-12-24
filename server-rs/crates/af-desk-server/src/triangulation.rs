@@ -22,7 +22,7 @@ use crate::providers::{BotRouting, SupportedProvider};
 
 pub mod runtime;
 pub use runtime::{
-    AutoRoomTriangulationRequest, HostSecondVoteRunner, SECOND_VOTE_TIMEOUT,
+    AutoRoomTriangulationRequest, HostSecondVoteRunner, SECOND_VOTE_TIMEOUT, TriangulationContext,
     build_second_vote_transport, extract_genui_block_input, extract_room_card_input,
     handle_bot_genui_triangulate, handle_room_card_triangulate, merge_genui_block_triangulation,
     spawn_auto_room_card_triangulation,

@@ -5301,7 +5301,7 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
     let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
         db: std::sync::Arc::clone(&db),
-        state: b3,
+        state: std::sync::Arc::clone(&b3.bot),
         realtime: std::sync::Arc::clone(&b4),
         data_dir: h.data_dir.clone(),
     };
