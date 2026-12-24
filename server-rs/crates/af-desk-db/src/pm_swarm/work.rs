@@ -597,6 +597,24 @@ fn check_place_on_conn(conn: &Connection, task: &PmWorkTask) -> Result<(), DbErr
     Ok(())
 }
 
+pub(crate) fn is_work_task_closed_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+        return Ok(false);
+    };
+    let is_project_removed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NOT NULL)",
+        [&task.slice.project_id],
+        |r| r.get(0),
+    )?;
+    Ok(is_project_removed
+        || task.pause().is_some()
+        || task.is_accepted()
+        || task.slice.state == SliceState::Withdrawn)
+}
+
 fn check_startable(
     conn: &Connection,
     task: &PmWorkTask,

@@ -686,6 +686,19 @@ async fn conversation_bound_to_a_run_is_deleted_only_when_the_run_is_over() {
         r#"UPDATE sessions SET project_id = 'p-run', start_meta = '{"af_run":"run-live"}'
            WHERE id = 's-unbound';"#,
     );
+    let claimed = "af:p-run:card:kind";
+    seed_conversation(&root, claimed);
+    change(
+        &root,
+        &format!(
+            "UPDATE sessions SET project_id = 'p-run', start_meta = '{{\"af_run\":\"run-done\"}}'
+                 WHERE id = '{claimed}';"
+        ),
+    );
+    assert_eq!(
+        refusal(port, &root, claimed).await,
+        "session_af_run_unverified"
+    );
     for id in ["s-done", "s-aborted", "s-unbound"] {
         let (status, body) = delete(port, id).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");

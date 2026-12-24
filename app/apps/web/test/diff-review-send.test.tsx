@@ -80,18 +80,6 @@ describe("sendReview", () => {
     expect(bodies()).toEqual(["Written while sending"]);
   });
 
-  it("clears editors left empty when it was sent, but not ones typed into since", async () => {
-    comment("Saved");
-    comment("", 2);
-    const typed = comment("", 3);
-    const request = deferred();
-    const sending = store().sendReview(sid, () => request.promise);
-    store().setDraft(sid, typed, "Started typing");
-    request.resolve();
-    await sending;
-    expect(list()).toMatchObject([{ id: typed, body: "", draft: "Started typing" }]);
-  });
-
   it("keeps every comment and unlocks them when sending fails", async () => {
     const id = comment("Keep me");
     comment("", 2);

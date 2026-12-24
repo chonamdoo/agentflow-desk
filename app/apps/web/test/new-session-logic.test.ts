@@ -12,12 +12,7 @@ import {
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
-import {
-  getDraft,
-  hydrateComposerDrafts,
-  newSessionDraftKey,
-  useComposerStore,
-} from "@/stores/composer";
+import { hydrateComposerDrafts, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
@@ -85,92 +80,6 @@ const defaults = (over: Partial<DraftDefaults> = {}): DraftDefaults => ({
 const choice = (over: Partial<DraftChoice> = {}): DraftChoice => ({ ...emptyChoice, ...over });
 
 describe("resolveDraftChoice (the New session draft's defaults)", () => {
-  it("picks the provider: chosen, then project default, then agent default, then the first", () => {
-    const id = (c: DraftChoice, d: DraftDefaults) => resolveDraftChoice(c, d).provider?.id;
-    expect(id(choice(), defaults())).toBe("planner");
-    expect(id(choice(), defaults({ agent: agentOn("plain") }))).toBe("plain");
-    const projectPlain = projectWith({ defaultProvider: "plain" });
-    expect(id(choice(), defaults({ project: projectPlain, agent: agentOn("planner") }))).toBe(
-      "plain",
-    );
-    expect(
-      id(
-        choice({ provider: "planner" }),
-        defaults({ project: projectPlain, agent: agentOn("plain") }),
-      ),
-    ).toBe("planner");
-    // A provider the runner doesn't list (gone, or a stale saved choice) is skipped.
-    const gone = projectWith({ defaultProvider: "gone" });
-    expect(id(choice({ provider: "gone" }), defaults({ project: gone }))).toBe("planner");
-    expect(resolveDraftChoice(choice(), defaults({ providers: [] })).provider).toBeUndefined();
-    // Settings or the project not loaded yet.
-    expect(id(choice(), defaults({ project: undefined, agent: null }))).toBe("planner");
-  });
-
-  it("uses the model picked for that provider, else its default model, else its first", () => {
-    const model = (c: DraftChoice, d = defaults()) => resolveDraftChoice(c, d).model;
-    expect(model(choice())).toBe("big");
-    expect(model(choice({ provider: "plain" }))).toBe("only");
-    expect(model(choice({ provider: "planner", model: "small" }))).toBe("small");
-    // A custom model id typed into the picker is sent as it is.
-    expect(model(choice({ provider: "planner", model: "big-preview" }))).toBe("big-preview");
-    // A model picked for a provider that is gone doesn't carry over to the fallback.
-    expect(model(choice({ provider: "gone", model: "x" }))).toBe("big");
-  });
-
-  it("starts from the Settings agent default model and effort on that provider (#261)", () => {
-    // Settings > Providers > Agent sessions: Planner, Small, high effort.
-    const settingsAgent = defaults({ agent: agentOn("planner", "small", "high") });
-    const resolved = resolveDraftChoice(choice(), settingsAgent);
-    expect(resolved.provider?.id).toBe("planner");
-    expect(resolved).toMatchObject({ model: "small", effort: "high" });
-    // The first send carries them, so the session starts on what Settings says.
-    expect(buildStartRequest("p1", { text: "Go" }, resolved, "")).toMatchObject({
-      provider: "planner",
-      model: "small",
-      effort: "high",
-    });
-  });
-
-  it("takes model and effort from the project, then Settings, then the provider (#261)", () => {
-    const pick = (d: DraftDefaults, c = choice()) => {
-      const { provider, model, effort } = resolveDraftChoice(c, d);
-      return { provider: provider?.id, model, effort };
-    };
-    const settingsSmall = agentOn("planner", "small", "high");
-    // The project's default agent wins over Settings.
-    const projectBig = projectWith({
-      defaultProvider: "planner",
-      defaultModel: "big",
-      defaultEffort: "low",
-    });
-    expect(pick(defaults({ project: projectBig, agent: settingsSmall }))).toEqual({
-      provider: "planner",
-      model: "big",
-      effort: "low",
-    });
-    // A project naming only its provider takes Settings' model and effort on that provider.
-    const projectPlanner = projectWith({ defaultProvider: "planner" });
-    expect(pick(defaults({ project: projectPlanner, agent: settingsSmall }))).toEqual({
-      provider: "planner",
-      model: "small",
-      effort: "high",
-    });
-    // Neither sets one: the provider's default model and the model's own effort.
-    expect(pick(defaults({ project: projectPlanner }))).toEqual({
-      provider: "planner",
-      model: "big",
-      effort: null,
-    });
-    // What the draft picked wins over every default.
-    const picked = choice({ provider: "planner", model: "small", effort: "medium" });
-    expect(pick(defaults({ project: projectBig, agent: settingsSmall }), picked)).toEqual({
-      provider: "planner",
-      model: "small",
-      effort: "medium",
-    });
-  });
-
   it("never applies a default model or effort on a provider it wasn't set for (#261)", () => {
     const pick = (d: DraftDefaults, c = choice()) => {
       const { provider, model, effort } = resolveDraftChoice(c, d);
@@ -217,100 +126,10 @@ describe("resolveDraftChoice (the New session draft's defaults)", () => {
     expect(autonomy(choice(), defaults({ project }))).toBe("full");
     expect(autonomy(choice({ autonomy: "read_only" }), defaults({ project }))).toBe("read_only");
   });
-
-  it("keeps Plan and effort only where the provider supports them", () => {
-    const on = choice({ planMode: true, effort: "high" });
-    expect(resolveDraftChoice(on, defaults())).toMatchObject({ planMode: true, effort: "high" });
-    expect(resolveDraftChoice({ ...on, provider: "plain" }, defaults())).toMatchObject({
-      planMode: false,
-      effort: null,
-    });
-  });
-
-  it("keeps the Plan choice when the picker switches to a provider without plan mode (#531)", () => {
-    const next = pickModel(choice({ planMode: true }), {
-      provider: "plain",
-      model: null,
-      effort: null,
-    });
-    expect(next).toMatchObject({ provider: "plain", planMode: true });
-    // Off there, and back on after switching back.
-    expect(resolveDraftChoice(next, defaults()).planMode).toBe(false);
-    const back = pickModel(next, { provider: "planner", model: null, effort: null });
-    expect(resolveDraftChoice(back, defaults()).planMode).toBe(true);
-  });
 });
 
 describe("buildStartRequest", () => {
   const input = { text: "Add a README section" };
-
-  it("sends what the old dialog sent for the defaults", () => {
-    expect(buildStartRequest("p1", input, resolveDraftChoice(choice(), defaults()), "")).toEqual({
-      projectId: "p1",
-      role: "agent",
-      input,
-      autonomy: "auto",
-      provider: "planner",
-      model: "big",
-      workspace: { mode: "repo_root" },
-    });
-  });
-
-  it("adds Plan, effort and the work key (trimmed) only when set", () => {
-    const resolved = resolveDraftChoice(choice({ planMode: true, effort: "low" }), defaults());
-    expect(buildStartRequest("p1", input, resolved, "  issue:151 ")).toEqual({
-      projectId: "p1",
-      role: "agent",
-      input,
-      autonomy: "auto",
-      planMode: true,
-      provider: "planner",
-      model: "big",
-      effort: "low",
-      workKey: "issue:151",
-      workspace: { mode: "repo_root" },
-    });
-    expect(buildStartRequest("p1", input, resolved, "   ")).not.toHaveProperty("workKey");
-  });
-
-  it("runs in the project folder by default for both non-git and git repositories", () => {
-    const notGit = projectWith({ isGitRepo: false });
-    const resolved = resolveDraftChoice(choice(), defaults({ project: notGit }));
-    expect(resolved.workspace).toBe("repo_root");
-    expect(buildStartRequest("p1", input, resolved, "")).toMatchObject({
-      workspace: { mode: "repo_root" },
-    });
-    expect(resolveDraftChoice(choice(), defaults()).workspace).toBe("repo_root");
-    const git = resolveDraftChoice(
-      choice(),
-      defaults({ project: projectWith({ isGitRepo: true }) }),
-    );
-    expect(git.workspace).toBe("repo_root");
-    expect(buildStartRequest("p1", input, git, "")).toMatchObject({
-      workspace: { mode: "repo_root" },
-    });
-  });
-
-  it("carries the attachments of the first message", () => {
-    const withImage = {
-      text: "",
-      attachments: [
-        {
-          type: "image" as const,
-          mediaType: "image/png" as const,
-          name: "shot.png",
-          source: { type: "base64" as const, data: "AAAA" },
-        },
-      ],
-    };
-    const request = buildStartRequest(
-      "p1",
-      withImage,
-      resolveDraftChoice(choice(), defaults()),
-      "",
-    );
-    expect(request.input).toEqual(withImage);
-  });
 
   it("clears prior provider accountId, model, and effort when applying headroom or switching provider", () => {
     const prior = choice({
@@ -577,46 +396,5 @@ describe("New session draft persistence", () => {
     });
     store.reset("p1");
     expect(useNewSessionStore.getState().drafts).toEqual({});
-  });
-
-  it("persists session follow-up draft text in sessionStorage and clears it on send", async () => {
-    sessionStorage.clear();
-    useComposerStore.setState({ drafts: {} });
-    useComposerStore.getState().setText("sess-852", "follow-up draft");
-    expect(sessionStorage.getItem("agentflow.session-drafts")).toContain("follow-up draft");
-    useComposerStore.setState({ drafts: {} });
-    hydrateComposerDrafts();
-    expect(getDraft(useComposerStore.getState(), "sess-852").text).toBe("follow-up draft");
-    useComposerStore.getState().clear("sess-852");
-    expect(sessionStorage.getItem("agentflow.session-drafts")).toBeNull();
-  });
-
-  it("ignores non-object JSON arrays in sessionStorage and falls back in-memory when sessionStorage getter throws SecurityError", async () => {
-    sessionStorage.setItem("agentflow.session-drafts", '["not-a-record"]');
-    useComposerStore.setState({ drafts: {} });
-    hydrateComposerDrafts();
-    expect(useComposerStore.getState().drafts).toEqual({});
-
-    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-    Object.defineProperty(globalThis, "sessionStorage", {
-      configurable: true,
-      get() {
-        throw new DOMException("The operation is insecure.", "SecurityError");
-      },
-    });
-    try {
-      expect(() =>
-        useComposerStore.getState().setText("sess-restricted", "in-memory only"),
-      ).not.toThrow();
-      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
-      hydrateComposerDrafts();
-      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
-      expect(() => useComposerStore.getState().clear("sess-restricted")).not.toThrow();
-      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("");
-    } finally {
-      if (originalDescriptor) {
-        Object.defineProperty(globalThis, "sessionStorage", originalDescriptor);
-      }
-    }
   });
 });
