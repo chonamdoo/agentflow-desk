@@ -455,6 +455,64 @@ describe("bot helpers", () => {
     expect(await optionNames()).toEqual(["Work · model-b"]);
   });
 
+  const writesOnly = (id: string, autoFallback: boolean) => ({
+    ...descriptor(id, autoFallback),
+    capabilities: { ...descriptor(id, autoFallback).capabilities, readOnly: false },
+  });
+  const NO_READ_ONLY = "This provider can't enforce read-only.";
+
+  it("shows a model of a provider that cannot run read-only as one that cannot be picked", async () => {
+    const saved = serveBot({ ...SAVED, subAgents: [] });
+    await openPanel([true, true], false, {
+      extra: [keyed("one", { providerKind: "beta", defaultModel: "b-2" })],
+      providers: [descriptor("alpha", false), writesOnly("beta", false)],
+    });
+    await optionNames();
+    const items = within(screen.getByTestId("bot-model-picker-menu")).getAllByRole("menuitem");
+    expect(items.map((item) => [item.textContent, item.getAttribute("aria-disabled")])).toEqual([
+      [`Work · model-b${NO_READ_ONLY}`, "true"],
+      ["Home · model-a", null],
+      [`Studio one · b-2${NO_READ_ONLY}`, "true"],
+    ]);
+    fireEvent.click(items[0] as HTMLElement);
+    fireEvent.click(items[2] as HTMLElement);
+    fireEvent.click(items[1] as HTMLElement);
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({ subAgents: [{ harness: "alpha", model: "model-a" }] });
+  });
+
+  it("asks to pick again for a saved helper that cannot run read-only, and keeps it as saved", async () => {
+    const blocked = { harness: "beta", accountId: "acct-2", model: "model-b" };
+    const saved = serveBot({ ...SAVED, maxConcurrency: 1, subAgents: [PICKED, blocked] });
+    await openPanel([true, true], false, {
+      providers: [descriptor("alpha", true), writesOnly("beta", true)],
+    });
+    const list = await screen.findByTestId("bot-helpers-list");
+    expect(
+      within(list).getByText(`Label acct-2 · ${NO_READ_ONLY} Pick another model.`),
+    ).toBeTruthy();
+    expect(within(list).getAllByText(/Pick another model/)).toHaveLength(1);
+    expect(saved).toEqual([]);
+
+    press("bot-helpers-max", "3");
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({ maxConcurrency: 3, subAgents: [PICKED, blocked] });
+    press("bot-helpers-mode", "Auto");
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toBe("Work goes to the 1 helpers listed under Choose.");
+  });
+
+  it("does not count an account that cannot run read-only for automatic splitting", async () => {
+    serveBot(null, "missing");
+    await openPanel([true, true], false, {
+      providers: [descriptor("alpha", true), writesOnly("beta", true)],
+    });
+    await screen.findByTestId("bot-helpers-mode");
+    press("bot-helpers-mode", "Auto");
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toContain("You have 1.");
+  });
+
   it("asks again instead of guessing when the allowed models cannot be read", async () => {
     serveBot(SAVED);
     let calls = 0;

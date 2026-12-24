@@ -120,6 +120,7 @@ function fakeProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     AFDESK_TEST_DISCOVERY_BIN_CLAUDE: discovery,
     AFDESK_TEST_DISCOVERY_BIN_CODEX: join(base, "absent"),
     AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent"),
+    AFDESK_AGY_PM_SANDBOX: "0",
     AFDESK_TEST_PROVIDER_BIN: provider,
   };
 }
@@ -435,4 +436,45 @@ test("settings that cannot be read are reset from the same place the warning poi
   await expect(panel.getByText("혼자서 해요.")).toBeVisible();
   await expect(banner).toBeHidden();
   expect(await savedHelpers(page, botId)).toBeNull();
+});
+
+test("a provider that cannot run read-only is shown but not pickable, and a saved one is kept", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.goto(server.launchUrl);
+  await call(page, "POST", "/setup/complete", {});
+  await call(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+  await call(page, "PUT", "/secrets/helper_key", { value: "not-a-real-key" });
+  await call(page, "POST", "/provider-accounts", {
+    id: "blocked-key",
+    providerKind: "agy",
+    label: "막힌 키",
+    authMode: "api_key",
+    vaultSecretRef: "vault:helper_key",
+  });
+  const botId = await createBot(page, "blocked-bot", "Blocked Bot");
+  const saved = { harness: "agy", accountId: "blocked-key", model: null, effort: null };
+  await call(page, "PATCH", `/bots/${botId}`, {
+    subagentConfig: { mode: "manual", maxConcurrency: 2, subAgents: [saved] },
+  });
+
+  const panel = await openHelpers(page, botId);
+  await expect(
+    panel.getByText(
+      "막힌 키 · 이 제공자는 읽기 전용을 보장할 수 없어요. 다른 모델을 다시 골라 주세요.",
+    ),
+  ).toBeVisible();
+  await panel.getByTestId("bot-helpers-max").getByRole("button", { name: "3개" }).click();
+  await expect.poll(async () => (await savedHelpers(page, botId)).maxConcurrency).toBe(3);
+  expect((await savedHelpers(page, botId)).subAgents).toMatchObject([
+    { harness: "agy", accountId: "blocked-key" },
+  ]);
+
+  await panel.getByTestId("bot-helpers-add").getByRole("button").click();
+  const item = page.getByTestId("bot-model-picker-menu").getByRole("menuitem", { name: /막힌 키/ });
+  await expect(item).toBeDisabled();
+  await expect(item).toContainText("이 제공자는 읽기 전용을 보장할 수 없어요.");
+  await item.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: test.info().outputPath("helpers-read-only.png") });
 });

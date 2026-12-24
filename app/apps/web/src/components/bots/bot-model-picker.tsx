@@ -41,6 +41,7 @@ export function BotModelPicker({
   defaultLabel,
   allowDefault = true,
   arrange,
+  blockedReason,
   value,
   disabled,
   onChange,
@@ -49,6 +50,7 @@ export function BotModelPicker({
   defaultLabel: string;
   allowDefault?: boolean;
   arrange?: (models: readonly BrowserDecisionModel[]) => readonly BrowserDecisionModel[];
+  blockedReason?: (model: BrowserDecisionModel) => string | null;
   value: BotModelSelection | null;
   disabled: boolean;
   onChange: (next: BotModelSelection | null) => void;
@@ -238,9 +240,11 @@ export function BotModelPicker({
             if (duplicate) labelOrdinals.set(label, ordinal);
             const displayLabel = duplicate ? `${label} (${ordinal})` : label;
             const accountLabel = extractAccountLabel(option.label, model);
+            const blocked = blockedReason?.(option) ?? null;
             return (
               <DropdownMenuItem
                 key={key}
+                disabled={blocked !== null}
                 onSelect={() => {
                   setRememberedAccount(
                     accountLabel ? { botId, authEpoch, tupleKey: key, accountLabel } : null,
@@ -250,7 +254,12 @@ export function BotModelPicker({
                 title={`${label} (${[provider, model].filter(Boolean).join(" · ")})`}
                 className={selectedKey === key ? "font-medium" : undefined}
               >
-                <span className="min-w-0 flex-1 truncate">{displayLabel}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{displayLabel}</span>
+                  {blocked ? (
+                    <span className="block text-2xs text-muted-foreground">{blocked}</span>
+                  ) : null}
+                </span>
               </DropdownMenuItem>
             );
           })

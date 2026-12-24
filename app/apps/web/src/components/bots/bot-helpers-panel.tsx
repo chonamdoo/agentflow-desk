@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useState } from "react";
 import { Segmented } from "@/components/settings/settings-ui";
+import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
@@ -58,7 +59,7 @@ function accountState(
   accounts: readonly ProviderAccountWithStatus[],
   descriptors: readonly SnapshotProviderDescriptor[],
   disabled: readonly string[],
-): "live" | "gone" | "unverified" {
+): "live" | "gone" | "unverified" | "noReadOnly" {
   const provider = canonicalId(descriptors, spec.harness);
   if (disabled.includes(provider)) return "gone";
   const own = accounts.filter(
@@ -68,7 +69,8 @@ function accountState(
     ? own.some((entry) => entry.account.id === spec.accountId && isLive(entry))
     : own.length === 0 || own.some(isLive);
   if (!live) return "gone";
-  return runnable(descriptors, provider) ? "live" : "unverified";
+  if (!runnable(descriptors, provider)) return "unverified";
+  return supportsReadOnly(descriptorOf(descriptors, provider)) ? "live" : "noReadOnly";
 }
 
 function isAllowed(
@@ -228,16 +230,21 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
   const { config, corrupt } = helpers.data;
   const slots = config.subAgents.map((spec, at) => ({ id: `helper-${at}`, at, spec }));
   const registered = accounts.data.accounts;
-  const stateNote = { live: null, gone: "accountGone", unverified: "providerUnverified" } as const;
+  const stateNotes = {
+    live: [],
+    gone: ["bots.helpers.accountGone"],
+    unverified: ["bots.helpers.providerUnverified"],
+    noReadOnly: ["composer.noReadOnly", "bots.helpers.pickAgain"],
+  } as const;
   const noteOf = (spec: HelperSpec) => {
-    const note =
+    const notes =
       descriptors.length === 0
-        ? null
-        : stateNote[accountState(spec, registered, descriptors, disabled)];
+        ? []
+        : stateNotes[accountState(spec, registered, descriptors, disabled)];
     return [
       registered.find(({ account }) => account.id === spec.accountId)?.account.label,
       spec.role,
-      note ? t(`bots.helpers.${note}`) : null,
+      notes.map((key) => t(key)).join(" "),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -251,6 +258,8 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
       grants.data,
       t("bots.helpers.accountDefaultModel"),
     );
+  const blockedReason = (model: BrowserDecisionModel) =>
+    supportsReadOnly(descriptorOf(descriptors, model.provider)) ? null : t("composer.noReadOnly");
   const specOf = ({ provider, accountId, model }: BotModelSelection): HelperSpec => ({
     harness: provider,
     accountId: registered.some(({ account }) => account.id === accountId) ? accountId : null,
@@ -319,6 +328,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                       defaultLabel={spec.model ?? spec.harness}
                       allowDefault={false}
                       arrange={arrange}
+                      blockedReason={blockedReason}
                       value={selectionOf(spec)}
                       disabled={locked}
                       onChange={(next) => {
@@ -351,6 +361,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
                     defaultLabel={t("bots.helpers.add")}
                     allowDefault={false}
                     arrange={arrange}
+                    blockedReason={blockedReason}
                     value={null}
                     disabled={locked}
                     onChange={(next) => {
@@ -414,7 +425,11 @@ function AutoNote({
 
   const splits = (provider: string) => {
     const descriptor = descriptorOf(descriptors, provider);
-    return descriptor?.capabilities?.autoFallback === true && !disabled.includes(descriptor.id);
+    return (
+      descriptor?.capabilities?.autoFallback === true &&
+      supportsReadOnly(descriptor) &&
+      !disabled.includes(descriptor.id)
+    );
   };
   const ready = accounts.filter(
     (entry) => isLive(entry) && splits(entry.account.providerKind),
