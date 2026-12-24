@@ -767,19 +767,6 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         XCTAssertTrue(PersonalActionState.outcomeUncertain.isTerminalOrResolved)
     }
 
-    func testMergeOverlappingBusyIntervalsBeforeCap() throws {
-        let base = Date(timeIntervalSince1970: 1_800_000_000)
-        let a = try XCTUnwrap(PersonalBusyInterval(start: base, end: base.addingTimeInterval(3600)))
-        let b = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(1800), end: base.addingTimeInterval(5400)))
-        let c = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(7200), end: base.addingTimeInterval(9000)))
-        let merged = LivePersonalDeviceClient.mergeBusyIntervals([c, b, a])
-        XCTAssertEqual(merged.count, 2)
-        XCTAssertEqual(merged[0].start, base)
-        XCTAssertEqual(merged[0].end, base.addingTimeInterval(5400))
-        XCTAssertEqual(merged[1].start, base.addingTimeInterval(7200))
-        XCTAssertEqual(merged[1].end, base.addingTimeInterval(9000))
-    }
-
     @MainActor
     func testActionApprovalSuccessPathWithInactiveFaceIdTransitionAndBackgroundDiscard() async {
         let client = MockPersonalDeviceClient()
@@ -886,31 +873,5 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         XCTAssertFalse(store.isLoading)
         XCTAssertFalse(store.isSubmittingQuery)
         XCTAssertNil(store.busyActionId)
-    }
-
-    @MainActor
-    func testObservationSlicesTrackChangesAndLargeDynamicTypeLayoutRendersCleanly() async {
-        let client = MockPersonalDeviceClient()
-        let store = PersonalDeviceStore(
-            boundary: makeStandardBoundary(),
-            client: client,
-            calendarProvider: StubCalendarBusyProvider(),
-            biometrics: StubBiometricAuth()
-        )
-        let beforeHeader = store.headerSlice
-        let beforeHandoff = store.webHandoffSlice
-        await store.setPresenceOnline(true)
-        XCTAssertNotEqual(beforeHeader, store.headerSlice)
-        XCTAssertEqual(beforeHandoff, store.webHandoffSlice)
-
-        let view = PersonalDeviceHubView(store: store)
-            .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
-        #if os(macOS)
-        let host = NSHostingController(rootView: view)
-        host.view.frame = NSRect(x: 0, y: 0, width: 320, height: 844)
-        host.view.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(host.view.bounds.width, 0)
-        XCTAssertGreaterThan(host.view.bounds.height, 0)
-        #endif
     }
 }

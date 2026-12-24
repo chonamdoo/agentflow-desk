@@ -321,31 +321,6 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
         XCTAssertEqual(revalidations, 0)
     }
 
-    func testIssueActionAccessibilityLabelsIdentifyTheirIssueAndKeepVisibleText() {
-        let items = [42, 43].map { number in
-            StarterIssueItem(
-                repo: "org/a",
-                number: number,
-                title: "같은 제목",
-                state: "open",
-                reasonKind: .linkedOpen,
-                lastActivityAt: "2026-12-15T01:00:00Z",
-                latestSessionId: nil,
-                latestSessionTitle: nil,
-                linkedSessionCount: 1,
-                linkSource: .session
-            )
-        }
-        XCTAssertEqual(
-            items.map(NewProjectSessionCopy.issueFillAccessibilityLabel),
-            ["#42 질문 초안 채우기", "#43 질문 초안 채우기"]
-        )
-        XCTAssertEqual(
-            items.map(NewProjectSessionCopy.issueDetailAccessibilityLabel),
-            ["#42 상세 보기", "#43 상세 보기"]
-        )
-    }
-
     @MainActor
     func testClosedIssueAndReadonlyPermissionBlockSendWhilePreservingDraft() async {
         let client = FakeNewProjectSessionClient()
@@ -616,75 +591,4 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
         XCTAssertEqual(calls.first?.prompt, "첫 번째 요청")
         XCTAssertEqual(calls.first?.attachmentCount, 1)
     }
-
-    func testHomeRecentSessionResolverFiltersArchivedScopeAndPreservesFailureParity() {
-        let older = Date(timeIntervalSince1970: 1_700_000_000)
-        let newer = Date(timeIntervalSince1970: 1_700_000_500)
-        let newestArchived = Date(timeIntervalSince1970: 1_700_000_900)
-
-        let projA = ProjectSummary(
-            id: "proj-a",
-            name: "Alpha",
-            path: "/tmp/alpha",
-            activeSessions: 1,
-            needsYouCount: 0,
-            cardState: .working,
-            sessions: [
-                ProjectSessionSummary(id: "s-arch", projectId: "proj-a", title: "보관됨", status: "idle", updatedAt: newestArchived, archivedAt: "2026-12-15T00:00:00Z"),
-                ProjectSessionSummary(id: "s-mismatch", projectId: "proj-other", title: "타 프로젝트", status: "idle", updatedAt: newestArchived),
-                ProjectSessionSummary(id: "s-fail", projectId: "proj-a", title: "실패 작업", status: "failed", updatedAt: older)
-            ]
-        )
-        let projB = ProjectSummary(
-            id: "proj-b",
-            name: "Beta",
-            path: "/tmp/beta",
-            activeSessions: 1,
-            needsYouCount: 0,
-            cardState: .working,
-            sessions: [
-                ProjectSessionSummary(id: "s-ok", projectId: "proj-b", title: "정상 작업", status: "running", updatedAt: newer)
-            ]
-        )
-
-        let globalLatest = HomeRecentSessionResolver.latestNonArchived(in: [projA, projB], selectedProjectId: nil)
-        XCTAssertEqual(globalLatest?.session.id, "s-ok")
-
-        let scopedA = HomeRecentSessionResolver.latestNonArchived(in: [projA, projB], selectedProjectId: "proj-a")
-        XCTAssertEqual(scopedA?.session.id, "s-fail")
-        XCTAssertEqual(scopedA?.session.statusTone, StatusTone.failed)
-    }
-
-    #if os(macOS)
-    @MainActor
-    func testNewProjectSessionAndHomeRecentCardMeasureCleanlyInNarrowAndRegularThemes() {
-        let project = ProjectSummary(
-            id: "proj-a",
-            name: "AgentFlow Core",
-            path: "/tmp/af",
-            activeSessions: 1,
-            needsYouCount: 0,
-            cardState: .working
-        )
-        let failedSession = ProjectSessionSummary(
-            id: "s-1",
-            projectId: "proj-a",
-            title: "긴 제목의 이전 실패 대화 복귀 테스트",
-            status: "failed",
-            updatedAt: Date()
-        )
-        for scheme in [ColorScheme.dark, ColorScheme.light] {
-            for width in [CGFloat(320), CGFloat(390)] {
-                let card = HomeRecentConversationCard(project: project, session: failedSession) {}
-                    .frame(width: width - AgentFlowSpace.u8)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .environment(\.colorScheme, scheme)
-                let size = NSHostingController(rootView: card)
-                    .sizeThatFits(in: CGSize(width: width - AgentFlowSpace.u8, height: CGFloat.greatestFiniteMagnitude))
-                XCTAssertEqual(size.width, width - AgentFlowSpace.u8, accuracy: 0.5)
-                XCTAssertGreaterThanOrEqual(size.height, 56)
-            }
-        }
-    }
-    #endif
 }

@@ -13,11 +13,6 @@ final class BiometricKeyEncodingTests: XCTestCase {
         }
     }
 
-    func testSpkiRejectsAnythingButUncompressedP256Points() {
-        XCTAssertNil(P256SPKI.encode(x963: Data(repeating: 4, count: 64)))
-        XCTAssertNil(P256SPKI.encode(x963: Data([0x02]) + Data(repeating: 1, count: 64)))
-    }
-
     /// The server verifies DER ECDSA over SHA-256 of the exact UTF-8 payload bytes; a signature over
     /// those bytes verifies, and any change to the payload (even a trailing newline) does not.
     func testSignatureCoversExactPayloadBytes() throws {

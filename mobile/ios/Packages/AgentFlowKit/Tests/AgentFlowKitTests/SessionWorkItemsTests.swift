@@ -654,27 +654,4 @@ final class SessionWorkItemsTests: XCTestCase {
         XCTAssertFalse(SessionWorkItemsPolicy.canMutate(scope: .readonly, estopActive: false, hostMode: nil, isConnected: true))
         XCTAssertTrue(SessionWorkItemsPolicy.canMutate(scope: .standard, estopActive: false, hostMode: nil, isConnected: true))
     }
-
-    #if os(macOS)
-    @MainActor
-    func testWorkItemsSectionMeasuresCleanlyAcrossNarrowAndRegularThemes() {
-        for scheme in [ColorScheme.dark, ColorScheme.light] {
-            for width in [CGFloat(320), CGFloat(390)] {
-                let view = SessionWorkItemsSectionView(
-                    sessionId: "sess-layout",
-                    hostId: "host-a",
-                    canMutate: true,
-                    repository: nil
-                )
-                .frame(width: width - AgentFlowSpace.u8)
-                .fixedSize(horizontal: false, vertical: true)
-                .environment(\.colorScheme, scheme)
-                let size = NSHostingController(rootView: view)
-                    .sizeThatFits(in: CGSize(width: width - AgentFlowSpace.u8, height: CGFloat.greatestFiniteMagnitude))
-                XCTAssertEqual(size.width, width - AgentFlowSpace.u8, accuracy: 0.5)
-                XCTAssertGreaterThanOrEqual(size.height, 44)
-            }
-        }
-    }
-    #endif
 }

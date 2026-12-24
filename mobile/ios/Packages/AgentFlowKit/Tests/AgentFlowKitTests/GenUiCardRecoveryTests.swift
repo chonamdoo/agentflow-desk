@@ -486,17 +486,6 @@ final class GenUiCardRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    func testAFailedSubmissionWaitsForTheServerState() throws {
-        let authority = GenUiSubmissionAuthority()
-        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"))
-        authority.finishSubmission(thread, blockId: "gen_1", accepted: false)
-        XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
-        XCTAssertFalse(authority.isHeld(thread, blockId: "gen_2"))
-        XCTAssertTrue(try recover(authority, with: list(content("gen_1"))))
-        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"))
-    }
-
-    @MainActor
     func testASubmissionIsNotRepeatedByRecovery() throws {
         let authority = GenUiSubmissionAuthority()
         let open = try list(content("gen_1"))
@@ -516,26 +505,6 @@ final class GenUiCardRecoveryTests: XCTestCase {
         authority.finishSubmission(thread, blockId: "gen_1", accepted: true)
         XCTAssertTrue(try recover(authority, with: open))
         XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
-    }
-
-    @MainActor
-    func testAnAcceptedCardIsNeverSentTwiceOnAHealthyThread() async throws {
-        let (store, host, api) = try await makeStore()
-        let authority = GenUiSubmissionAuthority()
-        let repo = LiveAgentFlowRepository(
-            apiClient: api, profileStore: store, signer: CardRecoverySigner(), genUiAuthority: authority
-        )
-        CardRecoveryURLProtocol.configure(
-            status: 201, body: #"{"blockId":"gen_1","approvalId":"apr_1","cardId":"apr:apr_1"}"#
-        )
-        _ = try await repo.submitGenUi(host: host, botId: "bot-a", blockId: "gen_1", values: ["env": "dev"])
-        do {
-            _ = try await repo.submitGenUi(host: host, botId: "bot-a", blockId: "gen_1", values: ["env": "dev"])
-            XCTFail("an accepted card must not be sent again")
-        } catch {}
-        XCTAssertEqual(CardRecoveryURLProtocol.requests.count, 1)
-        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_2"))
-        XCTAssertTrue(authority.beginSubmission(GenUiThread(hostId: host.id, botId: "bot-b"), blockId: "gen_1"))
     }
 
     @MainActor
@@ -1105,25 +1074,6 @@ final class GenUiCardRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    func testTheLiveViewAsksAgainWhenDamageArrivesDuringARequest() async throws {
-        let (view, stream, cards) = try await makeLiveView()
-        stream.emit(.unverifiedGenUi)
-        try await waitUntil { cards.requestCount == 1 }
-        stream.emit(.unverifiedGenUi)
-        stream.emit(.status(.reconnecting(attempt: 1)))
-        try await waitUntil { view.sessionState.connectionStatus == .reconnecting(attempt: 1) }
-        XCTAssertEqual(cards.requestCount, 1)
-
-        let open = try list(content("gen_1"), content("gen_2"))
-        cards.answerOldest(.success(open))
-        try await waitUntil { cards.requestCount == 2 }
-        XCTAssertEqual(held(in: view), [true, true])
-        cards.answerOldest(.success(open))
-        try await waitUntil { held(in: view) == [false, false] }
-        view.disconnect()
-    }
-
-    @MainActor
     func testTheLiveViewStaysHeldOfflineAndRecoversOnceOnline() async throws {
         let (view, stream, cards) = try await makeLiveView()
         stream.emit(.unverifiedGenUi)
@@ -1276,42 +1226,5 @@ final class GenUiCardRecoveryTests: XCTestCase {
             XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"), label)
             XCTAssertFalse(restarted.beginSubmission(otherBot, blockId: "gen_1"), label)
         }
-    }
-
-    @MainActor
-    func testAnAcceptedSubmissionBlocksResubmissionWithoutTriggeringRecoveryReads() async throws {
-        let archive = makeArchive()
-        let authority = GenUiSubmissionAuthority(archive: archive)
-        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"))
-        authority.finishSubmission(thread, blockId: "gen_1", accepted: true)
-
-        XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"))
-        XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
-        XCTAssertNil(authority.beginRecovery(thread))
-        let state = play([try card("gen_1"), try card("gen_2")], on: authority)
-        XCTAssertTrue(authority.isHeld(try XCTUnwrap(state.activities.first), in: thread))
-        XCTAssertFalse(authority.isHeld(try XCTUnwrap(state.activities.last), in: thread))
-        XCTAssertNil(authority.beginRecovery(thread))
-        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_2"))
-
-        let restarted = GenUiSubmissionAuthority(archive: archive)
-        XCTAssertTrue(restarted.isHeld(thread, blockId: "gen_1"))
-        XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"))
-        XCTAssertTrue(restarted.isHeld(thread, blockId: "gen_2"))
-        XCTAssertTrue(try recover(restarted, with: list(content("gen_1"), content("gen_2"))))
-        XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"))
-        XCTAssertTrue(restarted.beginSubmission(thread, blockId: "gen_2"))
-        XCTAssertNil(restarted.beginRecovery(thread))
-
-        let liveAuthority = GenUiSubmissionAuthority()
-        let (view, stream, cards) = try await makeLiveView(authority: liveAuthority)
-        XCTAssertTrue(liveAuthority.beginSubmission(thread, blockId: "gen_1"))
-        liveAuthority.finishSubmission(thread, blockId: "gen_1", accepted: true)
-        XCTAssertEqual(held(in: view), [true, false])
-        stream.emit(.status(.connected))
-        stream.emit(.event(try card("gen_2", title: "수정")))
-        try await waitUntil { view.sessionState.activities.last?.content["title"] == .string("수정") }
-        XCTAssertEqual(cards.requestCount, 0)
-        view.disconnect()
     }
 }

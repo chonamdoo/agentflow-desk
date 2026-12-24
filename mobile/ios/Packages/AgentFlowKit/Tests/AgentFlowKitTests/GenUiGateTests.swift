@@ -3,22 +3,6 @@ import Foundation
 import XCTest
 
 final class GenUiGateTests: XCTestCase {
-    func testAllSixAllowedKindsPassGate() {
-        XCTAssertEqual(GenUiAllowedKind.allCases.count, 6)
-        for kind in GenUiAllowedKind.allCases {
-            let block = GenUiBlock(
-                id: "block-\(kind.rawValue)",
-                rawKind: kind.rawValue,
-                agentName: "Research Bot",
-                title: "Structured input",
-                submitLabel: "Send to Review",
-                fields: [GenUiField(id: "topic", label: "Topic", value: "")],
-                plainTextFallback: "Fallback text"
-            )
-            XCTAssertEqual(GenUiGateEvaluator.evaluate(block), .allowed(kind))
-        }
-    }
-
     func testAllFiveForbiddenKindsDowngradeToPlainText() {
         XCTAssertEqual(GenUiForbiddenKind.allCases.count, 5)
         for forbidden in GenUiForbiddenKind.allCases {

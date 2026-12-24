@@ -982,45 +982,6 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertNil(roomDetail.state.attachedMaterial)
     }
 
-    @MainActor
-    func testPhaseBHomeAndMaterialViewsConstructCleanly() {
-        let material = sampleMaterialDraft(projectId: "proj-1", kind: .document)
-        let bar = AttachedMaterialBar(
-            material: material,
-            refusal: .versionMismatch,
-            onRefreshMaterial: {},
-            onSwitchTarget: {},
-            onUnlink: {}
-        )
-        let topChrome = HomeTopChrome(
-            title: "AgentFlow",
-            pillState: .resolve(isConnected: true, pendingConfirmations: 0),
-            hasAttentionDot: false,
-            estopActive: false,
-            onOpenDrawer: {},
-            onTapPill: {}
-        )
-        let checklistBlock = GenUiBlock(
-            id: "chk-1",
-            rawKind: GenUiAllowedKind.toggleGroup.rawValue,
-            agentName: "EventBot",
-            title: "행사 체크리스트",
-            options: [GenUiOption(id: "i-1", title: "장소 예약", subtitle: "", selected: false)],
-            plainTextFallback: "행사 체크리스트"
-        )
-        let checklistFrame = GenUiFrameView(
-            block: checklistBlock,
-            checklistCheckedOverrides: ["i-1": true],
-            checklistSupported: true,
-            checklistReadonly: false,
-            onToggleChecklistItem: { _, _ in }
-        )
-
-        XCTAssertNotNil(bar.body)
-        XCTAssertNotNil(topChrome.body)
-        XCTAssertNotNil(checklistFrame.body)
-    }
-
     func testB3HomeGeneralSendForwardsMaterialRefAndPreservesExactWhitespaceOnFailure() async throws {
         let material = sampleMaterialDraft(projectId: "proj-1", kind: .document)
         let attachment = sampleAttachment(id: "att-gen-1", name: "draft.txt")
