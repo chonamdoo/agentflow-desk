@@ -19,6 +19,16 @@ pub const BINDING_SELECTION_CONFLICT: &str = "binding_selection_conflict";
 
 type DirectAccountRow = (String, String, Option<String>, bool, Option<String>);
 
+type DirectBindingRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 const DIRECT_BINDING_FIELDS: [&str; 5] = ["bindingId", "harness", "model", "authMode", "accountId"];
 
 pub fn direct_api_fixed_host(harness: &str) -> Option<&'static str> {
@@ -548,15 +558,7 @@ impl DirectApiBindingStore for DeskDb {
                     message: format!("Bot {canonical_bot_id} has no provider binding"),
                 });
             };
-            let row: Option<(
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )> = conn
+            let row: Option<DirectBindingRow> = conn
                 .query_row(
                     "SELECT harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
                      FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
