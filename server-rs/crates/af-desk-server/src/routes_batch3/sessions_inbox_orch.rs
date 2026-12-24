@@ -5000,6 +5000,28 @@ async fn handle_queue(
     None
 }
 
+async fn cancel_open_role_turns(
+    ctx: &Batch3Context<'_>,
+    role: &'static str,
+    project_id: Option<String>,
+) {
+    let open = run_db(ctx.db, move |db| {
+        let mut sessions = db.list_sessions(project_id.as_deref(), Some(role), None, false)?;
+        sessions.retain(|session| session.project_id == project_id);
+        Ok(sessions)
+    })
+    .await;
+    for session in open.into_iter().flatten() {
+        cancel_active_turn(ctx.state, &session.id);
+        ctx.state.clear_queued_turn_wakes(&session.id);
+        let _ = run_db(ctx.db, move |db| {
+            crate::policy_shadow::clear_queued_turn_provenance_db(db, &session.id);
+            Ok(())
+        })
+        .await;
+    }
+}
+
 async fn handle_orchestration(
     method: &Method,
     path: &str,
@@ -5021,18 +5043,8 @@ async fn handle_orchestration(
             json!({})
         };
         let force_new = sub == "/orchestrator/start-fresh";
-        if force_new
-            && let Ok(Some(active_id)) =
-                run_db(ctx.db, |db| db.active_role_session_id("orchestrator", None)).await
-        {
-            cancel_active_turn(ctx.state, &active_id);
-            ctx.state.clear_queued_turn_wakes(&active_id);
-            let active_clr = active_id.clone();
-            let _ = run_db(ctx.db, move |db| {
-                crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                Ok(())
-            })
-            .await;
+        if force_new {
+            cancel_open_role_turns(ctx, "orchestrator", None).await;
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
@@ -5152,21 +5164,7 @@ async fn handle_orchestration(
             };
             let force_new = tail == "pm/start-fresh";
             if force_new {
-                let pid_cancel = project_id.clone();
-                if let Ok(Some(active_id)) = run_db(ctx.db, move |db| {
-                    db.active_role_session_id("pm", Some(&pid_cancel))
-                })
-                .await
-                {
-                    cancel_active_turn(ctx.state, &active_id);
-                    ctx.state.clear_queued_turn_wakes(&active_id);
-                    let active_clr = active_id.clone();
-                    let _ = run_db(ctx.db, move |db| {
-                        crate::policy_shadow::clear_queued_turn_provenance_db(db, &active_clr);
-                        Ok(())
-                    })
-                    .await;
-                }
+                cancel_open_role_turns(ctx, "pm", Some(project_id.clone())).await;
             }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
