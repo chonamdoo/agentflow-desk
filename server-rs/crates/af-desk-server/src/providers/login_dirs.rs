@@ -872,6 +872,34 @@ done
         }
     }
 
+    #[test]
+    fn the_accept_edits_retry_keeps_the_login_dir_rules() {
+        let stage = Stage::new();
+        let first = stage.launched(
+            SupportedProvider::Claude,
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            IsolationScope::Session,
+            None,
+        );
+        let retry = crate::providers::claude::transport_with_claude_accept_edits_fallback(&first)
+            .expect("retry");
+        let (program, args) = stage.spawned(retry.spawn_spec());
+        assert_eq!(program, stage.cli.binary);
+        assert_eq!(after(&args, "--permission-mode"), ["acceptEdits"]);
+        let raw = after(&args, "--settings");
+        assert_eq!(raw.len(), 1, "{args:?}");
+        let settings: Value = serde_json::from_str(raw[0]).expect("settings json");
+        let rule = json!(format!("Read(/{}/**)", stage.real("data/vault")));
+        let denied = settings["permissions"]["deny"].as_array().expect("deny");
+        assert!(denied.contains(&rule), "{denied:?}");
+        let other = json!(stage.real("data/profiles/acc-b"));
+        let os_denied = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead");
+        assert!(os_denied.contains(&other), "{os_denied:?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_provider_without_its_own_rule_is_closed_by_the_operating_system() {
