@@ -371,7 +371,7 @@ impl ChildServerFixture {
 fn write_fake_claude_script(bin_dir: &Path, log_path: &Path, body_extra: &str) -> PathBuf {
     let path = bin_dir.join("claude");
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf 'claude|%s\\n' \"$*\" >> \"{}\"\n{}\n",
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nset -eu\nprintf 'claude|%s\\n' \"$*\" >> \"{}\"\n{}\n",
         log_path.display(),
         body_extra
     );
@@ -383,6 +383,7 @@ fn write_fake_codex_script(bin_dir: &Path, log_path: &Path, body_extra: &str) ->
     let path = bin_dir.join("codex");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf 'codex|%s\n' "$*" >> "{log}"
 if [ "${{1:-}}" = "app-server" ]; then
@@ -412,6 +413,7 @@ fn write_fake_agy_acp_script(bin_dir: &Path, log_path: &Path, reply_text: &str) 
     let path = bin_dir.join("agy");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 printf 'agy|%s\n' "$*" >> "{log}"
 if [ "${{1:-}}" = "acp" ]; then
