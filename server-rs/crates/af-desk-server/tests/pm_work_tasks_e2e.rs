@@ -2460,14 +2460,24 @@ async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
         )])
     };
     fx.rule("# post", asks(cases[0].0, cases[0].1));
+    fx.rule(
+        "# memo",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "보세요", "content": "첫 결과" })
+        )]),
+    );
     let plan = fx
         .plan(
             &desk,
-            json!([slice(
-                "post",
-                "claude",
-                json!({ "kind": "ad", "completion": "human_approval" })
-            )]),
+            json!([
+                slice(
+                    "post",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+                slice("memo", "codex", json!({ "completion": "human_approval" }))
+            ]),
         )
         .await;
     let (status, approved) = fx.approve(&desk, &plan).await;
