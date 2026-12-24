@@ -19,6 +19,7 @@ import {
   type StudioCategory,
   type StudioDeliverableItem,
   type StudioEffortLevel,
+  type StudioModelOption,
   type StudioPaletteKey,
   type StudioSessionItem,
   StudioSessionView,
@@ -71,6 +72,7 @@ export interface StudioHubProps {
   readOnly?: boolean;
   allowRecheck?: boolean;
   canRunBotCommand?: boolean;
+  availableModels?: readonly StudioModelOption[];
   now?: Date;
   onSelectStudio?: (studioId: string) => void;
   onCreateStudio?: () => void;
@@ -179,6 +181,7 @@ export function StudioHub({
   onStopSession,
   onAttachImage,
   onSignOff,
+  availableModels,
 }: StudioHubProps) {
   const { t } = useI18n();
   const [uncontrolledTab, setUncontrolledTab] = useState<StudioHubTab>(initialTab);
@@ -777,6 +780,7 @@ export function StudioHub({
               session={activeSession}
               evidence={activeEvidence}
               deliverables={activeStudioDeliverables}
+              availableModels={availableModels}
               defaultReviewer={defaultReviewer}
               readOnly={readOnly}
               allowRecheck={allowRecheck}

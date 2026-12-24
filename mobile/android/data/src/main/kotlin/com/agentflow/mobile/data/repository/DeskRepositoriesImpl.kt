@@ -187,7 +187,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     generatedAt = snapBody.generatedAt,
                     estop = EstopState(
                         active = estopActive,
-                        containmentGrade = status?.guaranteeGrade ?: "D · seatbelt",
+                        containmentGrade = status?.guaranteeGrade?.takeIf { it.isNotBlank() },
                         updatedAtEpochMs = System.currentTimeMillis(),
                     ),
                     bots = bots,

@@ -258,6 +258,12 @@ object DeskRealtimeEventParser {
                 }
             }
 
+            "bot.page_updated" -> {
+                val botId = payload.optionalString("botId") ?: return null
+                val pageId = payload.optionalString("pageId") ?: return null
+                DeskRealtimeEvent.BotPageUpdated(botId, pageId, timestampMs)
+            }
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),

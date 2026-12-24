@@ -57,6 +57,15 @@ data class BotPageBundle(
     val sourceKind: String,
     val blocks: List<BotPageBlock>,
     val safeTextPreview: String?,
+    val serverLifetimeMs: Long? = null,
+    val deadline: BotPageDeadline? = null,
+)
+
+@Immutable
+data class BotPageDeadline(
+    val endsAtMs: Long,
+    val markedWallMs: Long,
+    val markedMonotonicMs: Long,
 )
 
 @Immutable
