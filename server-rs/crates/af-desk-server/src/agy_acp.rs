@@ -598,7 +598,7 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
         AgyAcpErrorCategory::ContextFull => CliTurnError::new(
             "context_full",
             format!(
-                "AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
+                "Antigravity 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
             ),
         ),
         AgyAcpErrorCategory::Timeout => CliTurnError::new("cli_timeout", reason),
@@ -791,7 +791,7 @@ fn verify_config_response_model(resp: &Value, config_id: &str) -> Result<(), Acp
         .flatten();
     if let Some(placeholder) = placeholder_model_in_value(resp).or(direct_placeholder) {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션이 플레이스홀더 모델({placeholder})에 연결되어 작업을 계속할 수 없습니다."
+            "Antigravity 세션이 플레이스홀더 모델({placeholder})에 연결되어 작업을 계속할 수 없습니다."
         )));
     }
     Ok(())
@@ -2816,11 +2816,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
-                "AGY가 이번 요청에 대한 응답을 거절했습니다.",
+                "Antigravity가 이번 요청에 대한 응답을 거절했습니다.",
             ))),
-            "cancelled" => {
-                Err(self.attach_usage(CliTurnError::new("cancelled", "AGY 응답이 취소되었습니다.")))
-            }
+            "cancelled" => Err(self.attach_usage(CliTurnError::new(
+                "cancelled",
+                "Antigravity 응답이 취소되었습니다.",
+            ))),
             _ => {
                 if let Some(executor_error) = self.executor_error_frame() {
                     return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
@@ -3016,7 +3017,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
             if remaining.is_zero() {
                 return Err(AcpFailure::Protocol(format!(
-                    "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                    "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                     inactivity_limit.as_secs()
                 )));
             }
@@ -3030,7 +3031,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
                 _ = tokio::time::sleep(remaining) => {
                     return Err(AcpFailure::Protocol(format!(
-                        "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                        "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                         inactivity_limit.as_secs()
                     )));
                 }
@@ -3362,7 +3363,7 @@ where
                     let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
                     if (has_data || !failure.is_method_not_found()) && !raw_detail.is_empty() {
                         state.record_diagnostic(format!(
-                            "AGY 세션 재개 실패로 새 세션으로 전환합니다: {raw_detail}"
+                            "Antigravity 세션 재개 실패로 새 세션으로 전환합니다: {raw_detail}"
                         ));
                     }
                     fell_back_from_resume = true;
@@ -3443,16 +3444,18 @@ where
             let detail = failure.describe("");
             if config_id == THOUGHT_LEVEL_CONFIG_ID {
                 let message = if detail.is_empty() {
-                    format!("AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다.")
+                    format!(
+                        "Antigravity thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다."
+                    )
                 } else {
                     format!(
-                        "AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다: {detail}"
+                        "Antigravity thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다: {detail}"
                     )
                 };
                 state.record_diagnostic(message);
             } else if !detail.is_empty() {
                 state.record_diagnostic(format!(
-                    "AGY {config_id}(\"{value}\") 설정이 거부되었습니다: {detail}"
+                    "Antigravity {config_id}(\"{value}\") 설정이 거부되었습니다: {detail}"
                 ));
             }
             Ok(None)
@@ -3502,7 +3505,7 @@ fn ensure_active_model_not_placeholder<F>(state: &TurnState<F>) -> Result<(), Ac
         .filter(|model| is_placeholder_model_key(model))
     {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션이 플레이스홀더 모델({model})에 연결되어 작업을 계속할 수 없습니다."
+            "Antigravity 세션이 플레이스홀더 모델({model})에 연결되어 작업을 계속할 수 없습니다."
         )));
     }
     Ok(())
@@ -3521,7 +3524,7 @@ fn ensure_read_only_mode_confirmed<F>(state: &TurnState<F>) -> Result<(), AcpFai
         return Ok(());
     }
     Err(AcpFailure::Protocol(format!(
-        "AGY 읽기 전용 격리를 위한 plan 모드 전환이 확인되지 않았습니다 (현재 모드: {})",
+        "Antigravity 읽기 전용 격리를 위한 plan 모드 전환이 확인되지 않았습니다 (현재 모드: {})",
         state.active_mode.as_deref().unwrap_or("미확인")
     )))
 }
@@ -3578,7 +3581,7 @@ where
         return ensure_read_only_mode_confirmed(state);
     }
     Err(AcpFailure::Protocol(
-        "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다".to_string(),
+        "Antigravity 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다".to_string(),
     ))
 }
 
@@ -3630,7 +3633,7 @@ where
     };
     if is_placeholder_model_key(model) {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션에 내부 플레이스홀더 모델({model})을 선택할 수 없습니다."
+            "Antigravity 세션에 내부 플레이스홀더 모델({model})을 선택할 수 없습니다."
         )));
     }
     if let ModelSelection::Config {
@@ -3853,7 +3856,7 @@ where
         }
     }
     Err(AcpFailure::Protocol(format!(
-        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: {})",
+        "Antigravity 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: {})",
         state.active_mode.as_deref().unwrap_or("미확인")
     )))
 }
@@ -4679,14 +4682,14 @@ where
             .ok_or_else(|| {
                 CliTurnError::new(
                     crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                    "AGY 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
+                    "Antigravity 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
                 )
             })
             .and_then(|data_dir| {
                 prepare_review_home(data_dir, profile.as_deref()).map_err(|err| {
                     CliTurnError::new(
                         crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        format!("AGY 승인 관문 설정을 준비하지 못했습니다: {err}"),
+                        format!("Antigravity 승인 관문 설정을 준비하지 못했습니다: {err}"),
                     )
                 })
             })?;
@@ -4889,7 +4892,7 @@ where
             pgid_guard.disarm();
             Err(state.attach_usage(CliTurnError::new(
                 "turn_cancelled",
-                "AGY 응답이 취소되었습니다.",
+                "Antigravity 응답이 취소되었습니다.",
             )))
         }
         Err(TurnInterrupt::TimedOut) => {
@@ -4897,7 +4900,10 @@ where
             pgid_guard.disarm();
             Err(state.attach_usage(CliTurnError::new(
                 "cli_timeout",
-                format!("AGY 응답이 {}초 안에 끝나지 않았습니다", timeout.as_secs()),
+                format!(
+                    "Antigravity 응답이 {}초 안에 끝나지 않았습니다",
+                    timeout.as_secs()
+                ),
             )))
         }
     }
