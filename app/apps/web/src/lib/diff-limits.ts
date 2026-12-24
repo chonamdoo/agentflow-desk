@@ -21,3 +21,14 @@ export function visibleFiles(
   if (files.length <= shown) return [...files];
   return files.filter((file, index) => index < shown || keep(file));
 }
+
+export function cardKeys<T extends { path: string }>(files: T[]): ReadonlyMap<T, string> {
+  const seen = new Map<string, number>();
+  return new Map(
+    files.map((file) => {
+      const nth = seen.get(file.path) ?? 0;
+      seen.set(file.path, nth + 1);
+      return [file, `${nth}:${file.path}`];
+    }),
+  );
+}
