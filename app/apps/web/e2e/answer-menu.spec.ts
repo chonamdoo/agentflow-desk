@@ -29,7 +29,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       bin = join(base, "scripted-cli");
       mkdirSync(bin);
       writeFileSync(join(bin, "claude"), SCRIPTED_CLI, { mode: 0o755 });
-      return { ...env, AFDESK_ISOLATED_BIN_DIR: bin };
+      writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
+      return {
+        ...env,
+        AFDESK_ISOLATED_BIN_DIR: bin,
+        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+      };
     },
   });
   try {
@@ -289,6 +294,12 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       mode: "software_factory",
       limits: { dailyBudgetUsd: 25 },
     });
+    await expect
+      .poll(async () => {
+        await api("POST", `/projects/${project.id}/factory/tick`, {});
+        return (await api("GET", `/projects/${project.id}/factory`)).worker;
+      })
+      .toMatchObject({ attached: true });
     await askAsideFrom(`/projects/${project.id}/factory/view`);
   } finally {
     if (existsSync(join(bin, "calls")))
