@@ -1,6 +1,6 @@
 import type { DiffFile } from "@codeden/contracts";
 import { getSingularPatch } from "@pierre/diffs";
-import { parsePatchRows } from "@/lib/diff-review";
+import { type CommentAnchor, parsePatchRows } from "@/lib/diff-review";
 
 const HUNK = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m;
 const FILE_HEADER = /^(?:diff --git |--- [^\S\n]*\S[^\n]*\n\+\+\+ [^\S\n]*\S)/m;
@@ -33,4 +33,11 @@ export function changedLines(patch: string): { at: number; text: string }[] {
   return lines
     .map((text, at) => ({ at, text }))
     .filter(({ text }) => text.startsWith("+") || text.startsWith("-"));
+}
+
+export function annotationsIn(patch: string, annotations: CommentAnchor[]): CommentAnchor[] {
+  const rows = parsePatchRows(patch);
+  return annotations.filter(({ side, lineNumber }) =>
+    rows.some((row) => (side === "additions" ? row.newLine : row.oldLine) === lineNumber),
+  );
 }

@@ -31,8 +31,8 @@ import {
   parseCommentPolicyBoundary,
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
-import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
-import { drawablePatch } from "@/lib/diff-patch";
+import { cardKeys, DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { annotationsIn, drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
@@ -187,6 +187,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     () => visibleFiles(files, shown, (f) => anchors.byPath.has(f.path)),
     [files, shown, anchors],
   );
+  const keys = cardKeys(drawn);
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -387,9 +388,9 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           </EmptyState>
         ) : (
           <div className="space-y-3 p-2">
-            {drawn.map((f) => (
+            {drawn.map((f, i) => (
               <FilePatch
-                key={f.path}
+                key={keys[i]}
                 sessionId={sessionId}
                 scopeKey={scopeKey}
                 file={f}
@@ -502,7 +503,7 @@ function FilePatch({
         <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
       ) : patch === null ? (
         <PlainPatch file={file} wrap={options.wrap} actions={actions}>
-          {annotations.map((a) => (
+          {annotationsIn(file.patch, annotations).map((a) => (
             <LineComments
               key={`${a.side}:${a.lineNumber}`}
               sessionId={sessionId}
