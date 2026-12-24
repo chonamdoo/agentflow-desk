@@ -1,6 +1,6 @@
 use af_redact::{
-    INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
-    VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64, gate_image_block,
+    INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngRejection, VerifiedPngBytes, crc32,
+    decode_strict_base64_bytes, encode_base64, gate_image_block,
 };
 use serde_json::json;
 

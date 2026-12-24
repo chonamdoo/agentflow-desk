@@ -16,15 +16,11 @@ use af_review_gate::eligibility::{
 use af_review_gate::git_io::resolve_commit_sha;
 use af_review_gate::judge::{CoverageTerminal, GateGuards, judge};
 use af_review_gate::manifest::{ManifestBuildInput, ReviewManifest, build_manifest};
-use af_review_gate::metrics::{
-    CleanChangeSample, METRICS_SCHEMA, MetricsInput, MetricsReport, Percentiles, UnitMetricsRecord,
-    compute_metrics, parse_metrics_input_json,
-};
+use af_review_gate::metrics::{MetricsInput, MetricsReport, UnitMetricsRecord};
 use af_review_gate::policy::{DEFAULT_POLICY_REL_PATH, GatePolicy, parse_policy_json};
 use af_review_gate::rounds::RoundState;
 use af_review_gate::submission::{
-    ClaimState, CoverageClaim, FindingAge, FindingCloser, FindingKind, FindingOutcome,
-    FindingRecord, FindingState, Lens, ReviewSubmission, ReviewerRef, Severity, Verdict,
+    ClaimState, CoverageClaim, ReviewSubmission, ReviewerRef, Verdict,
 };
 use af_review_gate::tier::{RiskTier, classify_tier};
 
@@ -175,39 +171,6 @@ fn clean_auto_unit(id: &str) -> UnitMetricsRecord {
         coverage_terminal: Some(CoverageTerminal::Complete),
         first_pass_approved: true,
         ..UnitMetricsRecord::default()
-    }
-}
-
-fn sample_finding(
-    id: &str,
-    kind: FindingKind,
-    age: FindingAge,
-    first_round: u8,
-    corroborated_by: u8,
-    state: FindingState,
-    outcome: Option<FindingOutcome>,
-) -> FindingRecord {
-    let closed_by = match (state, outcome) {
-        (FindingState::Closed, Some(FindingOutcome::Fixed)) => Some(FindingCloser::Diff {
-            head: "head-2".to_string(),
-        }),
-        (FindingState::Closed, Some(_)) => Some(FindingCloser::ReviewerAccepted { round: 2 }),
-        _ => None,
-    };
-    FindingRecord {
-        finding_id: id.to_string(),
-        path: Some("src/lib.rs".to_string()),
-        severity: Severity::Major,
-        kind,
-        lens: Lens::Bug,
-        first_round,
-        age,
-        corroborated_by,
-        state,
-        outcome,
-        closed_by,
-        reason_sha256: None,
-        repeats: 0,
     }
 }
 

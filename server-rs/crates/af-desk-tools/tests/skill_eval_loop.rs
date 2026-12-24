@@ -38,10 +38,6 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fixtures_dir() -> PathBuf {
-    repo_root().join("tools/skill-eval-loop/fixtures")
-}
-
 fn write_skill(
     root: &Path,
     slug: &str,

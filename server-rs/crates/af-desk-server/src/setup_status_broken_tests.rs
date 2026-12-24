@@ -3,7 +3,6 @@ use std::path::MAIN_SEPARATOR;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::providers::drivers::resolve_binary_for_name;
 
 const PROVIDERS: [SupportedProvider; 3] = [
     SupportedProvider::Claude,
@@ -36,13 +35,6 @@ fn sub_dir(root: &Path, name: &str) -> PathBuf {
 fn write_file(path: &Path, body: &str, mode: u32) {
     fs::write(path, body).expect("write fixture file");
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod fixture file");
-}
-
-fn marker_script(marker: &Path) -> String {
-    format!(
-        "#!/bin/sh\necho called >> '{}'\necho '9.9.9'\nexit 0\n",
-        marker.display()
-    )
 }
 
 fn working_cli_script() -> String {
@@ -100,35 +92,6 @@ fn probe_env(root: &Path, dirs: &[PathBuf]) -> SetupProbeEnv {
         .to_string_lossy()
         .into_owned();
     env
-}
-
-fn assert_broken_install(provider: SupportedProvider, check: &SetupCheck) {
-    let desc = provider.descriptor();
-    let first = check.broken.first().expect("broken install lists a copy");
-    assert!(!check.installed, "{check:?}");
-    assert_eq!(check.state, "error", "{check:?}");
-    assert_eq!(check.executable_path, None, "{check:?}");
-    assert_eq!(check.version, None, "{check:?}");
-    assert_eq!(check.logged_in, None, "{check:?}");
-    assert_eq!(check.auth_method, None, "{check:?}");
-    assert_eq!(check.account, None, "{check:?}");
-    assert_eq!(check.login_expires_at, None, "{check:?}");
-    assert_eq!(check.detail, None, "{check:?}");
-    assert_eq!(
-        check.message,
-        format!(
-            "{}가 설치되어 있지만 깨졌습니다: `{}` {}. 다시 설치하거나 남은 shim을 지우세요",
-            desc.setup.label, first.path, first.reason
-        )
-    );
-    assert_eq!(
-        check.fix,
-        Some(fix_cmd(
-            "install",
-            desc.setup.install.command,
-            desc.setup.install.docs_url,
-        ))
-    );
 }
 
 #[tokio::test]

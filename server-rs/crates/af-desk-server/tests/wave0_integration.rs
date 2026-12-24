@@ -29,10 +29,9 @@ use af_desk_server::auth::{
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
-    Config, ConfigError, HostMode, UserHomeResolution, parse_dscl_nfs_home, parse_env_bool_flag,
-    parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_host_mode_file_path,
-    resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_home_resolution,
-    resolve_os_home_without_env, resolve_startup_host_mode, suffixes_equal_with_case_fold,
+    Config, ConfigError, HostMode, UserHomeResolution, parse_env_bool_flag,
+    paths_refer_to_same_dir, resolve_host_mode_file_path, resolve_lock_home,
+    resolve_lock_home_for_mode, resolve_lock_home_with_home_resolution, resolve_startup_host_mode,
 };
 use af_desk_server::http1::MAX_HEADER_BYTES;
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};

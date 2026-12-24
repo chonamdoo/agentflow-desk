@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,10 +11,9 @@ use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
     AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AgentInstructionsError,
     AutoSkillsPolicy, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
-    MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES, MAX_AUTO_SKILLS_PROMPT_BYTES,
-    MAX_RESUMED_SKILL_REMINDER_BYTES, READONLY_STAGED_SKILLS_DIR_NAME,
-    RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE, discover_skills_readonly,
-    ensure_readonly_staged_skills_dir, persist_session_skill_receipts,
+    MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES,
+    READONLY_STAGED_SKILLS_DIR_NAME, RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE,
+    discover_skills_readonly, ensure_readonly_staged_skills_dir, persist_session_skill_receipts,
     resolve_workspace_auto_skills_injection, session_skill_receipts_path,
     skill_receipt_set_fingerprint,
 };
@@ -31,13 +29,8 @@ use af_desk_server::session_runner::{
     prepare_session_turn_context, prepare_session_turn_context_for_permission,
     resolve_session_turn_instructions_with_receipts,
 };
-use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
-};
-use af_skill_bundle::verify::{
-    CHECK_KOTLIN_CONCURRENCY, CheckStatus, VerifyOptions, VerifyVerdict, verify_diff_text,
-    verify_workspace_diff,
-};
+use af_skill_bundle::auto_resolve::{AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID};
+use af_skill_bundle::verify::{VerifyOptions, VerifyVerdict, verify_workspace_diff};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -1307,31 +1300,6 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
         );
 
         srv.shutdown().await;
-    }
-}
-
-async fn wait_for_turn_status(port: u16, sid: &str, expected_count: usize, expected_status: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let (st, snap) = http_req(
-            port,
-            Method::GET,
-            &format!("/api/sessions/{sid}/snapshot"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        if let Some(arr) = snap["turns"].as_array()
-            && arr.len() >= expected_count
-            && arr[expected_count - 1]["status"].as_str() == Some(expected_status)
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for turn #{expected_count} status={expected_status}, snap={snap}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

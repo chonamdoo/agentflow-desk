@@ -1217,7 +1217,6 @@ const PR_FEEDBACK_TOKEN: &str = "test-gh-token-0123456789abcdef0123456789";
 
 struct PrFeedbackFixture {
     root: PathBuf,
-    data_dir: PathBuf,
     port: u16,
     project_id: String,
     session_id: String,
@@ -1353,7 +1352,6 @@ esac
     drop(db);
     PrFeedbackFixture {
         root,
-        data_dir,
         port,
         project_id: proj.id,
         session_id: sess.id,
@@ -1485,114 +1483,6 @@ printf '{"type":"result","result":"ok","session_id":"fake-1","usage":{"input_tok
     assert_eq!(count_lines_with(&gh_log, "pr view 7"), polls_when_off);
 
     let _ = fs::remove_dir_all(&root);
-}
-
-const NOTICE_CLI: &str = r#"#!/bin/sh
-afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
-case "$*" in
-  *"utility job 'noticeSummaries'"*)
-    echo noticeSummaries >> "__DIR__/utility.log"
-    [ ! -f "__DIR__/utility-fails" ] || exit 1
-    printf '%s\n' '{"type":"result","result":"NOTICE_SUMMARY","session_id":"utility-1","usage":{"input_tokens":5,"output_tokens":5}}'
-    ;;
-  *) exit 1 ;;
-esac
-"#;
-
-#[derive(Clone, Copy, PartialEq)]
-enum NoticeCase {
-    On,
-    Off,
-    CliFails,
-    UnknownProvider,
-}
-
-async fn pr_notice_with(label: &str, case: NoticeCase) -> (String, usize) {
-    let fx = pr_feedback_fixture(label, NOTICE_CLI).await;
-    let token = PR_FEEDBACK_TOKEN;
-    let (st, saved) = http_req(
-        fx.port,
-        token,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({
-            "utilityModel": {
-                "provider": "claude",
-                "model": "haiku-4.5",
-                "jobs": { "noticeSummaries": case != NoticeCase::Off }
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{saved}");
-    if case == NoticeCase::CliFails {
-        fs::write(fx.root.join("utility-fails"), "").expect("make the utility cli fail");
-    }
-    if case == NoticeCase::UnknownProvider {
-        let path = fx.data_dir.join("settings.json");
-        let raw = fs::read(&path).expect("read settings");
-        let mut settings: Value = serde_json::from_slice(&raw).expect("parse settings");
-        settings["utilityModel"]["provider"] = json!("future-cli");
-        settings["providers"]["allowlist"] = Value::Null;
-        fs::write(&path, settings.to_string()).expect("write settings");
-    }
-
-    let (st, synced) = http_req(
-        fx.port,
-        token,
-        Method::POST,
-        &format!("/api/projects/{}/github/sync", fx.project_id),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{synced}");
-
-    let gh_log = fx.root.join("gh.log");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
-        assert_eq!(st, StatusCode::OK, "{inbox}");
-        let delivered = inbox
-            .as_array()
-            .or_else(|| inbox["items"].as_array())
-            .expect("inbox items")
-            .iter()
-            .any(|item| item["kind"] == "pr_review");
-        if delivered {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for the notice: {inbox}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let polls_after_delivery = count_lines_with(&gh_log, "pr view 7");
-    wait_until("two more polls after the notice", || {
-        count_lines_with(&gh_log, "pr view 7") >= polls_after_delivery + 2
-    })
-    .await;
-
-    let (st, inbox) = http_req(fx.port, token, Method::GET, "/api/inbox", None).await;
-    assert_eq!(st, StatusCode::OK, "{inbox}");
-    let notices: Vec<&Value> = inbox
-        .as_array()
-        .or_else(|| inbox["items"].as_array())
-        .expect("inbox items")
-        .iter()
-        .filter(|item| item["kind"] == "pr_review")
-        .collect();
-    assert_eq!(notices.len(), 1, "{inbox}");
-    assert_eq!(notices[0]["sessionId"], fx.session_id);
-    let body = notices[0]["body"]
-        .as_str()
-        .expect("notice body")
-        .to_string();
-    let calls = count_lines_with(&fx.root.join("utility.log"), "noticeSummaries");
-    let root = fx.root.clone();
-    drop(fx);
-    let _ = fs::remove_dir_all(&root);
-    (body, calls)
 }
 
 #[tokio::test]
@@ -2132,10 +2022,6 @@ async fn github_limit_makes_the_observer_wait_and_then_record_the_merge() {
     assert_eq!(resumed.recorded.len(), 2, "{resumed:?}");
     assert!(observer.run_round(660_000, &stop).await.read.is_empty());
     let _ = fs::remove_dir_all(&fx.root);
-}
-
-fn notice_ids(shown: &watch::Receiver<Vec<InboxItemRecord>>) -> Vec<String> {
-    shown.borrow().iter().map(|item| item.id.clone()).collect()
 }
 
 type InboxSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;

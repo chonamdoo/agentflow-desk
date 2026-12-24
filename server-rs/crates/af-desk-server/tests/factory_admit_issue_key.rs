@@ -10,7 +10,6 @@ use af_desk_server::factory::loop_task::{
     DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
     PassTrigger,
 };
-use af_desk_server::factory::parse_admit_work_key;
 use af_desk_server::factory::ports::{
     AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
     FakeGithub, FakeInbox, IssueSnapshot, IssueState, PublishOutcome, RepoRef, RunId,

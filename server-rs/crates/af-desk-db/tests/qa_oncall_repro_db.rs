@@ -1,4 +1,4 @@
-use af_desk_db::qa_oncall_repro::{OncallReproDispatch, oncall_repro_outcome};
+use af_desk_db::qa_oncall_repro::OncallReproDispatch;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 

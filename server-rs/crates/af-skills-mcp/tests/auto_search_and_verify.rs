@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_skill_bundle::tree::{compute_desk_tree_v1, sha256_lower_hex};
-use af_skills_mcp::store_source::StoreSource;
-use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
+use af_skills_mcp::wire::SkillsWireState;
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);

@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_review_gate::attribute::{
-    ATTRIBUTE_SCHEMA, AttributeOptions, attribute_repo, is_excluded_path, is_fix_subject,
-    parse_unified_zero_deleted_ranges,
+    AttributeOptions, attribute_repo, is_excluded_path, is_fix_subject,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(1);

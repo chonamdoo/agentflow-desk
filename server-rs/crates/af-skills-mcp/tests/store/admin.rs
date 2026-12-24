@@ -9,8 +9,6 @@ use crate::support::{
     skill_md, stderr_text, stdout_json, tree_snapshot,
 };
 
-const MIB: usize = 1024 * 1024;
-
 fn assert_refused_without_writing(
     dir: &TestDir,
     from: &Path,
@@ -31,14 +29,6 @@ fn assert_refused_without_writing(
         before,
         "{label}: store changed"
     );
-}
-
-fn skill_with_files(dir: &TestDir, files: &[(String, Vec<u8>)]) -> PathBuf {
-    let extra: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
-        .collect();
-    make_skill(&dir.source_root(), "demo", "body", &extra)
 }
 
 #[test]

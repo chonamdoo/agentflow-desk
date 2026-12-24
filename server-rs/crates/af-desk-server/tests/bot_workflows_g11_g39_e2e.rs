@@ -1487,43 +1487,6 @@ fn count_handoff_completed_events(db: &DeskDb, run_id: &str) -> i64 {
     .expect("count handoff completed events")
 }
 
-async fn run_check_case(
-    h: &TestHarness,
-    bot_id: &str,
-    predicate: Value,
-    initial_state: Value,
-) -> (StatusCode, Value) {
-    let (st, created) = h
-        .req(
-            Method::POST,
-            &format!("/api/bots/{bot_id}/workflows"),
-            Some(json!({
-                "name": "Predicate Check",
-                "trigger": { "type": "manual" },
-                "steps": [
-                    {
-                        "kind": "check",
-                        "stepName": "c1",
-                        "predicate": predicate,
-                        "outputKey": "chk_out"
-                    }
-                ]
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{created}");
-    let wf_id = created["workflow"]["workflowId"].as_str().expect("wf_id");
-    h.req(
-        Method::POST,
-        &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
-        Some(json!({
-            "dryRun": false,
-            "initialState": initial_state
-        })),
-    )
-    .await
-}
-
 #[tokio::test]
 async fn g11_predicate_patch_is_atomic() {
     let h = TestHarness::start("pred-patch-atomic", HostMode::Normal).await;

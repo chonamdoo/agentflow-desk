@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use af_adr_lint::diff::parse_unified_diff;
 use af_review_gate::disposition::{
     LineSpan, apply_corroboration, corroborate_dual_submissions, corroborate_submissions,
-    finding_line_span, is_non_defect_blocking, violates_i9,
+    finding_line_span, violates_i9,
 };
 use af_review_gate::git_io::{
     load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha, validate_git_ref,

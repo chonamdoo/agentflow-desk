@@ -344,25 +344,6 @@ fn add_pm_chat(db: &DeskDb, project: &str) -> String {
     .id
 }
 
-fn talk_to(db: &DeskDb, session_id: &str) {
-    tick();
-    db.append_session_turn_message(
-        session_id,
-        "send",
-        &json!({ "text": "hello" }),
-        TurnOrigin::Host,
-    )
-    .expect("send");
-    db.append_session_turn_message(session_id, "interrupt", &json!({}), TurnOrigin::Host)
-        .expect("interrupt");
-}
-
-fn set_archived(db: &DeskDb, session_id: &str, archived: bool) {
-    tick();
-    db.set_session_archived(session_id, archived)
-        .expect("set archived");
-}
-
 fn assert_project_pm(db: &DeskDb, project: &str, expected: &str) {
     assert_eq!(
         db.active_role_session_id("pm", Some(project))

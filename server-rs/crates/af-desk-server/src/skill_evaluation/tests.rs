@@ -204,16 +204,3 @@ fn approved_import_reserves_the_final_slot_across_idle_ticks() {
     assert_eq!(state["history"][0]["reason"], "records");
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-fn with_mcp(i: usize, status: &str, hash: &str) -> Value {
-    let mut v = rows(i);
-    for row in v
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|r| r["arm"] == "post")
-    {
-        row["mcp"] = json!({"skillId":"diagnosing-bugs","skillHash":hash,"status":status});
-    }
-    v
-}

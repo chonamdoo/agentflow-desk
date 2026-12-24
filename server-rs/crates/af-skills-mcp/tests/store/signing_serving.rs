@@ -2,9 +2,7 @@ use std::fs;
 
 use af_skill_bundle::store::keys::VerifyingKey;
 use af_skill_bundle::store::signing::{ChannelEnvelope, ReleaseEnvelope};
-use af_skills_mcp::wire::{
-    CacheScope, MAX_TTL_MS, MIN_TTL_MS, ProtocolMode, SkillsWireState, clamp_ttl_ms,
-};
+use af_skills_mcp::wire::{MAX_TTL_MS, MIN_TTL_MS, ProtocolMode, SkillsWireState, clamp_ttl_ms};
 use serde_json::{Value, json};
 
 use crate::support::{
@@ -91,13 +89,6 @@ fn revoke(dir: &TestDir, release: &str, expect: u64) {
         &expect.to_string(),
     ]);
     assert!(out.status.success(), "{}", stderr_text(&out));
-}
-
-fn tamper_skill_md(dir: &TestDir, name: &str, version: &str) {
-    let path = dir
-        .store()
-        .join(format!("releases/{name}/{version}/files/SKILL.md"));
-    overwrite(path, "tampered").expect("tamper");
 }
 
 fn list_page(wire: &SkillsWireState, cursor: Option<&str>) -> Value {

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_review_gate::attribute::{AttributeReport, AttributeSummary, StratumSummary};
 use af_review_gate::calibrate::{
     CALIBRATE_SCHEMA, CalibrateOptions, CalibrationVerdict, StratifiedBreakerStatus,
-    calibrate_from_attribute_report, calibrate_repo, evaluate_stratified_followup_b3,
+    calibrate_from_attribute_report, calibrate_repo,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(1);

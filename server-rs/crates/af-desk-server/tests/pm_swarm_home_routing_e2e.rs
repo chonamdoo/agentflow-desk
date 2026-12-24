@@ -874,43 +874,6 @@ async fn unarchived_pm_session_does_not_take_over_project_messages() {
     h.finish().await;
 }
 
-async fn say(h: &Harness, session_id: &str, turns: usize) {
-    let (st, sent) = h
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{session_id}/messages"),
-            Some(json!({ "text": "to this chat" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{sent}");
-    h.wait_idle(session_id, turns).await;
-}
-
-async fn say_to_project(h: &Harness, project_id: &str, expected: &str, turns: usize) {
-    let (st, delivered) = h
-        .req(
-            Method::POST,
-            &format!("/api/orchestration/projects/{project_id}/pm/messages"),
-            Some(json!({ "content": "status?" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{delivered}");
-    assert_eq!(delivered["sessionId"], expected, "{delivered}");
-    h.wait_idle(expected, turns).await;
-    assert_eq!(h.role_sessions().await["pms"][project_id], expected);
-}
-
-async fn session_action(h: &Harness, session_id: &str, action: &str) {
-    let (st, body) = h
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{session_id}/{action}"),
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-}
-
 async fn start_fresh_stops_the_answering_older_chat(label: &str, role: &str) {
     let h = Harness::start(label).await;
     let (alpha, _) = h.project("Alpha").await;

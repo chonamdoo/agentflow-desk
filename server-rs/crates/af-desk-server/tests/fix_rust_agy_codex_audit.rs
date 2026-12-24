@@ -9,11 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
 use af_desk_server::agy_acp::{extract_executor_error_frame, guard_non_user_slash_commands};
-use af_desk_server::bot_chat_runner::resolve_mentioned_bot;
-use af_desk_server::chat_attachments::{ingest_chat_attachments, validate_chat_attachments};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::readonly_brief_mcp::{DeskProjectBriefBackend, ReadOnlyBriefMcpServer};
-use af_desk_server::room_runner::resolve_room_mentioned_bots;
 use af_desk_server::server::spawn_server;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -39,46 +36,6 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
-}
-
-fn encode_utf16_be_with_bom(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFE, 0xFF];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_be_bytes());
-    }
-    bytes
 }
 
 async fn http_req(

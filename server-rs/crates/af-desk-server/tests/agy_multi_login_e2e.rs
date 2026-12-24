@@ -9,14 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::agy_account::{
-    AGY_HOST_LOGIN_GUIDANCE, AGY_HOST_SHARED_CACHE_KEY, AGY_MIN_USAGE_FETCH_INTERVAL_SECS,
-    AGY_MULTI_ACCOUNT_CAPABILITIES, AgyAccountIdentity, AgyAcpConnectionBinding,
+    AGY_HOST_SHARED_CACHE_KEY, AgyAccountIdentity, AgyAcpConnectionBinding,
     AgyAcpReconnectDecision, AgyAcpSessionTracker, AgyIdentityBlockReason, AgyIdentitySource,
-    AgyIsolationStatus, AgyProfileKind, AgyReconnectReason, AgyUsageProvenance,
-    AgyVerificationState, agy_supports_concurrent_multi_account, agy_supports_individual_logout,
-    agy_supports_multi_account, assess_agy_account_profile, canonical_agy_account_scope_key,
+    AgyProfileKind, AgyReconnectReason, canonical_agy_account_scope_key,
     compute_agy_profile_fingerprint, evaluate_acp_reconnect, isolated_acp_home,
-    reject_agy_individual_logout,
 };
 use af_desk_server::agy_acp::{
     AGY_ACP_ARGS, AcpTurnPlan, AgyAcpErrorCategory, classify_acp_error_category,

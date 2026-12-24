@@ -20,10 +20,9 @@ use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, PolledAfRunStatus, abort_af_delegation_best_effort,
     format_korean_delegation_completion_summary, poll_af_delegation_until_terminal,
 };
-use af_desk_server::features::af_cli::js_json::JsValue;
 use af_desk_server::features::af_cli::tamper_verdict_gate::{
-    CommitDiff, GitDiffError, MAX_VIOLATIONS_IN_RECEIPT, TamperOutcome, commit_diff,
-    evaluate_completion_tamper, resolve_git_program, resolve_head_commit, worktree_root,
+    MAX_VIOLATIONS_IN_RECEIPT, TamperOutcome, commit_diff, evaluate_completion_tamper,
+    resolve_git_program, resolve_head_commit,
 };
 use af_tamper_verdict::{ChangedFile, ChangedFileStatus};
 use serde_json::{Value, json};

@@ -4,9 +4,8 @@ use super::regression_watch::{
 };
 use super::*;
 use af_desk_server::factory::revert_port::{
-    Commit, CreateOutcome, DraftRevert, FakeReverts, PrLink, PullRequest, RevertCall,
+    Commit, CreateOutcome, DraftRevert, FakeReverts, PullRequest, RevertCall,
 };
-use af_desk_server::providers::SupportedProvider;
 use af_factory_core::{
     ChangedFile, HumanReason, PreviousPath, RevertCheck, RevertCreation, TreeFile, TreeListing,
 };

@@ -10,7 +10,7 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
-use af_desk_server::skill_mcp::{SKILL_MCP_INDEX_RULE, SKILL_MCP_SERVER_NAME};
+use af_desk_server::skill_mcp::SKILL_MCP_SERVER_NAME;
 use af_skill_bundle::registry::find_reviewed_release;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};

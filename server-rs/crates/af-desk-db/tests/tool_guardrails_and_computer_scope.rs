@@ -9,7 +9,6 @@ use af_desk_db::bot_policy::{
     RegisteredTool, TargetKind, ToolEnvelopeV1, ToolRoute, classify_computer_app_write, decide,
     extract_computer_app_bundle_ids, is_computer_app_bundle_allowed, is_valid_bundle_id,
 };
-use af_desk_db::tool_schema::{builtin_tool_input_schema, validate_args};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::write_bots::{ConsumeBotApprovalInput, ProposeBotToolInput};
 use af_desk_db::{DbError, DeskDb};

@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
-    WorkspaceStack, affinity_skill_ids, detect_workspace_stacks, resolve_auto_skills,
+    affinity_skill_ids, detect_workspace_stacks, resolve_auto_skills,
     resolve_auto_skills_with_budget,
 };
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
     CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
-    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus,
-    LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
-    verify_workspace_diff,
+    CHECK_TS_NO_EXPLICIT_ANY, CheckStatus, LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict,
+    validate_git_base_ref, verify_diff_text,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);

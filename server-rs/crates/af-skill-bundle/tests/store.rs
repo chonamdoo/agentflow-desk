@@ -6,11 +6,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use af_skill_bundle::store::frontmatter::{parse_manifest_mapping, parse_skill_frontmatter};
+use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
 use af_skill_bundle::store::intake::AddOutcome;
-use af_skill_bundle::store::paths::{
-    validate_channel_name, validate_rel_path, validate_skill_name, validate_version,
-};
+use af_skill_bundle::store::paths::{validate_rel_path, validate_version};
 use af_skill_bundle::store::{ChannelState, SkillStore};
 use af_skill_bundle::tree::sha256_lower_hex;
 
@@ -123,13 +121,6 @@ fn newest_change(root: &Path) -> SystemTime {
 
 fn open_store(dir: &TestDir) -> SkillStore {
     SkillStore::new(dir.path().join("store"))
-}
-
-fn parse_ok(frontmatter: &str) -> serde_json::Map<String, serde_json::Value> {
-    let text = format!("---\nname: demo\ndescription: d\n{frontmatter}---\nbody\n");
-    parse_skill_frontmatter(&text)
-        .unwrap_or_else(|err| panic!("must accept {frontmatter:?}: {err}"))
-        .fields
 }
 
 fn parse_err(frontmatter: &str) -> String {

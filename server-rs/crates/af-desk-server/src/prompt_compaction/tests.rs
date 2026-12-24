@@ -6,8 +6,8 @@ use super::rubric::*;
 use super::{
     BotCompactionRequest, CompactionMessage, CompactionOptions, CompactionToolEvent,
     LiveOpenItemRef, OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS,
-    SECTION_CURRENT_STATE_EVIDENCE, SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS,
-    SECTION_GOAL, SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
+    SECTION_CURRENT_STATE_EVIDENCE, SECTION_FILE_IDENTIFIER_ANCHORS, SECTION_GOAL,
+    SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
     adjust_cutoff_for_tool_pair_boundary, compact_bot_conversation_checkpoint_structured,
     compact_structured_checkpoint, compact_structured_checkpoint_with_options,
     compute_static_prefix_sha256, parse_structured_checkpoint, parse_tool_events_json,
@@ -26,7 +26,7 @@ use crate::session_runner::ToolProfile;
 use af_desk_db::history_paging::{CONVERSATION_SUMMARY_MAX_BYTES, roll_checkpoint_summary};
 use af_desk_db::migrate::DeskDb;
 use af_desk_db::rusqlite::params;
-use af_redact::{RedactedText, inspect_text_clean};
+use af_redact::inspect_text_clean;
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {

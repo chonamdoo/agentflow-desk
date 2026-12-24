@@ -5,7 +5,6 @@ pub mod common {
     pub mod sandbox_env;
 }
 
-use af_desk_server::config::HostMode;
 use common::sandbox_env::SandboxHarness;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};

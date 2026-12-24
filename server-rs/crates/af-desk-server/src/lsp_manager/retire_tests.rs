@@ -2,7 +2,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -52,7 +51,6 @@ while True:
 struct Fixture {
     root: PathBuf,
     worktree: PathBuf,
-    spawn_log: PathBuf,
     gate: PathBuf,
     manager: Arc<LspManager>,
     _shutdown: watch::Sender<bool>,
@@ -102,7 +100,6 @@ impl Fixture {
         let fixture = Self {
             worktree: root.join("wt"),
             root,
-            spawn_log,
             gate,
             manager,
             _shutdown: shutdown,
@@ -153,21 +150,6 @@ impl Fixture {
     async fn active_pids(&self) -> Vec<u32> {
         let status = self.manager.status().await;
         status.instances.iter().map(|inst| inst.pid).collect()
-    }
-
-    async fn wait_for_spawns(&self, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while fs::read_to_string(&self.spawn_log)
-                .unwrap_or_default()
-                .lines()
-                .count()
-                < expected
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("language server must start");
     }
 }
 

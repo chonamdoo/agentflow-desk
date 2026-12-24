@@ -2,10 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,8 +15,8 @@ use af_desk_server::providers::agy_model_discovery::{
     AGY_MODELS_SUBCOMMAND_ARGS, AgyDiscoveredBaseModel, AgyModelDiscoveryOptions,
     AgyThoughtLevelSpec, UNSHIP_TRIGGER, build_acp_discovered_model_value, extract_acp_base_models,
     extract_acp_thought_levels, has_effort_suffix_matching, is_agy_reviewer_allowed_model,
-    is_class_b_off, is_class_b_off_value, is_valid_agy_model_effort_pair,
-    validate_agy_model_effort_pair, verify_acp_discovery_protocol_version,
+    is_class_b_off, is_valid_agy_model_effort_pair, validate_agy_model_effort_pair,
+    verify_acp_discovery_protocol_version,
 };
 use af_desk_server::providers::{ModelRefreshPolicy, SupportedProvider};
 use af_desk_server::server::spawn_server_with_isolated_discovery;
@@ -27,17 +25,6 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-
-struct ChildServerGuard {
-    child: Child,
-}
-
-impl Drop for ChildServerGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 const TEST_TOKEN: &str = "agy-model-discovery-test-token-0123456789";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

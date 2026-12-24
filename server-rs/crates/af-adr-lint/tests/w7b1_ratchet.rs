@@ -10,8 +10,8 @@ use af_adr_lint::repo_guards::{
     RepoGuardConfig, RepoGuardRule as R, RepoGuardRules, check_repo_guards,
 };
 use af_adr_lint::w7b1_ratchets::{
-    CLASS_AB_BOUNDARY_RULE, CLASS_B_UNSHIP_RULE, G1_PENDING_ZERO_RULE, G3_PENDING_ZERO_RULE,
-    NOT_BUILT_ZERO_RULE, VERTICAL_SLICE_DOD_RULE, check_capability_not_built_repo,
+    CLASS_AB_BOUNDARY_RULE, CLASS_B_UNSHIP_RULE, NOT_BUILT_ZERO_RULE, VERTICAL_SLICE_DOD_RULE,
+    check_capability_not_built_repo,
 };
 use af_adr_lint::{Violation, lint_diff_text, lint_diff_text_with_files};
 

@@ -94,32 +94,3 @@ fn recurrence_compares_distinct_confirmed_terminal_runs() {
     assert_eq!(rates["comparable"], false);
     assert_eq!(rates["after"]["incidentRate"], Value::Null);
 }
-
-fn evidence(
-    input: &IncidentCohortLinkageInput,
-    exact: bool,
-    server: &str,
-) -> Result<f64, &'static str> {
-    if !exact {
-        return Err("legacy_lower_bound");
-    }
-    if server != "A" {
-        return Err("other_server");
-    }
-    if input.started_runs.iter().any(|r| r.verify_error > 0) {
-        return Err("environment_error");
-    }
-    let projection = link_incident_cohort(input).unwrap();
-    if projection["failureRateComparison"]["comparable"] != true {
-        return Err("no_terminal_runs");
-    }
-    if projection["incidentBreakdown"]["unconfirmedCount"] != 0 {
-        return Err("unconfirmed");
-    }
-    if projection["incidentBreakdown"]["unmatchedRunIncidentCount"] != 0 {
-        return Err("unknown_run");
-    }
-    projection["failureRateComparison"]["after"]["incidentRate"]
-        .as_f64()
-        .ok_or("missing_rate")
-}

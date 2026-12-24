@@ -201,12 +201,6 @@ impl SetupProbeEnv {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_probe_rules(mut self, rules: ProbeRules) -> Self {
-        self.probe_rules = rules;
-        self
-    }
-
     pub(crate) fn effective_search_path(&self) -> String {
         if !self.use_enriched_home_dirs {
             return self.path.clone();

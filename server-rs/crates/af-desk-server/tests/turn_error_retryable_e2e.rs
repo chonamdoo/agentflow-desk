@@ -231,8 +231,6 @@ async fn failed_turn_error_items_carry_retryable_by_whether_resending_can_succee
 
 struct Turn {
     status: String,
-    error_code: String,
-    retryable: Option<bool>,
 }
 
 struct Harness {
@@ -314,13 +312,6 @@ impl Harness {
             let settled = !matches!(status, "" | "running" | "starting" | "queued")
                 && snap["session"]["status"] == "idle";
             if settled || tokio::time::Instant::now() >= deadline {
-                let error = snap["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|row| row["item"]["kind"] == "error")
-                    .map(|row| row["item"]["error"].clone())
-                    .unwrap_or_default();
                 if !settled {
                     http_req(
                         port,
@@ -332,8 +323,6 @@ impl Harness {
                 }
                 return Turn {
                     status: if settled { status } else { "still-running" }.to_string(),
-                    error_code: error["code"].as_str().unwrap_or("").to_string(),
-                    retryable: error["retryable"].as_bool(),
                 };
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

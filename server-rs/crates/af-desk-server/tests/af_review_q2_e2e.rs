@@ -694,22 +694,6 @@ async fn t_d2_put_config_invokes_af_review_set_and_never_writes_local_yaml() {
     );
 }
 
-fn seed_slug(db: &af_desk_db::DeskDb, path: &Path, slug: &str) -> String {
-    let (project, _) = db
-        .create_project(&json!({"name": "Legacy", "path": path}))
-        .expect("create desk project");
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE projects SET slug = ? WHERE id = ?",
-            (slug, &project.id),
-        )?;
-        Ok(())
-    })
-    .expect("seed legacy slug");
-    let row = db.get_project(&project.id).expect("read legacy project");
-    json!(row)["slug"].as_str().expect("wire slug").to_owned()
-}
-
 #[tokio::test]
 async fn start_rejects_a_regular_file_before_running_af() {
     let h = Q2Harness::start("start-file").await;

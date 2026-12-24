@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
 
 use af_desk_db::DeskDb;
 use af_desk_server::routes_batch3::bots_platform::{
-    backfill_default_bot_skills_on_boot, compare_stable_first, ensure_default_skills_for_bot,
-    is_ui_design_bot,
+    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_ui_design_bot,
 };
 use af_skill_bundle::registry::find_reviewed_release;
 use serde_json::{Value, json};

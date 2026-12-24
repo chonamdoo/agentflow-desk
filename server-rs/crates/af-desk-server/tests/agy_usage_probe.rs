@@ -19,8 +19,7 @@ use af_desk_server::providers::agy_usage_probe::{
     AGY_USAGE_PROBE_CACHE_TTL, AGY_USAGE_PROBE_ENABLED, AGY_USAGE_PROBE_MIN_VERSION,
     AGY_USAGE_PROBE_TIMEOUT, AgyProbeCommand, AgyQuotaCacheKey, AgyQuotaProbeCache,
     AgyUsageProbeOptions, AgyUsageProbeOutcome, UNSHIP_TRIGGER, extract_agy_usage_windows,
-    is_class_b_off, is_class_b_off_value, is_parent_session_env_key, meets_min_usage_probe_version,
-    parse_agy_usage_probe_output, parse_semver_triple,
+    is_class_b_off, is_class_b_off_value, is_parent_session_env_key, parse_agy_usage_probe_output,
 };
 use af_desk_server::publish_credential::always_stripped_publish_env_keys;
 use af_desk_server::setup_status::{SetupProbeEnv, SetupStatusCache};

@@ -12,18 +12,16 @@ use af_review_gate::breaker::{
     apply_breaker_to_eligibility_input, evaluate_breaker, snapshot_from_metrics_input,
 };
 use af_review_gate::eligibility::{
-    EligibilityGuards, EligibilityInput, EligibilityReport, MergeEligibility, Principal,
-    evaluate_eligibility,
+    EligibilityGuards, EligibilityInput, MergeEligibility, Principal, evaluate_eligibility,
 };
 use af_review_gate::judge::{CoverageTerminal, GateGuards, judge};
-use af_review_gate::manifest::{ManifestBuildInput, ReviewManifest, build_manifest};
+use af_review_gate::manifest::{ManifestBuildInput, build_manifest};
 use af_review_gate::metrics::{MetricUnit, MetricsInput, UnitMetricsRecord};
 use af_review_gate::policy::{DEFAULT_POLICY_REL_PATH, GateMode, GatePolicy, parse_policy_json};
 use af_review_gate::rounds::RoundState;
 use af_review_gate::shadow::{
     SHADOW_LINK_SCHEMA, SHADOW_RECORD_SCHEMA, ShadowEvalRecord, ShadowLinkResult,
-    ShadowRecordResult, append_shadow_record, breaker_events_from_units,
-    detect_same_provider_duplicate, normalize_provider_name, parse_metric_units_jsonl,
+    ShadowRecordResult, append_shadow_record, breaker_events_from_units, parse_metric_units_jsonl,
     parse_shadow_ledger_jsonl,
 };
 use af_review_gate::submission::{

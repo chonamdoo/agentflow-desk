@@ -89,57 +89,6 @@ fn seed_minimal_repo(tmp: &TempRepo, capability_state: &str) {
     );
 }
 
-fn write_completion_report(
-    tmp: &TempRepo,
-    rel: &str,
-    commands: Vec<Value>,
-    redlist: Vec<Value>,
-) -> PathBuf {
-    let body = json!({
-        "schemaVersion": 2,
-        "commitSha": "0000000000000000000000000000000000000000",
-        "treeSha": "0000000000000000000000000000000000000000",
-        "baseRef": "origin/main",
-        "baseSha": "0000000000000000000000000000000000000000",
-        "environment": {
-            "os": "macos",
-            "arch": "aarch64",
-            "rustcVersion": "rustc 1.90.0",
-            "runnerBin": "af-journey-runner",
-            "serverBin": "af-desk-server",
-            "runnerBinSha256": null,
-            "serverBinSha256": null
-        },
-        "runnerBinOverride": null,
-        "serverBinOverride": null,
-        "ciUnrunTestsPendingLines": 0,
-        "policyModelOutputSha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "redlistCount": redlist.len(),
-        "normalizationRules": [],
-        "commands": commands,
-        "redlist": redlist,
-        "summary": {
-            "commandsTotal": commands.len(),
-            "commandsPassed": commands.iter().filter(|c| c["exitCode"] == 0).count(),
-            "commandsFailed": commands.iter().filter(|c| c["exitCode"] != 0 && c["status"] == "executed").count(),
-            "commandsNotRun": commands.iter().filter(|c| c["status"] != "executed").count(),
-            "journeysTotal": commands.len(),
-            "journeysPassed": commands.iter().filter(|c| c["exitCode"] == 0).count(),
-            "journeysFailed": commands.iter().filter(|c| c["exitCode"] != 0 && c["status"] == "executed").count(),
-            "journeysNotRun": commands.iter().filter(|c| c["status"] != "executed").count(),
-            "redlistCount": redlist.len(),
-            "redlistStillRed": redlist.iter().filter(|r| r["outcome"] == "still_red").count(),
-            "redlistUnexpectedPass": redlist.iter().filter(|r| r["outcome"] == "unexpected_pass").count(),
-            "redlistHarnessError": redlist.iter().filter(|r| r["outcome"] == "harness_error").count(),
-            "redlistNotRun": redlist.iter().filter(|r| r["outcome"] == "not_run").count()
-        }
-    });
-    tmp.write(
-        rel,
-        &serde_json::to_string_pretty(&body).expect("serialize report"),
-    )
-}
-
 fn run_check(args: &[&str]) -> Output {
     let bin = env!("CARGO_BIN_EXE_af-feature-map-check");
     Command::new(bin)

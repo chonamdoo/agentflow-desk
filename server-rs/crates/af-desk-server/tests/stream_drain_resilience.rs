@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use af_desk_db::write_realtime::{
     RUNNER_DIGEST_RETENTION_WINDOW, RunnerBotMeta, RunnerCommitOutcome, RunnerStructuredEventInput,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::routes_batch4::{ReadyzContext, handle_readyz};
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{spawn_server, spawn_server_with_isolated_discovery};
@@ -145,40 +144,6 @@ async fn send_and_recv(
         .expect("ws frame")
         .expect("ws ok");
     serde_json::from_str(frame.to_text().expect("text frame")).expect("json frame")
-}
-
-#[derive(Debug)]
-struct ParsedSseFrame {
-    id: Option<String>,
-    event: Option<String>,
-    data: Value,
-}
-
-fn parse_sse_frames(raw: &str) -> Vec<ParsedSseFrame> {
-    let mut out = Vec::new();
-    for block in raw.split("\n\n") {
-        let mut id = None;
-        let mut event = None;
-        let mut data_lines = Vec::new();
-        for line in block.lines() {
-            if line.starts_with(':') || line.trim().is_empty() {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("id:") {
-                id = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("event:") {
-                event = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim());
-            }
-        }
-        if !data_lines.is_empty() {
-            let joined = data_lines.join("\n");
-            let data = serde_json::from_str::<Value>(&joined).unwrap_or(Value::String(joined));
-            out.push(ParsedSseFrame { id, event, data });
-        }
-    }
-    out
 }
 
 fn bulk_insert_events(db: &DeskDb, count: usize, bot_id: Option<&str>, event_type: &str) {

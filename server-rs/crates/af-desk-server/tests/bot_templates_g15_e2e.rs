@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::write::sha256_lower_hex;
-use af_desk_server::bot_chat_runner::tool_profile_for_bot;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::providers::{IsolationScope, ResolvedPermission};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;

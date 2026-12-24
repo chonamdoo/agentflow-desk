@@ -3,14 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_desk_tools::feature_map_web_controls::{WEB_CONTROLS_BASELINE, write_web_control_fixture};
+use af_desk_tools::feature_map_web_controls::write_web_control_fixture;
 use serde_json::Value;
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-const NEW_ACTION_SOURCE: &str =
-    "export const N = () => <Button data-testid=\"probe-new-action\" />;\n";
-const NEW_ACTION_MAP: &str = "`testid:probe-new-action`\n";
 const CLEAN_BASELINE: &str = "probe-legacy-action\n";
 
 struct Fixture {
@@ -44,36 +40,12 @@ impl Fixture {
             .output()
             .expect("run fixture")
     }
-
-    fn git(&self, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args([
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(args)
-            .status()
-            .expect("git");
-        assert!(status.success(), "git {args:?} failed");
-    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-fn stdout_of(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn stderr_of(out: &Output) -> String {

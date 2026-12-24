@@ -11,8 +11,7 @@ use af_factory_core::{
     evaluate_gates_with_vision, is_issue_eligible_for_intake, is_protected_path,
     is_protected_path_with_vision, is_transient_start_code, is_trusted_author,
     merge_vision_protected_paths, next, parse_reverted_sha_from_commit_message,
-    parse_reverted_shas_from_commit_message, parse_vision_protected_paths, plan, shas_match,
-    sort_queued_items, validate_limits_for_mode,
+    parse_vision_protected_paths, plan, sort_queued_items, validate_limits_for_mode,
 };
 use af_review_gate::manifest::DiffIntegrity;
 use af_review_gate::policy::GatePolicy;

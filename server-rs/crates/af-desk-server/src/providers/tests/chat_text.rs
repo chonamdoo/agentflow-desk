@@ -5,7 +5,6 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::chat_attachments::SavedChatAttachment;
-use crate::providers::claude::transport_with_claude_accept_edits_fallback;
 use crate::providers::drivers::{LaunchGateFuture, ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,

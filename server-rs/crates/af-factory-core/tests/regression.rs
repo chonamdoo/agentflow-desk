@@ -1,13 +1,13 @@
 use af_factory_core::{
     AutonomyMode, ChangedFile, Deployment, DeploymentStatus, Effect, FactoryLimits, GatePolicy,
-    HEALTH_MIN_INTERVAL_SECONDS, HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent,
-    ItemStage, ItemState, LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations,
-    PauseReason, PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts,
-    REVERT_LOOKUP_LIMIT, RevertCheck, RevertComparison, RevertCreation, RevertFacts,
-    RevertPrRecord, SignalReading, SignalReadings, SignalSource, SignalVerdict, TreeFile,
-    TreeListing, WatchOutcome, WatchResult, WorkflowRun, build_protected_path_policy_with_vision,
-    check_revert_conditions, commit_has_no_deployment, compare_revert, decide_watch, desired_inbox,
-    judge_ci, judge_deployments, next, plan,
+    HealthProgress, HumanReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState,
+    LocalDay, LoopState, MergeCommitFacts, MergeEvidence, Observations, PauseReason,
+    PostMergeRecord, PostMergeWatch, PrRef, PreviousPath, PullRequestFacts, REVERT_LOOKUP_LIMIT,
+    RevertCheck, RevertComparison, RevertCreation, RevertFacts, RevertPrRecord, SignalReading,
+    SignalReadings, SignalSource, SignalVerdict, TreeFile, TreeListing, WatchOutcome, WatchResult,
+    WorkflowRun, build_protected_path_policy_with_vision, check_revert_conditions,
+    commit_has_no_deployment, compare_revert, decide_watch, desired_inbox, judge_ci,
+    judge_deployments, next, plan,
 };
 
 const SINCE: i64 = 1_000;

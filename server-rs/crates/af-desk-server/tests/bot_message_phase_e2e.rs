@@ -17,21 +17,15 @@ use af_desk_server::event_hub::Batch4State;
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
-use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const TOKEN: &str = "phase-e2e-test-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(10);
-type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
 }
@@ -108,20 +102,6 @@ impl ServerFixture {
             .to_bytes();
         let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
         (status, parsed)
-    }
-
-    async fn connect_ws(&self) -> TestSocket {
-        let url = format!("ws://127.0.0.1:{}/ws", self.server.port());
-        let mut req = url.into_client_request().expect("ws req");
-        req.headers_mut().insert(
-            "authorization",
-            format!("Bearer {TOKEN}").parse().expect("auth header"),
-        );
-        let (mut ws, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .expect("connect ws");
-        let _ = tokio::time::timeout(TIMEOUT, ws.next()).await;
-        ws
     }
 
     async fn finish(self) {

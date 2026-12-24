@@ -6,12 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use af_skill_bundle::tree::compute_desk_body_v1;
 use af_skills_mcp::overlap::{
-    ALLOWLIST_SCHEMA_VERSION, AllowlistEntry, DEFAULT_OVERLAP_THRESHOLD, McpToolRecord,
-    OverlapAllowlist, OverlapConfig, OverlapKind, OverlapReport, SkillRecord, check_overlap,
-    compare_semver, desk_skills_mcp_tools, load_skills_from_dir, parse_allowlist_str,
-    parse_mcp_catalog_str,
+    OverlapConfig, check_overlap, compare_semver, desk_skills_mcp_tools, load_skills_from_dir,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -50,18 +46,6 @@ fn write_skill(root: &Path, id: &str, version: &str, name: &str, desc: &str, bod
         "---\nname: {name}\ndescription: {desc}\nlicense: MIT\nmetadata:\n  version: \"{version}\"\n---\n\n{body}\n"
     );
     fs::write(dir.join("SKILL.md"), content).expect("write SKILL.md");
-}
-
-fn sample_skill(id: &str, version: &str, name: &str, desc: &str, body: &str) -> SkillRecord {
-    let (body_sha256, _) = compute_desk_body_v1(body.trim());
-    SkillRecord {
-        id: id.to_string(),
-        version: version.to_string(),
-        name: name.to_string(),
-        description: desc.to_string(),
-        body_sha256,
-        source_path: format!("{id}/{version}/SKILL.md"),
-    }
 }
 
 fn repo_skills_root() -> PathBuf {

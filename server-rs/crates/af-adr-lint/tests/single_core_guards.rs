@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_adr_lint::Violation;
-use af_adr_lint::repo_guards::af_boundaries::{scan_af_boundaries, scan_af_boundaries_source};
+use af_adr_lint::repo_guards::af_boundaries::scan_af_boundaries;
 use af_adr_lint::repo_guards::{
     RepoGuardConfig, RepoGuardRule as R, RepoGuardRules, check_repo_guards,
 };
@@ -76,12 +76,6 @@ fn run_cli(args: &[&str]) -> Output {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("run af-adr-lint")
-}
-
-fn scan_src(rel: &str, src: &str, rules: &RepoGuardRules) -> Vec<Violation> {
-    let mut out = Vec::new();
-    scan_af_boundaries_source(rel, src, rules, &mut out);
-    out
 }
 
 fn by_rule(hits: &[Violation], rule: R) -> Vec<&Violation> {

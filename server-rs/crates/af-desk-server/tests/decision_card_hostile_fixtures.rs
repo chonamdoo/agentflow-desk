@@ -6,9 +6,6 @@ use af_desk_server::decision_evidence::{
     normalize_genui_block_agent_input, normalize_room_evidence_agent_input,
     normalize_stored_decision, validate_file_line_path,
 };
-use af_desk_server::triangulation::{
-    contains_forbidden_wording, independence_display_label, outcome_display_label,
-};
 use af_redact::strip_untrusted_control_and_bidi_chars;
 use serde_json::{Map, Value, json};
 

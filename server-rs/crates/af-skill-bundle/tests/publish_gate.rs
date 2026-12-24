@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::SkillBundleError;
@@ -64,18 +64,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-fn kit_manifest() -> &'static str {
-    "name: gated\nhost_delivery: none\ninject: []\nrequires_skills:\n- code-review\nskip_when:\n  mode:\n  - doc\n  - general\n  architecture:\n  - none\n  - cli\nrequired_read: false\n"
-}
-
-fn has_file(store: &SkillStore, rel: &str) -> bool {
-    store
-        .manifest(NAME, "1.0.0")
-        .expect("manifest")
-        .file(rel)
-        .is_some()
 }
 
 #[test]
@@ -189,12 +177,4 @@ fn a_binary_inject_file_is_refused() {
     bom.write("manifest.yaml", "inject:\n- references/a.md\n");
     bom.write("references/a.md", b"\xef\xbb\xbftext".as_slice());
     assert_eq!(bom.add_code(), "inject_not_text");
-}
-
-fn long_path(index: usize) -> String {
-    format!(
-        "references/{}/{}/f{index:04}.md",
-        "a".repeat(100),
-        "b".repeat(100)
-    )
 }

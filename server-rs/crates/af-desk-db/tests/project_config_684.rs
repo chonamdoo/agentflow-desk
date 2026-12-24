@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::project_config::{
-    ALLOWED_PROVIDERS, MAX_PROJECT_CONFIG_BYTES, diagnose_project_config,
-    project_config_schema_summary,
+    MAX_PROJECT_CONFIG_BYTES, diagnose_project_config, project_config_schema_summary,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

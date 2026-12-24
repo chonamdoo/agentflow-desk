@@ -9,7 +9,7 @@ use af_desk_db::{AF_DELEGATION_STATUS_DONE_VERIFIED, DeskDb};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{BotTurnContext, BotWriteMode};
 use af_desk_server::routes_batch3::bots_platform::{
-    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_codebase_gardener_bot,
+    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot,
 };
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};

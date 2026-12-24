@@ -5585,8 +5585,11 @@ async fn webhook_real_runner_isolates_conversation_from_owner_default() {
 #[tokio::test]
 async fn webhook_in_flight_job_survives_periodic_recovery() {
     let data_root = temp_data_dir("wh-inflight-keep");
-    let h = Harness::start_with_dir(data_root, true).await;
-    let db = Arc::new(h.db());
+    let db_dir = data_root.join("data");
+    fs::create_dir_all(&db_dir).expect("data dir");
+    let db = Arc::new(
+        DeskDb::open(&db_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
     let now = af_desk_db::write::now_millis();
     db.with_conn(|conn| {
         conn.execute(
@@ -5648,5 +5651,5 @@ async fn webhook_in_flight_job_survives_periodic_recovery() {
         })
         .expect("status");
     assert_eq!(status, "claimed");
-    h.shutdown().await;
+    let _ = fs::remove_dir_all(&data_root);
 }

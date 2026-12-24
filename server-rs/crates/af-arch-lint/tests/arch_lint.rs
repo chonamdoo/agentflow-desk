@@ -25,12 +25,12 @@ use af_arch_lint::bootstrap::{
 use af_arch_lint::check::{CheckOptions, collect_active_full_violations, run_check};
 use af_arch_lint::fixtures::verify_all_rule_fixtures;
 use af_arch_lint::graph::evaluate_graph_rule;
-use af_arch_lint::meta_guard::{META_WEAKENED_RULE_ID, compare_configs_for_weakening};
+use af_arch_lint::meta_guard::META_WEAKENED_RULE_ID;
 use af_arch_lint::schema::{
     ArchRulesConfig, GraphPolicy, RULES_SCHEMA_VERSION, RepoConfig, RuleConfig, RuleFixtures,
-    RuleKind, RuleMode, validate_config,
+    RuleKind, RuleMode,
 };
-use af_arch_lint::toml_io::{parse_rules_toml, serialize_rules_toml};
+use af_arch_lint::toml_io::serialize_rules_toml;
 use af_arch_lint::universal::{evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);

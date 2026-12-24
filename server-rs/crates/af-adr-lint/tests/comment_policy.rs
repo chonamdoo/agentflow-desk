@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use af_adr_lint::comments::check_comments_and_doc_attrs;
 use af_adr_lint::diff::parse_unified_diff;
-use af_adr_lint::lexer::{Language, lex_source};
 use af_adr_lint::{CommentViolationKind, lint_comments_in_diff_with_files};
 
 fn build_added_file_diff(path: &str, content: &str) -> String {

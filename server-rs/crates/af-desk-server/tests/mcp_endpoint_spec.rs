@@ -6,7 +6,7 @@ use af_desk_db::DeskDb;
 use af_desk_server::body_limit::MCP_BODY_LIMIT_BYTES;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch4::mcp_endpoint::{
-    MCP_SERVER_NAME, McpToolOutput, build_qa_mobile_screenshot_output,
+    McpToolOutput, build_qa_mobile_screenshot_output,
 };
 use af_desk_server::server::spawn_server;
 use bytes::Bytes;

@@ -7,7 +7,6 @@ use super::regression_watch::{
 use super::*;
 use af_desk_server::factory::deployment_port::DeploymentCall;
 use af_desk_server::factory::health_port::FakeHealth;
-use af_desk_server::providers::SupportedProvider;
 use af_factory_core::{
     Deployment, DeploymentStatus, HumanReason, SignalSource, WatchResult, commit_has_no_deployment,
 };
