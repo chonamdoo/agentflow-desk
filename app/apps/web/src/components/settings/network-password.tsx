@@ -57,7 +57,13 @@ function GeneratedPassword({ value, onDone }: { value: string; onDone: () => voi
 }
 
 /** Set or generate the network access password (this computer only). */
-export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
+export function NetworkPassword({
+  passwordSet,
+  off = false,
+}: {
+  passwordSet: boolean;
+  off?: boolean;
+}) {
   const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
@@ -83,7 +89,7 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    if (!password || problem) return;
+    if (off || !password || problem) return;
     save.mutate({ password });
   }
 
@@ -94,6 +100,7 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
         <Input
           type="password"
           autoComplete="new-password"
+          disabled={off}
           placeholder={t(passwordSet ? "settings.network.pw.new" : "settings.network.pw.choose")}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -106,7 +113,7 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
           <Button
             type="submit"
             className="flex-1 sm:flex-none"
-            disabled={!password || Boolean(problem) || save.isPending}
+            disabled={off || !password || Boolean(problem) || save.isPending}
           >
             <KeyRound /> {t(passwordSet ? "settings.network.pw.change" : "settings.network.pw.set")}
           </Button>
@@ -114,24 +121,26 @@ export function NetworkPassword({ passwordSet }: { passwordSet: boolean }) {
             type="button"
             variant="outline"
             className="flex-1 sm:flex-none"
-            disabled={save.isPending}
+            disabled={off || save.isPending}
             onClick={() => save.mutate({ generate: true })}
           >
             <Sparkles /> {t("settings.network.pw.generate")}
           </Button>
         </div>
       </form>
-      <p
-        className={problem ? "text-2xs text-destructive" : "text-2xs text-muted-foreground"}
-        role={problem ? "alert" : undefined}
-      >
-        {problem
-          ? problemKey
-            ? t(problemKey, limits)
-            : problem
-          : t("settings.network.pw.rule", limits)}
-        {!problem && passwordSet && ` ${t("settings.network.pw.signsOut")}`}
-      </p>
+      {!off && (
+        <p
+          className={problem ? "text-2xs text-destructive" : "text-2xs text-muted-foreground"}
+          role={problem ? "alert" : undefined}
+        >
+          {problem
+            ? problemKey
+              ? t(problemKey, limits)
+              : problem
+            : t("settings.network.pw.rule", limits)}
+          {!problem && passwordSet && ` ${t("settings.network.pw.signsOut")}`}
+        </p>
+      )}
     </div>
   );
 }
