@@ -352,7 +352,7 @@ class ConnectionExpiredNoticeTest {
                     ),
                     onUnlock = {},
                     onSetMode = {},
-                    onAct = { acted += it },
+                    onAct = { action, _ -> acted += action },
                     onLoadImage = {},
                     onRetry = {},
                     onBack = {},

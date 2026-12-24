@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -42,7 +41,6 @@ import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -54,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
@@ -70,7 +69,6 @@ import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
-import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.BiometricAuthGate
@@ -288,12 +286,14 @@ fun EvidenceDetailScreen(
     state: EvidenceViewModel.State,
     onUnlock: () -> Unit,
     onSetMode: (DiffMode) -> Unit,
-    onAct: (AfActionRef) -> Unit,
+    onAct: (AfActionRef, AfActionAnswer) -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onReconnectExpired: (() -> Unit)? = null,
+    workActionsBlocked: String? = null,
+    onRereadWork: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
@@ -352,18 +352,24 @@ fun EvidenceDetailScreen(
                 item { NoticeBox("작업 증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
-            is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct, onLoadImage, onReconnectExpired == null)
+            is Loadable.Loaded -> evidenceBody(
+                detail.value, target.actions,
+                workActionsBlocked ?: onReconnectExpired?.let { workActionsBlockedReason(scope = "", offline = false, authExpired = true) },
+                state, onSetMode, onAct, onRereadWork, onLoadImage,
+            )
         }
     }
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     detail: EvidenceDetail,
+    actions: List<AfActionRef>,
+    workActionsBlocked: String?,
     state: EvidenceViewModel.State,
     onSetMode: (DiffMode) -> Unit,
-    onAct: (AfActionRef) -> Unit,
+    onAct: (AfActionRef, AfActionAnswer) -> Unit,
+    onRereadWork: () -> Unit,
     onLoadImage: (VisualEvidence) -> Unit,
-    connectionLive: Boolean,
 ) {
     item {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
@@ -432,36 +438,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
             )
         }
     }
-    val action = detail.target.actions.firstOrNull()
-    if (action != null) {
-        item {
-            val phase = when (state.action) {
-                ActionButtonState.Submitting -> ButtonPhase.SUBMITTING
-                is ActionButtonState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
-                else -> ButtonPhase.IDLE
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                if (connectionLive) {
-                    PhasedActionButton(
-                        label = action.label,
-                        phase = phase,
-                        onClick = { onAct(action) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    PrimaryActionButton(action.label, {}, Modifier.fillMaxWidth(), enabled = false)
-                }
-                (state.action as? ActionButtonState.Refused)?.let {
-                    StatusPill(it.detail, StatusTone.REFUSAL)
-                }
-                Text(
-                    "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = AgentFlowTokens.colors.fg3,
-                )
-            }
-        }
-    }
+    workActions(actions, state.attempts[detail.target.runId], workActionsBlocked, onRereadWork, onAct)
     item {
         val facts = detail.runDone
         CollapsibleDiagnosticsCard(
