@@ -607,6 +607,30 @@ describe("BotMemoryPanel and memory API", () => {
     expect(screen.getByText("bot-2 revoked")).toBeTruthy();
   });
 
+  it("drops a revoked note and refreshes the forgotten list without changing its shape", async () => {
+    const kept = makeNote({ noteId: "keep", title: "Kept note" });
+    const revoked = makeNote({ noteId: "gone", title: "Revoked note" });
+    let online = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      online
+        ? jsonResp({ botId: "bot-1", notes: [kept, revoked], items: [kept, revoked] })
+        : jsonResp({ error: { code: "unavailable", message: "down" } }, 503),
+    );
+    const { queryClient } = renderWithClient(<BotMemoryPanel botId="bot-1" />);
+    await screen.findByText("Revoked note");
+    const forgottenKey = ["bot-memory", "bot-1", "forgotten", 2];
+    const forgotten = { notes: [{ noteId: "gone" }], backups: [], unreadable: 0 };
+    queryClient.setQueryData(forgottenKey, forgotten);
+
+    online = false;
+    await syncRemoteBotMemory(queryClient, "bot-1", new Set(["gone"]));
+
+    await waitFor(() => expect(screen.queryByText("Revoked note")).toBeNull());
+    expect(screen.getByText("Kept note")).toBeTruthy();
+    expect(queryClient.getQueryData(forgottenKey)).toEqual(forgotten);
+    expect(queryClient.getQueryState(forgottenKey)?.isInvalidated).toBe(true);
+  });
+
   it("keeps a revoked note absent when the first list request answers after the revoke", async () => {
     const kept = makeNote({ noteId: "keep", title: "Kept note" });
     const revoked = makeNote({ noteId: "gone", title: "Revoked note" });
