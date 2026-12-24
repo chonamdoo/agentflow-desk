@@ -31,6 +31,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/archived_turns.rs"]
+mod archived_turns;
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
 

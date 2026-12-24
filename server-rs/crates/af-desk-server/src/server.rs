@@ -1641,6 +1641,18 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_test_session_lock(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.state
+            .batch3_state
+            .session_lock(session_id)
+            .lock_owned()
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_session_auto_retry_delays(&self, delays: Option<Vec<Duration>>) {
         *self
             .state
