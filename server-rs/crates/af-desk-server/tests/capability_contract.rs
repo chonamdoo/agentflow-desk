@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::capability::{Capability, Verb, rows};
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::features::af_cli::attach::AfAttachConfig;
+use af_desk_server::server::{RunningServer, spawn_isolated_server_with_attach_config};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -18,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const TOKEN: &str = "capability-contract-token-0123456789abcdef";
+const NO_TIMER_CALL_DURING_A_TEST: Duration = Duration::from_secs(60 * 60);
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 const EXPECTED_IDS: &[&str] = &[
@@ -400,8 +402,12 @@ impl Harness {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
+        let attach = AfAttachConfig {
+            poll_interval: NO_TIMER_CALL_DURING_A_TEST,
+            ..AfAttachConfig::default()
+        };
         let server =
-            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+            spawn_isolated_server_with_attach_config(config, discovery_home, discovery_bin, attach)
                 .await
                 .expect("spawn server");
         server.computer_use().set_dry_run_os_commands(true);

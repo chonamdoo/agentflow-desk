@@ -20,6 +20,8 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::providers::agy::process_agy_auth_records;
+use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
@@ -532,6 +534,28 @@ pub(crate) async fn run_turn_with_live_progress_and_control<F>(
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     exec_control: TurnExecutionControl,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_auth_records(
+        cli,
+        transport,
+        handles,
+        exec_control,
+        process_agy_auth_records(),
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_auth_records<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
+    auth_records: &AgyProvenanceUsageCache,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -640,6 +664,7 @@ where
                     tool_approval,
                     sandbox_host: Some(&cli.sandbox_host),
                     clear_inherited_env: cli.clear_inherited_env,
+                    auth_records,
                 },
                 on_progress,
             )
@@ -1078,14 +1103,14 @@ pub fn classify_one_shot_session_not_found_code(
     if !resume_requested || !matches!(base_code, "cli_error" | "cli_exit_nonzero") {
         return None;
     }
-    let matched = match provider {
-        SupportedProvider::Claude => {
+    let matched = match provider.stream_dialect() {
+        Some(StreamDialect::ClaudeStreamJson) => {
             matches_claude_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Codex => {
+        Some(StreamDialect::CodexJsonl) => {
             matches_codex_session_not_found_signature(stdout, stderr, signatures)
         }
-        SupportedProvider::Agy => false,
+        None => false,
     };
     matched.then(|| ProviderError::SessionNotFound {
         provider: provider.id(),
