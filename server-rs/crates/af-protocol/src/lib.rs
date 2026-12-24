@@ -14,7 +14,7 @@ pub mod provider_cli_update;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
-pub use af_policy::{policy_scalars, providers, swarm_scalars};
+pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
 pub mod usage;
 

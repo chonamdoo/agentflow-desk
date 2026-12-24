@@ -863,7 +863,7 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 resolved
@@ -941,7 +941,7 @@ async fn handle_triage_route(
                 if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                        message: crate::providers::agy_read_only_unavailable_message(),
                     });
                 }
                 Ok(public_triage_result(

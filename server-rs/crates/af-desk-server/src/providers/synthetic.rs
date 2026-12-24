@@ -16,9 +16,9 @@ use crate::providers::{
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginStoreSpec,
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    StreamDialect, StructuredProgressSupport, SupportedProvider, TurnLauncher, TurnOutput,
-    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
+    StartupTimeout, StreamDialect, StructuredProgressSupport, SupportedProvider, TurnLauncher,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
@@ -121,6 +121,10 @@ impl ProviderAdapter for SyntheticAdapter {
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         unrecorded_worker: false,
+        skills: SkillSpec {
+            project_dir: None,
+            override_store: None,
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,
