@@ -226,12 +226,16 @@ async fn snapshot_reports_agy_read_only_unavailable_and_runner_capability_false(
         .find(|p| p["id"] == "agy")
         .expect("agy descriptor");
     assert_eq!(agy["capabilities"]["readOnly"], false);
+    assert_eq!(agy["capabilities"]["planMode"], false);
+    assert_eq!(agy["capabilities"]["compact"], true);
     for ro_provider in ["claude", "codex"] {
         let p = providers
             .iter()
             .find(|p| p["id"] == ro_provider)
             .expect("provider descriptor");
         assert_eq!(p["capabilities"]["readOnly"], true, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["planMode"], false, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["compact"], true, "{ro_provider}: {p}");
     }
     fx.finish().await;
 }

@@ -1356,7 +1356,7 @@ impl WriteTargetsInput {
     }
 }
 
-fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+pub(crate) fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
     let mut env_vars = Vec::new();
     for descriptor in crate::providers::registered_descriptors() {
         let entry = (
@@ -1377,7 +1377,7 @@ fn is_macos_private_path(folded: &str) -> bool {
             .any(|root| path_equals_or_under_folded(folded, root))
 }
 
-fn login_name_key(path: &Path) -> String {
+pub(crate) fn login_name_key(path: &Path) -> String {
     let name = normalize_lexical_path(path);
     let folded = usual_path_spelling(Path::new(&name)).map_or_else(
         || fold_path_case(&name),
@@ -1424,6 +1424,12 @@ impl LoginGuard {
         for dir in
             collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
         {
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        for root in crate::providers::login_dirs::LoginDirs::for_data_dir(data_dir).roots() {
+            let dir = normalize_slash_path(&root.to_string_lossy());
             if !resolved_dirs.contains(&dir) {
                 resolved_dirs.push(dir);
             }

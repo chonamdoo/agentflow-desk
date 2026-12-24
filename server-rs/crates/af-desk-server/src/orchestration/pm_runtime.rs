@@ -2830,7 +2830,7 @@ pub async fn start_pm_turn_mcp(
         }
     }
     .ok()?;
-    if provider == SupportedProvider::Claude {
+    if provider.skill_transport() == crate::providers::SkillTransport::StdioConfig {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;
         handle.write_claude_mcp_config(&dir).ok()?;
     }
@@ -2947,8 +2947,10 @@ impl RoleScopeExec {
         )?;
         let mut wrapped_cli = cli.clone();
         wrapped_cli.binary = self.af_bin.clone();
+        let prefix = args.len() - spawn.args.len();
         let mut wrapped_spawn = spawn.clone();
         wrapped_spawn.args = args;
+        wrapped_spawn.settings_at = spawn.settings_at.map(|at| at + prefix);
         Some((
             wrapped_cli,
             TurnTransport::OneShotCli {
@@ -3049,9 +3051,11 @@ mod tests {
         let transport = TurnTransport::OneShotCli {
             spawn: crate::providers::ProcessSpec {
                 input: Some("  task\n".to_string()),
-                args: vec!["-p".to_string()],
+                args: ["-p", "--settings", "{}"].map(str::to_string).to_vec(),
                 env: BTreeMap::new(),
                 env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: Some(2),
             },
             dialect: crate::providers::StreamDialect::ClaudeStreamJson,
             startup_timeout: crate::providers::StartupTimeout::Standard,
@@ -3064,6 +3068,10 @@ mod tests {
         };
         assert_eq!(wrapped_cli.binary, PathBuf::from("/bin/af"));
         assert_eq!(spawn.input.as_deref(), Some("  task\n"));
+        assert_eq!(
+            spawn.settings_at.map(|at| spawn.args[at].as_str()),
+            Some("{}")
+        );
     }
 
     #[test]

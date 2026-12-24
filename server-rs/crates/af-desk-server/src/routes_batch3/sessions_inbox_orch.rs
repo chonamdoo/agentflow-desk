@@ -530,7 +530,7 @@ fn session_turn_error_response(
 pub(super) fn agy_ro_conflict_err() -> DbError {
     DbError::Conflict {
         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+        message: crate::providers::agy_read_only_unavailable_message(),
     }
 }
 
@@ -816,7 +816,7 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
         SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
         SessionTurnDispatchError::CapabilityUnavailable => (
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
-            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            crate::providers::agy_read_only_unavailable_message(),
         ),
         SessionTurnDispatchError::Recall(recall_err) => {
             (recall_err.code.to_string(), recall_err.message)

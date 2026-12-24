@@ -1158,6 +1158,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                         ],
                         lessons: Vec::new(),
                         start_throttle: None,
+                        worker_refusal: None,
                         worker: None,
                     }),
                     Some(FactoryScorecard {
