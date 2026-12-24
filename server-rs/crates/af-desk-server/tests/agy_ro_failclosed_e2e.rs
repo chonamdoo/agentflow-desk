@@ -385,14 +385,20 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         assert_agy_ro_refused(status, &refused, "read-only attachment");
         assert!(!fx.root.join("data/chat-attachments/sessions").join(&legacy.id).exists());
         assert!(db.list_items(&legacy.id).unwrap().is_empty());
-        let (st, forked) = fx
-            .req(
-                Method::POST,
-                &format!("/api/sessions/{}/fork", legacy.id),
-                Some(json!({})),
-            )
-            .await;
-        assert_agy_ro_refused(st, &forked, &format!("legacy session fork {idx}"));
+        for fork_body in [json!({}), json!({ "autonomy": "not-a-level" })] {
+            let (st, forked) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/sessions/{}/fork", legacy.id),
+                    Some(fork_body.clone()),
+                )
+                .await;
+            assert_agy_ro_refused(
+                st,
+                &forked,
+                &format!("legacy session fork {idx} {fork_body}"),
+            );
+        }
         let (st, rec) = fx
             .req(
                 Method::POST,
