@@ -1026,6 +1026,14 @@ impl DeskDb {
                         message: format!("Session request {req_id} could not be settled"),
                     });
                 }
+                if row.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+                    crate::pm_swarm::work::apply_work_answer_on_conn(
+                        tx,
+                        sid,
+                        req_id,
+                        &canonical_response,
+                    )?;
+                }
 
                 if let Some((item_id, _, item_thread_id, item_turn_id, mut item_data)) =
                     linked_question_item

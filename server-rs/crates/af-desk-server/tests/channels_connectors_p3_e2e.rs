@@ -3745,6 +3745,7 @@ impl PhoneRig {
                 bot_id: said("botId"),
                 run_id: said("runId"),
                 policy_epoch: card["policyEpoch"].as_i64().expect("policyEpoch"),
+                estop_epoch: None,
                 payload_sha256: said("payloadSha256"),
                 effect_id: format!("eff_{}", said("approvalId")),
             })

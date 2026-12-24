@@ -285,7 +285,8 @@ impl TurnLauncher for AgyAdapter {
                 .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request.session_work_items_mcp.as_ref().is_some_and(|wi| {
-                    wi.is_report_only() || request.permission.allows_session_work_items_mcp()
+                    wi.allowed_when_read_only()
+                        || request.permission.allows_session_work_items_mcp()
                 }))
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
