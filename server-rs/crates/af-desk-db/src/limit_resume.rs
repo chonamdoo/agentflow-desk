@@ -545,14 +545,28 @@ mod tests {
         }
 
         fn chat(&self, provider: &str) -> String {
-            self.db
+            let id = self
+                .db
                 .create_session(
-                    &json!({ "provider": provider, "cwd": "/tmp" }),
+                    &json!({ "provider": KNOWN_PROVIDER_IDS[0], "cwd": "/tmp" }),
                     UsageInitiatorKind::Unknown,
                 )
                 .expect("create chat")
                 .0
-                .id
+                .id;
+            self.db
+                .with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE sessions SET provider = ?2 WHERE id = ?1",
+                        [id.as_str(), provider],
+                    )?)
+                })
+                .expect("store provider");
+            assert_eq!(
+                self.db.get_session(&id).expect("read chat").provider,
+                provider
+            );
+            id
         }
 
         fn send(&self, sid: &str) -> (String, String) {
