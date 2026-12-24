@@ -6612,10 +6612,12 @@ done
             }),
         };
         let spec = crate::providers::ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             login_guard: Default::default(),
+            settings_at: None,
         };
 
         let _ = run_agy_acp_turn(
@@ -6630,6 +6632,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: None,
                 clear_inherited_env: true,
                 auth_records: &AgyProvenanceUsageCache::default(),
