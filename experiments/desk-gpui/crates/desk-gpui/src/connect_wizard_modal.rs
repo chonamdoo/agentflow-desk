@@ -700,8 +700,7 @@ impl ConnectWizardModal {
             return;
         }
         if key == "tab" {
-            self.state.active_field =
-                signing::next_field(self.state.kind, self.state.active_field);
+            self.state.active_field = signing::next_field(self.state.kind, self.state.active_field);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
             return;
