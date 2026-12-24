@@ -7587,7 +7587,7 @@ function actDemo(el){
 function related(){dialog.close();change(0,catalog[focusId].link)}
 function brandReference(){
  const colors=[['딥 블루',afIdentity.blue],['민트',afIdentity.mint],['네이비',afIdentity.ink]]
- return '<section class="brand-reference" aria-label="브랜드 아이덴티티"><div class="brand-lockup"><img alt="두 에이전트가 맞물린 A 심벌" src="'+logoImage()+'" width="96" height="96"><div><strong>'+afIdentity.name+'</strong><span>'+afIdentity.message+'</span></div></div><div class="brand-palette">'+colors.map(([label,c])=>'<div><i style="background:'+c+'" aria-hidden="true"></i><div><b>'+label+'</b><code>'+c.toUpperCase()+'</code></div></div>').join('')+'</div></section>'
+ return '<section class="brand-reference" aria-label="브랜드 아이덴티티"><div class="brand-lockup"><img alt="Nara 아이콘" src="'+logoImage()+'" width="96" height="96"><div><strong>'+afIdentity.name+'</strong><span>'+afIdentity.message+'</span></div></div><div class="brand-palette">'+colors.map(([label,c])=>'<div><i style="background:'+c+'" aria-hidden="true"></i><div><b>'+label+'</b><code>'+c.toUpperCase()+'</code></div></div>').join('')+'</div></section>'
 }
 function tokens(){
  const info=['주요 동작과 선택에는 블루를, 완료와 연결에는 민트를 사용합니다. 아래 값은 선택한 테마에 맞춰 바뀝니다.','팝업과 떠 있는 패널에만 반투명 배경을 적용합니다. 버튼과 대화 본문은 불투명하게 유지합니다.','화면 제목과 본문, 보조 정보의 글자 크기와 행간입니다.','기본 간격은 4px이며 세밀한 조정에는 2px 단위를 사용합니다.','기기별 모서리 반경과 선 두께입니다.','아이콘, 아바타, 입력창과 조작 영역의 크기입니다.','상태 전환 시간, 투명도와 누름 효과입니다.']
