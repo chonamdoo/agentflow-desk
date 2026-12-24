@@ -1,4 +1,4 @@
-use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
+use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, DeskDb, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
 use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::with_sandboxed_artifact_headers;
+use crate::budget_alerts::{budget_periods_in, budget_storage_ids};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
@@ -361,9 +362,18 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, ctx)),
         };
         let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+        let asked = q
+            .get("tzOffsetMinutes")
+            .is_some_and(|raw| !raw.trim().is_empty());
         let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let mut report = db.usage_budgets_with_tz(Some(&data_dir), tz_offset)?;
+            let storage_ids = budget_storage_ids(db, &data_dir)?;
+            let mut report = if asked {
+                db.usage_budgets_with_tz(Some(&data_dir), tz_offset, &storage_ids)?
+            } else {
+                let periods = budget_periods_in(&data_dir, Utc::now())?;
+                db.usage_budgets_in(Some(&data_dir), &periods, &storage_ids)?
+            };
             if scope.is_restricted() {
                 let aliases = super::registry::Registry::aliases(db)?;
                 report.budgets.retain(|entry| {

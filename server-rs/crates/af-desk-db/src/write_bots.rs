@@ -10026,6 +10026,8 @@ fn load_duplicate_bot_chat_turn_on_conn(
     })))
 }
 
+type PendingActionRow = (String, String, String, String, i64, String, i64, i64);
+
 fn load_and_verify_pending_action_on_tx(
     tx: &rusqlite::Connection,
     approval_id: &str,
@@ -10033,7 +10035,7 @@ fn load_and_verify_pending_action_on_tx(
     expected_payload_sha256: &str,
     expected_policy_epoch: i64,
 ) -> Result<Option<(String, String)>, DbError> {
-    let row: Option<(String, String, String, String, i64, String, i64, i64)> = tx
+    let row: Option<PendingActionRow> = tx
         .query_row(
             "SELECT tool_name, args_json, action_class, payload_sha256, policy_epoch, \
                     target_kind, created_at, updated_at \

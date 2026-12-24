@@ -1576,6 +1576,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.memory.titlePlaceholder": "제목",
   "bots.memory.bodyPlaceholder": "내용",
   "bots.memory.pinned": "고정",
+  "bots.memory.origin": "출처: {provenance} · 상태: {status}",
   "bots.memory.conflict": "기억이 변경됐습니다. 다시 확인하세요.",
   "bots.memory.conflictReview": "최신 서버 버전(r{rev})을 확인한 뒤 덮어쓸 수 있습니다.",
   "bots.memory.conflictUseLatest": "최신 버전 확인 후 내 초안 유지",
