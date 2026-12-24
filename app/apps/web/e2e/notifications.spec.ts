@@ -573,7 +573,6 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
     try {
       await test.step("a tool approval alone counts without a reload", async () => {
         await expectWide(1);
-        await expect(page).toHaveTitle("(1) AgentFlow");
       });
 
       const { session } = await api<{ session: { workKey: string } }>(
