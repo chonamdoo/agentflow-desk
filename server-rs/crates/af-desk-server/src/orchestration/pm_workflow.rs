@@ -10,6 +10,7 @@ use crate::features::af_cli::compositions;
 
 const ROW_KIND: &str = "workflow";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
+const CHANGED_AFTER_APPROVAL: &str = "the workflow of this approved change was changed or removed, so it was not started; restore the file and retry, or to use the changed workflow: with two or more changes to redo the PM makes a new plan and the person approves it, and with one the person asks the PM again and the PM starts it with `start_session`";
 const NOT_SHOWN: &str = "이 화면이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 화면을 새로고침하거나 앱을 업데이트한 뒤 다시 승인해 주세요.";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Agent Flow kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
@@ -152,6 +153,20 @@ pub(super) async fn confirm_unchanged(
         .filter(|item| item["sha256"] == planned.sha256.as_str())
         .ok_or_else(|| PmToolError::new("composition_changed", CHANGED))?;
     check_item(data_dir, project, &item, &planned.selector, worker_provider).await
+}
+
+pub(super) fn without_checks(slice_ref: &str) -> String {
+    format!(
+        "slice `{slice_ref}` takes no `composition`: without checks it has no `af` run and is done in a work session, so a workflow cannot be used; remove `composition` from it"
+    )
+}
+
+pub(super) fn after_approval(error: PmToolError) -> PmToolError {
+    if error.code == "composition_changed" {
+        PmToolError::new(error.code, CHANGED_AFTER_APPROVAL)
+    } else {
+        error
+    }
 }
 
 pub(super) fn require_shown(slices: &[PmPlanSlice], shown: bool) -> Result<(), PmToolError> {

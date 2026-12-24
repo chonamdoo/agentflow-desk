@@ -333,6 +333,74 @@ pub async fn admit_queued_slice(
     })
 }
 
+async fn stored_planned_slice(
+    db: &Arc<DeskDb>,
+    slice: &PmSwarmSlice,
+) -> Result<PmPlanSlice, PmToolError> {
+    let invalid = || PmToolError::new("invalid_plan", "Stored plan does not match the slice");
+    let plan_id = slice.plan_id.clone().ok_or_else(invalid)?;
+    let lookup = plan_id.clone();
+    let plan = run_db(db, move |db| db.get_pm_plan(&lookup))
+        .await
+        .map_err(db_error)?
+        .filter(|plan| {
+            plan.project_id == slice.project_id
+                && Some(plan.plan_sha.as_str()) == slice.plan_sha.as_deref()
+        })
+        .ok_or_else(invalid)?;
+    let body: StoredPlanBody = serde_json::from_str(&plan.body_json).map_err(|_| invalid())?;
+    body.slices
+        .into_iter()
+        .find(|planned| {
+            slice_ref_for_plan(&plan_id, &slice.request_id) == Some(planned.slice_ref.as_str())
+        })
+        .ok_or_else(invalid)
+}
+
+async fn planned_composition(
+    db: &Arc<DeskDb>,
+    slice: &PmSwarmSlice,
+) -> Result<Option<PlanComposition>, PmToolError> {
+    if slice.plan_id.is_none() {
+        return Ok(None);
+    }
+    stored_planned_slice(db, slice)
+        .await
+        .map(|planned| planned.composition)
+}
+
+async fn confirm_composition(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    composition: Option<&PlanComposition>,
+    worker_provider: &str,
+) -> Result<(), PmToolError> {
+    let Some(composition) = composition else {
+        return Ok(());
+    };
+    let project = find_project(db, data_dir, project_id)
+        .await
+        .map_err(db_error)?;
+    pm_workflow::confirm_unchanged(data_dir, &project, composition, worker_provider).await
+}
+
+pub async fn confirm_queued_slice_workflow(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    slice: &PmSwarmSlice,
+) -> Result<(), PmToolError> {
+    let planned = planned_composition(db, slice).await?;
+    confirm_composition(
+        db,
+        data_dir,
+        &slice.project_id,
+        planned.as_ref(),
+        &slice.pinned_provider,
+    )
+    .await
+}
+
 fn deny_reason_text(reason: &GateDenyReason) -> String {
     match reason {
         GateDenyReason::GlobalHoldActive => "global hold is active".to_string(),
@@ -962,22 +1030,14 @@ impl DeskPmBackend {
     }
 
     async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
-        self.confirm_composition(planned.composition.as_ref(), &planned.provider)
-            .await
-    }
-
-    async fn confirm_composition(
-        &self,
-        composition: Option<&PlanComposition>,
-        worker_provider: &str,
-    ) -> Result<(), PmToolError> {
-        let Some(composition) = composition else {
-            return Ok(());
-        };
-        let project = find_project(&self.db, &self.data_dir, &self.project_id)
-            .await
-            .map_err(db_error)?;
-        pm_workflow::confirm_unchanged(&self.data_dir, &project, composition, worker_provider).await
+        confirm_composition(
+            &self.db,
+            &self.data_dir,
+            &self.project_id,
+            planned.composition.as_ref(),
+            &planned.provider,
+        )
+        .await
     }
 
     async fn read_board(&self, project_root: &Path) -> Result<BoardSnapshot, PmToolError> {
@@ -988,42 +1048,9 @@ impl DeskPmBackend {
         &self,
         slice: &PmSwarmSlice,
     ) -> Result<String, PmToolError> {
-        self.stored_planned_slice(slice)
+        stored_planned_slice(&self.db, slice)
             .await
             .map(|planned| planned.task)
-    }
-
-    async fn planned_composition(
-        &self,
-        slice: &PmSwarmSlice,
-    ) -> Result<Option<PlanComposition>, PmToolError> {
-        if slice.plan_id.is_none() {
-            return Ok(None);
-        }
-        self.stored_planned_slice(slice)
-            .await
-            .map(|planned| planned.composition)
-    }
-
-    async fn stored_planned_slice(&self, slice: &PmSwarmSlice) -> Result<PmPlanSlice, PmToolError> {
-        let invalid = || PmToolError::new("invalid_plan", "Stored plan does not match the slice");
-        let plan_id = slice.plan_id.clone().ok_or_else(invalid)?;
-        let lookup = plan_id.clone();
-        let plan = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
-            .await
-            .map_err(db_error)?
-            .filter(|plan| {
-                plan.project_id == slice.project_id
-                    && Some(plan.plan_sha.as_str()) == slice.plan_sha.as_deref()
-            })
-            .ok_or_else(invalid)?;
-        let body: StoredPlanBody = serde_json::from_str(&plan.body_json).map_err(|_| invalid())?;
-        body.slices
-            .into_iter()
-            .find(|planned| {
-                slice_ref_for_plan(&plan_id, &slice.request_id) == Some(planned.slice_ref.as_str())
-            })
-            .ok_or_else(invalid)
     }
 
     fn fleet_rows(&self) -> Vec<PmStatusRow> {
@@ -1596,6 +1623,12 @@ impl DeskPmBackend {
                 *path = path.trim().to_string();
             }
             if !slice.work.uses_checks() {
+                if matches!(chosen_workflows.get(&slice.slice_ref), Some(Some(_))) {
+                    return Err(PmToolError::new(
+                        "invalid_request",
+                        pm_workflow::without_checks(&slice.slice_ref),
+                    ));
+                }
                 if !slice.owned_paths.is_empty() || !slice.acceptance_command.trim().is_empty() {
                     return Err(PmToolError::new(
                         "invalid_request",
@@ -2248,7 +2281,9 @@ impl DeskPmBackend {
             .map_err(db_error)?;
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
-            self.confirm_workflow(planned).await?;
+            self.confirm_workflow(planned)
+                .await
+                .map_err(pm_workflow::after_approval)?;
             retried_source_slice_ids.insert(source.slice_id.clone());
             if let Some(run_id) = source.af_run_id.as_deref() {
                 extra_excluded_runs.insert(run_id.to_string());
@@ -2491,9 +2526,7 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
-        let composition = self.planned_composition(slice).await?;
-        self.dispatch_slice(slice, task, None, composition.as_ref())
-            .await
+        self.dispatch_slice(slice, task, None).await
     }
 
     pub(crate) async fn dispatch_work_run(
@@ -2502,8 +2535,7 @@ impl DeskPmBackend {
         task: &str,
         done_checks: Vec<String>,
     ) -> Result<PmSwarmSlice, PmToolError> {
-        self.dispatch_slice(slice, task, Some(done_checks), None)
-            .await
+        self.dispatch_slice(slice, task, Some(done_checks)).await
     }
 
     pub(crate) async fn admit_work_session(&self, slice: &PmSwarmSlice) -> Option<WorkSessionSlot> {
@@ -2531,7 +2563,6 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         task: &str,
         done_checks: Option<Vec<String>>,
-        composition: Option<&PlanComposition>,
     ) -> Result<PmSwarmSlice, PmToolError> {
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
@@ -2550,9 +2581,17 @@ impl DeskPmBackend {
                 return Err(PmToolError::new(code, message));
             }
         }
-        self.confirm_composition(composition, &slice.pinned_provider)
-            .await?;
-        let composition = composition.map(|c| c.selector.as_str());
+        let planned = planned_composition(&self.db, slice).await?;
+        confirm_composition(
+            &self.db,
+            &self.data_dir,
+            &slice.project_id,
+            planned.as_ref(),
+            &slice.pinned_provider,
+        )
+        .await
+        .map_err(pm_workflow::after_approval)?;
+        let composition = planned.as_ref().map(|chosen| chosen.selector.as_str());
         let id = slice.slice_id.clone();
         run_db(&self.db, move |db| match done_checks {
             Some(done_checks) => db.claim_pm_work_run(&id, &done_checks),

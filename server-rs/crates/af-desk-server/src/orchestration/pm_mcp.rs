@@ -1731,6 +1731,11 @@ impl PmShared {
                 ));
             }
             let work = PmWorkFields::from_args(slice)?;
+            if !work.uses_checks() && slice.contains_key("composition") {
+                return Err(PmToolError::invalid(pm_workflow::without_checks(
+                    &slice_ref,
+                )));
+            }
             let (owned_paths, acceptance_command) = if work.uses_checks() {
                 (
                     str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
