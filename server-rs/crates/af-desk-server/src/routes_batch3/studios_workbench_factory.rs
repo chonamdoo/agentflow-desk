@@ -1096,6 +1096,43 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
     (patch, lines.len())
 }
 
+fn with_file_header(path: &str, change: &str, patch: String) -> String {
+    let (mut offset, mut old_header, mut plain_header) = (0, None, None);
+    for line in patch
+        .split_inclusive('\n')
+        .take_while(|line| !line.starts_with("@@"))
+    {
+        if line.starts_with("diff --git ") {
+            return patch;
+        }
+        if line.starts_with("+++ ") {
+            plain_header = plain_header.or(old_header);
+        }
+        old_header = line.starts_with("--- ").then_some(offset);
+        offset += line.len();
+    }
+    let mut out = format!("diff --git a/{path} b/{path}\n");
+    if plain_header.is_none() {
+        let old = if change == "add" {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{path}")
+        };
+        let new = if change == "delete" {
+            "/dev/null".to_string()
+        } else {
+            format!("b/{path}")
+        };
+        out.push_str(&format!("--- {old}\n+++ {new}\n"));
+    }
+    let body = &patch[plain_header.unwrap_or(0)..];
+    if body.is_empty() {
+        out.pop();
+    }
+    out.push_str(body);
+    out
+}
+
 fn applied_diff_file(record: &Value) -> Option<Value> {
     if record["state"] != "applied" || record["patchTruncated"] == true {
         return None;
@@ -1140,7 +1177,7 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
         None => return None,
     };
     Some(json!({
-        "path": path, "change": change, "patch": patch,
+        "path": path, "change": change, "patch": with_file_header(path, change, patch),
         "additions": additions, "deletions": deletions, "binary": binary,
     }))
 }
@@ -2900,5 +2937,75 @@ mod workbench_subpath_tests {
         let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
         assert_eq!(capped.len(), 2);
         assert!(is_truncated);
+    }
+}
+
+#[cfg(test)]
+mod applied_diff_header_tests {
+    use super::applied_diff_file;
+    use serde_json::json;
+
+    #[test]
+    fn recorded_patches_are_served_as_exactly_one_file_diff() {
+        let hunk = "@@ -1 +1 @@\n-a\n+b\n";
+        let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank = format!("\n{git}");
+        let index = format!("Index: x\n===\n{git}");
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let blank_plain = format!("\n{plain}");
+        let mail_plain =
+            format!("From 0123 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{plain}");
+        let mut wrong = Vec::new();
+        for (action, path, patch, expected) in [
+            (
+                "edit",
+                "src/a.rs",
+                Some(hunk),
+                format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{hunk}"),
+            ),
+            (
+                "add",
+                "empty.txt",
+                None,
+                "diff --git a/empty.txt b/empty.txt\n--- /dev/null\n+++ b/empty.txt".to_string(),
+            ),
+            (
+                "delete",
+                "old.txt",
+                Some("@@ -1 +0,0 @@\n-a\n"),
+                "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+                    .to_string(),
+            ),
+            (
+                "rename",
+                "my dir/\"q\".txt",
+                Some(""),
+                "diff --git a/my dir/\"q\".txt b/my dir/\"q\".txt\n--- a/my dir/\"q\".txt\n+++ b/my dir/\"q\".txt"
+                    .to_string(),
+            ),
+            (
+                "edit",
+                "x.png",
+                Some("Binary files a/x.png and b/x.png differ\n"),
+                "diff --git a/x.png b/x.png\n--- a/x.png\n+++ b/x.png\nBinary files a/x.png and b/x.png differ\n"
+                    .to_string(),
+            ),
+            ("edit", "x", Some(git), git.to_string()),
+            ("edit", "x", Some(plain), git.to_string()),
+            ("edit", "x", Some(&blank), blank.clone()),
+            ("edit", "x", Some(&index), index.clone()),
+            ("edit", "x", Some(&blank_plain), git.to_string()),
+            ("edit", "x", Some(&mail_plain), git.to_string()),
+        ] {
+            let mut record = json!({"path": path, "action": action, "state": "applied"});
+            if let Some(patch) = patch {
+                record["patch"] = json!(patch);
+            }
+            let file = applied_diff_file(&record).expect("applied record");
+            if file["patch"] != expected {
+                wrong.push((patch.map(str::to_owned), file["patch"].clone()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
