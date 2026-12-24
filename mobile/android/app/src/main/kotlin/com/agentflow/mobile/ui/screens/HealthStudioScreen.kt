@@ -502,6 +502,7 @@ private fun LazyListScope.oncallReproTabItems(
             onUpdateTargetRef = onUpdateTargetRef,
             onUpdateAffectedRoute = onUpdateAffectedRoute,
             onSubmit = onSubmitReproPlan,
+            showFailure = showFailure,
         )
     }
 
@@ -873,6 +874,7 @@ private fun OncallReproDraftCard(
     onUpdateTargetRef: (String) -> Unit,
     onUpdateAffectedRoute: (String) -> Unit,
     onSubmit: () -> Unit,
+    showFailure: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -991,7 +993,7 @@ private fun OncallReproDraftCard(
             modifier = Modifier.fillMaxWidth().testTag("oncall-repro-log-input"),
         )
 
-        val inlineError = form.validationError ?: form.submitError
+        val inlineError = form.validationError ?: form.submitError.takeIf { showFailure }
         if (inlineError != null) {
             NoticeBox(
                 title = "입력 또는 요청을 확인해 주세요",

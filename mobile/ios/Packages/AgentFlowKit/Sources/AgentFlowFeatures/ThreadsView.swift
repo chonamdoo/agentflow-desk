@@ -2411,7 +2411,7 @@ public struct BotLiveRunView: View {
                                         Text(isBusy ? "처리 중…" : UserFacingCopy.approveLabel).frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                                    .disabled(!canResolve || isBusy)
+                                    .disabled(!canResolve || isBusy || expiredLink != nil)
                                     .accessibilityIdentifier("workflow-handoff-approve-\(run.workflowRunId)")
 
                                     Button {
@@ -2420,7 +2420,7 @@ public struct BotLiveRunView: View {
                                         Text(UserFacingCopy.denyLabel).frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(DangerButtonStyle())
-                                    .disabled(!canResolve || isBusy)
+                                    .disabled(!canResolve || isBusy || expiredLink != nil)
                                     .accessibilityIdentifier("workflow-handoff-deny-\(run.workflowRunId)")
                                 }
                             }

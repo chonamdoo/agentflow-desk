@@ -266,7 +266,7 @@ internal fun ConnectionBrowser(
             filter = newFilter
             tab = "탐색"
         }
-        SettingsLayerList(onCloseSettings, modifier, close) {
+        SettingsLayerList(onCloseSettings, modifier, close, onReconnectExpired = onReconnectExpired) {
             item {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s1u)) {
                     ScreenTitle(
@@ -296,7 +296,7 @@ internal fun ConnectionBrowser(
             modifier,
             onBack = { tab = "목록" },
             backLabel = "연결 · 채널",
-            onReconnectExpired = onReconnectExpired.takeIf { tab == "탐색" },
+            onReconnectExpired = onReconnectExpired,
             action = {
                 TextButton({ refresh++ }, Modifier.heightIn(min = AgentFlowComponentSize.controlMd)) {
                     ConnectionLabel("새로 고침")
@@ -317,6 +317,7 @@ internal fun ConnectionBrowser(
                     state = pairingsState,
                     onRetry = { pairingsRefresh++ },
                     onOpenDeviceQr = pair,
+                    showFailure = onReconnectExpired == null,
                 )
             } else if (tab == "승인 티켓") {
                 item { TicketPreview(example) { example = !example } }

@@ -348,7 +348,7 @@ fun EvidenceDetailScreen(
         }
         when (val detail = state.detail) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
-            is Loadable.Failed -> {
+            is Loadable.Failed -> if (onReconnectExpired == null) {
                 item { NoticeBox("작업 증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }

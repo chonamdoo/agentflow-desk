@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.model.NotificationEntryRoute
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 
 @Composable
@@ -41,6 +42,7 @@ fun NotificationsScreen(
     onOpenRoute: (NotificationEntryRoute) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val view = NotificationProjection.project(entries, filter, lastReadEpochMs)
@@ -56,9 +58,12 @@ fun NotificationsScreen(
                 },
             )
         }
+        if (onReconnectExpired != null) {
+            item(key = "connection-expired") { ConnectionExpiredLine(onReconnectExpired) }
+        }
         item { ScreenTitle("알림함") }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 알림이 나타납니다.") }
+            if (onReconnectExpired == null) item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 알림이 나타납니다.") }
             return@ScreenList
         }
         item {

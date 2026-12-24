@@ -14,6 +14,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -144,6 +145,36 @@ class ChannelPairingsUiTest {
 
         compose.onAllNodesWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertCountEquals(1)
         compose.onAllNodesWithText("설치 상태").assertCountEquals(0)
+    }
+
+    @Test
+    fun expiredPairingTabShowsOneLineInsteadOfARedCard() {
+        val fake = FakeWorkspace { Result.failure(UnauthorizedSessionException()) }
+        val vm = viewModelFor(fake)
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ConnectionBrowser(
+                        host = host("mac-1", "Mac Studio"),
+                        workspace = vm,
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        pair = {},
+                        devices = {},
+                        close = {},
+                        modifier = Modifier.fillMaxSize(),
+                        initialTab = "페어링",
+                        onReconnectExpired = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onAllNodesWithText("연결이 만료됐어요. 다시 연결해 주세요.").assertCountEquals(1)
+        compose.onAllNodesWithTag("channel-pairings-error").assertCountEquals(0)
+        compose.onAllNodesWithTag("channel-pairings-retry").assertCountEquals(0)
     }
 
     @Test

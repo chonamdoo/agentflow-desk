@@ -716,8 +716,8 @@ fun AgentFlowAppShell(
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
                             if (homeState.authExpired) ConnectionExpiredLine({ push(AppDestination.Pairing) })
-                            if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
-                            else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            if (realtimeConnected) TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                            else if (!homeState.authExpired) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
                         }
                     }
                 }
@@ -1097,6 +1097,7 @@ fun AgentFlowAppShell(
                         onRunRoutineNow = schedulesViewModel::runRoutineNow,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -1207,6 +1208,7 @@ fun AgentFlowAppShell(
                             }
                         },
                         onBack = ::pop,
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.GlobalHalt> {
@@ -1218,6 +1220,7 @@ fun AgentFlowAppShell(
                         onRequestBiometricRelease = haltViewModel::release,
                         onResetRelease = { haltViewModel.dispatchReset() },
                         onBack = ::pop,
+                        onReconnectExpired = reconnectExpired,
                     )
                 }
                 entry<AppDestination.Approval> { key ->

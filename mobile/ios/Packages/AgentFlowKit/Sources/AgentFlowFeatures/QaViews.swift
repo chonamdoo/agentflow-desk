@@ -65,6 +65,7 @@ public struct QaVerdictBadge: View {
 
 /// Mobile QA request list screen (`m-qa`).
 public struct QaRequestListView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let qa: QaStore
     private let connection: ConnectionStore
@@ -197,7 +198,7 @@ public struct QaRequestListView: View {
                                     qa.send(.discard(request))
                                 }
                                 .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .disabled(state.isSubmitting)
+                                .disabled(state.isSubmitting || expiredLink != nil)
                                 .accessibilityIdentifier("qa-discard-\(request.requestId)")
                             }
                         }

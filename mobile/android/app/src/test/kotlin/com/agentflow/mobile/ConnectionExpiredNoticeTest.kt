@@ -347,6 +347,42 @@ class ConnectionExpiredNoticeTest {
     }
 
     @Test
+    fun evidenceThatFailedToLoadWhileExpiredShowsOneLineAndNoRedCard() {
+        val target = EvidenceTarget(
+            runId = "run-1",
+            projectId = "proj-1",
+            title = "만료 변경",
+            cardState = CardState.NEEDS_YOU,
+            sessionId = null,
+            headSha = "abc1234",
+            actions = emptyList(),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                EvidenceDetailScreen(
+                    target = target,
+                    unlocked = true,
+                    state = EvidenceViewModel.State(detail = Loadable.Failed(SHORT), unlockedRunId = "run-1"),
+                    onUnlock = {},
+                    onSetMode = {},
+                    onAct = { _, _ -> },
+                    onLoadImage = {},
+                    onRetry = {},
+                    onBack = {},
+                    onReconnectExpired = if (expired) ({ reconnects++ }) else null,
+                )
+            }
+        }
+
+        assertOneNotice()
+        compose.onAllNodesWithText("작업 증거를 불러오지 못했습니다").assertCountEquals(0)
+        compose.onAllNodesWithText("다시 시도").assertCountEquals(0)
+
+        compose.runOnIdle { expired = false }
+        compose.onNodeWithText("작업 증거를 불러오지 못했습니다").assertIsDisplayed()
+    }
+
+    @Test
     fun evidenceActionCannotBePressedWhileExpired() {
         val action = AfActionRef(index = 0, op = "approve", label = "변경 승인", actionKey = "action-1")
         val target = EvidenceTarget(

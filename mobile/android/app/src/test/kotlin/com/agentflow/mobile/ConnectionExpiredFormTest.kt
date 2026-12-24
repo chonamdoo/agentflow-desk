@@ -130,12 +130,14 @@ class ConnectionExpiredFormTest {
                     onRunRoutineNow = { _, _ -> },
                     onOpenBot = {},
                     onBack = {},
+                    onReconnectExpired = {},
                 )
             }
         }
 
         compose.onNodeWithTag("schedules-quick-input").assertTextContains("매일 9시 점검")
-        compose.onNodeWithText(SHORT).assertExists()
+        compose.onAllNodesWithText(SHORT).assertCountEquals(1)
+        compose.onNodeWithText("다시 연결").assertExists()
         assertNothingClaimsTheTextWasErased()
     }
 
@@ -204,13 +206,15 @@ class ConnectionExpiredFormTest {
                     onSubmitReproPlan = {},
                     onOpenPairing = {},
                     onBack = {},
+                    onReconnectExpired = {},
                 )
             }
         }
 
         compose.onNodeWithText("봇 응답 503").assertExists()
         compose.onNodeWithText("응답이 503으로 실패해요").assertExists()
-        compose.onNodeWithText(SHORT).assertExists()
+        compose.onAllNodesWithText(SHORT).assertCountEquals(1)
+        compose.onNodeWithTag("oncall-repro-form-error").assertDoesNotExist()
         assertNothingClaimsTheTextWasErased()
     }
 }

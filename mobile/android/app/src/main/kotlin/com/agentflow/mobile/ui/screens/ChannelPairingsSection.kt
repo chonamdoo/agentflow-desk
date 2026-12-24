@@ -113,6 +113,7 @@ internal fun LazyListScope.channelPairingsItems(
     state: ChannelPairingsLoadState,
     onRetry: () -> Unit,
     onOpenDeviceQr: () -> Unit,
+    showFailure: Boolean = true,
 ) {
     item(key = "channel-pairings-header") {
         ScreenTitle(
@@ -140,7 +141,7 @@ internal fun LazyListScope.channelPairingsItems(
                 }
             }
         }
-        is ChannelPairingsLoadState.Error -> {
+        is ChannelPairingsLoadState.Error -> if (showFailure) {
             item(key = "channel-pairings-error") {
                 NoticeBox(
                     title = "채널 페어링 상태를 불러오지 못했습니다",

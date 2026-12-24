@@ -1441,9 +1441,10 @@ public struct RoomDetailView: View {
                     HStack(spacing: AgentFlowSpace.u3) {
                         if !record.damaged && !record.confirmed && canMutate {
                             Button("같은 요청 다시 보내기") { store.send(.retryDelivery(record)) }
+                                .disabled(expiredLink != nil)
                                 .accessibilityIdentifier("room-send-retry")
                         }
-                        if isOfflineError {
+                        if isOfflineError && expiredLink == nil {
                             Button("다시 연결") { store.send(.refresh) }
                                 .foregroundStyle(palette.accent)
                                 .frame(minHeight: 44)

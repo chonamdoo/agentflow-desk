@@ -587,6 +587,7 @@ private struct WorkspaceConversationResults: View {
 }
 
 public struct EvidenceDetailView: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     private let evidence: EvidenceStore
     private let card: BoardCard
@@ -894,6 +895,7 @@ public struct EvidenceDetailView: View {
             ) {
                 evidence.send(.perform(action))
             }
+            .disabled(expiredLink != nil)
         }
         if !item.actions.isEmpty {
             Text("서버에 등록된 작업 명령을 실행하고 결과를 확인합니다.")

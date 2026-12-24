@@ -35,9 +35,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.ConnectionExpiredNotice
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 
 @Composable
@@ -50,14 +52,18 @@ fun GlobalHaltScreen(
     onResetRelease: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val active = state.estop.active
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "뒤로") }
+        if (onReconnectExpired != null) {
+            item(key = "connection-expired") { ConnectionExpiredLine(onReconnectExpired) }
+        }
         item { ScreenTitle(if (active) "전체 정지 중" else "전체 정지") }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 멈춤 상태를 보내고 확인할 수 있습니다.") }
+            if (onReconnectExpired == null) item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 멈춤 상태를 보내고 확인할 수 있습니다.") }
             return@ScreenList
         }
         if (active) {
@@ -138,7 +144,8 @@ fun GlobalHaltScreen(
                 KeyValueRow("상태", if (active) "전체 정지" else "정상")
             }
         }
-        state.errorMessage?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
+        state.errorMessage?.takeUnless { onReconnectExpired != null && it == ConnectionExpiredNotice.MESSAGE_KO }
+            ?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
         if (!active) {
             item {
                 Text(

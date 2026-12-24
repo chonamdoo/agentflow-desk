@@ -62,6 +62,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.ConnectionExpiredLine
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.viewmodel.SchedulesUiState
@@ -96,6 +97,7 @@ fun SchedulesScreen(
     onOpenBot: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onReconnectExpired: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val canManage = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
@@ -126,6 +128,9 @@ fun SchedulesScreen(
                 },
             )
         }
+        if (onReconnectExpired != null) {
+            item(key = "connection-expired") { ConnectionExpiredLine(onReconnectExpired) }
+        }
         item(key = "title", contentType = "title") {
             val activeCount = state.routines.count { !it.paused }
             ScreenTitle(
@@ -142,7 +147,7 @@ fun SchedulesScreen(
                 )
             }
         }
-        if (state.errorMessage != null) {
+        if (state.errorMessage != null && onReconnectExpired == null) {
             item(key = "error", contentType = "notice") {
                 NoticeBox(
                     title = "스케줄을 불러오지 못했습니다",

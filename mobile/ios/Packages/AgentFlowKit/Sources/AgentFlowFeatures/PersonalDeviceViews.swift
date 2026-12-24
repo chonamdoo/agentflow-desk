@@ -369,6 +369,7 @@ private struct PersonalConnectionsSectionView: View, Equatable {
 }
 
 private struct PersonalQueriesSectionView: View, Equatable {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     let slice: PersonalDeviceQueriesSlice
     let onRequestCalendarAccess: () -> Void
@@ -483,14 +484,14 @@ private struct PersonalQueriesSectionView: View, Equatable {
                 onPrepareCalendar(request)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(slice.isSubmitting || !slice.calendarAuth.canReadBusyIntervals)
+            .disabled(slice.isSubmitting || !slice.calendarAuth.canReadBusyIntervals || expiredLink != nil)
             .frame(minHeight: 44)
         case .contactSelected:
             Button("연락처 1명 선택") {
                 onSelectContact(request)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(slice.isSubmitting)
+            .disabled(slice.isSubmitting || expiredLink != nil)
             .frame(minHeight: 44)
         }
     }
@@ -500,12 +501,13 @@ private struct PersonalQueriesSectionView: View, Equatable {
             onDenyQuery(request)
         }
         .buttonStyle(.bordered)
-        .disabled(slice.isSubmitting)
+        .disabled(slice.isSubmitting || expiredLink != nil)
         .frame(minHeight: 44)
     }
 }
 
 private struct PersonalActionsSectionView: View, Equatable {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     let slice: PersonalActionsSlice
     let onReviewAction: (PersonalActionRecord) -> Void
@@ -572,7 +574,7 @@ private struct PersonalActionsSectionView: View, Equatable {
                                 onReviewAction(action)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(slice.busyActionId == action.actionId)
+                            .disabled(slice.busyActionId == action.actionId || expiredLink != nil)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-review-\(action.actionId)")
                         } else if slice.canExecute && action.needsReconcile {
@@ -580,7 +582,7 @@ private struct PersonalActionsSectionView: View, Equatable {
                                 onReviewAction(action)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(slice.busyActionId == action.actionId)
+                            .disabled(slice.busyActionId == action.actionId || expiredLink != nil)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-reconcile-\(action.actionId)")
                         } else if slice.canExecute {
@@ -641,6 +643,7 @@ private struct PersonalWebHandoffSectionView: View, Equatable {
 }
 
 public struct PersonalConsentPreviewSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     let preview: PersonalConsentPreview
     let isSubmitting: Bool
@@ -698,11 +701,11 @@ public struct PersonalConsentPreviewSheet: View {
                         Button(isSubmitting ? "전달 중..." : "최소 범위 공유 승인", action: onConfirm)
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(isSubmitting)
+                            .disabled(isSubmitting || expiredLink != nil)
                         Button("요청 거절", role: .destructive, action: onDeny)
                             .buttonStyle(.bordered)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(isSubmitting)
+                            .disabled(isSubmitting || expiredLink != nil)
                     }
                 }
                 .padding(AgentFlowSpace.u4)
@@ -719,6 +722,7 @@ public struct PersonalConsentPreviewSheet: View {
 }
 
 private struct PersonalActionReviewSheet: View {
+    @Environment(\.expiredLink) private var expiredLink
     @Environment(\.colorScheme) private var colorScheme
     let action: PersonalActionRecord
     let canApprove: Bool
@@ -804,7 +808,7 @@ private struct PersonalActionReviewSheet: View {
                         Button(isBusy ? "실행 중..." : "외부 작업 실행", action: onExecute)
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(isBusy || isLoadingDetail)
+                            .disabled(isBusy || isLoadingDetail || expiredLink != nil)
                             .accessibilityIdentifier("personal-action-execute-button")
                     } else if canReconcile {
                         InlineNotice(
@@ -818,7 +822,7 @@ private struct PersonalActionReviewSheet: View {
                         Button(isBusy ? "확인 중..." : "실행 결과 확인", action: onReconcile)
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(isBusy)
+                            .disabled(isBusy || expiredLink != nil)
                             .accessibilityIdentifier("personal-action-reconcile-button")
                     } else if canApprove && action.state.isActionable && action.approvedAtMs == nil {
                         TextField("거절 사유 (선택)", text: $rejectionReason)
@@ -827,11 +831,11 @@ private struct PersonalActionReviewSheet: View {
                             Button(isBusy ? "확인 중..." : "생체 확인 후 승인", action: onApprove)
                                 .buttonStyle(.borderedProminent)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .disabled(isBusy || isLoadingDetail || action.previewSummaryLines.isEmpty)
+                                .disabled(isBusy || isLoadingDetail || action.previewSummaryLines.isEmpty || expiredLink != nil)
                             Button("거절", role: .destructive, action: onReject)
                                 .buttonStyle(.bordered)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .disabled(isBusy)
+                                .disabled(isBusy || expiredLink != nil)
                         }
                     }
 
