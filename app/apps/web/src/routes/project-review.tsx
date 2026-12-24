@@ -16,7 +16,7 @@ import {
   RefreshCw,
   Settings2,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useNow } from "@/components/factory-view/hooks";
 import {
   type Candidate,
@@ -294,7 +294,10 @@ export function ProjectReviewPage({ projectId }: { projectId: string }) {
   const account = useConnectionStore((s) => s.accountScope);
   const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
   const epoch = useComposerDraftAuthEpoch();
-  const scope = JSON.stringify([host, account, epoch, projectId]);
+  const scope = useMemo(
+    () => JSON.stringify([host, account, epoch, projectId]),
+    [host, account, epoch, projectId],
+  );
   if (unauthorized)
     return (
       <p role="status" className="p-4">

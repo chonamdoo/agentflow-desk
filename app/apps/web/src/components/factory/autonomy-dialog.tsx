@@ -229,7 +229,7 @@ export function AutonomyModeButton({ project }: { project: Project }) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="flex shrink-0 items-center gap-1 rounded-full border border-border px-1.5 py-px hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-3"
+        className="flex shrink-0 items-center gap-1 rounded-full border border-border px-1.5 py-0 hover:border-primary/40 hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-3"
         aria-label={t("project.autonomyMode", { mode })}
         data-testid="autonomy-mode-button"
       >

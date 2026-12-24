@@ -21,9 +21,12 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::github_gh::GhCli;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
 use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
+
+mod published_work;
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -306,11 +309,19 @@ impl SessionWorktreeCleanup {
         self,
         session_lease: Option<OwnedMutexGuard<()>>,
     ) -> JoinHandle<SessionWorktreeCleanupResult> {
+        self.begin_with_github(session_lease, GhCli::new())
+    }
+
+    pub fn begin_with_github(
+        self,
+        session_lease: Option<OwnedMutexGuard<()>>,
+        github: GhCli,
+    ) -> JoinHandle<SessionWorktreeCleanupResult> {
         let work = tokio::spawn(async move {
             let _session_lease = session_lease;
             let db = Arc::clone(&self.db);
             let realtime = self.realtime.clone();
-            let result = self.run().await;
+            let result = self.run(&github).await;
             if let Some(realtime) = realtime {
                 sync_db_events_and_notify(&db, &realtime).await;
             }
@@ -319,7 +330,7 @@ impl SessionWorktreeCleanup {
         tokio::spawn(wait_for_detached(work))
     }
 
-    async fn run(self) -> SessionWorktreeCleanupResult {
+    async fn run(self, github: &GhCli) -> SessionWorktreeCleanupResult {
         let is_manual = matches!(self.intent, SessionCleanupIntent::Manual { .. });
         if !is_manual {
             let sid_origin = self.session_id.clone();
@@ -530,7 +541,15 @@ impl SessionWorktreeCleanup {
         };
         let _fence = self.retirement.fence();
         let claim = Arc::new(claim);
-        let outcome = remove_claimed_worktree(&self.db, &claim, self.retirement.verify())
+        let verification = self.retirement.verify();
+        let checked = async {
+            let verified = verification.await?;
+            if !is_manual {
+                published_work::ensure_published(&self.db, &claim, original.path(), github).await?;
+            }
+            Ok::<_, WorktreeRemovalOutcome>(verified)
+        };
+        let outcome = remove_claimed_worktree(&self.db, &claim, checked)
             .await
             .unwrap_or_else(|kept| kept);
         match record_cleanup(

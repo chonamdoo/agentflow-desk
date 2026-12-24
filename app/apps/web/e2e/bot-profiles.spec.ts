@@ -1,5 +1,6 @@
 import { expect, type Locator, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { startProxiedServer } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
 async function expectPresetImage(container: Locator, index: number, theme: "light" | "dark") {
@@ -143,7 +144,7 @@ test("all 16 bot presets persist across real server reads, theme changes and com
 });
 
 test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, info) => {
-  const s = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+  const s = await startProxiedServer({ pinPath: true, env: withClaudeDiscovery });
   try {
     const req = async (method: string, path: string, data?: object) => {
       const r = await page.request.fetch(`${s.url}/api/${path}`, {
@@ -231,15 +232,13 @@ test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, in
     expect(await current()).toBe(seed);
     await edit.click();
     await options.nth(0).click();
-    await page.route("**/api/bots/profile", (r) =>
-      r.request().method() === "PATCH"
-        ? r.fulfill({ status: 503, json: { error: "Unavailable" } })
-        : r.continue(),
+    const allowSave = s.onPageRequest("/api/bots/profile", ({ method }) =>
+      method === "PATCH" ? { status: 503, json: { error: "Unavailable" } } : undefined,
     );
     await apply.click();
     await expect(modal.getByRole("alert")).toBeVisible();
     expect(await current()).toBe(seed);
-    await page.unroute("**/api/bots/profile");
+    allowSave();
     await apply.click();
     await expect(modal).toHaveCount(0);
     await expect(
