@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs;
 use std::path::Path;
 
@@ -102,6 +104,15 @@ pub fn evaluate_universal_rule_on_tree(
     repo_excludes: &[String],
     root: &Path,
 ) -> Vec<ArchViolation> {
+    evaluate_universal_rule_on_tree_cached(rule, repo_excludes, root, &mut BTreeMap::new())
+}
+
+pub(crate) fn evaluate_universal_rule_on_tree_cached(
+    rule: &RuleConfig,
+    repo_excludes: &[String],
+    root: &Path,
+    line_cache: &mut BTreeMap<String, Vec<String>>,
+) -> Vec<ArchViolation> {
     let files = collect_repo_files(root, repo_excludes, &rule.exclude_globs);
     let mut violations = Vec::new();
     for rel_path in files {
@@ -138,10 +149,16 @@ pub fn evaluate_universal_rule_on_tree(
                 });
             }
             RuleKind::DiffTokenRatchet => {
-                let Ok(content) = fs::read_to_string(root.join(&rel_path)) else {
-                    continue;
+                let lines = match line_cache.entry(rel_path.clone()) {
+                    Entry::Occupied(hit) => hit.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let Ok(content) = fs::read_to_string(root.join(&rel_path)) else {
+                            continue;
+                        };
+                        slot.insert(searchable_lines(&rel_path, &content))
+                    }
                 };
-                evaluate_token_scan_full_file(rule, &rel_path, &content, &mut violations);
+                evaluate_token_scan_lines(rule, &rel_path, lines, &mut violations);
             }
             RuleKind::GraphAdapter | RuleKind::CheckAdapter => {}
         }
@@ -302,55 +319,44 @@ fn evaluate_diff_token_ratchet_file(
     }
 }
 
-fn evaluate_token_scan_full_file(
+fn searchable_lines(rel_path: &str, content: &str) -> Vec<String> {
+    match Language::from_path(rel_path) {
+        Some(language) => lex_source(language, content)
+            .line_views
+            .into_iter()
+            .map(|view| view.code_no_strings)
+            .collect(),
+        None => content.lines().map(str::to_string).collect(),
+    }
+}
+
+fn evaluate_token_scan_lines(
     rule: &RuleConfig,
     rel_path: &str,
-    content: &str,
+    lines: &[String],
     violations: &mut Vec<ArchViolation>,
 ) {
-    let lexed = Language::from_path(rel_path).map(|l| lex_source(l, content));
     for token in &rule.tokens {
         if token.is_empty() {
             continue;
         }
-        if let Some(ref lx) = lexed {
-            for lv in &lx.line_views {
-                if lv.code_no_strings.contains(token.as_str()) {
-                    violations.push(ArchViolation {
-                        rule_id: rule.id.clone(),
-                        mode: rule.mode,
-                        path: rel_path.to_string(),
-                        line: lv.line_no,
-                        fingerprint: deterministic_violation_fingerprint(
-                            &rule.id,
-                            rel_path,
-                            &format!("token:{token}:{}", lv.line_no),
-                        ),
-                        message: format!("forbidden token '{token}' found"),
-                        baselined: false,
-                        related_paths: Vec::new(),
-                    });
-                }
-            }
-        } else {
-            for (idx, line) in content.lines().enumerate() {
-                if line.contains(token.as_str()) {
-                    let line_no = idx + 1;
-                    violations.push(ArchViolation {
-                        rule_id: rule.id.clone(),
-                        mode: rule.mode,
-                        path: rel_path.to_string(),
-                        line: line_no,
-                        fingerprint: deterministic_violation_fingerprint(
-                            &rule.id,
-                            rel_path,
-                            &format!("token:{token}:{line_no}"),
-                        ),
-                        message: format!("forbidden token '{token}' found"),
-                        baselined: false,
-                        related_paths: Vec::new(),
-                    });
-                }
+        for (idx, line) in lines.iter().enumerate() {
+            if line.contains(token.as_str()) {
+                let line_no = idx + 1;
+                violations.push(ArchViolation {
+                    rule_id: rule.id.clone(),
+                    mode: rule.mode,
+                    path: rel_path.to_string(),
+                    line: line_no,
+                    fingerprint: deterministic_violation_fingerprint(
+                        &rule.id,
+                        rel_path,
+                        &format!("token:{token}:{line_no}"),
+                    ),
+                    message: format!("forbidden token '{token}' found"),
+                    baselined: false,
+                    related_paths: Vec::new(),
+                });
             }
         }
     }

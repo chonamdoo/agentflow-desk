@@ -41,6 +41,7 @@ const claudeCheck = (overrides: Partial<SetupCheck>): SetupCheck =>
   }) as SetupCheck;
 
 vi.mock("@/lib/api", () => ({
+  isMockMode: false,
   useClient: () => ({
     sendMessage: live.sent,
     loginCommand: live.loginCommand,
@@ -77,6 +78,7 @@ vi.mock("@/lib/queries", () => ({
     return { data: { checks: [live.check] } };
   },
   useRecheckSetup: () => ({ mutate: live.recheck }),
+  useSnapshotData: (_select: unknown, fallback: unknown) => fallback,
 }));
 
 const errorItem = (code: string, retryable: boolean): ItemOf<"error"> =>

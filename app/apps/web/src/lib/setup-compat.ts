@@ -18,10 +18,6 @@ export interface SetupCompleteResponse {
   };
 }
 
-export const SUBSCRIPTION_CLI_IDS = ["claude", "codex", "agy"] as const;
-
-const AGENT_PROVIDER_IDS = new Set<string>(["claude", "codex", "agy", "opencode", "cursor"]);
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -45,11 +41,6 @@ export function isNeutralSetupCheck(
   check: Pick<SetupCheck, "state" | "installed"> | null | undefined,
 ): boolean {
   return Boolean(check && check.state === "unknown" && check.installed);
-}
-
-function isProviderReadyCheck(check: SetupCheck): boolean {
-  if (!AGENT_PROVIDER_IDS.has(check.id)) return false;
-  return check.state === "ok" || isNeutralSetupCheck(check);
 }
 
 function normalizeCheckEntry(raw: unknown): unknown {
@@ -89,22 +80,13 @@ export function parseSetupStatus(raw: unknown): SetupStatus {
   const checkedAt =
     raw.checkedAt === undefined ? new Date().toISOString() : normalizeIsoTimestamp(raw.checkedAt);
 
-  const parsed = SetupStatus.parse({
+  return SetupStatus.parse({
     checkedAt,
     setupCompleted,
     ready: typeof raw.ready === "boolean" ? raw.ready : false,
     checks: normalizedChecks,
     warnings,
   });
-
-  if (typeof raw.ready === "boolean") {
-    return parsed;
-  }
-
-  return {
-    ...parsed,
-    ready: parsed.checks.some(isProviderReadyCheck),
-  };
 }
 
 export function parseLoginCommandResponse(raw: unknown): LoginCommandResponse {

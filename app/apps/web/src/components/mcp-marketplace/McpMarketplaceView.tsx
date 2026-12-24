@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useProviderChoices } from "@/lib/provider-choices";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 import {
   evaluateMcpInstallState,
@@ -147,6 +148,7 @@ export function McpMarketplaceView({
   onManageChannels,
 }: McpMarketplaceViewProps) {
   const client = useClient();
+  const providerChoices = useProviderChoices(MCP_PROVIDER_LABELS);
   const queryClient = useQueryClient();
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
   const [search, setSearch] = useState("");
@@ -468,7 +470,7 @@ export function McpMarketplaceView({
                       <span data-testid={`mcp-install-providers-${install.installId}`}>
                         제공자:{" "}
                         {install.targetProviders.length > 0
-                          ? install.targetProviders.map((p) => MCP_PROVIDER_LABELS[p]).join(" · ")
+                          ? install.targetProviders.map(providerChoices.label).join(" · ")
                           : "없음"}
                       </span>
                     </div>
