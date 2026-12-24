@@ -59,7 +59,7 @@ const screens = async ([device, light]) => {
         const target = action.match(/^(?:go|view):(\w+)$/) || action.match(/^sheet:n_(\w+)$/);
         if (target && target[1] !== "chat" && !X[target[1]]) bad.push(`${where} 없는 화면 ${action}`);
       }
-      const top = frame.querySelector("[role=dialog]") || frame;
+      const top = frame.querySelector("[role=alertdialog]") || frame.querySelector("[role=dialog]") || frame;
       if (top.querySelectorAll(".b.p").length > 1) bad.push(`${where} 강조 버튼 둘 이상`);
       for (const e of top.querySelectorAll(".note0 .b, .acts .b")) {
         const range = document.createRange();
@@ -109,12 +109,21 @@ const screens = async ([device, light]) => {
         const [before, name] = [look(), e.textContent.trim() || e.getAttribute("aria-label")];
         e.click();
         if (look() === before) bad.push(`${where} 눌러도 그대로 ${name} ${e.dataset.a}`);
+        for (const next of document.querySelectorAll(".f [data-a]")) if (!HD[next.dataset.a.split(":")[0]]) bad.push(`${where} ${name} 뒤에 동작 없음 ${next.dataset.a}`);
+        const alert = document.querySelector(".f [role=alertdialog]");
+        if (alert && !alert.querySelector(".b.p")) bad.push(`${where} ${name} 알럿에 강조 버튼 없음`);
       }
     };
     if (!l) {
       for (const id of Object.keys(X)) press(id, () => { start(); HD.view(id); });
       SIT.forEach((x, n) => press(x.t, () => { HD.sxgo(n); S.dev = d; }));
     }
+    if (ph()) for (const id of Object.keys(PL)) for (const rule of PL[id]) if (!LKH.has(`${id} ${rule}`)) bad.push(`휴대폰 잠금 규칙이 걸리는 곳 없음 ${id} ${rule}`);
+    for (const row of FMAP) if (typeof row[3] === "string" && (row[3][0] === "=" ? !SIT.some(x => x.t === row[3].slice(1)) : !X[row[3]])) bad.push(`기능 찾기의 없는 화면 ${row[0]} ${row[3]}`);
+    start(); HD.view("x_side"); HD.btw(); HD.btw(); S.dev = d; draw();
+    if (sdc().L.length !== (on("side") ? 2 : 1)) bad.push("빈 사이드 챗이 거듭 생김");
+    HD.sdo(0); draw();
+    if (!document.querySelector(".sdc").textContent.includes("저장 실패를 막는 다른 방법")) bad.push("앞의 사이드 챗으로 돌아가지 못함");
     start(); HD.halt(1); HD.halt(1);
     if (!S.halt) bad.push("모두 멈추기를 두 번 누르면 다시 켜짐");
     start(); S.tab = "gal"; draw();

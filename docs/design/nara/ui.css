@@ -155,3 +155,5 @@ button:focus-visible,summary:focus-visible{outline:2px solid var(--blue,#7db4ff)
 .phone .acts .b:only-child{flex:none;min-width:96px}.phone .sheet .acts .b.p:only-child{flex:1}
 .f input:disabled,.f textarea:disabled{opacity:1;color:var(--fg4);cursor:default}
 .rw .ld b,.ld b{display:grid;overflow:visible;line-height:1}.ask .pv{margin-top:8px}.sheet .rw+.pcn,.sheet .ss+.pcn,.sheet .rws+.pcn{margin-top:12px}
+.pgx>.qac,.pgx>.a-p,.pgx>.cal0{padding-inline:8px}
+.pgx .ss>.rws,.dock .ss>:is(.rws,.fct),.pgx .ss>.run{padding-inline:8px}
