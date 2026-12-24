@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use af_protocol::image_engines::ImageEngine;
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -102,7 +103,7 @@ fn is_valid_read_aloud_content(raw: &str) -> bool {
 }
 
 fn is_valid_image_engine(raw: &str) -> bool {
-    matches!(raw, "auto" | "codex" | "gemini" | "openai" | "none")
+    matches!(raw, "auto" | "none") || ImageEngine::from_id(raw).is_some()
 }
 
 fn is_valid_image_quality(raw: &str) -> bool {
