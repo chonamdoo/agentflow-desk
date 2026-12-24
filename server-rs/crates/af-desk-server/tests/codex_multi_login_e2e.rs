@@ -319,6 +319,7 @@ case "${{1:-}}" in
       *POST_RESTART_BETA*) TAG="POST_RESTART_BETA" ;;
       *LONG_TASK_B*) TAG="LONG_TASK_B" ;;
     esac
+    printf '%s\n' "$@" > "$HOME_DIR/turn_argv"
     printf '%s|api=%s|acct=%s|tag=%s\n' "$HOME_DIR" "$API_STATE" "$ACCT_TAG" "$TAG" >> "{exec_log}"
     printf '{{"type":"thread.started","thread_id":"th-%s"}}\n' "$ACCT_TAG"
     printf '{{"type":"item.completed","item":{{"id":"msg-1","type":"agent_message","text":"reply-from-%s-api-%s"}}}}\n' "$ACCT_TAG" "$API_STATE"
@@ -594,6 +595,26 @@ async fn codex_multi_login_full_lifecycle_a_b_restart_and_concurrent_execution()
             && l.contains("TASK_FOR_BETA")),
         "{exec_records}"
     );
+    let vault = fs::canonicalize(root.join("data"))
+        .expect("canonical data")
+        .join("vault");
+    for (own, other) in [
+        (&expected_a_dir, &expected_b_dir),
+        (&expected_b_dir, &expected_a_dir),
+    ] {
+        let argv = fs::read_to_string(own.join("turn_argv")).expect("turn argv");
+        let own = fs::canonicalize(own).expect("canonical own");
+        let other = fs::canonicalize(other).expect("canonical other");
+        let profiles = own.parent().expect("profiles");
+        for rule in [
+            format!("\"{}\"=\"deny\"", vault.display()),
+            format!("\"{}\"=\"deny\"", profiles.display()),
+            format!("\"{}\"=\"read\"", own.display()),
+        ] {
+            assert!(argv.contains(&rule), "{rule}: {argv}");
+        }
+        assert!(!argv.contains(&other.display().to_string()), "{argv}");
+    }
 
     seed_profile_login(
         &root.join("home/.codex"),

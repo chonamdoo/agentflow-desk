@@ -15,6 +15,7 @@ pub mod derived_sessions;
 mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod mobile_push_events;
 mod outbound_delivery;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;

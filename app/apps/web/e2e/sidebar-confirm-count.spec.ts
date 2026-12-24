@@ -60,6 +60,9 @@ test("every shell shows the same waiting count", async ({ page }) => {
 
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByTestId("mobile-tab-inbox-count")).toHaveText("2");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/inbox`);
+    await expect(page.getByText(/^2(개 확인 대기 중| waiting on you)$/)).toBeVisible();
   } finally {
     await server.stop();
   }
