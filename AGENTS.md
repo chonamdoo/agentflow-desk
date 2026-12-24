@@ -12,10 +12,10 @@
    - `CONTRACTS.md`와 어긋나면 멈추고 묻는다. 주석·린트 억제·스킵·비밀 파일·TS 이중 코어·경쟁 제품명 금지는 아래 기계 강제 린트가 차단한다.
 4. **멈추고 묻는 조건 (`IMPLEMENTER-GUIDE §5`)**: 하려던 것, 막는 것(명령·출력), 선택지와 각각의 영향을 함께 적는다.
 5. **중단 절차 변경**: 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`로 반례 0건을 확인한다.
-6. **리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 모든 리뷰 루프는 최대 3라운드(초기 1 + 재리뷰 2)로 제한하며, 3라운드 미수렴 시 패치를 멈추고 **step back and reconsider the approach**로 사람에게 에스컬레이션한다.
+6. **리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 모든 리뷰 루프는 최대 3라운드(초기 1 + 재리뷰 2)로 제한하며(예외는 `REVIEW.md` §11 하나), 3라운드 미수렴 시 패치를 멈추고 **step back and reconsider the approach**로 사람에게 에스컬레이션한다.
 7. **삭제 전제 하네스 (`ADR-0002 §2.3`)**: 영구 코어(Class A)와 삭제 가능 보완(Class B)을 분리해 단일 경계로 격리하고 Unship 조건을 ADR에 남긴다.
 8. **추론 금지 · 대안 비교**: 확인한 `파일:라인`·커밋·실측 출력만 사실로 쓰고 미확인 항목은 `[미확인]`으로 분리하며, 대안은 영향 범위·장단점·근거와 함께 비교한다.
-9. **듀얼 병렬 리뷰 & 정리**: Class A 코어·계약·보안·다중 크레이트 등 주요 변경은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
+9. **듀얼 병렬 리뷰 & 정리**: 코드나 계약이 바뀌는 모든 PR은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
 10. **컨텍스트 스코핑 · CLI 위임 · 주기적 Unship (`ADR-0023`)**: 루트 지침은 포인터만 유지하고 절차는 읽기 전용 스킬과 프로바이더 CLI 네이티브 기능(하위 지침·훅·LSP·`.ignore`/`permissions.deny`)에 위임하며, 스킬 스캔은 작업 `cwd` 기준으로 분리한다.
 
 11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증, 에뮬레이터와 공유 자원 사용은 단독 실행한다.
@@ -28,4 +28,5 @@
 | TS 단일 코어·`af` 경계·문서 포인터 | TS 이중 코어·하위 `AGENTS.md` 깨짐 금지 | `sh tools/lint-diff.sh --check-repo-guards` (`af-adr-lint`), `app/scripts/lint-{electron-boundaries,renderer-memory}.mjs`, `tools/test-g6-docs-structure.sh` |
 | 비밀 접두사·자격증명 I/O·macOS 테스트·`control-desk`·가드너 배선 | 비밀 파일·`56e44dba4`·`680ca6c0e`·배선 누락 금지 | `.agent-flow/arch-rules.toml` (`af-arch-lint check`, `tools/check-adr-ci.sh` Stage 9) |
 | 스킬 다이제스트·MCP 중복·Feature Map 셀렉터 | 스킬 락 불일치·중복 설명·유령 셀렉터 금지 | `tools/check-skills-ci.sh`, `af-feature-map-check` |
+| 어댑터 밖 프로바이더 이름 비교 | 이름 대신 설명자나 서버 값으로 판단 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `provider-name-shrink-only`, 목록 `tools/provider-name-branch-pending.txt`, `ADR-0013 §2.8`) |
 | 문서 `파일:줄` 참조(저장소 경로·`agentflow-core:`·`external:` 접두사) | 사라진 파일·줄 수를 넘는 참조 금지 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `doc-ref-shrink-only`, 목록 `tools/doc-ref-pending.txt`, `ADR-0029 §3.2`) |
