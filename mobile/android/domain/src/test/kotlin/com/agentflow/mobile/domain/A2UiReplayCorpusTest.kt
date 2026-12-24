@@ -79,6 +79,27 @@ class A2UiReplayCorpusTest {
         JsonObject(mapOf("messages" to expand(JsonArray(messages.map { JsonPrimitive(it) }))))
 
     @Test
+    fun limitsMatchTheSharedCorpus() {
+        val expected = corpus.getValue("limits").jsonObject.mapValues { it.value.jsonPrimitive.int }
+        val actual = mapOf(
+            "messages" to A2UiReplayLimits.MESSAGES,
+            "components" to A2UiReplayLimits.COMPONENTS,
+            "children" to A2UiReplayLimits.CHILDREN,
+            "dataEntries" to A2UiReplayLimits.DATA_ENTRIES,
+            "dataDepth" to A2UiReplayLimits.DATA_DEPTH,
+            "wireDepth" to A2UiReplayLimits.WIRE_DEPTH,
+            "graphDepth" to A2UiReplayLimits.GRAPH_DEPTH,
+            "graphVisits" to A2UiReplayLimits.GRAPH_VISITS,
+            "identifierBytes" to A2UiReplayLimits.IDENTIFIER_BYTES,
+            "pointerBytes" to A2UiReplayLimits.POINTER_BYTES,
+            "stringBytes" to A2UiReplayLimits.STRING_BYTES,
+            "replayCost" to A2UiReplayLimits.REPLAY_COST,
+            "numberBytes" to A2UiReplayLimits.NUMBER_BYTES,
+        )
+        assertEquals(expected, actual)
+    }
+
+    @Test
     fun identitiesAreClassifiedLikeTheSharedCorpus() {
         val cases = corpus.getValue("identities").jsonArray.map { it.jsonObject }
         assertTrue(cases.isNotEmpty())
@@ -288,6 +309,17 @@ class A2UiReplayCorpusTest {
             assertEquals("$id", "a2ui_rejected:invalid_block_id", prose.requestedType)
             assertTrue("$id: ${prose.id}", Regex("genui:rejected-[0-9a-f]{1,16}").matches(prose.id))
         }
+    }
+
+    @Test
+    fun hydratedChoiceWithAnInvalidIdIsNotInteractive() {
+        val choice = expand(corpus.getValue("storedChoices").jsonArray.first().jsonObject.getValue("block")).jsonObject
+        fun hydrate(id: String) =
+            GenUiActivityMapper.evaluateStoredBlocks("봇", listOf(JsonObject(choice + ("blockId" to JsonPrimitive(id)))))
+
+        assertTrue(hydrate("saved").single() is GenUiGateResult.Allowed)
+        assertTrue(hydrate("bot-\u212a").single() is GenUiGateResult.DegradedToProse)
+        assertTrue(hydrate("a".repeat(A2UiReplayLimits.IDENTIFIER_BYTES + 1)).isEmpty())
     }
 
     @Test

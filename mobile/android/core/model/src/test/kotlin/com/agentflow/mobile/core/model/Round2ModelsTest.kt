@@ -12,6 +12,13 @@ class Round2ModelsTest {
     )
 
     @Test
+    fun alertPolicyOnlyReturnsUnnotifiedAndDropsResolvedIds() {
+        val pending = listOf(approval("a1"), approval("a2"))
+        assertEquals(listOf("a2"), ApprovalAlertPolicy.newApprovals(pending, setOf("a1")).map { it.approvalId })
+        assertEquals(setOf("a1"), ApprovalAlertPolicy.retain(pending, setOf("a1", "gone")))
+    }
+
+    @Test
     fun biometricPromptNamesTheServerAmountWhenThereIsOne() {
         val summary = ApprovalSummary(
             tool = "pay.invoice", target = "Vendor A",

@@ -16,6 +16,7 @@ class DelayedRunIsolationTest {
         assertEquals(runningB, after)
     }
     @Test fun lateSameName() = verify("""{"type":"STEP_FINISHED","threadId":"t","runId":"a","stepName":"think","timestamp":12}""")
+    @Test fun lateOtherName() = verify("""{"type":"STEP_FINISHED","threadId":"t","runId":"a","stepName":"other","timestamp":12}""")
     @Test fun duplicateFinish() = verify("""{"type":"RUN_FINISHED","threadId":"t","runId":"a","outcome":"success","timestamp":13}""")
     @Test fun lateError() = verify("""{"type":"RUN_ERROR","threadId":"t","runId":"a","message":"late","timestamp":13}""")
     @Test fun latePaddedRunId() = verify("""{"type":"RUN_ERROR","threadId":"t","runId":" a ","message":"late","timestamp":13}""")

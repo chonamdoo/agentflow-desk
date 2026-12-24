@@ -577,6 +577,66 @@ class BotLivePhaseAndFilterViewModelTest {
     }
 
     @Test
+    fun setVisiblePausesPollingWhenHiddenAndResyncsHistoryOnForegroundReturnOrSameBotReentry() = runTest(mainDispatcher) {
+        val bot = sampleBot("bot-lifecycle")
+        val convId = "conv-lifecycle"
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 32)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 32)
+        var serverReply = BotChatMessage(
+            messageId = "a-life",
+            conversationId = convId,
+            seq = 2,
+            role = BotChatRole.ASSISTANT,
+            content = "생각 중...",
+            contentRevision = 0L,
+            phase = BotMessagePhase.PENDING,
+            isFinal = false,
+        )
+        var loadCalls = 0
+        val repo = object : TestBotChatRepository {
+            override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> {
+                loadCalls++
+                return Result.success(BotChatThread(conversationId = convId, messages = listOf(serverReply)))
+            }
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+            override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
+            override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
+                Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
+        }
+
+        val vm = createViewModel(repo, signals, events)
+        vm.attach(bot)
+        runCurrent()
+        assertEquals(1, loadCalls)
+
+        vm.setVisible(bot.botId, false)
+        runCurrent()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(1, loadCalls)
+
+        serverReply = serverReply.copy(
+            content = "화면 복귀 후 받아온 완료 응답입니다.",
+            contentRevision = 1L,
+            phase = BotMessagePhase.DONE,
+            isFinal = true,
+        )
+        vm.setVisible(bot.botId, true)
+        runCurrent()
+        assertEquals(2, loadCalls)
+        assertEquals(BotMessagePhase.DONE, vm.state.value.chatMessages.single().phase)
+        assertEquals("화면 복귀 후 받아온 완료 응답입니다.", vm.state.value.chatMessages.single().content)
+
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(2, loadCalls)
+    }
+
+    @Test
     fun fallbackPollingBacksOffSilentlyOnTransientFailureAndSendFailurePreservesConcurrentDraft() = runTest(mainDispatcher) {
         val bot = sampleBot("bot-backoff")
         val convId = "conv-backoff"
@@ -653,6 +713,54 @@ class BotLivePhaseAndFilterViewModelTest {
         assertFalse(vm.composerState.value.isSending)
         assertEquals("실패 중 새로 적은 초안", vm.composerState.value.input)
         assertEquals("전송 오류", vm.composerState.value.errorMessage)
+    }
+
+    @Test
+    fun toggleMcpInstallFailureSurfacesToggleFailureSource() = runTest(mainDispatcher) {
+        val bot = sampleBot()
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
+        val install = com.agentflow.mobile.core.model.McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf(bot.botId),
+            lastTestOk = true,
+            lastToolCount = 2,
+        )
+        val repo = object : TestBotChatRepository {
+            override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+                Result.success(BotChatThread(conversationId = "conv-1", messages = emptyList()))
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+            ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+            override suspend fun loadMcpInstalls() = Result.success(listOf(install))
+            override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
+                Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(
+                    IllegalStateException("HTTP 403"),
+                )
+        }
+
+        val vm = createViewModel(repo, signals, events)
+        vm.attach(bot)
+        runCurrent()
+        vm.toggleBotMcpInstall("github", bot.botId, false)
+        runCurrent()
+
+        assertEquals("HTTP 403", vm.state.value.mcpError)
+        assertEquals(
+            com.agentflow.mobile.domain.mvi.McpFailureSource.TOGGLE,
+            vm.state.value.mcpErrorSource,
+        )
     }
 
     private class GatedSendRepository : TestBotChatRepository {

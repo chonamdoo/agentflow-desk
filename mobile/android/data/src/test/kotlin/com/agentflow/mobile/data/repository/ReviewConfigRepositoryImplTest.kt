@@ -66,6 +66,27 @@ class ReviewConfigRepositoryImplTest {
     }
 
     @Test
+    fun statusMapsExtendedPolicyAccountAllowlistsAndServerJudgments() {
+        val status = ReviewConfigMapper.parseStatus(json.parseToJsonElement(statusBody).jsonObject, "p1")
+        assertEquals("rev-2", status.revision)
+        assertEquals(2, status.effectiveMaxParallel)
+        assertEquals(3, status.runnerMaxParallelCap)
+        assertEquals(2, status.independentProviderCount)
+        val policy = requireNotNull(status.policy)
+        assertTrue(policy.parallel)
+        assertEquals(2, policy.maxRounds)
+        assertEquals(ReviewCandidate("claude", "acc-c1", "opus", "high"), policy.slots[0].primary)
+        assertEquals(listOf(ReviewCandidate("claude", "acc-c2")), policy.slots[0].backups)
+        assertEquals(listOf("acc-c1", "acc-c2"), status.units[0].accountIds)
+        assertNull(status.units[1].accountIds)
+        assertEquals(emptyList<String>(), status.units[2].accountIds)
+        assertEquals("not_pinned", status.units[2].reason)
+        assertEquals(listOf("low", "high"), ReviewPolicyDrafts.effortsFor(status, "claude", "opus"))
+        assertEquals(emptyList<String>(), ReviewPolicyDrafts.effortsFor(status, "codex", null))
+        assertEquals(emptyList<String>(), status.parseIssues)
+    }
+
+    @Test
     fun missingServerJudgmentsStayUnknownAndLockInsteadOfDefaulting() {
         val raw = json.parseToJsonElement(statusBody).jsonObject
         val stripped = JsonObject(raw - setOf("required", "effectiveMaxParallel", "runnerMaxParallelCap", "maxParallelCap", "floor", "maxRoundsCap"))
@@ -79,6 +100,25 @@ class ReviewConfigRepositoryImplTest {
             listOf("floor 값이 없습니다", "required 값이 없습니다", "runnerMaxParallelCap 값이 없습니다", "effectiveMaxParallel 값이 없습니다", "maxRoundsCap 값이 없습니다"),
             status.parseIssues,
         )
+    }
+
+    @Test
+    fun unparsableSlotsBackupsOrPolicyShapeAreReportedNotSilentlyDropped() {
+        fun withPolicy(policy: String) = ReviewConfigMapper.parseStatus(
+            json.parseToJsonElement(statusBody.replace(Regex("\"policy\":\\{\"revision\".*?\"backups\":\\[\\]\\}\\]\\}", RegexOption.DOT_MATCHES_ALL), "\"policy\":$policy")).jsonObject,
+            "p1",
+        )
+        val droppedSlot = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"}},{"id":"bad","primary":{"account_id":"x"}}]}""")
+        assertEquals(listOf("ok"), droppedSlot.policy?.slots?.map { it.id })
+        assertEquals(listOf("슬롯 #2을 해석할 수 없습니다"), droppedSlot.parseIssues)
+        val droppedBackup = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"},"backups":[{"provider":""}]}]}""")
+        assertEquals(listOf("슬롯 #1을 해석할 수 없습니다"), droppedBackup.parseIssues)
+        val badShape = withPolicy("""{"parallel":"yes","slots":[]}""")
+        assertNull(badShape.policy)
+        assertEquals(listOf("정책 형식을 해석할 수 없습니다"), badShape.parseIssues)
+        val none = withPolicy("null")
+        assertNull(none.policy)
+        assertEquals(emptyList<String>(), none.parseIssues)
     }
 
     @Test
@@ -104,6 +144,38 @@ class ReviewConfigRepositoryImplTest {
         val noRevision = ReviewConfigMapper.buildUpdateRequest("p1", draft.copy(revision = null))
         assertFalse(noRevision.containsKey("revision"))
         assertFalse(noRevision["policy"]!!.jsonObject.containsKey("revision"))
+    }
+
+    @Test
+    fun overviewReadsCapabilityGateAndActiveProjects() = runTest {
+        MockWebServer().use { server ->
+            val h = Harness(server)
+            server.enqueue(MockResponse().setBody("""{"projects":[{"id":"p1","name":"Alpha","path":"/a"},{"id":"p2","path":"/b","archivedAt":"2026-01-01"}],
+                "providers":[{"id":"aurora","displayName":"오로라","aliases":["aurora-cli"],"loginCommand":null}],
+                "capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"unavailable","reason":"disabled"}}}}"""))
+            val locked = h.repo.overview(h.host).getOrThrow()
+            assertFalse(locked.capabilityAvailable)
+            assertEquals("disabled", locked.capabilityReason)
+            assertEquals(listOf("p1"), locked.projects.map { it.id })
+            assertEquals("Alpha", locked.projects.single().name)
+            assertEquals("aurora", locked.providers.keyOf("aurora-cli"))
+            server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":1,"items":{"af.parallel_review":{"state":"available"}}}}"""))
+            assertTrue(h.repo.overview(h.host).getOrThrow().capabilityAvailable)
+            server.enqueue(MockResponse().setBody("""{"projects":[]}"""))
+            val absent = h.repo.overview(h.host).getOrThrow()
+            assertFalse(absent.capabilityAvailable)
+            assertEquals("absent", absent.capabilityReason)
+            server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":2,"items":{"af.parallel_review":{"state":"available"}}}}"""))
+            val future = h.repo.overview(h.host).getOrThrow()
+            assertFalse(future.capabilityAvailable)
+            assertEquals("schema_unsupported", future.capabilityReason)
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"snapshot_failed","message":"db busy"}}"""))
+            val failed = h.repo.overview(h.host).exceptionOrNull()?.message.orEmpty()
+            assertTrue(failed, failed.startsWith("리뷰 설정을 불러오지 못했습니다"))
+            assertTrue(failed, failed.contains("snapshot_failed"))
+            assertFalse(failed, failed.contains("저장"))
+            assertEquals("/api/snapshot", server.takeRequest().path)
+        }
     }
 
     @Test

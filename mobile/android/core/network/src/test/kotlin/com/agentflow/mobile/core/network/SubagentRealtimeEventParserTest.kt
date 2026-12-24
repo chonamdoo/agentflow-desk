@@ -36,6 +36,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SubagentRealtimeEventParserTest {
+
+    @Test
+    fun parsesLiveSubagentStartedAndUpdatedWithControlId() {
+        val startedRaw = """
+            {
+              "type": "agent.item.started",
+              "sessionId": "sess-1",
+              "payload": {
+                "sessionId": "sess-1",
+                "threadId": "thread-root",
+                "item": {
+                  "id": "sub-1",
+                  "kind": "subagent",
+                  "status": "in_progress",
+                  "childThreadId": "child-1",
+                  "agentType": "research",
+                  "description": "코드 분석",
+                  "controllable": true,
+                  "controlId": "ctrl-opaque-1",
+                  "stats": { "totalTokens": 420, "toolUses": 2, "durationMs": 1800 }
+                }
+              }
+            }
+        """.trimIndent()
+        val events = DeskRealtimeEventParser.parseFrame(startedRaw, fallbackNowMs = 1_000L)
+        assertEquals(1, events.size)
+        val ev = events.single() as DeskRealtimeEvent.SubagentItemUpdated
+        assertEquals("sess-1", ev.sessionId)
+        assertEquals("agent.item.started", ev.eventType)
+        assertEquals("sub-1", ev.item.itemId)
+        assertEquals("child-1", ev.item.childThreadId)
+        assertEquals("코드 분석", ev.item.title)
+        assertEquals(SubagentStatus.IN_PROGRESS, ev.item.status)
+        assertTrue(ev.item.controllable)
+        assertEquals("ctrl-opaque-1", ev.item.controlId)
+        assertTrue(ev.item.hasValidControlId)
+        assertEquals(2, ev.item.stats?.toolUses)
+    }
+
     @Test
     fun rejectsMalformedOrCompletedControlIdFailClosed() {
         val paddedControlRaw = """
@@ -79,6 +118,47 @@ class SubagentRealtimeEventParserTest {
         assertEquals(SubagentStatus.CANCELLED, completed.item.status)
         assertFalse(completed.item.controllable)
         assertNull(completed.item.controlId)
+    }
+
+    @Test
+    fun parsesHelloConnectionIdAndFailsClosedWhenOmittedOrInvalid() {
+        val withId = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"serverVersion":"0.9.0","seq":42,"connectionId":"wsc_0123456789abcdef0123456789abcdef"}""",
+        )
+        assertEquals(42L, withId?.seq)
+        assertEquals("wsc_0123456789abcdef0123456789abcdef", withId?.connectionId)
+
+        val readonlyOmitted = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":7}""",
+        )
+        assertEquals(7L, readonlyOmitted?.seq)
+        assertNull(readonlyOmitted?.connectionId)
+
+        val nullId = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":8,"connectionId":null}""",
+        )
+        assertEquals(8L, nullId?.seq)
+        assertNull(nullId?.connectionId)
+
+        val blankId = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":9,"connectionId":"   "}""",
+        )
+        assertNull(blankId?.connectionId)
+
+        val invalidAscii = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":10,"connectionId":"wsc_bad\r\nheader"}""",
+        )
+        assertNull(invalidAscii?.connectionId)
+
+        val trimmedId = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":11,"connectionId":"  wsc_trimmed123  "}""",
+        )
+        assertEquals("wsc_trimmed123", trimmedId?.connectionId)
+
+        val numericId = DeskRealtimeEventParser.parseHello(
+            """{"type":"hello","protocolVersion":1,"seq":12,"connectionId":12345}""",
+        )
+        assertNull(numericId?.connectionId)
     }
 
     @Test

@@ -8,13 +8,17 @@ import com.agentflow.mobile.core.network.dto.AfPrDto
 import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.AfStateDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ParallelReviewMapperTest {
+
     private fun sampleAfState(review: AfBoardRunReviewDto, prSha: String = "abc1234"): AfStateDto = AfStateDto(
         projects = listOf(
             AfProjectStateDto(
@@ -24,6 +28,58 @@ class ParallelReviewMapperTest {
             ),
         ),
     )
+
+    @Test
+    fun rejectsMissingAndUnknownSchemasEvenWithAvailableReview() {
+        val missing = CapabilitiesSnapshotDto(
+            items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "available")),
+        )
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(missing))
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(missing.copy(schema = 2)))
+        assertTrue(ParallelReviewMapper.isParallelReviewAvailable(missing.copy(schema = 1)))
+    }
+
+    @Test
+    fun hidesParallelReviewWhenCapabilityUnavailableOrAbsent() {
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(null))
+        assertFalse(
+            ParallelReviewMapper.isParallelReviewAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "unavailable", reason = "disabled")),
+                ),
+            ),
+        )
+        assertTrue(
+            ParallelReviewMapper.isParallelReviewAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "available")),
+                ),
+            ),
+        )
+
+        val reviewDto = AfBoardRunReviewDto(
+            floor = "cross_provider",
+            independence = "cross_provider",
+            required = 2,
+            maxParallel = 2,
+            slots = listOf(
+                AfBoardRunReviewSlotDto(reviewer = "claude", verdict = "pass", sha = "abc1234"),
+                AfBoardRunReviewSlotDto(reviewer = "codex", verdict = "pass", sha = "abc1234"),
+            ),
+        )
+        val af = sampleAfState(reviewDto)
+
+        val hiddenCards = DeskMappers.mapBoard(af, emptyList(), nowMs = 1_000L, parallelReviewAvailable = false)
+        assertNull(hiddenCards.single().parallelReview)
+        val hiddenTargets = DeskMappers.mapEvidenceTargets(af, emptyList(), parallelReviewAvailable = false)
+        assertNull(hiddenTargets.single().parallelReview)
+
+        val visibleCards = DeskMappers.mapBoard(af, emptyList(), nowMs = 1_000L, parallelReviewAvailable = true)
+        assertNotNull(visibleCards.single().parallelReview)
+        assertTrue(visibleCards.single().parallelReview!!.isQuorumSatisfied)
+    }
 
     @Test
     fun boardAndEvidenceRequireAcceptedReviewEvenWhenEverySlotApproves() {

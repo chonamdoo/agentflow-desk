@@ -45,6 +45,24 @@ class HomeProjectStarterDraftProtectionTest {
     }
 
     @Test
+    fun appendWithOnlyAttachmentsInsertsPromptWithoutLeadingNewlineAndPreservesAttachments() {
+        val attachment = sampleAttachment("att-2", "photo.png")
+
+        val result = ComposerDraftProtection.applyStarter(
+            existingText = "",
+            existingAttachments = listOf(attachment),
+            prompt = "사진 내용을 요약해 주세요.",
+            mode = StarterDraftApplyMode.APPEND,
+        )
+
+        assertEquals("사진 내용을 요약해 주세요.", result.text)
+        assertEquals("사진 내용을 요약해 주세요.".length, result.cursorPosition)
+        assertEquals(listOf(attachment), result.attachments)
+        assertEquals("", result.previousSnapshot.text)
+        assertEquals(listOf(attachment), result.previousSnapshot.attachments)
+    }
+
+    @Test
     fun overwriteReplacesTextPreservesAttachmentsAndSupportsUndoRestoringBoth() {
         val att1 = sampleAttachment("att-1", "a.txt")
         val att2 = sampleAttachment("att-2", "b.md")

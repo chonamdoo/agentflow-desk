@@ -28,11 +28,13 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import okhttp3.RequestBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -146,6 +148,14 @@ class HostConnectionPairingTest {
     }
 
     @Test
+    fun qrWithoutEnvironmentUsesProbedEnvironmentId() = runTest {
+        val api = ScriptedApi()
+        val result = repository(api).pairFromPayload(payload.copy(environmentId = null), "Pixel")
+        assertTrue(result.isSuccess)
+        assertEquals("env-probed", api.exchangeRequests.single().env)
+    }
+
+    @Test
     fun mismatchedQrAndProbedEnvironmentAbortsBeforeExchangePost() = runTest {
         val api = ScriptedApi(environment = { Response.success(EnvironmentInfoDto(environmentId = "env-other-mac")) })
         val failure = repository(api).pairFromPayload(payload.copy(environmentId = "env-from-qr"), "Pixel").pairingFailure()
@@ -157,6 +167,13 @@ class HostConnectionPairingTest {
     }
 
     @Test
+    fun qrEnvironmentIsTheFallbackWhenTheProbeHasNoId() = runTest {
+        val api = ScriptedApi(environment = { Response.error(404, "".toResponseBody()) })
+        repository(api).pairFromPayload(payload.copy(environmentId = "env-from-qr"), "Pixel")
+        assertEquals("env-from-qr", api.exchangeRequests.single().env)
+    }
+
+    @Test
     fun dnsFailureOnTheProbeIsHostNotFoundAndNeverPostsTheCode() = runTest {
         val api = ScriptedApi(environment = { throw UnknownHostException("Unable to resolve host \"macbookpro.tail64535c.ts.net\"") })
         val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
@@ -164,6 +181,22 @@ class HostConnectionPairingTest {
         assertEquals(PairingFailureReason.HOST_NOT_FOUND, failure.reason)
         assertFalse(failure.exchangeRequestSent)
         assertTrue(api.exchangeRequests.isEmpty())
+    }
+
+    @Test
+    fun invalidPairCode401IsCodeRejected() = runTest {
+        val api = ScriptedApi(
+            exchange = {
+                Response.error(
+                    401,
+                    """{"error":{"code":"invalid_pair_code","message":"Invalid or expired pairing code."}}""".toResponseBody(),
+                )
+            },
+        )
+        val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+        assertEquals(PairingFailureReason.CODE_REJECTED, failure.reason)
+        assertTrue(failure.exchangeRequestSent)
+        assertTrue(failure.message.orEmpty().contains("invalid_pair_code"))
     }
 
     @Test
@@ -228,6 +261,16 @@ class HostConnectionPairingTest {
         assertTrue(result.isSuccess)
         assertTrue(api.calls.isEmpty())
         assertEquals(listOf("cds_direct"), store.tokens.values.toList())
+    }
+
+    @Test
+    fun manualPairingPayloadNeedsAPairingCode() {
+        val useCase = ConnectRemoteHostUseCase(FakeHostRepository())
+        assertTrue(useCase.manualPairingPayload("macbookpro.tail64535c.ts.net", "cds_x").isFailure)
+        val built = useCase.manualPairingPayload("macbookpro.tail64535c.ts.net", "afp_x").getOrThrow()
+        assertEquals("https://macbookpro.tail64535c.ts.net", built.primaryBaseUrl)
+        assertTrue(built.isExchangeCode)
+        assertNull(built.environmentId)
     }
 
     @Test

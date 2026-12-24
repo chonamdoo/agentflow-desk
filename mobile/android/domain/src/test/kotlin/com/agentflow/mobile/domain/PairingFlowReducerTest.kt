@@ -3,6 +3,7 @@ package com.agentflow.mobile.domain
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
+import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.PairingFailure
@@ -12,6 +13,7 @@ import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -50,6 +52,14 @@ class PairingFlowReducerTest {
     }
 
     @Test
+    fun failureBeforeTheExchangeKeepsTheSameQrForRetry() {
+        val dnsFailure = PairingFailedException(PairingFailureReason.HOST_NOT_FOUND, "Unable to resolve host", exchangeRequestSent = false)
+        val failure = PairingFailure.from(dnsFailure, payload)
+        assertEquals(PairingFailureReason.HOST_NOT_FOUND, failure.reason)
+        assertSame(payload, failure.retryPayload)
+    }
+
+    @Test
     fun failureAfterTheExchangeWasSentNeverOffersTheSameQrAgain() {
         val lost = PairingFailedException(PairingFailureReason.RESPONSE_LOST, "timeout", exchangeRequestSent = true)
         assertNull(PairingFailure.from(lost, payload).retryPayload)
@@ -60,6 +70,20 @@ class PairingFlowReducerTest {
         val expired = PairingFailedException(PairingFailureReason.TICKET_EXPIRED, "expired")
         assertNull(PairingFailure.from(expired, payload).retryPayload)
         assertNull(PairingFailure.from(IllegalArgumentException("bad template"), payload).retryPayload)
+    }
+
+    @Test
+    fun retryResendsTheSamePayloadWithoutRescanningWhileTheQrIsValid() {
+        val failed = ConnectionUiState(
+            pairingStep = PairingStep.FAILED,
+            pairingFailure = PairingFailure(PairingFailureReason.HOST_NOT_FOUND, "dns", retryPayload = payload),
+        )
+        val retried = ConnectionReducer.reduce(failed, ConnectionUiIntent.RetryPairing(nowMs = 59_000L))
+        assertEquals(PairingStep.REGISTERING, retried.state.pairingStep)
+        assertTrue(retried.state.isBusy)
+        assertNull(retried.state.pairingFailure)
+        assertSame(payload, retried.state.inFlightPayload)
+        assertEquals(listOf(ConnectionUiEffect.ExecutePairing(payload)), retried.effects)
     }
 
     @Test

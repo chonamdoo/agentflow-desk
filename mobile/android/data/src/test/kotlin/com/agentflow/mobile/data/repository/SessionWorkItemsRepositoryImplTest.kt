@@ -23,10 +23,12 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionWorkItemsRepositoryImplTest {
+
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
         private val host = HostProfile(
             id = "host-c52",
@@ -58,6 +60,165 @@ class SessionWorkItemsRepositoryImplTest {
         val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
         return NetworkModule.provideSessionWorkItemsApi(retrofit)
+    }
+
+    @Test
+    fun listCreateTransitionAndHistoryParseServerContractAndSeparationFields() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val repo = SessionWorkItemsRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "sessionId": "sess-1",
+                      "workItems": [
+                        {
+                          "id": "wi-1",
+                          "sessionId": "sess-1",
+                          "projectId": "proj-1",
+                          "originTurnSeq": 1,
+                          "title": "체크리스트 복구",
+                          "assignee": "worker-c3",
+                          "dependsOn": [],
+                          "verbatimConstraint": "재시작 뒤 복구",
+                          "status": "open",
+                          "evidenceRef": null,
+                          "revision": 1,
+                          "createdAt": "2026-12-14T20:00:00Z",
+                          "updatedAt": "2026-12-14T20:00:00Z"
+                        }
+                      ],
+                      "completionAuthority": "session_work_item_ledger",
+                      "isRunDoneTruth": false
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val listed = repo.listWorkItems("sess-1").getOrThrow()
+            assertEquals("/api/sessions/sess-1/work-items", server.takeRequest().path)
+            assertEquals("session_work_item_ledger", listed.completionAuthority)
+            assertFalse(listed.isRunDoneTruth)
+            assertEquals(1, listed.workItems.size)
+            assertEquals(SessionWorkItemStatus.OPEN, listed.workItems.first().status)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "sessionId": "sess-1",
+                      "workItems": [
+                        {
+                          "id": "wi-1",
+                          "sessionId": "sess-1",
+                          "originTurnSeq": 1,
+                          "title": "체크리스트 복구",
+                          "status": "open",
+                          "revision": 1,
+                          "createdAt": "2026-12-14T20:00:00Z",
+                          "updatedAt": "2026-12-14T20:00:00Z"
+                        }
+                      ],
+                      "seq": 3,
+                      "deduplicated": true,
+                      "completionAuthority": "run.done",
+                      "isRunDoneTruth": false
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val createdDup = repo.createWorkItem(
+                "sess-1",
+                CreateSessionWorkItemRequest(title = "체크리스트 복구", idempotencyKey = "idem-1"),
+            ).getOrThrow()
+            val postReq = server.takeRequest()
+            assertEquals("POST", postReq.method)
+            assertEquals("/api/sessions/sess-1/work-items", postReq.path)
+            assertTrue(postReq.body.readUtf8().contains("idem-1"))
+            assertTrue(createdDup.deduplicated)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "sessionId": "sess-1",
+                      "workItems": [
+                        {
+                          "id": "wi-1",
+                          "sessionId": "sess-1",
+                          "originTurnSeq": 1,
+                          "title": "체크리스트 복구",
+                          "status": "verified_done",
+                          "evidenceRef": "android:user-verified",
+                          "revision": 2,
+                          "createdAt": "2026-12-14T20:00:00Z",
+                          "updatedAt": "2026-12-14T20:01:00Z"
+                        }
+                      ],
+                      "seq": 4,
+                      "deduplicated": false,
+                      "completionAuthority": "run.done",
+                      "isRunDoneTruth": false
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val transitioned = repo.transitionWorkItem(
+                sessionId = "sess-1",
+                itemId = "wi-1",
+                request = TransitionSessionWorkItemRequest(
+                    status = SessionWorkItemStatus.VERIFIED_DONE,
+                    expectedRevision = 1L,
+                    evidenceRef = "android:user-verified",
+                    idempotencyKey = "idem-tr-1",
+                ),
+            ).getOrThrow()
+            val patchReq = server.takeRequest()
+            assertEquals("PATCH", patchReq.method)
+            assertEquals("/api/sessions/sess-1/work-items/wi-1", patchReq.path)
+            val patchBody = patchReq.body.readUtf8()
+            assertTrue(patchBody.contains("\"expectedRevision\":1"))
+            assertTrue(patchBody.contains("\"status\":\"verified_done\""))
+            assertEquals(SessionWorkItemStatus.VERIFIED_DONE, transitioned.workItems.first().status)
+            assertEquals(2L, transitioned.workItems.first().revision)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "sessionId": "sess-1",
+                      "history": [
+                        {
+                          "id": 10,
+                          "sessionId": "sess-1",
+                          "workItemId": "wi-1",
+                          "revision": 2,
+                          "action": "transitioned",
+                          "actor": "user_host",
+                          "fromStatus": "open",
+                          "toStatus": "verified_done",
+                          "title": "체크리스트 복구",
+                          "evidenceRef": "android:user-verified",
+                          "createdAt": "2026-12-14T20:01:00Z"
+                        }
+                      ],
+                      "completionAuthority": "run.done",
+                      "isRunDoneTruth": false
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val history = repo.listHistory("sess-1").getOrThrow()
+            assertEquals("/api/sessions/sess-1/work-items/history", server.takeRequest().path)
+            assertEquals(1, history.history.size)
+            assertEquals("사용자·호스트", history.history.first().actorLabelKo)
+            assertEquals("android:user-verified", history.history.first().evidenceRef)
+            assertFalse(history.isRunDoneTruth)
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test

@@ -17,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgUiSseClientTest {
+
     @Test
     fun streamsEventsFromMockSseEndpointAndSendsBearerHeader() = runTest {
         val server = MockWebServer()
@@ -227,6 +228,62 @@ class AgUiSseClientTest {
             val errors = signals.filterIsInstance<AgUiStreamSignal.StreamError>()
             assertEquals(1, errors.size)
             assertFalse(errors.single().willRetry)
+            assertEquals(
+                AgUiConnectionStatus.FAILED,
+                signals.filterIsInstance<AgUiStreamSignal.ConnectionChanged>().last().status,
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun resetsQuickEofCounterAfterHealthyLongLivedStream() = runTest {
+        val server = MockWebServer()
+        val healthyPayload = """event: STATE_SNAPSHOT
+data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"WORKING"}},"timestamp":10}
+
+"""
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(healthyPayload),
+        )
+        repeat(3) {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                    .setBody(""),
+            )
+        }
+        server.start()
+        try {
+            var clockCall = 0
+            val timestamps = listOf(1_000L, 7_500L, 8_000L, 8_010L, 9_000L, 9_010L, 10_000L, 10_010L)
+            val recordedDelays = mutableListOf<Long>()
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(
+                    initialDelayMs = 100L,
+                    maxDelayMs = 1_000L,
+                    maxRetries = 2,
+                    quickEofThresholdMs = 5_000L,
+                ),
+                clockMs = { timestamps.getOrElse(clockCall++) { 10_050L } },
+                delayFn = { ms -> recordedDelays += ms },
+            )
+
+            val signals = client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-healthy-then-eof",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).toList()
+
+            assertEquals(4, server.requestCount)
+            assertEquals(listOf(100L, 100L, 200L), recordedDelays)
             assertEquals(
                 AgUiConnectionStatus.FAILED,
                 signals.filterIsInstance<AgUiStreamSignal.ConnectionChanged>().last().status,

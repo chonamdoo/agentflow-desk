@@ -90,6 +90,19 @@ class BotBrowserWallCardTest {
     }
 
     @Test
+    fun laterFoldsTheCardWithoutARequestAndTheRowOpensItAgain() {
+        show(MobileScope.MOBILE_STANDARD)
+        compose.onNodeWithText("나중에").performClick()
+        compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertDoesNotExist()
+        compose.onNodeWithText("확인 필요").assertExists()
+        assertTrue(sent.isEmpty())
+
+        compose.onNodeWithTag("bot-browser-wall-postponed").performClick()
+        compose.onNodeWithText(BotBrowserWallAlert.HEADLINE_KO).assertExists()
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
     fun finishingRecordsTheRunAsDone() {
         show(MobileScope.MOBILE_STANDARD)
         compose.onNodeWithText("작업 끝내기").performClick()

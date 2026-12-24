@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TailscaleAndPairingTest {
+
     @Test
     fun validatesMagicDnsHostWithHttps() {
         assertTrue(TailscaleHostValidator.isMagicDnsHost("mac-studio.tail1a2b3.ts.net"))
@@ -153,6 +154,47 @@ class TailscaleAndPairingTest {
 
         val missingToken = PairingUriParser.parse("agentflow://pair?host=https://desk.tail9f.ts.net")
         assertTrue(missingToken is PairingParseResult.Failure)
+    }
+
+    @Test
+    fun validatesBracketedAndBareIpv6LoopbackWithAndWithoutPort() {
+        val bracketedWithPort = TailscaleHostValidator.validateEndpoint(
+            "[::1]:4317",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bracketedWithPort is HostValidationResult.Valid)
+        bracketedWithPort as HostValidationResult.Valid
+        assertEquals("http://[::1]:4317", bracketedWithPort.normalizedBaseUrl)
+        assertEquals("[::1]", bracketedWithPort.host)
+        assertEquals(4317, bracketedWithPort.port)
+        assertEquals(TailscaleTransportKind.LAN_FALLBACK, bracketedWithPort.transportKind)
+
+        val bracketedNoPort = TailscaleHostValidator.validateEndpoint(
+            "[::1]",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bracketedNoPort is HostValidationResult.Valid)
+        bracketedNoPort as HostValidationResult.Valid
+        assertEquals("http://[::1]", bracketedNoPort.normalizedBaseUrl)
+        assertEquals(80, bracketedNoPort.port)
+
+        val bareIpv6 = TailscaleHostValidator.validateEndpoint(
+            "::1",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bareIpv6 is HostValidationResult.Valid)
+        bareIpv6 as HostValidationResult.Valid
+        assertEquals("http://[::1]", bareIpv6.normalizedBaseUrl)
+        assertEquals(80, bareIpv6.port)
+
+        val explicitHttpIpv6 = TailscaleHostValidator.validateEndpoint(
+            "http://[::1]:4317",
+            requiresBearerAuth = true,
+        )
+        assertTrue(explicitHttpIpv6 is HostValidationResult.Valid)
+        explicitHttpIpv6 as HostValidationResult.Valid
+        assertEquals("http://[::1]:4317", explicitHttpIpv6.normalizedBaseUrl)
+        assertEquals(4317, explicitHttpIpv6.port)
     }
 
     @Test

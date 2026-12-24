@@ -117,4 +117,112 @@ class ProgressHeartbeatGuardTest {
         assertEquals(5_000L, afterRecordedTerminal.lastEventTimestamp)
         assertNull(afterRecordedTerminal.liveProgressLabel)
     }
+
+    @Test
+    fun ignoresHeartbeatsWhileIdleAndIgnoresDistinctTurnIdAfterRunFinishedOrError() {
+        val idle = AgUiStreamState()
+        val afterIdleTurn = AgUiStateReducer.reduce(
+            idle,
+            AgUiEvent.TurnProgress(
+                sessionId = "s1",
+                turnId = "turn-idle",
+                label = "시작 전 하트비트",
+                phase = "thinking",
+                heartbeat = true,
+                hasOutput = false,
+                timestamp = 9_000L,
+            ),
+        )
+        assertEquals(0L, afterIdleTurn.lastEventTimestamp)
+        assertNull(afterIdleTurn.liveProgressLabel)
+        assertFalse(afterIdleTurn.isRunning)
+
+        val afterIdleBot = AgUiStateReducer.reduce(
+            idle,
+            AgUiEvent.BotChatProgress(
+                botId = "bot-1",
+                conversationId = "c1",
+                messageId = "m-idle",
+                phase = "thinking",
+                label = "유휴 봇 하트비트",
+                heartbeat = true,
+                hasOutput = false,
+                timestamp = 9_500L,
+            ),
+        )
+        assertEquals(0L, afterIdleBot.lastEventTimestamp)
+        assertNull(afterIdleBot.liveProgressLabel)
+
+        val afterIdleRoom = AgUiStateReducer.reduce(
+            idle,
+            AgUiEvent.RoomProgress(
+                roomId = "room-1",
+                chainId = "chain-1",
+                botId = "bot-a",
+                displayName = "봇 A",
+                label = "유휴 룸 하트비트",
+                timestamp = 9_900L,
+            ),
+        )
+        assertEquals(0L, afterIdleRoom.lastEventTimestamp)
+        assertNull(afterIdleRoom.liveProgressLabel)
+
+        var finished = AgUiStateReducer.reduce(
+            AgUiStreamState(),
+            AgUiEvent.RunStarted(threadId = "t1", runId = "run-agui-1", timestamp = 10_000L),
+        )
+        finished = AgUiStateReducer.reduce(
+            finished,
+            AgUiEvent.RunFinished(
+                threadId = "t1",
+                runId = "run-agui-1",
+                outcome = AgUiRunOutcome.SUCCESS,
+                timestamp = 20_000L,
+            ),
+        )
+        val afterDistinctTurnLate = AgUiStateReducer.reduce(
+            finished,
+            AgUiEvent.TurnProgress(
+                sessionId = "s1",
+                turnId = "server-turn-different-id",
+                label = "다른 turnId의 뒤늦은 하트비트",
+                phase = "tool",
+                heartbeat = true,
+                hasOutput = true,
+                timestamp = 35_000L,
+            ),
+        )
+        assertEquals(20_000L, afterDistinctTurnLate.lastEventTimestamp)
+        assertNull(afterDistinctTurnLate.liveProgressLabel)
+        assertFalse(afterDistinctTurnLate.isRunning)
+
+        var errored = AgUiStateReducer.reduce(
+            AgUiStreamState(),
+            AgUiEvent.RunStarted(threadId = "t1", runId = "run-agui-2", timestamp = 10_000L),
+        )
+        errored = AgUiStateReducer.reduce(
+            errored,
+            AgUiEvent.RunError(
+                threadId = "t1",
+                runId = "run-agui-2",
+                message = "실패",
+                timestamp = 22_000L,
+            ),
+        )
+        val afterDistinctTurnErr = AgUiStateReducer.reduce(
+            errored,
+            AgUiEvent.TurnProgress(
+                sessionId = "s1",
+                turnId = "server-turn-err-other",
+                label = "실패 후 다른 turnId 하트비트",
+                phase = "thinking",
+                heartbeat = true,
+                hasOutput = false,
+                timestamp = 40_000L,
+            ),
+        )
+        assertEquals(22_000L, afterDistinctTurnErr.lastEventTimestamp)
+        assertNull(afterDistinctTurnErr.liveProgressLabel)
+        assertFalse(afterDistinctTurnErr.isRunning)
+    }
 }

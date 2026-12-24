@@ -4,6 +4,9 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
+import com.agentflow.mobile.domain.mvi.BotLiveReducer
+import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import kotlinx.collections.immutable.persistentListOf
@@ -34,6 +37,26 @@ class SchedulesViewModelAndReducerTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun botLiveReducerClearsBusyRoutineIdsAndTracksSavingState() {
+        val started = BotLiveReducer.reduce(
+            BotLiveUiState(),
+            BotLiveUiIntent.RoutineToggleStarted("rt-1"),
+        ).state
+        assertTrue("rt-1" in started.busyRoutineIds)
+
+        val finished = BotLiveReducer.reduce(
+            started,
+            BotLiveUiIntent.RoutineActionFinished("rt-1"),
+        ).state
+        assertTrue(finished.busyRoutineIds.isEmpty())
+
+        val saving = BotLiveReducer.reduce(finished, BotLiveUiIntent.RoutineSaveStarted).state
+        assertTrue(saving.isSavingRoutine)
+        val saved = BotLiveReducer.reduce(saving, BotLiveUiIntent.RoutineSaveFinished).state
+        assertFalse(saved.isSavingRoutine)
     }
 
     @Test

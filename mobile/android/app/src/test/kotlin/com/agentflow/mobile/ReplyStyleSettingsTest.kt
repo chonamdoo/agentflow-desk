@@ -217,6 +217,24 @@ class ReplyStyleSettingsTest {
     }
 
     @Test
+    fun firstLaunchLoadsOnce() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+        assertEquals(1, repository.opens)
+    }
+
+    @Test
+    fun firstStartDuringTheInitialLoadDoesNotQueueAnotherRequest() {
+        val gate = CompletableDeferred<Unit>()
+        val repository = FakeRepository(ReplyStyleResult.Retry).apply { this.gate = gate }
+        launch(repository)
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithText("다시 확인").assertExists()
+        assertEquals(1, repository.opens)
+    }
+
+    @Test
     fun reconnectAndForegroundResolveAccessWithoutASession() {
         val repository = FakeRepository(ReplyStyleResult.Denied)
         launch(repository)

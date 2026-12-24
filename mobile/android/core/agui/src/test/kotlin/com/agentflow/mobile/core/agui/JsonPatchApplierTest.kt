@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class JsonPatchApplierTest {
+
     @Test
     fun appliesAddReplaceRemoveOnNestedObjectsAndArrays() {
         val initial = JsonObject(
@@ -53,5 +54,21 @@ class JsonPatchApplierTest {
             listOf(JsonPatchOp.Replace("/a~1b/m~0n", JsonPrimitive(42))),
         )
         assertEquals(42, patched["a/b"]!!.jsonObject["m~n"]!!.jsonPrimitive.int)
+    }
+
+    @Test(expected = JsonPatchException::class)
+    fun failsFastWhenReplacingMissingKey() {
+        JsonPatchApplier.apply(
+            JsonObject(emptyMap()),
+            listOf(JsonPatchOp.Replace("/doesNotExist", JsonPrimitive(true))),
+        )
+    }
+
+    @Test(expected = JsonPatchException::class)
+    fun rejectsPrototypePollutingPointerSegments() {
+        JsonPatchApplier.apply(
+            JsonObject(emptyMap()),
+            listOf(JsonPatchOp.Add("/__proto__/polluted", JsonPrimitive(true))),
+        )
     }
 }

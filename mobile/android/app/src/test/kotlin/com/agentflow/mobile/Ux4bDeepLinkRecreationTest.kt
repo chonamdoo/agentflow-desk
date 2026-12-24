@@ -47,6 +47,7 @@ import org.robolectric.shadows.ShadowLooper
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class Ux4bDeepLinkRecreationTest {
+
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -122,6 +123,35 @@ class Ux4bDeepLinkRecreationTest {
         override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String): HostPreview =
             HostPreview(environmentId = "env-preview", serverVersion = "0.7.14")
+    }
+
+    @Test
+    fun newPairingDeepLinkIsReceivedOnInitialLaunchAndOnNewIntent() {
+        val initialUri = "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A19253&code=afp_init_0123456789abcdef&env=env-1&version=0.1.0&scope=mobile%3Astandard"
+        val newUri = "agentflow://pair?host=http%3A%2F%2F127.0.0.1%3A19254&code=afp_next_0123456789abcdef&env=env-2&version=0.1.0&scope=mobile%3Astandard"
+        val legacySchemeUri = "afdesk-pair://v1?host=http%3A%2F%2F127.0.0.1%3A19255&code=afp_v1_0123456789abcdef0&env=env-3&version=0.1.0&scope=mobile%3Astandard"
+        val gate = IncomingDeepLinkGate()
+
+        val initialParsed = gate.onLaunchIntent(pairingIntent(initialUri), restoredFromSavedState = false)
+        assertEquals(IncomingDeepLink.Pairing(initialUri), initialParsed)
+        assertEquals(initialUri, gate.state.pendingPairingUri)
+
+        gate.markPairingConsumed()
+        assertNull(gate.state.pendingPairingUri)
+
+        val newParsed = gate.onNewIntent(pairingIntent(newUri))
+        assertEquals(IncomingDeepLink.Pairing(newUri), newParsed)
+        assertEquals(newUri, gate.state.pendingPairingUri)
+
+        gate.markPairingConsumed()
+        val repeatNewParsed = gate.onNewIntent(pairingIntent(newUri))
+        assertEquals(IncomingDeepLink.Pairing(newUri), repeatNewParsed)
+        assertEquals(newUri, gate.state.pendingPairingUri)
+
+        gate.markPairingConsumed()
+        val legacyParsed = gate.onNewIntent(pairingIntent(legacySchemeUri))
+        assertEquals(IncomingDeepLink.Pairing(legacySchemeUri), legacyParsed)
+        assertEquals(legacySchemeUri, gate.state.pendingPairingUri)
     }
 
     @Test

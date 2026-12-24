@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PairingSas
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -52,6 +53,14 @@ class ScreenReducersTest {
         isExchangeCode = true,
     )
     private val pending = PendingPairingConfirmation(rawPayload = "afdesk-pair://v1", payload = payload)
+
+    @Test
+    fun comparisonCodeIsTheSasOfTheQrFactsNotACodePrefix() {
+        val expected = PairingSas.verificationCode("7k2-9qd-xxxx", "https://m5-studio.tail8f2.ts.net", "env-1", "mobile:readonly")
+        assertEquals(expected, pending.comparisonCode)
+        assertFalse(pending.comparisonCode.orEmpty().startsWith("7K2"))
+        assertNull(pending.copy(payload = payload.copy(isExchangeCode = false)).comparisonCode)
+    }
 
     @Test
     fun pairingWalksHostQrScopeRegisterPermissionsDone() {

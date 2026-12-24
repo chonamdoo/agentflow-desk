@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
+import com.agentflow.mobile.core.model.ConversationRecallCapabilities
 import com.agentflow.mobile.core.model.ConversationRecallPolicy
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
@@ -38,6 +39,7 @@ import org.junit.Before
 import org.junit.Test
 
 class ConversationRecallRepositoryImplTest {
+
     private lateinit var server: MockWebServer
     private lateinit var registry: ActiveHostRegistry
     private lateinit var hostRepo: FakeHostRepo
@@ -114,6 +116,33 @@ class ConversationRecallRepositoryImplTest {
     @After
     fun tearDown() {
         server.shutdown()
+    }
+
+    @Test
+    fun loadCapabilitiesParsesEnabledAndOldServerResponses() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "capabilities": {
+                    "schema": 1,
+                    "items": {
+                      "sessions.conversation_quote": { "state": "available" },
+                      "sessions.approved_recall": { "state": "unavailable", "reason": "disabled" }
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        val caps = recallRepo.loadCapabilities().getOrThrow()
+        assertTrue(caps.isQuoteAvailable)
+        assertFalse(caps.isApprovedRecallAvailable)
+        assertEquals(ConversationRecallBlockReason.FeatureDisabled, caps.approvedRecall.blockReason)
+
+        server.enqueue(MockResponse().setBody("""{ "seq": 1 }"""))
+        val oldServer = recallRepo.loadCapabilities().getOrThrow()
+        assertEquals(ConversationRecallCapabilities.OLD_SERVER, oldServer)
     }
 
     @Test
@@ -291,6 +320,16 @@ class ConversationRecallRepositoryImplTest {
         val unauth = recallRepo.fetchItemSource("sess-1", "item-1")
         assertTrue(unauth.exceptionOrNull() is UnauthorizedSessionException)
         assertTrue(expiry.isExpired(readonlyHost))
+    }
+
+    @Test
+    fun oversizedOptionalProjectIdFailsClosedWithoutNetworkCall() = runTest {
+        val oversized = "p".repeat(201)
+        val searchResult = recallRepo.searchOwnerTranscripts(query = "hello", projectId = oversized)
+        assertTrue(searchResult.exceptionOrNull() is IllegalArgumentException)
+        val listResult = recallRepo.listMemories(projectId = oversized)
+        assertTrue(listResult.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(0, server.requestCount)
     }
 
     @Test

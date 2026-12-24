@@ -60,6 +60,23 @@ class OpenBotPageWatchTest {
     }
 
     @Test
+    fun anUpdateShowsTheNewTextAndAnotherPagesEventChangesNothing() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        desk.body = "새 본문"
+        desk.changed(pageId = "other")
+        desk.changed(botId = "other")
+        advanceUntilIdle()
+        assertEquals("처음 본문", vm.shownBody())
+        desk.changed()
+        advanceUntilIdle()
+        assertEquals("새 본문", vm.shownBody())
+        vm.closePageBundle()
+        advanceUntilIdle()
+        assertEquals(0, desk.events.subscriptionCount.value)
+    }
+
+    @Test
     fun reconnectingChecksAgain() = runTest(dispatcher) {
         val desk = BotPageDesk()
         val vm = opened(desk)
@@ -79,6 +96,18 @@ class OpenBotPageWatchTest {
         assertEquals("처음 본문", vm.shownBody())
         vm.closePageBundle()
         advanceUntilIdle()
+    }
+
+    @Test
+    fun runningOutOfTimeClosesOnlyThatPage() = runTest(dispatcher) {
+        val desk = BotPageDesk()
+        val vm = opened(desk)
+        vm.expireOpenPage("other")
+        assertNotNull(vm.state.value.selectedPageBundle)
+        vm.expireOpenPage("p1")
+        advanceUntilIdle()
+        assertNull(vm.state.value.selectedPageBundle)
+        assertEquals("만료된 자료라 화면에서 지웠습니다.", vm.state.value.pagesError)
     }
 
     @Test

@@ -1,9 +1,14 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
@@ -28,6 +33,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -36,18 +42,32 @@ import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.ui.components.ComposerDirectorySource
 import com.agentflow.mobile.ui.components.LocalComposerDirectory
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -261,6 +281,86 @@ class ComposerDirectorySuggestionsTest {
     }
 
     @Test
+    fun disabledSendingNoHostNullTargetAndNonFileTargetsMakeNoRequests() {
+        var draft by mutableStateOf("/")
+        var enabled by mutableStateOf(false)
+        var isSending by mutableStateOf(false)
+        var target by mutableStateOf<ComposerDirectoryTarget?>(ComposerDirectoryTarget.Session("sess-1"))
+        var provideHost by mutableStateOf(true)
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { reqTarget, skills ->
+            requests += reqTarget to skills
+            Result.success(listOf(if (skills) "bot-skill" else "README.md"))
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(
+                    LocalComposerDirectory provides if (provideHost) source else null,
+                ) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = isSending,
+                        onEdit = { draft = it },
+                        onSend = {},
+                        enabled = enabled,
+                        directoryTarget = target,
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertTrue(requests.isEmpty())
+        composeRule.onAllNodesWithText("bot-skill", substring = true).assertCountEquals(0)
+
+        draft = "@"
+        composeRule.waitForIdle()
+        assertTrue(requests.isEmpty())
+
+        enabled = true
+        isSending = true
+        draft = "/"
+        composeRule.waitForIdle()
+        assertTrue(requests.isEmpty())
+        composeRule.onAllNodesWithText("bot-skill", substring = true).assertCountEquals(0)
+
+        isSending = false
+        provideHost = false
+        composeRule.waitForIdle()
+        assertTrue(requests.isEmpty())
+        composeRule.onAllNodesWithText("bot-skill", substring = true).assertCountEquals(0)
+
+        provideHost = true
+        target = null
+        composeRule.waitForIdle()
+        assertTrue(requests.isEmpty())
+
+        target = ComposerDirectoryTarget.Home
+        draft = "@read"
+        composeRule.waitForIdle()
+        assertFalse(requests.any { !it.second })
+        composeRule.onAllNodesWithText("README.md", substring = true).assertCountEquals(0)
+
+        target = ComposerDirectoryTarget.Bot("bot-1")
+        draft = "@read"
+        composeRule.waitForIdle()
+        assertFalse(requests.any { !it.second })
+        composeRule.onAllNodesWithText("README.md", substring = true).assertCountEquals(0)
+
+        draft = "/"
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(ComposerDirectoryTarget.Bot("bot-1") to true))
+        suggestionNode("bot-skill").assertIsDisplayed()
+    }
+
+    @Test
     fun hostSwitchTargetSwitchAndDismissalRejectStaleResponses() {
         var draft by mutableStateOf("")
         var target by mutableStateOf<ComposerDirectoryTarget>(ComposerDirectoryTarget.Session("sess-1"))
@@ -358,6 +458,164 @@ class ComposerDirectorySuggestionsTest {
         composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
     }
 
+    private fun assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(
+        dismissWithEscape: Boolean,
+    ) {
+        var draft by mutableStateOf("")
+        var sends = 0
+        val target = ComposerDirectoryTarget.Session("sess-dismiss")
+        val pendingSkill = CompletableDeferred<Result<List<String>>>()
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        var skillCalls = 0
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { reqTarget, skills ->
+            requests += reqTarget to skills
+            if (skills) {
+                skillCalls += 1
+                if (skillCalls == 1) {
+                    pendingSkill.await()
+                } else {
+                    Result.success(listOf("reopened-skill"))
+                }
+            } else {
+                Result.success(listOf("src/Main.kt"))
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = target,
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(target to true), requests)
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-loading").assertIsDisplayed()
+
+        if (dismissWithEscape) {
+            input.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+        } else {
+            composeRule.onNodeWithTag("composer-directory-dismiss").assertIsDisplayed().performClick()
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+
+        pendingSkill.complete(Result.success(listOf("late-dismissed-skill")))
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+        suggestionNodes("late-dismissed-skill").assertCountEquals(0)
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+
+        input.performTextReplacement("/late")
+        composeRule.waitForIdle()
+
+        assertEquals("/late", draft)
+        assertEquals(1, requests.size)
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+        suggestionNodes("late-dismissed-skill").assertCountEquals(0)
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+
+        input.performTextReplacement("/late @src")
+        composeRule.waitForIdle()
+
+        assertEquals(2, requests.size)
+        assertEquals(target to false, requests.last())
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("Main.kt").assertIsDisplayed()
+
+        input.performTextReplacement("")
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+
+        input.performTextReplacement("/")
+        composeRule.waitForIdle()
+
+        assertEquals(3, requests.size)
+        assertEquals(target to true, requests.last())
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("reopened-skill").assertIsDisplayed()
+        composeRule.onAllNodesWithText("late-dismissed-skill", substring = true).assertCountEquals(0)
+        assertEquals(0, sends)
+    }
+
+    @Test
+    fun dismissButtonSuppressesLateResponseAndSameScopeTypingUntilNewToken() {
+        assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(dismissWithEscape = false)
+    }
+
+    @Test
+    fun escapeKeySuppressesLateResponseAndSameScopeTypingUntilNewToken() {
+        assertDirectoryDismissalSuppressesLateResponseAndSameScopeTyping(dismissWithEscape = true)
+    }
+
+    @Test
+    fun manualPmAndProjectDirectivesArePreservedUntouchedWithoutSending() {
+        var draft by mutableStateOf("")
+        var sends = 0
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, _ ->
+            Result.success(listOf("plan", "project-sync"))
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = ComposerDirectoryTarget.Home,
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/p")
+        composeRule.waitForIdle()
+        suggestionNode("plan").assertIsDisplayed()
+
+        input.performTextReplacement("/pm Alpha 배포 상태 확인")
+        composeRule.waitForIdle()
+        assertEquals("/pm Alpha 배포 상태 확인", draft)
+        suggestionNodes("plan").assertCountEquals(0)
+        suggestionNodes("project-sync").assertCountEquals(0)
+        assertEquals(0, sends)
+
+        input.performTextReplacement("/project Alpha 배포 상태 확인")
+        composeRule.waitForIdle()
+        assertEquals("/project Alpha 배포 상태 확인", draft)
+        suggestionNodes("project-sync").assertCountEquals(0)
+        assertEquals(0, sends)
+    }
+
     @Test
     fun briefingHomeProjectAndLockStatesEnforceTargetAndPermissionBoundaries() {
         val alphaBot = sampleBot("bot-a", "alpha", "Alpha")
@@ -450,6 +708,162 @@ class ComposerDirectorySuggestionsTest {
         assertEquals(beforeLocked, requests.size)
         composeRule.onAllNodesWithText("proj-skill", substring = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("home-skill", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun projectSessionBotAndRoomSurfacesRespectDirectoryScope() {
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { target, skills ->
+            requests += target to skills
+            when (target) {
+                is ComposerDirectoryTarget.Session -> Result.success(
+                    if (skills) listOf("session-skill") else listOf("app/Build.kt"),
+                )
+                is ComposerDirectoryTarget.Bot -> Result.success(listOf("bot-skill"))
+                else -> Result.success(emptyList())
+            }
+        }
+
+        var surface by mutableStateOf("session")
+        var sessionState by mutableStateOf(
+            ProjectSessionUiState(
+                projectName = "AgentFlow",
+                sessionId = "sess-42",
+                session = ProjectSessionSummary(
+                    sessionId = "sess-42",
+                    projectId = "proj-1",
+                    title = "세션",
+                    status = "idle",
+                ),
+            ),
+        )
+        val bot = sampleBot("bot-42", "alpha", "Alpha")
+        val botComposerFlow = MutableStateFlow(BotChatComposerState())
+        var botScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var roomState by mutableStateOf(
+            RoomThreadUiState(
+                roomId = "room-42",
+                room = RoomSummary(
+                    roomId = "room-42",
+                    name = "점검실",
+                    mode = "coordinator",
+                    memberCount = 1,
+                    turnSeq = 1,
+                    state = "IDLE",
+                    chainStatus = "idle",
+                    hopCount = 0,
+                    maxHops = 5,
+                    members = listOf("bot-42"),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    Box(Modifier.width(360.dp).height(740.dp)) {
+                        when (surface) {
+                            "session" -> ProjectSessionScreen(
+                                state = sessionState,
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                onEditInput = { sessionState = sessionState.copy(inputText = it) },
+                                onSendMessage = {},
+                                onLoadModels = { Result.success(emptyList()) },
+                                onSelectModel = {},
+                                onRetry = {},
+                                onBack = {},
+                            )
+                            "bot" -> BotThreadScreen(
+                                bot = bot,
+                                live = BotLiveUiState(bot = bot),
+                                composerStateFlow = botComposerFlow,
+                                inbox = InboxUiState(),
+                                nowMs = 1_733_700_000_000L,
+                                dispatchInbox = {},
+                                formStates = persistentMapOf(),
+                                onSubmitForm = { _, _ -> },
+                                onEditChatInput = { botComposerFlow.value = botComposerFlow.value.copy(input = it) },
+                                onSendChatMessage = {},
+                                onLoadModels = { Result.success(emptyList()) },
+                                onSelectModel = {},
+                                onOpenApproval = {},
+                                onBack = {},
+                                scope = botScope,
+                            )
+                            else -> RoomThreadScreen(
+                                state = roomState,
+                                installedBots = persistentListOf(bot),
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                nowMs = 1_733_700_000_000L,
+                                onEditInput = { roomState = roomState.copy(composerInput = it) },
+                                onInsertMention = {},
+                                onSendMessage = {},
+                                onRetryDelivery = {},
+                                onDiscardDelivery = {},
+                                onUpdateRoom = { _, _, _ -> },
+                                onStopRoom = {},
+                                onRetry = {},
+                                onBack = {},
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(ComposerDirectoryTarget.Session("sess-42") to true))
+        suggestionNode("session-skill").assertIsDisplayed()
+
+        input.performTextReplacement("@app")
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(ComposerDirectoryTarget.Session("sess-42") to false))
+        suggestionNode("Build.kt").assertIsDisplayed()
+
+        surface = "bot"
+        composeRule.waitForIdle()
+        val beforeBot = requests.size
+        composeRule.onNodeWithTag("composer-input").performClick()
+        composeRule.onNodeWithTag("composer-input").performTextInput("@app")
+        composeRule.waitForIdle()
+        assertEquals(beforeBot, requests.size)
+
+        composeRule.onNodeWithTag("composer-input").performTextReplacement("/")
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(ComposerDirectoryTarget.Bot("bot-42") to true))
+        suggestionNode("bot-skill").assertIsDisplayed()
+
+        val beforeBotReadOnly = requests.size
+        botScope = MobileScope.MOBILE_READONLY.wire
+        botComposerFlow.value = BotChatComposerState(input = "/")
+        composeRule.waitForIdle()
+        assertEquals(beforeBotReadOnly, requests.size)
+        composeRule.onAllNodesWithText("bot-skill", substring = true).assertCountEquals(0)
+
+        surface = "room"
+        composeRule.waitForIdle()
+        val beforeRoom = requests.size
+        composeRule.onNodeWithTag("composer-input").performClick()
+        composeRule.onNodeWithTag("composer-input").performTextInput("/")
+        composeRule.waitForIdle()
+        assertEquals(beforeRoom, requests.size)
+
+        composeRule.onNodeWithTag("composer-input").performTextReplacement("@")
+        composeRule.waitForIdle()
+        assertEquals(beforeRoom, requests.size)
+        composeRule.onNodeWithText("@Alpha").assertIsDisplayed()
     }
 
     @Test
@@ -566,5 +980,64 @@ class ComposerDirectorySuggestionsTest {
         suggestionNodes("review-pr").assertCountEquals(0)
         assertEquals("/rev", draft)
         assertEquals(0, sends)
+    }
+
+    @Test
+    fun malformedDirectoryTargetIdsNeitherReadNorShowPanel() {
+        val malformedTargets = listOf(
+            ComposerDirectoryTarget.Project("."),
+            ComposerDirectoryTarget.Project(".."),
+            ComposerDirectoryTarget.Session("a/b"),
+            ComposerDirectoryTarget.Session("a?x=1"),
+            ComposerDirectoryTarget.Project("a#frag"),
+            ComposerDirectoryTarget.Bot("a\\b"),
+            ComposerDirectoryTarget.Session("sess 1"),
+            ComposerDirectoryTarget.Bot("bot\u001B1"),
+            ComposerDirectoryTarget.Session("sess\u200B1"),
+        )
+        var draft by mutableStateOf("")
+        var target by mutableStateOf<ComposerDirectoryTarget>(malformedTargets.first())
+        val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { reqTarget, skills ->
+            requests += reqTarget to skills
+            Result.success(listOf(if (skills) "review-pr" else "src/Main.kt"))
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = {},
+                        directoryTarget = target,
+                    )
+                }
+            }
+        }
+
+        for (malformed in malformedTargets) {
+            target = malformed
+            for (trigger in listOf("/", "@")) {
+                draft = trigger
+                composeRule.waitForIdle()
+                assertTrue(requests.isEmpty())
+                composeRule.onAllNodesWithTag("composer-directory-panel").assertCountEquals(0)
+            }
+        }
+
+        target = ComposerDirectoryTarget.Session("sess-valid")
+        draft = "/"
+        composeRule.waitForIdle()
+        assertEquals(listOf(ComposerDirectoryTarget.Session("sess-valid") to true), requests)
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        suggestionNode("review-pr").assertIsDisplayed()
     }
 }

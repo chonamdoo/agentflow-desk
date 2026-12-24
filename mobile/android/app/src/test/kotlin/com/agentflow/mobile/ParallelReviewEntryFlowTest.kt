@@ -1,9 +1,24 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.ParallelReviewProgress
+import com.agentflow.mobile.core.model.ParallelReviewSlot
+import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +42,82 @@ import org.robolectric.annotation.Config
 class ParallelReviewEntryFlowTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    private fun threeProviderReview() = ParallelReviewProgress(
+        runId = "run-c24",
+        projectId = "agentflow-desk",
+        headSha = "new8888",
+        floor = "cross_provider",
+        requiredQuorum = 2,
+        maxParallel = 3,
+        round = 1,
+        maxRounds = 3,
+        slots = listOf(
+            ParallelReviewSlot(
+                slotId = "slot-claude",
+                provider = "claude",
+                accountId = "acct-claude",
+                modelRequested = "opus-5.5",
+                status = ParallelReviewSlotStatus.APPROVED,
+                reviewedSha = "old7777",
+            ),
+            ParallelReviewSlot(
+                slotId = "slot-codex",
+                provider = "codex",
+                accountId = "acct-codex",
+                modelRequested = "gpt-5.4",
+                status = ParallelReviewSlotStatus.QUOTA_EXHAUSTED,
+                reason = "5h_limit",
+                nextCheckAt = "15:00",
+            ),
+            ParallelReviewSlot(
+                slotId = "slot-agy",
+                provider = "agy",
+                accountId = "acct-agy",
+                modelRequested = "gemini-4-neon",
+                status = ParallelReviewSlotStatus.IN_PROGRESS,
+            ),
+        ),
+    )
+
+    @Test
+    fun evidenceDetailShowsQuorumStaleShaAndQuotaNoticesAndHidesWhenParallelReviewNull() {
+        val target = EvidenceTarget(
+            runId = "run-c24",
+            projectId = "agentflow-desk",
+            title = "병렬 리뷰 대상 PR",
+            cardState = CardState.NEEDS_YOU,
+            sessionId = null,
+            headSha = "new8888",
+            actions = emptyList(),
+            parallelReview = threeProviderReview(),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(844.dp)) {
+                    EvidenceDetailScreen(
+                        target = target,
+                        unlocked = false,
+                        state = EvidenceViewModel.State(),
+                        onUnlock = {},
+                        onSetMode = {},
+                        onAct = { _, _ -> },
+                        onLoadImage = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("병렬 리뷰 · 정족수").assertIsDisplayed()
+        composeRule.onNodeWithText("동시 한도 3 · 진행 중 1/3 · 라운드 1/3").assertIsDisplayed()
+        composeRule.onNodeWithText("커밋 변경으로 이전 리뷰 무효").assertIsDisplayed()
+        composeRule.onNodeWithText("사용량 소진 슬롯 보류").assertIsDisplayed()
+        composeRule.onNodeWithText("claude opus-5.5: 커밋 변경 무효").assertExists()
+        composeRule.onNodeWithText("커밋 변경 무효").assertDoesNotExist()
+    }
 
     @Test
     fun snapshotHttpJourneyVerifiesCapabilityGatingAndRealServerHideBehavior() {

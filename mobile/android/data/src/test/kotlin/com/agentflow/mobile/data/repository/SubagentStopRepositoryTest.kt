@@ -5,13 +5,16 @@ import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.core.model.SubagentStopErrorKind
 import com.agentflow.mobile.core.model.SubagentStopException
 import com.agentflow.mobile.core.model.SubagentStopOutcomeStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
 import com.agentflow.mobile.core.network.dto.StopSubagentResponseDto
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +24,8 @@ import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -50,6 +55,62 @@ class SubagentStopRepositoryTest {
         override suspend fun activeBearerToken(): String = "tok"
         override suspend fun signOutActiveDevice() = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    @Test
+    fun mapsSnapshotSubagentsAndValidatesControlId() {
+        val raw = """
+            {
+              "session": { "id": "sess-1", "projectId": "proj-1", "provider": "claude", "status": "running", "title": "부모 대화" },
+              "threads": [
+                { "id": "child-1", "sessionId": "sess-1", "parentThreadId": "root", "parentItemId": "sub-1", "title": "스레드 제목 1", "agentType": "research" }
+              ],
+              "items": [
+                {
+                  "sessionId": "sess-1",
+                  "threadId": "root",
+                  "turnId": "t1",
+                  "position": 1,
+                  "item": {
+                    "id": "sub-1",
+                    "kind": "subagent",
+                    "status": "in_progress",
+                    "childThreadId": "child-1",
+                    "controllable": true,
+                    "controlId": "ctrl-1"
+                  }
+                },
+                {
+                  "sessionId": "sess-1",
+                  "threadId": "root",
+                  "turnId": "t1",
+                  "position": 2,
+                  "item": {
+                    "id": "sub-2",
+                    "kind": "subagent",
+                    "status": "in_progress",
+                    "childThreadId": "child-2",
+                    "description": "관찰 전용 자식"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val dto = json.decodeFromString(SessionDetailResponseDto.serializer(), raw)
+        val detail = DeskMappers.mapSessionDetail(dto, "sess-1")
+        assertEquals(2, detail.subagents.size)
+        val first = detail.subagents[0]
+        assertEquals("sub-1", first.itemId)
+        assertEquals("스레드 제목 1", first.title)
+        assertEquals("research", first.agentType)
+        assertEquals(SubagentStatus.IN_PROGRESS, first.status)
+        assertTrue(first.controllable)
+        assertEquals("ctrl-1", first.controlId)
+
+        val second = detail.subagents[1]
+        assertEquals("관찰 전용 자식", second.title)
+        assertFalse(second.controllable)
+        assertNull(second.controlId)
     }
 
     @Test

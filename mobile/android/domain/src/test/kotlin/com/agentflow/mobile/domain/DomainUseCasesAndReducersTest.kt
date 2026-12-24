@@ -51,6 +51,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DomainUseCasesAndReducersTest {
+
     private fun sampleApproval(
         id: String,
         actionClass: ActionClass,
@@ -355,6 +356,40 @@ class DomainUseCasesAndReducersTest {
         val s2 = GlobalHaltReducer.reduce(s1, GlobalHaltUiIntent.SyncState(EstopState(active = false))).state
         assertFalse(s2.estop.active)
         assertFalse(s2.releaseStepOneConfirmed)
+    }
+
+    @Test
+    fun connectionReducerTracksReachabilityPerHostAndFlagsErrorNotifications() {
+        val invalid = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.IncomingPairingDeepLink("not-a-uri"),
+        )
+        val notify = invalid.effects.single() as ConnectionUiEffect.Notify
+        assertTrue(notify.isError)
+
+        val failedOp = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.OperationFailed("잘못된 URL 형식입니다"),
+        )
+        assertTrue((failedOp.effects.single() as ConnectionUiEffect.Notify).isError)
+
+        val okOp = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.OperationSucceeded("연결 저장됨"),
+        )
+        assertFalse((okOp.effects.single() as ConnectionUiEffect.Notify).isError)
+
+        val probed = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.ProbeCompleted(
+                result = HostProbeResult(reachable = true, serverVersion = "0.7.10", latencyMs = 12L),
+                hostUrl = "http://127.0.0.1:4317",
+            ),
+        ).state
+        assertTrue(probed.isHostReachable("http://127.0.0.1:4317"))
+        assertFalse(probed.isHostReachable("https://other.tail9f.ts.net"))
+        assertEquals("0.7.10", probed.probedServerVersion("http://127.0.0.1:4317"))
+        assertNull(probed.probedServerVersion("https://other.tail9f.ts.net"))
     }
 
     @Test

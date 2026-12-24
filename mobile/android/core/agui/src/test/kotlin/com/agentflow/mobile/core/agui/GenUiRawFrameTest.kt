@@ -54,6 +54,14 @@ class GenUiRawFrameTest {
     }
 
     @Test
+    fun onlyAFullReplacementReopensARejectedBlock() {
+        val broken = snapshot("""{"blockId":"gen_1","note":01}""")
+        val patched = reduce(open, broken, delta("""[{"op":"add","path":"/kind","value":"choice_list"}]"""))
+        assertTrue(A2UiRawJson.isRejected(content(patched)))
+        assertFalse(A2UiRawJson.isRejected(content(reduce(open, broken, open))))
+    }
+
+    @Test
     fun repeatedDeltasCannotGrowPastTheDepthLimit() {
         var state = reduce(open)
         var path = "/n"

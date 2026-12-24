@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -229,5 +230,29 @@ class WorkActionOrderTest {
         reads[0].second.complete(Result.failure(IllegalStateException("늦음")))
         advanceUntilIdle()
         assertEquals(CardState.WORKING, (viewModel.state.value.detail as Loadable.Loaded).value.target.cardState)
+    }
+
+    @Test
+    fun theShownResultFollowsTheStateOfTheRun() = runTest(dispatcher) {
+        viewModel.load(target())
+        runCurrent()
+        reads[0].second.complete(Result.success(detail(target())))
+        runCurrent()
+        snapshot(target())
+        assertEquals(1, reads.size)
+
+        snapshot(target(state = CardState.WORKING))
+        assertEquals(2, reads.size)
+        assertEquals("r1", shownRun())
+        reads[1].second.complete(Result.failure(IllegalStateException("끊김")))
+        runCurrent()
+        assertEquals("r1", shownRun())
+
+        snapshot(target(state = CardState.WORKING))
+        reads[2].second.complete(Result.success(detail(target(state = CardState.WORKING))))
+        runCurrent()
+        snapshot(target(state = CardState.WORKING))
+        assertEquals(3, reads.size)
+        assertFalse(viewModel.state.value.detail is Loadable.Failed)
     }
 }

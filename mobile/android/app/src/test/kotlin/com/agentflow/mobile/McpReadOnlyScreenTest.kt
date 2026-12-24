@@ -134,4 +134,51 @@ class McpReadOnlyScreenTest {
             .performScrollToNode(hasText("MCP 연결은 데스크톱에서 바꿀 수 있습니다."))
         composeRule.onNodeWithText("MCP 연결은 데스크톱에서 바꿀 수 있습니다.").assertIsDisplayed()
     }
+
+    @Test
+    fun botThreadExposesSwitchesOnlyWhenMcpToggleFlagEnabled() {
+        val attached = McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf("bot-1"),
+            lastTestOk = true,
+            lastToolCount = 4,
+        )
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            mcpInstalls = persistentListOf(attached),
+        )
+        val composerFlow = MutableStateFlow(BotChatComposerState())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = composerFlow,
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        mcpToggleAvailable = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodes(isToggleable()).assertCountEquals(1)
+    }
 }

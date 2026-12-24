@@ -5,9 +5,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
@@ -45,7 +50,10 @@ import com.agentflow.mobile.domain.recall.ConversationRecallRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.ui.screens.ApprovedMemoriesScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.viewmodel.ApprovedMemoriesActions
+import com.agentflow.mobile.viewmodel.ApprovedMemoriesUiState
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallUiState
@@ -731,6 +739,35 @@ class ProjectSessionRecallViewModelAndUiTest {
     }
 
     @Test
+    fun scopedSendFailurePreservesMaterialRefusalErrorsOutsideRecallBlockReason() = runTest(testDispatcher) {
+        val hostRepo = FakeHostRepo(testHost())
+        val sessionRepo = FakeSessionRepo(
+            sendHandler = { Result.failure(IllegalStateException("최근 자료 접근이 거부되었습니다")) },
+        )
+        val src = sampleSource()
+        val recallRepo = FakeRecallRepo(sources = mutableMapOf(src.id to src))
+        val vm = ProjectSessionViewModel(
+            repository = sessionRepo,
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            recallRepository = recallRepo,
+        )
+        vm.openSession("sess-new", projectName = "AgentFlow")
+        runCurrent()
+
+        vm.attachQuoteFromSource(src)
+        vm.editInput("자료 포함 요청")
+        vm.sendMessage()
+        runCurrent()
+
+        assertNull(vm.state.value.recall.sendBlockReason)
+        assertEquals("최근 자료 접근이 거부되었습니다", vm.state.value.errorMessage)
+
+        vm.closeSession("sess-new")
+        runCurrent()
+    }
+
+    @Test
     fun approvedMemoriesViewModelListsInspectsRevokesAndIsolatesHostSwitch() = runTest(testDispatcher) {
         val hostA = testHost(id = "host-a")
         val hostB = testHost(id = "host-b", baseUrl = "http://127.0.0.1:19391")
@@ -871,5 +908,75 @@ class ProjectSessionRecallViewModelAndUiTest {
         composeRule.onNodeWithTag("recall-action-approve-memory").assertIsNotEnabled()
         composeRule.onNodeWithTag("recall-quote-disabled-reason").assertIsDisplayed()
         composeRule.onNodeWithTag("recall-approve-disabled-reason").assertIsDisplayed()
+    }
+
+    @Test
+    fun sessionCardShowsReadonlyReasonAndRevokeConfirmationDialog() {
+        val mem = sampleMemory("mem-1")
+        var confirmed = false
+        val stateWithDialog = ProjectSessionUiState(
+            sessionId = "sess-1",
+            projectName = "AgentFlow",
+            session = ProjectSessionSummary("sess-1", "proj-1", "테스트", "idle"),
+            recall = ProjectSessionRecallUiState(
+                capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+                nextSessionMemories = persistentListOf(mem),
+                nextSessionPlan = RecallNextSessionPlan(listOf(mem.memoryId), emptyList(), 128),
+                pendingRevokeMemory = mem,
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                Box(modifier = Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = stateWithDialog,
+                        scope = MobileScope.MOBILE_READONLY.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        recallActions = ProjectSessionRecallActions(onConfirmRevokeMemory = { confirmed = true }),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("recall-session-revoke-dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-session-revoke-confirm").assertIsEnabled().performClick()
+        assertTrue(confirmed)
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("recall-next-session-readonly-notice"))
+        composeRule.onNodeWithTag("recall-next-session-readonly-notice").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-exclude-toggle-mem-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("recall-quick-revoke-mem-1").assertIsNotEnabled()
+    }
+
+    @Test
+    fun approvedMemoriesScreenReadonlyShowsListWithDisabledRevokeAndKoreanReason() {
+        val mem = sampleMemory("mem-1")
+        composeRule.setContent {
+            AgentFlowTheme {
+                ApprovedMemoriesScreen(
+                    state = ApprovedMemoriesUiState(
+                        hostKey = "host-1",
+                        selectedProjectId = "proj-1",
+                        capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+                        memories = persistentListOf(mem),
+                    ),
+                    host = testHost(scope = MobileScope.MOBILE_READONLY.wire),
+                    projects = emptyList(),
+                    writable = false,
+                    actions = ApprovedMemoriesActions(),
+                    onBack = {},
+                    onOpenPairing = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("approved-memories-readonly-notice").assertIsDisplayed()
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("approved-memory-card-mem-1"))
+        composeRule.onNodeWithTag("approved-memory-revoke-mem-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("approved-memory-revoke-disabled-reason-mem-1").assertIsDisplayed()
     }
 }

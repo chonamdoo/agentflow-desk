@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SubagentControlCoordinatorTest {
+
     private fun runningChild(
         itemId: String,
         childThreadId: String,
@@ -156,6 +157,42 @@ class SubagentControlCoordinatorTest {
         assertTrue(f409.shouldRefreshSnapshot)
         assertNull(f409.uiState.items.first { it.itemId == "sub-1" }.controlId)
         assertEquals("ctrl-2", f409.uiState.items.first { it.itemId == "sub-2" }.controlId)
+    }
+
+    @Test
+    fun alternatingHttpAndWsControlIdsForSameRunningChildNeverFlickers() {
+        val coordinator = SubagentControlCoordinator()
+        val s1 = coordinator.reconcileSnapshot(
+            targetSessionId = "sess-1",
+            snapshotItems = listOf(runningChild("sub-1", "c1", "ctrl-http")),
+        )
+        assertEquals("ctrl-http", s1.items.single().controlId)
+
+        val w1 = coordinator.applyRealtimeEvent(
+            DeskRealtimeEvent.SubagentItemUpdated(
+                sessionId = "sess-1",
+                eventType = "agent.item.updated",
+                item = runningChild("sub-1", "c1", "ctrl-ws"),
+                timestampEpochMs = 1_000L,
+            ),
+        )!!
+        assertEquals("ctrl-ws", w1.items.single().controlId)
+
+        val s2 = coordinator.reconcileSnapshot(
+            targetSessionId = "sess-1",
+            snapshotItems = listOf(runningChild("sub-1", "c1", "ctrl-http")),
+        )
+        assertEquals("ctrl-http", s2.items.single().controlId)
+
+        val w2 = coordinator.applyRealtimeEvent(
+            DeskRealtimeEvent.SubagentItemUpdated(
+                sessionId = "sess-1",
+                eventType = "agent.item.updated",
+                item = runningChild("sub-1", "c1", "ctrl-ws"),
+                timestampEpochMs = 2_000L,
+            ),
+        )!!
+        assertEquals("ctrl-ws", w2.items.single().controlId)
     }
 
     @Test

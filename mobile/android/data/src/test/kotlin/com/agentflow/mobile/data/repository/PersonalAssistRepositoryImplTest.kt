@@ -283,6 +283,22 @@ class PersonalAssistRepositoryImplTest {
     }
 
     @Test
+    fun webHandoffOwnerRequiredGuidesUserToOwnerHostWithoutMarkingVerified() = runBlocking {
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse()
+                        .setResponseCode(403)
+                        .setBody("""{"ok":false,"outcome":"owner_required","error":{"code":"owner_required","message":"Local owner required"}}""")
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val res = repo.fetchWebHandoffSessionStatus("ws-1")
+            assertTrue(res is PersonalAssistResult.OwnerHostRequired)
+            assertTrue((res as PersonalAssistResult.OwnerHostRequired).guidance.contains("소유자 컴퓨터 화면"))
+        }
+    }
+
+    @Test
     fun hostInvalidationDuringInFlightRequestDiscardsLateResponse() = runBlocking {
         MockWebServer().use { server ->
             val entered = CompletableDeferred<Unit>()

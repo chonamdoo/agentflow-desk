@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.network.dto.SetupCheckDto
 import com.agentflow.mobile.core.network.dto.SetupStatusResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -117,5 +118,37 @@ class AnyProviderRepositoryTest {
         assertTrue(tools.getValue(ProviderId("nova-local")).setupMessage.contains("설치 정보를 보내지 않았습니다"))
         assertEquals("", tools.getValue(ProviderId("claude")).setupMessage)
         assertEquals(listOf("git"), overview.systemCliTools.map { it.id })
+    }
+
+    @Test
+    fun cliRowsKeepTheirStateWhenOnlyTheProviderListFails() = runTest {
+        var listed = true
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                if (listed) Response.success(SnapshotResponseDto(providers = newProviderDescriptors)) else throw IOException("offline")
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = Response.success(
+                SetupStatusResponseDto(
+                    checks = listOf(
+                        SetupCheckDto(id = "aurora-cli", label = "오로라 CLI", state = "ok", installed = true, version = "3.2.1"),
+                        SetupCheckDto(id = "git", label = "Git", state = "ok", installed = true, version = "2.50.0"),
+                    ),
+                ),
+            )
+        }
+        val repository = UpdatesRepositoryImpl(hosts(), api)
+        val before = repository.loadOverview(refresh = false).getOrThrow()
+        listed = false
+        val after = repository.loadOverview(refresh = true).getOrThrow()
+
+        assertEquals(before.providerCliTools.map { it.provider }, after.providerCliTools.map { it.provider })
+        val aurora = after.providerCliTools.single { it.provider == ProviderId("aurora") }
+        assertEquals(CliInstallState.READY, aurora.installState)
+        assertEquals("3.2.1", aurora.currentVersion)
+        assertEquals(listOf("git"), after.systemCliTools.map { it.id })
+        assertTrue(after.capabilitiesError != null)
     }
 }

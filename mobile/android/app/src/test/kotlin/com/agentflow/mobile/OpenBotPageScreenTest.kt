@@ -9,6 +9,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -221,5 +222,19 @@ class OpenBotPageScreenTest {
         compose.waitUntil(5_000) { viewModel.state.value.selectedPageBundle != null }
         val deadline = requireNotNull(viewModel.state.value.selectedPageBundle?.deadline)
         assertTrue(deadline.markedMonotonicMs - askedMonotonicMs < 60_000L)
+    }
+
+    @Test
+    fun theOpenViewerClosesWhenThePageIsRevoked() {
+        val desk = BotPageDesk()
+        openViewer(desk)
+        compose.onNodeWithText("처음 본문").assertExists()
+
+        compose.runOnIdle {
+            desk.revoke()
+            desk.changed()
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("처음 본문").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("철회된 자료라 화면에서 지웠습니다.").assertExists()
     }
 }

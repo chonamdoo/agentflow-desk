@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PairingSasAndParserTest {
+
     private val goldenCode = "afp_test_0123456789abcdef"
     private val goldenHost = "https://macbookpro.tail64535c.ts.net"
 
@@ -59,6 +60,24 @@ class PairingSasAndParserTest {
         assertTrue(parsed.payload.isExchangeCode)
         assertFalse(parsed.payload.isExpiredAt(1_764_499_999_999L))
         assertTrue(parsed.payload.isExpiredAt(1_764_500_000_000L))
+    }
+
+    @Test
+    fun parsedTrailingDotQrPreservesSasHostParityWithRustAndIos() {
+        val parsed = PairingUriParser.parse(
+            "agentflow://pair?host=https%3A%2F%2Fmacbookpro.tail64535c.ts.net.&code=$goldenCode&env=env-test-1&scope=mobile:standard",
+        ) as PairingParseResult.Success
+        assertEquals("https://macbookpro.tail64535c.ts.net", parsed.payload.primaryBaseUrl)
+        assertEquals("https://macbookpro.tail64535c.ts.net.", parsed.payload.sasHost)
+        assertEquals(
+            "6CE \u2014 283",
+            PairingSas.verificationCode(
+                parsed.payload.pairingCodeOrToken,
+                parsed.payload.sasHost ?: parsed.payload.primaryBaseUrl,
+                parsed.payload.environmentId,
+                parsed.payload.scope,
+            ),
+        )
     }
 
     @Test

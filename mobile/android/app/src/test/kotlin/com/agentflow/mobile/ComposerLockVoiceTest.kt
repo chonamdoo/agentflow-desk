@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -36,6 +37,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowSpeechRecognizer
 
 @RunWith(RobolectricTestRunner::class)
@@ -102,6 +104,65 @@ class ComposerLockVoiceTest {
                 )
             }
         }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun lightVoiceToolbarKeepsAttachedDraftInPlace() = verifyAttachedDraft(dark = false)
+
+    private fun verifyAttachedDraft(dark: Boolean) {
+        val original = "로그인 만료 후 재연결 시 기존 초안이 유지되는지 확인해 줘."
+        draft = original
+        val attachments = listOf(
+            ChatAttachmentDraft("first", "app/login.ts", "text/plain", "ZXhwb3J0IHt9Cg==", 10L),
+            ChatAttachmentDraft("second", "screen-diff.png", "image/png", "AA==", 1L),
+        )
+        show(attachments, dark) { error("Attachment removed") }
+        fun bounds(tag: String) = compose.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val card = bounds("composer-container")
+        val stable = listOf(
+            "composer-container", "composer-attachment-first", "composer-attachment-second",
+            "composer-input-viewport", "composer-input", "composer-context-row",
+        ).associateWith(::bounds)
+        fun positioned(tag: String, x: Float, y: Float, width: Float, height: Float) {
+            val rect = bounds(tag)
+            assertEquals(tag, x, (rect.left - card.left).value, 2f)
+            assertEquals(tag, y, (rect.top - card.top).value, 2f)
+            assertEquals(tag, width, (rect.right - rect.left).value, 2f)
+            assertEquals(tag, height, (rect.bottom - rect.top).value, 2f)
+        }
+        fun checkDraft() {
+            assertEquals(original, draft)
+            stable.forEach { (tag, expected) -> assertEquals(tag, expected, bounds(tag)) }
+            attachments.forEach { compose.onNodeWithText(it.name).assertIsDisplayed() }
+            compose.onNodeWithTag("composer-voice-banner").assertDoesNotExist()
+        }
+        assertEquals(10f, card.left.value, 2f)
+        positioned("composer-container", 0f, 0f, 340f, 208f)
+        positioned("composer-attachment-first", 13f, 12f, 139f, 44f)
+        positioned("composer-attachment-second", 160f, 12f, 148f, 44f)
+        positioned("composer-input-viewport", 16f, 66f, 308f, 76f)
+        positioned("composer-context-row", 10f, 152f, 320f, 46f)
+        compose.onNodeWithTag("composer-plus-button").assertIsDisplayed()
+        compose.runOnIdle { voice.toggleListening() }
+        checkDraft()
+        positioned("composer-voice-cancel", 10f, 153f, 44f, 44f)
+        positioned("composer-voice-stop", 238f, 153f, 44f, 44f)
+        positioned("composer-voice-send", 286f, 153f, 44f, 44f)
+        compose.runOnIdle { running = true }
+        checkDraft()
+        compose.onNodeWithTag("composer-voice-send").assertDoesNotExist()
+        positioned("composer-voice-task-stop", 269f, 153f, 61f, 44f)
+        compose.onNodeWithTag("composer-voice-stop").performClick()
+        compose.onNodeWithTag("composer-voice-finishing").assertIsDisplayed()
+        checkDraft()
+        compose.onNodeWithTag("composer-voice-task-stop").performClick()
+        compose.onNodeWithTag("composer-voice-cancel").performClick()
+        compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "늦은 결과") }
+        checkDraft()
+        compose.onNodeWithTag("composer-plus-button").assertIsDisplayed()
+        assertEquals(1, taskStops)
+        assertTrue(sent.isEmpty())
     }
 
     @Test

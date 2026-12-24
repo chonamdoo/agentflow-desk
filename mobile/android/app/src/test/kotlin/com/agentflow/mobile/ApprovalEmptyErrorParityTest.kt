@@ -122,6 +122,43 @@ class ApprovalEmptyErrorParityTest {
     }
 
     @Test
+    fun approvalDetailPreservesForbiddenReadStateWhenHomeSnapshotFailsWith403() {
+        val forbidden = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.FORBIDDEN,
+            message = "스냅샷 조회 실패 (HTTP 403)",
+            httpStatus = 403,
+        )
+        val homeState = HomeUiState(
+            activeHost = host(),
+            errorMessage = "스냅샷 조회 실패 (HTTP 403)",
+        )
+        val resolved = resolveApprovalDetailReadState(forbidden, homeState)
+        assertEquals(forbidden, resolved)
+
+        var retried = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = forbidden),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = { retried += 1 },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청 권한이 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("스냅샷 조회 실패 (HTTP 403)").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, retried)
+    }
+
+    @Test
     fun approvalDetailPreservesMalformedResponseWithoutRawParserLeak() {
         val malformed = ApprovalScreenReadState.Error(
             kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
@@ -153,5 +190,35 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.").assertIsDisplayed()
         composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
         composeRule.onAllNodesWithText("Unexpected JSON", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun approvalDetailTreatsSyntheticConnectionLostAsNonAuthoritative() {
+        val homeState = HomeUiState(
+            activeHost = host(),
+            snapshot = emptySnapshot(),
+            errorMessage = null,
+            isLoading = false,
+            connectionLost = true,
+        )
+        val resolved = resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, homeState)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = ApprovalScreenReadState.Authoritative),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed()
+        composeRule.onAllNodesWithText("이 확인 요청은 더 이상 대기 중이 아닙니다").assertCountEquals(0)
     }
 }

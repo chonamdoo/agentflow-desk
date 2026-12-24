@@ -4,11 +4,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationRecallPolicyTest {
+
     private val validShaA = "a".repeat(64)
     private val validShaB = "b".repeat(64)
     private val json = Json { encodeDefaults = true; explicitNulls = false }
@@ -162,5 +164,54 @@ class ConversationRecallPolicyTest {
                 scope = MobileScope.MOBILE_STANDARD.wire,
             ).blockReason,
         )
+    }
+
+    @Test
+    fun scopedRecallErrorClassificationPreservesMaterialRefusals() {
+        assertTrue(
+            ConversationRecallPolicy.isRecallSpecificErrorCode("source_revision_mismatch", null),
+        )
+        assertTrue(
+            ConversationRecallPolicy.isRecallSpecificErrorCode(
+                "capability_unavailable",
+                ConversationRecallContract.QUOTE_CAPABILITY_ID,
+            ),
+        )
+        assertFalse(
+            ConversationRecallPolicy.isRecallSpecificErrorCode(
+                "capability_unavailable",
+                "projects.materials",
+            ),
+        )
+        assertFalse(
+            ConversationRecallPolicy.isRecallSpecificErrorCode("material_forbidden", null),
+        )
+        assertFalse(
+            ConversationRecallPolicy.isRecallSpecificErrorCode("cross_scope_material_forbidden", null),
+        )
+        assertFalse(
+            ConversationRecallPolicy.isRecallSpecificErrorCode("forbidden", null),
+        )
+
+        val recallMismatch = ConversationRecallApiException(
+            statusCode = 409,
+            code = "source_revision_mismatch",
+            serverMessage = "changed",
+        )
+        assertTrue(ConversationRecallPolicy.isRecallSendError(recallMismatch, sentQuotes = true, sentExcludes = false))
+        assertFalse(ConversationRecallPolicy.isRecallSendError(recallMismatch, sentQuotes = false, sentExcludes = false))
+
+        val materialError = IllegalStateException("material_forbidden")
+        assertFalse(ConversationRecallPolicy.isRecallSendError(materialError, sentQuotes = true, sentExcludes = true))
+
+        val quoteCapErr = ConversationRecallApiException(
+            statusCode = 503,
+            code = "capability_unavailable",
+            serverMessage = "disabled",
+            capability = ConversationRecallContract.QUOTE_CAPABILITY_ID,
+            reason = "disabled",
+        )
+        assertTrue(ConversationRecallPolicy.isRecallSendError(quoteCapErr, sentQuotes = true, sentExcludes = false))
+        assertFalse(ConversationRecallPolicy.isRecallSendError(quoteCapErr, sentQuotes = false, sentExcludes = true))
     }
 }

@@ -1,8 +1,19 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -31,17 +42,26 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.FormSubmitState
+import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -49,6 +69,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -67,7 +88,11 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class GenUiGetHydration1262Test {
@@ -829,5 +854,77 @@ class GenUiGetHydration1262Test {
         vm.submitForm("bot-a", reattached.single(), mapOf("t" to "v"))
         advanceUntilIdle()
         assertEquals(1, postCount.get())
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class GenUiTerminalStatusesUi1262Test {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun botThreadScreenHidesEditableAndSubmitUiForAllFourTerminalAndUnknownStatuses() {
+        val statuses = listOf(
+            GenUiStatus.DISMISSED,
+            GenUiStatus.CLOSED,
+            GenUiStatus.EXPIRED,
+            GenUiStatus.CANCELLED,
+            "archived",
+            "",
+        )
+        val json = Json { ignoreUnknownKeys = true }
+        val blocks = GenUiActivityMapper.evaluateStoredBlocks(
+            "Ops Bot",
+            statuses.mapIndexed { idx, status ->
+                json.parseToJsonElement(
+                    """{"blockId":"blk-term-$idx","botId":"bot-a","kind":"form","title":"종료 폼 $idx","status":"$status","fields":[{"id":"target","label":"Target $idx","value":"v$idx"}]}""",
+                ).jsonObject
+            },
+        )
+        val bot = BotSummary(
+            botId = "bot-a",
+            slug = "ops-bot",
+            displayName = "Ops Bot",
+            role = "Ops",
+            cardState = CardState.IDLE,
+            characterState = BotCharacterState.IDLE,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 1,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(1200.dp)) {
+                    BotThreadScreen(
+                        bot = bot,
+                        live = BotLiveUiState(
+                            bot = bot,
+                            streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+                            genUiBlocks = blocks.toImmutableList(),
+                        ),
+                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        approvals = persistentListOf(),
+                        inbox = InboxUiState(),
+                        nowMs = 1_765_500_000_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> throw AssertionError("submit must not be invoked") },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("제출된 양식").assertCountEquals(0)
+        statuses.indices.forEach { idx ->
+            composeRule.onAllNodesWithText("Target $idx").assertCountEquals(0)
+        }
     }
 }

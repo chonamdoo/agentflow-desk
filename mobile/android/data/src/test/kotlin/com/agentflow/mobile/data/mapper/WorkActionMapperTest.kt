@@ -1,13 +1,18 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.AfActionChoice
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WorkActionMapperTest {
     private fun key(raw: String) = WorkActionMapper.actionKey(Json.parseToJsonElement(raw).jsonObject)
+
+    private fun map(raw: String) = WorkActionMapper.map(Json.parseToJsonElement(raw).jsonArray)
 
     @Test
     fun theKeyIsTheServersIdentityOfTheAction() {
@@ -41,5 +46,38 @@ class WorkActionMapperTest {
             """{"op":"decide","decision":"d1","input":"text","argv":["decision","answer"]}""",
             """{"op":"approve","input":"text","argv":["continue"]}""",
         ).forEach { assertNull(it, key(it)) }
+    }
+
+    @Test
+    fun anActionThisAppCannotSendStaysInTheListWithoutAKey() {
+        val actions = map(
+            """[
+              7,
+              {"op":"merge","argv":["merge"]},
+              {"op":"decide","label":"고르기","decision":"d1","question":"어느 쪽?","choices":[
+                {"label":"안전하게","argv":["decision","answer"]},
+                {"label":"빠르게","value":"fast","argv":["decision","answer"]},
+                {"label":"","argv":["x"]},
+                {"label":"argv 없음"}
+              ]}
+            ]""",
+        )
+        assertEquals(listOf(1, 2), actions.map { it.index })
+        assertEquals("머지", actions.first().label)
+        assertNull(actions.first().actionKey)
+        assertTrue(!actions.first().isSendable)
+        val decide = actions.last()
+        assertTrue(decide.isSendable)
+        assertEquals(2, decide.index)
+        assertEquals("고르기", decide.label)
+        assertEquals("어느 쪽?", decide.question)
+        assertEquals(
+            listOf(
+                AfActionChoice("안전하게", """["안전하게",null,["decision","answer"]]"""),
+                AfActionChoice("빠르게", """["빠르게","fast",["decision","answer"]]"""),
+            ),
+            decide.choices,
+        )
+        assertTrue(!decide.takesText)
     }
 }

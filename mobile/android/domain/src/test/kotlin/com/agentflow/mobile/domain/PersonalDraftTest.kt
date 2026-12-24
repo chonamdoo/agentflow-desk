@@ -1,5 +1,6 @@
 package com.agentflow.mobile.domain
 
+import com.agentflow.mobile.domain.repository.PersonalDraftNotice
 import com.agentflow.mobile.domain.repository.PersonalDraftOutcome
 import com.agentflow.mobile.domain.repository.PersonalDraftPhase
 import com.agentflow.mobile.domain.repository.PersonalDraftRequest
@@ -57,6 +58,19 @@ class PersonalDraftTest {
             assertSame(closed, closed.start(closed.version))
         }
         assertEquals(original, applied().examplesChanged().body)
+    }
+
+    @Test
+    fun recheckKeepsOnlyAResultMadeFromTheSameExamples() {
+        val applied = applied()
+        assertSame(applied, applied.rechecked(applied.version, PersonalDraftOutcome.Success(listOf("e1"))))
+        assertEquals(
+            PersonalDraftNotice.EXAMPLES_CHANGED,
+            applied.rechecked(applied.version, PersonalDraftOutcome.Success(listOf("e2"))).notice,
+        )
+        val failed = applied.rechecked(applied.version, PersonalDraftOutcome.Unconfirmed)
+        assertEquals(original, failed.body)
+        assertEquals(PersonalDraftNotice.RECHECK_FAILED, failed.notice)
     }
 
     @Test

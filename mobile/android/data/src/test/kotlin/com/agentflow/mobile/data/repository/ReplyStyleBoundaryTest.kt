@@ -1,9 +1,13 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.network.api.ReplyStyleAccount
+import com.agentflow.mobile.core.network.api.ReplyStyleIdentity
+import com.agentflow.mobile.core.network.api.ReplyStyleResponse
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.domain.repository.PersonalDraftOutcome
 import com.agentflow.mobile.domain.repository.ReplyStyleResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -19,7 +23,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -122,6 +130,18 @@ class ReplyStyleBoundaryTest {
     }
 
     @Test
+    fun privateNoticesAreParsedFromRealtimeFrames() {
+        fun parse(type: String, seq: Long = 1L) = DeskRealtimeEventParser.parseFrame(
+            """{"type":"events","events":[{"seq":$seq,"type":"$type","payload":{},"sessionId":null,"ts":1766000000000}]}""",
+        ).single()
+        assertTrue(parse("personal_assist.style_changed") is DeskRealtimeEvent.PersonalStyleChanged)
+        assertTrue(parse("personal_assist.access_revoked") is DeskRealtimeEvent.PersonalAccessRevoked)
+        val capabilityChanged = parse("personal_assist.capability_changed", seq = 0L)
+        assertTrue(capabilityChanged is DeskRealtimeEvent.PersonalCapabilityChanged)
+        assertEquals(1766000000000L, capabilityChanged.timestampEpochMs)
+    }
+
+    @Test
     fun onlyRefusedExampleWritesCanRetainInput() {
         for (saving in listOf(false, true)) {
             for (code in listOf(401, 403, 503)) assertEquals(ReplyStyleResult.Denied, styleFailure(code, saving))
@@ -166,6 +186,46 @@ class ReplyStyleBoundaryTest {
                 assertEquals(ReplyStyleResult.Denied, session.revoke { true })
                 repeat(server.requestCount) { assertEquals("GET", server.takeRequest().method) }
             }
+        }
+    }
+
+    @Test
+    fun http503OnPersonalAssistDeniesOpenSaveAndRevoke() = runBlocking {
+        val available = """{"capabilities":{"schema":1,"items":{"personal_assist.reply_style":{"state":"available"}}}}"""
+        val identity = """{"accountId":"user:1","deviceId":"device.1"}"""
+        val style = """{"accountId":"user:1","styleActive":false,"examples":[]}"""
+        MockWebServer().use { server ->
+            val hostRepository = FakeHostRepository()
+            val host = requireNotNull(hostRepository.activeProfile.value)
+            val registry = ActiveHostRegistry()
+            registry.update(host.baseUrl, null, host.id, host.pairedAtEpochMs)
+            val retrofit = NetworkModule.provideRetrofit(OkHttpClient(), NetworkModule.provideJson())
+                .newBuilder().baseUrl(server.url("/")).build()
+            val repository = ReplyStyleRepositoryImpl(
+                hostRepository, registry, SessionExpiry(),
+                NetworkModule.provideReviewConfigApi(retrofit), NetworkModule.provideReplyStyleApi(retrofit),
+            )
+            server.enqueue(MockResponse().setBody(available))
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertEquals(ReplyStyleResult.Denied, repository.open(host))
+
+            for (resp in listOf(
+                MockResponse().setBody(available),
+                MockResponse().setBody(identity),
+                MockResponse().setBody(style),
+                MockResponse().setBody(identity),
+                MockResponse().setBody(available),
+                MockResponse().setBody(identity),
+                MockResponse().setResponseCode(503),
+                MockResponse().setBody(available),
+                MockResponse().setBody(identity),
+                MockResponse().setResponseCode(503),
+            )) {
+                server.enqueue(resp)
+            }
+            val session = (repository.open(host) as ReplyStyleResult.Ready).session
+            assertEquals(ReplyStyleResult.Denied, session.save("감사 예문") { true })
+            assertEquals(ReplyStyleResult.Denied, session.revoke { true })
         }
     }
 
@@ -222,6 +282,56 @@ class ReplyStyleBoundaryTest {
     }
 
     @Test
+    fun personalRealtimeStreamPreservesOrderAndDeliversCapabilityChangedThroughBurst() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"hello","seq":1}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            if (text.contains("\"subscribe\"")) {
+                                repeat(80) { index ->
+                                    webSocket.send(
+                                        """{"type":"events","events":[{"seq":${index + 2},"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000}]}""",
+                                    )
+                                }
+                                webSocket.send(
+                                    """{"type":"events","events":[{"seq":0,"type":"personal_assist.capability_changed","payload":{},"sessionId":null,"ts":1766000000001}]}""",
+                                )
+                                webSocket.close(1001, "going_away")
+                            }
+                        }
+                    },
+                ),
+            )
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val hostRepository = FakeHostRepository()
+            val host = requireNotNull(hostRepository.activeProfile.value).copy(baseUrl = baseUrl)
+            hostRepository.activeProfile.value = host
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, null, host.id, host.pairedAtEpochMs)
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+            val repo = DeskRealtimeRepositoryImpl(hostRepository, client, registry, SessionExpiry())
+            val collected = withTimeout(5_000L) {
+                async { repo.observePersonalEvents().take(83).toList() }.await()
+            }
+            assertEquals("ws_connected", (collected[0] as DeskRealtimeEvent.Reconnected).reason)
+            for (index in 1..80) {
+                assertTrue(collected[index] is DeskRealtimeEvent.PersonalStyleChanged)
+            }
+            assertTrue(collected[81] is DeskRealtimeEvent.PersonalCapabilityChanged)
+            assertTrue(collected[82] is DeskRealtimeEvent.Disconnected)
+        }
+    }
+
+    @Test
     fun personalRealtimeStreamRecoversWithReconnectedAfterInitialHandshakeFailure() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(503).setBody("unavailable"))
@@ -252,5 +362,21 @@ class ReplyStyleBoundaryTest {
             assertTrue(collected[0] is DeskRealtimeEvent.Disconnected)
             assertEquals("ws_connected", (collected[1] as DeskRealtimeEvent.Reconnected).reason)
         }
+    }
+
+    @Test
+    fun contextRequiresVerifiedAccountAndDevice() {
+        val id = Json.decodeFromString<ReplyStyleIdentity>("""{"accountId":"user:1","deviceId":"android.2"}""")
+        assertTrue(id.valid)
+        assertThrows(SerializationException::class.java) {
+            Json.decodeFromString<ReplyStyleIdentity>("""{"accountId":"user:1"}""")
+        }
+        assertFalse(id.copy(deviceId = "").valid)
+        assertFalse(id.copy(accountId = "a/b").valid)
+        val own = ReplyStyleResponse("user:1", true, listOf(ReplyStyleAccount("user:1")))
+        assertTrue(own.matches(id))
+        assertFalse(own.copy(styleActive = false).matches(id))
+        assertFalse(own.copy(examples = List(11) { ReplyStyleAccount(id.accountId) }).matches(id))
+        assertFalse(own.copy(examples = listOf(ReplyStyleAccount("user:2"))).matches(id))
     }
 }

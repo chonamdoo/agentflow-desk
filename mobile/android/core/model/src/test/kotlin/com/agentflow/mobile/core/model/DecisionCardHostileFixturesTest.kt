@@ -2,8 +2,10 @@ package com.agentflow.mobile.core.model
 
 import java.io.File
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -12,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DecisionCardHostileFixturesTest {
+
     private val json = Json { ignoreUnknownKeys = true }
 
     private fun hostileDir(): File {
@@ -55,6 +58,43 @@ class DecisionCardHostileFixturesTest {
             val expected = obj["expected"]!!.jsonPrimitive.content
             assertEquals("textCase $id", expected, DecisionEvidenceSanitizer.cleanText(input, keepNl))
         }
+    }
+
+    @Test
+    fun hostile03TriangulationCanonicalPureModel() {
+        val fx = loadFixture("03-triangulation-canonical.json")
+        val forbiddenWords = fx["forbiddenWords"]!!.jsonArray.map { it.jsonPrimitive.content }
+        val failures = mutableListOf<String>()
+        for (elem in fx["cases"]!!.jsonArray) {
+            val obj = elem.jsonObject
+            val id = obj["id"]!!.jsonPrimitive.content
+            val triObj = obj["triangulation"]!!.jsonObject
+            val exp = obj["expected"]!!.jsonObject
+            val expVisible = exp["visible"]!!.jsonPrimitive.boolean
+            val expOutcome = exp["outcomeLabel"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+            val expInd = exp["independenceLabel"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
+            val tri = DecisionEvidenceJsonParser.parseEvidenceJsonElement(
+                JsonObject(mapOf("triangulation" to triObj)),
+            ).first.triangulation
+            val visible = tri?.isRenderable == true
+            if (visible != expVisible) {
+                failures += "$id: visible expected=$expVisible actual=$visible"
+            }
+            val actualOutcome = if (visible) tri?.parsedOutcome?.labelKo else null
+            if (actualOutcome != expOutcome) {
+                failures += "$id: outcomeLabel expected=$expOutcome actual=$actualOutcome"
+            }
+            val actualInd = if (visible) tri?.parsedIndependence?.labelKo else null
+            if (actualInd != expInd) {
+                failures += "$id: independenceLabel expected=$expInd actual=$actualInd"
+            }
+            for (word in forbiddenWords) {
+                if (actualOutcome?.contains(word) == true || actualInd?.contains(word) == true) {
+                    failures += "$id: forbidden word $word appeared in triangulation labels"
+                }
+            }
+        }
+        assertTrue("03-triangulation-canonical failures:\n${failures.joinToString("\n")}", failures.isEmpty())
     }
 
     @Test

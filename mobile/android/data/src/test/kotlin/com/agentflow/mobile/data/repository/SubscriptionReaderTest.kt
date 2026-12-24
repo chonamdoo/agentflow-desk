@@ -1,9 +1,11 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.SubscriptionLimitDto
 import com.agentflow.mobile.core.network.dto.SubscriptionSummaryDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.mvi.Loadable
 import java.time.Instant
@@ -13,6 +15,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -35,6 +39,31 @@ class SubscriptionReaderTest {
             requestCount++
             if (requestCount > 1) delay(refreshDelay)
             return Response.success(RateLimitsDto(summary = SubscriptionSummaryDto(60, rows)))
+        }
+    }
+
+    @Test
+    fun drawerOnlyReadsLimitsAndDistinguishesMissingEmptyAndError() = runTest {
+        MockWebServer().use { server ->
+            val host = profile.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            registry.update(host.baseUrl, "a", host.id, host.pairedAtEpochMs)
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val service = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, service, registry)
+            suspend fun read() = repo.subscriptionLimits(host).first { it != Loadable.Loading }
+            server.enqueue(MockResponse().setBody("""{"windows":[]}"""))
+            assertEquals(Loadable.Loaded(null), read())
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertTrue(read() is Loadable.Failed)
+            server.enqueue(MockResponse().setBody("""{"summary":{"refreshAfterSeconds":60,"entries":[]}}"""))
+            assertEquals(Loadable.Loaded(emptyList<Any>()), read())
+            assertEquals(3, server.requestCount)
+            repeat(3) {
+                val request = server.takeRequest()
+                assertEquals("/api/usage/limits", request.path)
+                assertEquals("GET", request.method)
+            }
         }
     }
 

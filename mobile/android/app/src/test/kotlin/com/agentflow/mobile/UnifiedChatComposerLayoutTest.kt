@@ -431,6 +431,89 @@ class UnifiedChatComposerLayoutTest {
     }
 
     @Test
+    fun roomThreadProgressOnlyAndAwaitingStillShowComposerStopAt360dp() {
+        composeRule.mainClock.autoAdvance = false
+        val botA = sampleBot("bot-a", "Alpha")
+        val botB = sampleBot("bot-b", "Beta")
+        val staleIdleRoom = RoomSummary(
+            roomId = "room-stale",
+            name = "실시간 점검실",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            state = "IDLE",
+            chainStatus = "idle",
+            hopCount = 0,
+            maxHops = 5,
+            members = listOf("bot-a", "bot-b"),
+        )
+        val progressState = RoomThreadUiState(
+            roomId = "room-stale",
+            room = staleIdleRoom,
+            activeProgress = RoomProgressState(
+                roomId = "room-stale",
+                botId = "bot-a",
+                displayName = "Alpha",
+                phase = "thinking",
+                label = "분석 중",
+                hop = 1,
+                maxHops = 5,
+                updatedAtEpochMs = 10_000L,
+            ),
+        )
+        val awaitingState = RoomThreadUiState(
+            roomId = "room-stale",
+            room = staleIdleRoom,
+            awaitingReplySinceMs = System.currentTimeMillis(),
+        )
+        var currentState by mutableStateOf(progressState)
+        var stopRoomClicks = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(760.dp)) {
+                    RoomThreadScreen(
+                        state = currentState,
+                        installedBots = persistentListOf(botA, botB),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        nowMs = System.currentTimeMillis(),
+                        onEditInput = {},
+                        onInsertMention = {},
+                        onSendMessage = {},
+                        onRetryDelivery = { error("No pending delivery") },
+                        onDiscardDelivery = { error("No pending delivery") },
+                        onUpdateRoom = { _, _, _ -> },
+                        onStopRoom = { stopRoomClicks += 1 },
+                        onRetry = {},
+                        onBack = {},
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        for ((label, nextState) in listOf("progress_only" to progressState, "awaiting_reply" to awaitingState)) {
+            currentState = nextState
+            pumpFrames()
+            composeRule.onAllNodesWithText("멈추기").assertCountEquals(0)
+            composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
+            val stopNode = composeRule.onNodeWithContentDescription("멈추기")
+            stopNode.assertIsDisplayed()
+            val bounds = stopNode.getUnclippedBoundsInRoot()
+            println("LAYOUT_MEASURE room_stale_$label left=${bounds.left.value} right=${bounds.right.value} top=${bounds.top.value} bottom=${bounds.bottom.value} width=${(bounds.right - bounds.left).value} height=${(bounds.bottom - bounds.top).value}")
+            assertTrue(bounds.left.value >= 0f)
+            assertTrue(bounds.right.value <= 360.5f)
+            assertEquals(48f, (bounds.right - bounds.left).value, 0.5f)
+            assertEquals(48f, (bounds.bottom - bounds.top).value, 0.5f)
+            assertTrue(bounds.top.value > 500f)
+            stopNode.performClick()
+            pumpFrames()
+        }
+        assertEquals(2, stopRoomClicks)
+    }
+
+    @Test
     fun roomStoppingShowsStoppingIndicatorInsteadOfSendOrStopAt360dp() {
         composeRule.mainClock.autoAdvance = false
         val botA = sampleBot("bot-a", "Alpha")

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
@@ -8,6 +9,7 @@ import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaOverallStatus
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -20,6 +22,7 @@ import com.agentflow.mobile.core.network.dto.QaJobResultDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.QaTestResultDto
+import com.agentflow.mobile.data.mapper.DeskMappers
 import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
 import okhttp3.Headers
@@ -299,6 +302,31 @@ class QaAndHostRepositoryTest {
         val badArtifact = artifact.copy(sha256 = "0000000000000000")
         val badImage = repo.downloadArtifact("req-1", QaPlatform.ANDROID, 1, badArtifact).getOrThrow()
         assertFalse(badImage.matchesRecorded)
+    }
+
+    @Test
+    fun qaResumeStorePreservesAfRunRequestIdAndAttemptAcrossReconnect() {
+        val store = InMemoryQaResumeStore()
+        val anchor = QaResumeAnchor(
+            afRun = "run_91c4",
+            requestId = "req-1",
+            attempt = 2,
+            platform = QaPlatform.ANDROID,
+        )
+        store.save(anchor)
+        assertEquals(anchor, store.current.value)
+
+        store.clear()
+        assertEquals(null, store.current.value)
+    }
+
+    @Test
+    fun deskMappersHandlesExitCode75AsRemoteUnreachable() {
+        val outcome = DeskMappers.mapAfExit("run_91c4", 75, timedOut = false)
+        assertFalse(outcome.accepted)
+        assertFalse(outcome.awaitingSnapshot)
+        assertEquals(AfExitCode.REMOTE_UNREACHABLE, outcome.exitCode)
+        assertTrue(outcome.detail.contains("접수 여부 미확인"))
     }
 
     @Test

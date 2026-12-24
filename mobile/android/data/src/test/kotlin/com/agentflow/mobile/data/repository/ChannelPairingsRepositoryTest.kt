@@ -10,6 +10,9 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.domain.repository.ChannelPairingKind
+import com.agentflow.mobile.domain.repository.ChannelPairingScope
+import com.agentflow.mobile.domain.repository.ChannelPairingStatus
 import com.agentflow.mobile.domain.repository.ChannelPairingsOverview
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -72,6 +75,156 @@ class ChannelPairingsRepositoryTest {
         val api = NetworkModule.provideWorkspaceApi(retrofit)
         val unusedNotes = Lazy<WorkspaceNotes> { throw AssertionError("notes must not be accessed") }
         return WorkspaceRepository(profiles, registry, api, sessionExpiry, unusedNotes)
+    }
+
+    @Test
+    fun usesGetChannelsPairingsEndpointOnlyAndAllowsStandardAndReadonlyScopes() = runBlocking {
+        val server = MockWebServer()
+        val methods = CopyOnWriteArrayList<String>()
+        val paths = CopyOnWriteArrayList<String>()
+        val authHeaders = CopyOnWriteArrayList<String>()
+        val payload = """
+            {
+              "pending": [
+                {
+                  "id": "pend-1",
+                  "pairingId": "pair_secret_111",
+                  "status": "pending",
+                  "provider": "telegram",
+                  "senderId": "99887766",
+                  "displayName": "운영팀 텔레그램",
+                  "name": "010 1234 5678로 연락",
+                  "requestedScopes": ["board:read", "action:approve"],
+                  "allowedProjects": ["proj_internal_1"],
+                  "createdAt": "2026-06-01T08:00:00Z",
+                  "expiresAt": "2026-06-01T08:15:00Z"
+                },
+                {
+                  "id": "pend-2",
+                  "pairingId": "pair_secret_222",
+                  "status": "pending",
+                  "provider": "010 1234 5678로 연락",
+                  "senderId": "77665544",
+                  "displayName": "OTP 123 456",
+                  "requestedScopes": ["evil:scope"]
+                }
+              ],
+              "pairings": [
+                {
+                  "id": "conn-1",
+                  "provider": "slack",
+                  "senderId": "U04RAWID1",
+                  "displayName": "민수 (운영 채널)",
+                  "provenance": "confirm_code",
+                  "scopes": ["board:read"],
+                  "allowedProjects": null,
+                  "isOwner": true,
+                  "createdAt": "2026-05-01T08:00:00Z",
+                  "expiresAt": null,
+                  "revokedAt": null
+                },
+                {
+                  "id": "conn-2",
+                  "provider": "discord",
+                  "senderId": "33445566",
+                  "displayName": "1234 5678",
+                  "scopes": ["board:read"],
+                  "isOwner": false,
+                  "revokedAt": null
+                },
+                {
+                  "id": "conn-3",
+                  "provider": "unknown_bridge_x",
+                  "senderId": "bridge-99",
+                  "displayName": "cds_leaked_token_value",
+                  "scopes": ["board:read"],
+                  "isOwner": false,
+                  "revokedAt": null
+                },
+                {
+                  "id": "conn-revoked",
+                  "provider": "discord",
+                  "senderId": "11223344",
+                  "displayName": "해제된 디스코드",
+                  "scopes": ["board:read"],
+                  "revokedAt": "2026-05-02T08:00:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                methods += request.method.orEmpty()
+                paths += request.path.orEmpty()
+                authHeaders += request.getHeader("Authorization").orEmpty()
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(payload)
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            for (scope in listOf(MobileScope.MOBILE_STANDARD.wire, MobileScope.MOBILE_READONLY.wire)) {
+                val host = hostFor(baseUrl, id = "host-$scope", scope = scope, pairedAt = 1700000000000L)
+                val profiles = TestHostRepository(host)
+                val registry = ActiveHostRegistry().apply {
+                    update(baseUrl, "cds_read_token", hostId = host.id, pairedAtEpochMs = host.pairedAtEpochMs)
+                }
+                val repo = buildRepository(profiles, registry)
+
+                val result = repo.channelPairings(host)
+
+                assertTrue("scope $scope failed: ${result.exceptionOrNull()}", result.isSuccess)
+                val overview = result.getOrThrow()
+                assertEquals(2, overview.pending.size)
+                assertEquals(ChannelPairingKind.TELEGRAM, overview.pending[0].kind)
+                assertEquals(ChannelPairingStatus.PENDING, overview.pending[0].status)
+                assertEquals(
+                    listOf(ChannelPairingScope.BOARD_READ, ChannelPairingScope.ACTION_APPROVE),
+                    overview.pending[0].scopes,
+                )
+                assertEquals(1, overview.pending[0].allowedProjectCount)
+                assertEquals(ChannelPairingKind.UNKNOWN, overview.pending[1].kind)
+                assertEquals(ChannelPairingStatus.PENDING, overview.pending[1].status)
+                assertEquals(listOf(ChannelPairingScope.OTHER), overview.pending[1].scopes)
+
+                assertEquals(3, overview.connected.size)
+                assertEquals(ChannelPairingKind.SLACK, overview.connected[0].kind)
+                assertEquals(ChannelPairingStatus.OWNER_CONNECTED, overview.connected[0].status)
+                assertEquals(ChannelPairingKind.DISCORD, overview.connected[1].kind)
+                assertEquals(ChannelPairingStatus.CONNECTED, overview.connected[1].status)
+                assertEquals(ChannelPairingKind.UNKNOWN, overview.connected[2].kind)
+                assertEquals(ChannelPairingStatus.CONNECTED, overview.connected[2].status)
+
+                val serialized = overview.toString()
+                listOf(
+                    "운영팀 텔레그램",
+                    "민수 (운영 채널)",
+                    "010 1234 5678로 연락",
+                    "OTP 123 456",
+                    "1234 5678",
+                    "unknown_bridge_x",
+                    "pair_secret_111",
+                    "pair_secret_222",
+                    "proj_internal_1",
+                    "99887766",
+                    "U04RAWID1",
+                    "cds_leaked_token_value",
+                    "evil:scope",
+                    "해제된 디스코드",
+                ).forEach { forbidden ->
+                    assertFalse("forbidden leak: $forbidden", serialized.contains(forbidden))
+                }
+            }
+
+            assertEquals(listOf("GET", "GET"), methods)
+            assertEquals(listOf("/api/channels/pairings", "/api/channels/pairings"), paths)
+            assertEquals(listOf("Bearer cds_read_token", "Bearer cds_read_token"), authHeaders)
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test
