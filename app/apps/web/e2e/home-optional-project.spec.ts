@@ -186,6 +186,7 @@ test.describe("#2241 Home optional project target routing", () => {
 
       const postPaths = trackMessagePostPaths(server, page);
       await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("home-d-guide")).toBeVisible();
       await expect(page.getByTestId("home-starter-writing")).toBeVisible();
 
@@ -395,6 +396,7 @@ test.describe("#2241 Home optional project target routing", () => {
 
       const postPaths = trackMessagePostPaths(server, page);
       await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("home-d-guide")).toBeVisible();
       await expect(page.getByTestId("home-starter-writing")).toBeVisible();
       await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);

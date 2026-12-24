@@ -2614,17 +2614,10 @@ fn is_protected_external_env_key(key: &str) -> bool {
         return true;
     }
     let upper = key.trim().to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "PATH"
-            | "HOME"
-            | "TMPDIR"
-            | "TEMP"
-            | "TMP"
-            | "CLAUDE_CONFIG_DIR"
-            | "CODEX_HOME"
-            | "AGY_HOME"
-    ) || upper.starts_with("LD_")
+    matches!(upper.as_str(), "PATH" | "HOME" | "TMPDIR" | "TEMP" | "TMP")
+        || crate::providers::registered_descriptors()
+            .any(|descriptor| descriptor.account_env.profile_dir.env_var_name() == upper)
+        || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("AFDESK_")
         || upper.starts_with("AF_")
@@ -3016,8 +3009,8 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     if servers.is_empty() {
         return None;
     }
-    let claude_config_guard = match scope.provider {
-        crate::providers::SupportedProvider::Claude => {
+    let claude_config_guard = match scope.provider.skill_transport() {
+        crate::providers::SkillTransport::StdioConfig => {
             let mut servers_obj = Map::new();
             for srv in &servers {
                 servers_obj.insert(srv.server_name.clone(), srv.claude_config_entry());
@@ -3032,9 +3025,9 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
                 .ok()?,
             )
         }
-        crate::providers::SupportedProvider::Codex | crate::providers::SupportedProvider::Agy => {
-            None
-        }
+        crate::providers::SkillTransport::Host
+        | crate::providers::SkillTransport::Stdio
+        | crate::providers::SkillTransport::SandboxedStdio => None,
     };
     let mcp_config_path = claude_config_guard
         .as_ref()
@@ -3052,6 +3045,17 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn external_mcp_env_cannot_redirect_any_provider_profile_dir() {
+        for descriptor in crate::providers::registered_descriptors() {
+            let key = descriptor.account_env.profile_dir.env_var_name();
+            assert!(is_protected_external_env_key(key), "{key}");
+            assert!(is_protected_external_env_key(&key.to_ascii_lowercase()));
+            assert!(!is_protected_external_env_key(&format!("MY_{key}")));
+        }
+        assert!(!is_protected_external_env_key("SERVICE_TOKEN"));
+    }
 
     #[test]
     fn http_ssrf_blocks_ipv4_mapped_ipv6_trailing_dots_and_non_loopback_http() {
