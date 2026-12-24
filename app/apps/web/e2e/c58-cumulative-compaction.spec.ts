@@ -13,11 +13,13 @@ function writeDeterministicUsageStub(base: string, callLogPath: string): string 
   mkdirSync(base, { recursive: true });
   const scriptPath = join(base, "usage-compaction-stub.mjs");
   const scriptSource = `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import readline from "node:readline";
 
 const args = process.argv.slice(2);
-const joined = args.join(" ");
+const versionAsked = args.includes("--version") || args.includes("-v");
+const stdin = args[0] === "acp" || versionAsked ? "" : readFileSync(0, "utf8");
+const joined = args.join(" ") + "\\n" + stdin;
 const callLog = ${JSON.stringify(callLogPath)};
 
 if (!args.includes("--version") && !args.includes("-v")) {
@@ -1062,6 +1064,9 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     expect(usageAfterClearRestart.contextUsage?.compaction?.source).toBe("provider_default");
     expect(usageAfterClearRestart.contextUsage?.compaction?.thresholdPercent ?? null).toBeNull();
 
+    await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "domcontentloaded",
+    });
     for (const target of targets) {
       await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionIds[target.id] ?? "")}`, {
         waitUntil: "networkidle",

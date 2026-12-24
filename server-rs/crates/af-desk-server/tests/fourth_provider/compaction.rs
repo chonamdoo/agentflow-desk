@@ -99,9 +99,22 @@ async fn a_new_provider_is_offered_compaction_and_its_next_turn_starts_fresh() {
     assert_eq!(after["session"]["resumeToken"], Value::Null, "{after}");
 
     say(srv.port(), sid, "after compaction").await;
-    settled(srv.port(), sid, 3).await;
+    let resumed = settled(srv.port(), sid, 3).await;
+    let last_turn = resumed["turns"].as_array().and_then(|rows| rows.last());
+    assert_eq!(
+        last_turn.map(|turn| &turn["status"]),
+        Some(&json!("completed")),
+        "{resumed}"
+    );
     let next = call_saying(&install, "after compaction");
     assert!(!next.contains(&"--resume".to_string()), "{next:?}");
+    let prompt = next.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        prompt.contains("[Previous Conversation Handoff]"),
+        "{next:?}"
+    );
+    assert!(prompt.contains("User: hello"), "{next:?}");
+    assert!(prompt.contains("first answer"), "{next:?}");
 
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&install.root);
