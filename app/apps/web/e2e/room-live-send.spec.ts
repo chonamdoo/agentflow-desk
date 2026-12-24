@@ -946,11 +946,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (mode === "steer") {
             const selected = page.getByTestId("room-reply-target-pill");
             await expect(selected).toHaveText(`답장: ${longName}`);
-            const audience = page.getByTestId("room-audience-pill");
+            const audience = page.getByTestId("room-audience");
             await expect(audience).toContainText(longName);
-            for (const label of [audience, selected]) {
+            for (const label of [audience, selected.locator("span")]) {
               expect(
-                await label.locator("span").evaluate((el) => ({
+                await label.evaluate((el) => ({
                   horizontal: el.scrollWidth - el.clientWidth,
                   vertical: el.scrollHeight - el.clientHeight,
                 })),
