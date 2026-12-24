@@ -1,7 +1,10 @@
 import type { VisionResponse } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
+  compareVisionRevOrder,
   createVisionEditorState,
+  latestVisionResponse,
+  parseVisionRev,
   reduceVisionEditorState,
   selectVisionEditorView,
 } from "@/lib/vision-editor-state";
@@ -18,6 +21,21 @@ function makeDoc(vision: string, seq: number, overrides?: Partial<VisionResponse
 }
 
 describe("vision-editor-state", () => {
+  it("parses and compares same-boot server revisions monotonically", () => {
+    const rev0 = makeDoc("A", 0).rev;
+    const rev1 = makeDoc("B", 1).rev;
+    const revOtherBoot = `v1:boot99999999:0:1:${"b".repeat(64)}`;
+
+    expect(parseVisionRev(rev0)).toEqual({ bootId: "boot00000001", seq: 0 });
+    expect(compareVisionRevOrder(rev0, rev1)).toBe("older");
+    expect(compareVisionRevOrder(rev1, rev0)).toBe("newer");
+    expect(compareVisionRevOrder(rev1, rev1)).toBe("equal");
+    expect(compareVisionRevOrder(revOtherBoot, rev1)).toBe("incomparable");
+
+    expect(latestVisionResponse(makeDoc("B", 1), makeDoc("A", 0)).vision).toBe("B");
+    expect(latestVisionResponse(makeDoc("A", 0), makeDoc("B", 1)).vision).toBe("B");
+  });
+
   it("drops delayed GET(A) arriving after PUT(B) succeeds regardless of GET start order", () => {
     const docA = makeDoc("# Vision A", 1);
     const docB = makeDoc("# Vision B", 2);

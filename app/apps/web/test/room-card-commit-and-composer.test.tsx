@@ -19,6 +19,7 @@ import {
 } from "@/components/bots/bot-workspace";
 import {
   BOT_MESSAGE_SEND_TIMEOUT_MS,
+  checkRoomDelivery,
   commitRoomCard,
   normalizeRoomMessageRow,
   postBotRoomMessage,
@@ -520,6 +521,19 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.click(screen.getByText("새 요청으로 편집"));
     await waitFor(() => expect(input.disabled).toBe(false));
     expect(input.value).toBe("불확정 요청");
+  });
+
+  it.each([
+    { status: "not_executed" },
+    { status: "resumable" },
+    { status: "resumable", resumeToken: " " },
+    { status: "accepted", resumeToken: "old" },
+    { status: "accepted", extra: true },
+  ])("rejects invalid delivery responses %j", async (body) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse(body));
+    await expect(
+      checkRoomDelivery("room", "1".repeat(64), "2".repeat(32), new AbortController().signal),
+    ).rejects.toThrow();
   });
 
   it.each(["roomId", "scope", "clientMessageId"] as const)(

@@ -7,15 +7,21 @@ import type {
   ReviewDecision,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectGithub } from "@/components/github/project-github";
 import type { CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
-import { resetProjectNavigationState } from "@/lib/project-navigation-state";
+import {
+  createStaleRequestGuard,
+  GITHUB_PAGE_SIZE,
+  resetProjectNavigationState,
+} from "@/lib/project-navigation-state";
 import { renderWithClient } from "./utils";
 
 const projectA = fixtureProjects.find((p) => p.id === "p-storefront") as Project;
+const projectB = fixtureProjects.find((p) => p.id === "p-billing") as Project;
 
 const connected = {
   connected: true,
@@ -188,9 +194,135 @@ function buildGithubTestClient(config: {
   };
 }
 
+function SwitchableProjects() {
+  const [current, setCurrent] = useState<Project>(projectA);
+  return (
+    <div>
+      <button type="button" data-testid="switch-project-a" onClick={() => setCurrent(projectA)}>
+        A
+      </button>
+      <button type="button" data-testid="switch-project-b" onClick={() => setCurrent(projectB)}>
+        B
+      </button>
+      <ProjectGithub project={current} />
+    </div>
+  );
+}
+
 describe("ProjectGithub navigation (G1, G2, G3, G4, R1, U1)", () => {
   beforeEach(() => {
     resetProjectNavigationState();
+  });
+
+  it("G3: restores per-project and per-tab query, page, scrollTop, focus after refresh reorder, and rejects stale cross-project responses", async () => {
+    const dataA = makeDataset(projectA.id, 170, 70);
+    const dataB = makeDataset(projectB.id, 65, 20);
+    let resolveSlowA:
+      | ((res: Awaited<ReturnType<CodeDenClient["github"]["issues"]>>) => void)
+      | undefined;
+    let firstFetchA = true;
+
+    const { client } = buildGithubTestClient({
+      issuesByProject: { [projectA.id]: dataA.issues, [projectB.id]: dataB.issues },
+      prsByProject: { [projectA.id]: dataA.prs, [projectB.id]: dataB.prs },
+    });
+
+    const baseIssues = client.github.issues;
+    client.github.issues = vi.fn(
+      async (
+        pid: string,
+        state?: "open" | "closed" | "all",
+      ): ReturnType<CodeDenClient["github"]["issues"]> => {
+        if (pid === projectA.id && !firstFetchA) {
+          return new Promise((resolve) => {
+            resolveSlowA = resolve;
+          });
+        }
+        if (pid === projectA.id) firstFetchA = false;
+        return baseIssues(pid, state);
+      },
+    );
+
+    const { queryClient } = renderWithClient(<SwitchableProjects />, client, {
+      withRouter: true,
+    });
+
+    await screen.findAllByTestId("github-issue-row");
+    fireEvent.click(screen.getByTestId("github-page-3"));
+    expect(screen.getByTestId("github-page-3").getAttribute("aria-current")).toBe("page");
+
+    const viewport = screen.getByTestId("github-list-viewport");
+    viewport.scrollTop = 320;
+
+    fireEvent.click(screen.getByTestId("github-tab-prs"));
+    await screen.findAllByTestId("github-pr-row");
+    fireEvent.change(screen.getByTestId("github-search-input"), { target: { value: "#4002" } });
+    expect(screen.getAllByTestId("github-pr-row")).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("github-tab-issues"));
+    await screen.findAllByTestId("github-issue-row");
+    expect(screen.getByTestId("github-page-3").getAttribute("aria-current")).toBe("page");
+    expect((screen.getByTestId("github-search-input") as HTMLInputElement).value).toBe("");
+    await waitFor(() => expect(screen.getByTestId("github-list-viewport").scrollTop).toBe(320));
+
+    const targetIssueRow = screen.getAllByTestId("github-issue-row")[2] as HTMLElement;
+    const targetItemId = targetIssueRow.getAttribute("data-item-id") as string;
+    const targetBtn = targetIssueRow.querySelector(
+      '[data-github-row-trigger="true"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(targetBtn);
+    await screen.findByTestId("issue-detail-dialog");
+
+    const reorderedIssues = [...dataA.issues].reverse();
+    queryClient.setQueryData(["github", "issues", projectA.id, "open"], {
+      connection: connected,
+      sync: null,
+      issues: reorderedIssues,
+    });
+
+    fireEvent.keyDown(screen.getByTestId("issue-detail-dialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("issue-detail-dialog")).toBeNull());
+
+    await waitFor(() => {
+      const focused = document.activeElement as HTMLElement | null;
+      expect(focused?.dataset.itemId).toBe(targetItemId);
+    });
+
+    fireEvent.change(screen.getByTestId("github-search-input"), { target: { value: "#2050" } });
+    void queryClient.invalidateQueries({ queryKey: ["github", "issues", projectA.id] });
+
+    fireEvent.click(screen.getByTestId("switch-project-b"));
+    await waitFor(() => {
+      const rows = screen.getAllByTestId("github-issue-row");
+      expect(rows[0]?.getAttribute("data-item-id")).toBe(String(dataB.issues[0]?.number));
+    });
+    expect((screen.getByTestId("github-search-input") as HTMLInputElement).value).toBe("");
+
+    const settleSlowA = resolveSlowA;
+    if (settleSlowA) {
+      settleSlowA({
+        connection: connected,
+        sync: null,
+        issues: dataA.issues,
+      });
+    }
+
+    await waitFor(() => {
+      const rows = screen.getAllByTestId("github-issue-row");
+      expect(rows.length).toBe(GITHUB_PAGE_SIZE);
+      expect(rows[0]?.getAttribute("data-item-id")).toBe(String(dataB.issues[0]?.number));
+    });
+
+    fireEvent.click(screen.getByTestId("switch-project-a"));
+    await waitFor(() =>
+      expect((screen.getByTestId("github-search-input") as HTMLInputElement).value).toBe("#2050"),
+    );
+
+    const guard = createStaleRequestGuard();
+    const token1 = guard.begin("p-a:1");
+    const token2 = guard.begin("p-b:2");
+    expect(guard.isCurrent(token1)).toBe(false);
+    expect(guard.isCurrent(token2)).toBe(true);
   });
 
   it("R1: retries ONLY read GET on issue/PR detail and list errors with ZERO duplicate mutations", async () => {

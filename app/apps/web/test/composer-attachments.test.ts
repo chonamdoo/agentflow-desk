@@ -1,4 +1,9 @@
-import { Attachment } from "@codeden/contracts";
+import {
+  Attachment,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_TOTAL_ATTACHMENT_BYTES,
+} from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { filesToAttachments, toInputAttachments } from "@/components/composer/attachments";
 
@@ -25,5 +30,36 @@ describe("composer file attachments", () => {
       },
     ]);
     for (const a of input) expect(Attachment.safeParse(a).success).toBe(true);
+  });
+
+  it("enforces 8 MB single file, 12 MB total, 4-file max, and rejects 0-byte files", async () => {
+    const big = new File(["x"], "video.mov");
+    Object.defineProperty(big, "size", { value: MAX_ATTACHMENT_BYTES + 1 });
+    const empty = new File([], "empty.txt", { type: "text/plain" });
+    const small = new File(["ok"], "ok.txt", { type: "text/plain" });
+    const { attachments, tooLarge, errors, issues } = await filesToAttachments([big, empty, small]);
+    expect(tooLarge).toEqual(["video.mov"]);
+    expect(errors.some((e) => e.includes("0바이트"))).toBe(true);
+    expect(issues.map((i) => i.code)).toEqual(["too_large", "empty_file"]);
+    expect(attachments.map((a) => a.name)).toEqual(["ok.txt"]);
+
+    const fiveFiles = Array.from(
+      { length: MAX_ATTACHMENTS_PER_MESSAGE + 1 },
+      (_, idx) => new File(["a"], `f${idx}.txt`, { type: "text/plain" }),
+    );
+    const countRes = await filesToAttachments(fiveFiles);
+    expect(countRes.attachments).toHaveLength(MAX_ATTACHMENTS_PER_MESSAGE);
+    expect(countRes.issues.map((i) => i.code)).toEqual(["max_count"]);
+    expect(countRes.errors.some((e) => e.includes("최대 4개"))).toBe(true);
+
+    const sevenMbA = new File(["a"], "a.bin");
+    Object.defineProperty(sevenMbA, "size", { value: 7 * 1024 * 1024 });
+    const sevenMbB = new File(["b"], "b.bin");
+    Object.defineProperty(sevenMbB, "size", { value: 7 * 1024 * 1024 });
+    expect(7 * 1024 * 1024 * 2).toBeGreaterThan(MAX_TOTAL_ATTACHMENT_BYTES);
+    const totalRes = await filesToAttachments([sevenMbA, sevenMbB]);
+    expect(totalRes.attachments.map((a) => a.name)).toEqual(["a.bin"]);
+    expect(totalRes.issues.map((i) => i.code)).toEqual(["total_too_large"]);
+    expect(totalRes.errors.some((e) => e.includes("12 MB"))).toBe(true);
   });
 });

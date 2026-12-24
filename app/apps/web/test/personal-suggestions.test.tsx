@@ -8,11 +8,16 @@ import {
 } from "@/components/settings/personal-suggestions";
 import { openPersonalContext } from "@/lib/api/personal-reply-style";
 import {
+  evaluatePersonalSuggestion,
+  getPersonalPreferences,
   isSuggestionDeviceConflict,
   isSuggestionExpiredError,
   markPersonalSuggestionShown,
+  optInPersonalSuggestions,
   type PersonalPreferences,
   type PersonalSuggestion,
+  type SuggestionNoneReason,
+  submitPersonalSuggestionFeedback,
 } from "@/lib/api/personal-suggestions";
 import {
   blockPersonalAssistCapability,
@@ -104,6 +109,92 @@ afterEach(() => {
 });
 
 describe("personal-suggestions API contract", () => {
+  it("handles preferences, opt-in, evaluate show/reused and all 7 none reasons, shown, and feedback", async () => {
+    const noneReasons: SuggestionNoneReason[] = [
+      "already_claimed",
+      "opted_out",
+      "cooldown",
+      "style_exists",
+      "unknown_request",
+      "insufficient_signals",
+      "daily_cap",
+    ];
+    let evalIndex = 0;
+    const suggestion = makeSuggestion();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/personal-assist/context") {
+        return jsonResponse(OWNER);
+      }
+      if (url.pathname === "/api/personal-assist/preferences") {
+        expect(url.searchParams.get("accountId")).toBe("acct-1");
+        return jsonResponse({ preferences: ACTIVE_PREFS });
+      }
+      if (url.pathname === "/api/personal-assist/preferences/opt-in") {
+        expect(JSON.parse(String(init?.body))).toEqual({ accountId: "acct-1" });
+        return jsonResponse({ preferences: { ...ACTIVE_PREFS, optedOut: false } });
+      }
+      if (url.pathname === "/api/personal-assist/suggestions/evaluate") {
+        if (evalIndex < noneReasons.length) {
+          const reason = noneReasons[evalIndex++];
+          return jsonResponse({ decision: "none", reason });
+        }
+        return jsonResponse({ decision: "show", reused: true, suggestion });
+      }
+      if (url.pathname === "/api/personal-assist/suggestions/sug-1/shown") {
+        expect(JSON.parse(String(init?.body))).toEqual({ deviceId: "dev-1" });
+        return jsonResponse({
+          suggestion: { ...suggestion, status: "shown", shownAtMs: Date.now() },
+        });
+      }
+      if (url.pathname === "/api/personal-assist/suggestions/sug-1/feedback") {
+        const body = JSON.parse(String(init?.body)) as { action: string };
+        return jsonResponse({
+          preferences: {
+            ...ACTIVE_PREFS,
+            optedOut: body.action === "opt_out",
+            snoozedUntilMs: body.action === "dismiss" ? Date.now() + 86400_000 : null,
+          },
+        });
+      }
+      return jsonResponse({ error: { code: "not_found" } }, 404);
+    });
+
+    const controller = new AbortController();
+    const session = await openPersonalContext(controller.signal);
+    try {
+      const prefs = await getPersonalPreferences(session);
+      expect(prefs.optedOut).toBe(false);
+
+      const optedIn = await optInPersonalSuggestions(session);
+      expect(optedIn.optedOut).toBe(false);
+
+      for (const expectedReason of noneReasons) {
+        const res = await evaluatePersonalSuggestion(session, "req-1");
+        expect(res).toEqual({ decision: "none", reason: expectedReason });
+      }
+
+      const show = await evaluatePersonalSuggestion(session, "req-1");
+      expect(show.decision).toBe("show");
+      if (show.decision === "show") {
+        expect(show.reused).toBe(true);
+        expect(show.suggestion.suggestionId).toBe("sug-1");
+      }
+
+      const marked = await markPersonalSuggestionShown(session, "sug-1");
+      expect(marked.status).toBe("shown");
+
+      const dismissed = await submitPersonalSuggestionFeedback(session, "sug-1", "dismiss");
+      expect(dismissed.snoozedUntilMs).not.toBeNull();
+
+      const optedOut = await submitPersonalSuggestionFeedback(session, "sug-1", "opt_out");
+      expect(optedOut.optedOut).toBe(true);
+    } finally {
+      session.dispose();
+    }
+    expect(fetchMock).toHaveBeenCalled();
+  });
+
   it("classifies 403 device_mismatch, 409 suggestion_claimed_by_other_device, and 410 suggestion_expired", async () => {
     let shownCalls = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {

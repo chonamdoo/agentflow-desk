@@ -2,7 +2,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
+import {
+  type BotRosterItem,
+  BotWorkspace,
+  isBudgetHaltedRoom,
+  isHaltedRoom,
+  mapRoomStatusToFsm,
+  resolveRoomChainMeta,
+} from "../src/components/bots/bot-workspace";
 
 afterEach(() => {
   cleanup();
@@ -52,6 +59,34 @@ const SAMPLE_BOTS: BotRosterItem[] = [
 ];
 
 describe("Web Group Room wire contract parity", () => {
+  it("resolves all Rust activeChainStatus values and states without crashing", () => {
+    expect(resolveRoomChainMeta({ activeChainStatus: "idle" }).label).toBe("대기");
+    expect(resolveRoomChainMeta({ activeChainStatus: "running" }).label).toBe("대화 중");
+    expect(resolveRoomChainMeta({ activeChainStatus: "completed" }).label).toBe("완료");
+    expect(resolveRoomChainMeta({ activeChainStatus: "archived" }).label).toBe("보관됨");
+    expect(resolveRoomChainMeta({ activeChainStatus: "halted" }).label).toBe("중단됨");
+    expect(resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_LOOP" }).label).toBe(
+      "반복 중단",
+    );
+    expect(
+      resolveRoomChainMeta({ activeChainStatus: "halted", state: "HALTED_BUDGET" }).label,
+    ).toBe("예산 중단");
+    expect(
+      resolveRoomChainMeta({ activeChainStatus: "running", state: "AWAITING_OWNER" }).label,
+    ).toBe("확인 필요");
+    expect(resolveRoomChainMeta({ activeChainStatus: "halted_loop" }).label).toBe("반복 중단");
+
+    expect(isHaltedRoom({ activeChainStatus: "halted" })).toBe(true);
+    expect(isHaltedRoom({ activeChainStatus: "idle", state: "HALTED_BUDGET" })).toBe(true);
+    expect(isBudgetHaltedRoom({ activeChainStatus: "halted", state: "HALTED_BUDGET" })).toBe(true);
+    expect(isBudgetHaltedRoom({ activeChainStatus: "halted", state: "HALTED_LOOP" })).toBe(false);
+    expect(mapRoomStatusToFsm("halted", "HALTED_BUDGET")).toBe("HALTED_BUDGET");
+    expect(mapRoomStatusToFsm("halted", "HALTED_LOOP")).toBe("HALTED_LOOP");
+    expect(mapRoomStatusToFsm("halted")).toBe("HALTED_LOOP");
+    expect(mapRoomStatusToFsm("completed")).toBe("IDLE");
+    expect(mapRoomStatusToFsm("archived")).toBe("IDLE");
+  });
+
   it.each(["ARCHIVED", "HALTED_LOOP", "HALTED_BUDGET"])(
     "does not send from a closed or unversioned %s snapshot",
     (state) => {

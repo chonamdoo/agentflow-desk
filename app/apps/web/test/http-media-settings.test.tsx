@@ -5,6 +5,7 @@ import { BotRoutingPanel } from "@/components/bots/bot-routing-panel";
 import { SecretField } from "@/components/settings/secret-field";
 import { ProviderSettings } from "@/components/settings/sections-core";
 import { ApiRequestError, type BotRouteStepRecord } from "@/lib/api";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -442,5 +443,111 @@ describe("Bot Inspector Provider Bindings & Multi-Step Route panel", () => {
     expect((within(panel).getByTestId("route-steps-save-btn") as HTMLButtonElement).disabled).toBe(
       false,
     );
+  });
+});
+
+describe("HTTP client routes for dynamic secrets, bindings, and route steps", () => {
+  it("calls the exact server REST endpoints and parses responses", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const sampleBinding = {
+      bindingId: "venice-media",
+      harness: "http-media",
+      model: "wan-2.6",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: "https://api.venice.ai/api/v1",
+      adapter: "venice",
+    };
+    const sampleStep = {
+      botId: "bot-1",
+      routineKey: "daily",
+      seq: 1,
+      stepKey: "media",
+      slot: "bot_media",
+      bindingId: "venice-media",
+      requiredCaps: [],
+      paramsJson: '{"kind":"image"}',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+      const jsonResponse = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (url.endsWith("/api/secrets") && method === "GET") {
+        return jsonResponse({
+          backend: "keyring",
+          keys: [{ key: "openai.apiKey", set: false }],
+          providerKeys: [{ key: "provider.venice.apiKey", set: true }],
+        });
+      }
+      if (url.includes("/api/secrets/provider.venice.apiKey")) {
+        return jsonResponse({ ok: true });
+      }
+      if (url.endsWith("/api/bots/provider-bindings") && method === "GET") {
+        return jsonResponse({ bindings: [sampleBinding] });
+      }
+      if (url.endsWith("/api/bots/provider-bindings/venice-media") && method === "PUT") {
+        return jsonResponse({ ...sampleBinding, affectedBots: [] });
+      }
+      if (url.includes("/api/bots/bot-1/route-steps")) {
+        return jsonResponse({ steps: [sampleStep] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const httpClient = createHttpClient("http://127.0.0.1:4100");
+    const status = await httpClient.secrets.status();
+    expect(status.providerKeys).toEqual([{ key: "provider.venice.apiKey", set: true }]);
+
+    await httpClient.secrets.set("provider.venice.apiKey", "sk-test");
+    await httpClient.secrets.remove("provider.venice.apiKey");
+
+    const bindings = await httpClient.listProviderBindings();
+    expect(bindings).toEqual([sampleBinding]);
+
+    const upserted = await httpClient.upsertProviderBinding("venice-media", {
+      harness: "http-media",
+      model: "wan-2.6",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: "https://api.venice.ai/api/v1",
+      adapter: "venice",
+    });
+    expect(upserted.bindingId).toBe("venice-media");
+
+    const listed = await httpClient.listBotRouteSteps("bot-1", "daily");
+    expect(listed).toEqual([sampleStep]);
+
+    const saved = await httpClient.setBotRouteSteps("bot-1", {
+      routineKey: "daily",
+      steps: [
+        {
+          seq: 1,
+          stepKey: "media",
+          slot: "bot_media",
+          bindingId: "venice-media",
+          paramsJson: '{"kind":"image"}',
+        },
+      ],
+    });
+    expect(saved).toEqual([sampleStep]);
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET http://127.0.0.1:4100/api/secrets",
+      "PUT http://127.0.0.1:4100/api/secrets/provider.venice.apiKey",
+      "DELETE http://127.0.0.1:4100/api/secrets/provider.venice.apiKey",
+      "GET http://127.0.0.1:4100/api/bots/provider-bindings",
+      "PUT http://127.0.0.1:4100/api/bots/provider-bindings/venice-media",
+      "GET http://127.0.0.1:4100/api/bots/bot-1/route-steps?routineKey=daily",
+      "PUT http://127.0.0.1:4100/api/bots/bot-1/route-steps",
+    ]);
   });
 });

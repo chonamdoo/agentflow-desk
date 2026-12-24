@@ -8,6 +8,7 @@ import {
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRosterItem } from "@/components/bots/bot-workspace";
+import { postCreateBotRoom } from "@/components/bots/bots-api";
 import { BotsPage } from "@/routes/bots";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -223,6 +224,26 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
       mode: "pipeline",
       autoRun: false,
     });
+  });
+
+  it("rejects empty, whitespace-only, and missing roomId in postCreateBotRoom", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ ok: true, room: { roomId: "", name: "Empty" } }))
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, room: { roomId: "   \t\n ", name: "Spaces" } }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ ok: true, room: { name: "Missing" } }));
+
+    for (const label of ["empty", "whitespace", "missing"]) {
+      const res = await postCreateBotRoom({
+        name: `Test ${label}`,
+        memberBotIds: ["bot-alpha", "bot-beta"],
+      });
+      expect(res.ok, label).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toBe("그룹 응답 형식이 올바르지 않습니다.");
+      }
+    }
   });
 
   it("keeps the intended room URL after create resolves (device changed)", async () => {

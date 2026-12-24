@@ -1,7 +1,7 @@
-import { type ProviderInfo, type Session } from "@codeden/contracts";
+import type { ProviderInfo, Session } from "@codeden/contracts";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handoffTargetProblem } from "@/components/thread/handoff-dialog";
+import { handoffTargetProblem, initialHandoffChoice } from "@/components/thread/handoff-dialog";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { providers } from "@/lib/api/mock/fixtures/world";
 import { handoffBlocked, NOT_A_REPO_ACTION_REASON } from "@/lib/session-actions";
@@ -45,6 +45,22 @@ describe("handing a session off", () => {
     expect(handoffBlocked({ ...idle, branch: null }, 0, notGit)).toBe(NOT_A_REPO_ACTION_REASON);
     expect(handoffBlocked(idle, 2, { isGitRepo: true })).toBeNull();
     expect(handoffBlocked(idle, 0, undefined)).toMatch(/Nothing to hand off/);
+  });
+
+  it("starts on the provider asked for, else another one; the same keeps the model", () => {
+    const claude = { ...idle, provider: "claude", model: "opus", effort: "high" as const };
+    expect(initialHandoffChoice(claude, providers, "codex")).toEqual({
+      provider: "codex",
+      model: null,
+      effort: null,
+    });
+    expect(initialHandoffChoice(claude, providers, null).provider).not.toBe("claude");
+    expect(initialHandoffChoice(claude, providers, "claude")).toEqual({
+      provider: "claude",
+      model: "opus",
+      effort: "high",
+    });
+    expect(initialHandoffChoice(claude, providers, "gone").provider).not.toBe("gone");
   });
 
   it("refuses providers that can't keep the session's permissions", () => {

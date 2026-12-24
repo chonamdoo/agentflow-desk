@@ -1,8 +1,9 @@
-import type { ProviderInfo, SetupCheck } from "@codeden/contracts";
+import type { ProviderInfo, Session, SetupCheck } from "@codeden/contracts";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
-import { reviewTargetProblem } from "@/components/thread/review-dialog";
+import { initialReviewChoice, reviewTargetProblem } from "@/components/thread/review-dialog";
+import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { providers } from "@/lib/api/mock/fixtures/world";
 import { useUiStore } from "@/stores/ui";
 
@@ -21,7 +22,15 @@ vi.mock("sonner", () => ({ toast }));
 afterEach(() => act(() => useUiStore.getState().setReview(null)));
 
 /** A fixture agent session that has done some work and isn't running. */
+const finished = (() => {
+  const found = fixtureSessions.find(
+    (s) => s.role === "agent" && s.status === "completed" && s.branch && s.rootThreadId,
+  );
+  if (!found) throw new Error("no finished fixture session");
+  return found;
+})();
 
+const idle: Session = { ...finished, status: "idle", forkedFrom: null };
 const provider = (id: string) => providers.find((p) => p.id === id) as ProviderInfo;
 const withoutReadOnly = (p: ProviderInfo, name = "Plain"): ProviderInfo => ({
   ...p,
@@ -46,6 +55,26 @@ const signedOut = (id: string): SetupCheck => ({
 });
 
 describe("reviewing a session with another agent", () => {
+  it("starts on another provider that can run and enforce read-only, else the session's own", () => {
+    const claude = { ...idle, provider: "claude", model: "opus", effort: "high" as const };
+    const others = providers.filter((p) => p.id !== "claude");
+    const [first, second] = others;
+    if (!first || !second) throw new Error("need two other providers");
+    expect(initialReviewChoice(claude, providers, null).provider).not.toBe("claude");
+    const plain = withoutReadOnly(first);
+    const list = [provider("claude"), plain, ...others.slice(1)];
+    expect(initialReviewChoice(claude, list, null).provider).toBe(second.id);
+    expect(initialReviewChoice(claude, list, plain.id).provider).not.toBe(plain.id);
+    expect(initialReviewChoice(claude, providers, null, [signedOut(first.id)]).provider).toBe(
+      second.id,
+    );
+    expect(initialReviewChoice(claude, [provider("claude"), plain], null)).toEqual({
+      provider: "claude",
+      model: "opus",
+      effort: "high",
+    });
+  });
+
   it("refuses a provider that can't start or can't enforce read-only, with the reason", () => {
     const codex = provider("codex");
     expect(reviewTargetProblem(codex, providerAvailability("codex", [signedOut("codex")]))).toBe(

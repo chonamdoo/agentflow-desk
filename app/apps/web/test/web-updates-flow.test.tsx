@@ -1,9 +1,13 @@
+import type { UpdateStatus } from "@codeden/contracts";
 import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebRefreshGuideDialog } from "@/components/settings/web-refresh-guide-dialog";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  createUpdateCheckCoordinator,
+  evaluateWebUpdate,
+  isStrictSemver,
   parseWebReleaseNotes,
   resolveCurrentUnsavedWorkScope,
   summarizeUnsavedWork,
@@ -14,6 +18,31 @@ import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+function makeStatus(over: Partial<UpdateStatus> = {}): UpdateStatus {
+  return {
+    current: "0.7.14",
+    latest: "0.7.15",
+    updateAvailable: true,
+    enabled: true,
+    mode: "notify",
+    checkedAt: "2026-12-13T03:00:00.000Z",
+    error: null,
+    command: "npm i -g agentflow-desk@latest",
+    source: "packaged",
+    state: "idle",
+    target: null,
+    progress: null,
+    installError: null,
+    canRestart: false,
+    restartCommand: "agentflow-desk",
+    installed: [],
+    rollbackTo: null,
+    canRollback: false,
+    warning: null,
+    ...over,
+  };
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -40,6 +69,22 @@ beforeEach(() => {
 afterEach(() => {
   onlineManager.setOnline(true);
   vi.restoreAllMocks();
+});
+
+describe("web-update-policy", () => {
+  it("blocks duplicate concurrent checks and drops stale responses", () => {
+    const coord = createUpdateCheckCoordinator();
+    const first = coord.start();
+    expect(first).toBe(1);
+    expect(coord.isInFlight()).toBe(true);
+    expect(coord.start()).toBeNull();
+    coord.invalidate();
+    expect(coord.finish(first as number)).toBe(false);
+    const second = coord.start();
+    expect(second).toBe(3);
+    expect(coord.finish(second as number)).toBe(true);
+    expect(coord.isInFlight()).toBe(false);
+  });
 });
 
 describe("summarizeUnsavedWork raw whitespace, attachment, bot-draft, and scope protection", () => {
@@ -202,6 +247,34 @@ describe("summarizeUnsavedWork raw whitespace, attachment, bot-draft, and scope 
 });
 
 describe("strict SemVer validation, release URL sanitization, and offline paused query handling", () => {
+  it("fails closed on non-SemVer versions in evaluateWebUpdate per CONTRACTS §38.4", () => {
+    expect(isStrictSemver("0.7.15")).toBe(true);
+    expect(isStrictSemver("v0.7.15-rc.1+20261215")).toBe(true);
+    expect(isStrictSemver("1.2")).toBe(true);
+
+    for (const bad of ["", "dev", "unknown", "0.7.15+", "0.7.15-", "1.2.3.4", "v", "0.7.15-!"]) {
+      expect(isStrictSemver(bad)).toBe(false);
+      const res = evaluateWebUpdate({
+        webBundleVersion: "0.7.14",
+        status: makeStatus({ current: "0.7.14", latest: bad, updateAvailable: true }),
+      });
+      expect(res.phase).toBe("unverified");
+      expect(res.sourceKind).toBe("unverified");
+      expect(res.targetVersion).toBeNull();
+      expect(res.canShowRefreshGuide).toBe(false);
+      expect(res.canShowSidebarNotice).toBe(false);
+    }
+
+    const badBundle = evaluateWebUpdate({
+      webBundleVersion: "dev",
+      status: makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+    });
+    expect(badBundle.phase).toBe("unverified");
+    expect(badBundle.sourceKind).toBe("unverified");
+    expect(badBundle.canShowRefreshGuide).toBe(false);
+    expect(badBundle.canShowSidebarNotice).toBe(false);
+  });
+
   it("sanitizes release note URLs to allow only http and https schemes", () => {
     expect(
       parseWebReleaseNotes({ url: "https://example.invalid/releases/v0.7.15" }, "0.7.15").url,

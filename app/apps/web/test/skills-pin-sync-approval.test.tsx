@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsView } from "@/components/agents/memory-editor";
-import { runSkillsSyncNow } from "@/components/agents/skill-sync-api";
+import { fetchSkillsSyncProposals, runSkillsSyncNow } from "@/components/agents/skill-sync-api";
 import { SkillSyncPanel } from "@/components/agents/skill-sync-panel";
 import { BotPinnedSkillsSection } from "@/components/bots/bot-pinned-skills-section";
 import { ClientProvider } from "@/lib/api";
@@ -137,6 +137,54 @@ afterEach(() => {
 });
 
 describe("C32 counterexample 1: error state strictly separated from empty 0-count", () => {
+  it("renders corrupted proposals JSON as invalid_proposals_payload error rather than 0 proposals", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/skills/sync/status")) {
+        return jsonResponse({
+          enabled: true,
+          server: null,
+          channel: "stable",
+          lastAcceptedRevision: 3,
+          lastSigner: null,
+          lastSyncAt: null,
+          state: "ok",
+          reason: null,
+          lastError: null,
+          ttlMs: null,
+          trustedKeys: [],
+          applied: [],
+          removed: [],
+          rejected: [],
+        });
+      }
+      if (url.includes("/api/skills/sync/proposals")) {
+        return new Response("{corrupt-json", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const parsed = await fetchSkillsSyncProposals();
+    expect(parsed.kind).toBe("error");
+    if (parsed.kind === "error") {
+      expect(parsed.code).toBe("invalid_proposals_payload");
+    }
+
+    const Wrapper = makeQueryWrapper(undefined, await availableSkillsSyncSnapshot());
+    render(
+      <Wrapper>
+        <SkillSyncPanel />
+      </Wrapper>,
+    );
+
+    const errBox = await screen.findByTestId("skills-sync-proposals-error");
+    expect(errBox.textContent).toContain("invalid_proposals_payload");
+    expect(screen.queryByTestId("skills-sync-proposals-empty")).toBeNull();
+  });
+
   it("rejects ran:false, report.fault, and rejected releases without invoking onSynced", async () => {
     const onSynced = vi.fn();
     let runMode: "not_ran" | "fault" | "rejected" | "ok" = "not_ran";

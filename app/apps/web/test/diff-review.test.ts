@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { captureRange, fenceFor, formatReviewMessage, type ReviewEntry } from "@/lib/diff-review";
-import { type ReviewComment, sessionComments, useDiffReviewStore } from "@/stores/diff-review";
+import {
+  hasUnsavedEdit,
+  type ReviewComment,
+  savedComments,
+  sessionComments,
+  useDiffReviewStore,
+} from "@/stores/diff-review";
 
 // Old file lines 10-16, new file lines 10-17; two hunks.
 const patch = [
@@ -79,6 +85,20 @@ describe("diff review drafts", () => {
   };
   const list = () => sessionComments(useDiffReviewStore.getState(), sid);
   afterEach(() => useDiffReviewStore.getState().clear(sid));
+
+  it("starts with the editor open and counts a comment only once it is saved", () => {
+    const store = useDiffReviewStore.getState();
+    store.start(sid, base);
+    const id = list()[0]?.id ?? "";
+    expect(list()[0]).toMatchObject({ body: "", draft: "" });
+    expect(savedComments(list())).toHaveLength(0);
+    store.setDraft(sid, id, "  Use a map.  ");
+    expect(hasUnsavedEdit(list())).toBe(true);
+    store.save(sid, id);
+    expect(list()[0]).toMatchObject({ body: "Use a map.", draft: undefined });
+    expect(savedComments(list())).toHaveLength(1);
+    expect(hasUnsavedEdit(list())).toBe(false);
+  });
 
   it("drops a never-saved comment on cancel or an empty save, and keeps a saved one", () => {
     const store = useDiffReviewStore.getState();
