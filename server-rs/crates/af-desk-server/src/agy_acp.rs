@@ -25,6 +25,7 @@ use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
+use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
@@ -166,6 +167,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) launch_gate: Option<&'g crate::providers::drivers::LaunchGate<'g>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) live_progress: Option<crate::providers::drivers::LiveProgressStreamConfig>,
     pub(crate) sandbox_host:
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub(crate) clear_inherited_env: bool,
@@ -599,7 +601,7 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
         AgyAcpErrorCategory::ContextFull => CliTurnError::new(
             "context_full",
             format!(
-                "AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
+                "Antigravity 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
             ),
         ),
         AgyAcpErrorCategory::Timeout => CliTurnError::new("cli_timeout", reason),
@@ -792,7 +794,7 @@ fn verify_config_response_model(resp: &Value, config_id: &str) -> Result<(), Acp
         .flatten();
     if let Some(placeholder) = placeholder_model_in_value(resp).or(direct_placeholder) {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션이 플레이스홀더 모델({placeholder})에 연결되어 작업을 계속할 수 없습니다."
+            "Antigravity 세션이 플레이스홀더 모델({placeholder})에 연결되어 작업을 계속할 수 없습니다."
         )));
     }
     Ok(())
@@ -2002,6 +2004,7 @@ struct TurnState<F> {
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
     login_dirs: Option<LoginDirs>,
+    child_home: Option<PathBuf>,
     has_attachments: bool,
     has_web_url: bool,
     routing: Option<RoutingAttachment>,
@@ -2037,6 +2040,7 @@ struct TurnState<F> {
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
+    todo_reader: Option<AcpTodoReader>,
     seen_tool_calls: HashSet<String>,
     tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
@@ -2061,6 +2065,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cwd: None,
             readable_dirs: Vec::new(),
             login_dirs: None,
+            child_home: None,
             has_attachments: false,
             has_web_url: false,
             routing: None,
@@ -2096,6 +2101,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_events: Vec::new(),
             file_sink: None,
             evidence_sink: None,
+            todo_reader: None,
             seen_tool_calls: HashSet::new(),
             tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
@@ -2328,12 +2334,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(login_dirs) = &self.login_dirs else {
             return false;
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         names_closed_login_dir(
             login_dirs,
             params.get("toolCall").unwrap_or(&Value::Null),
             self.cwd.as_deref().unwrap_or(Path::new("/")),
-            home.as_deref(),
+            self.child_home.as_deref(),
         )
     }
 
@@ -2668,6 +2673,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if is_replay_notification(params, update) {
             return;
         }
+        if self.capture_updates
+            && !self.cancelling
+            && !self.loading_history
+            && let Some(todos) = &mut self.todo_reader
+        {
+            todos.observe(update);
+        }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
@@ -2881,11 +2893,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
-                "AGY가 이번 요청에 대한 응답을 거절했습니다.",
+                "Antigravity가 이번 요청에 대한 응답을 거절했습니다.",
             ))),
-            "cancelled" => {
-                Err(self.attach_usage(CliTurnError::new("cancelled", "AGY 응답이 취소되었습니다.")))
-            }
+            "cancelled" => Err(self.attach_usage(CliTurnError::new(
+                "cancelled",
+                "Antigravity 응답이 취소되었습니다.",
+            ))),
             _ => {
                 if let Some(executor_error) = self.executor_error_frame() {
                     return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
@@ -3081,7 +3094,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
             if remaining.is_zero() {
                 return Err(AcpFailure::Protocol(format!(
-                    "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                    "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                     inactivity_limit.as_secs()
                 )));
             }
@@ -3095,7 +3108,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
                 _ = tokio::time::sleep(remaining) => {
                     return Err(AcpFailure::Protocol(format!(
-                        "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                        "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                         inactivity_limit.as_secs()
                     )));
                 }
@@ -3427,7 +3440,7 @@ where
                     let has_data = matches!(&failure, AcpFailure::Rpc { data: Some(_), .. });
                     if (has_data || !failure.is_method_not_found()) && !raw_detail.is_empty() {
                         state.record_diagnostic(format!(
-                            "AGY 세션 재개 실패로 새 세션으로 전환합니다: {raw_detail}"
+                            "Antigravity 세션 재개 실패로 새 세션으로 전환합니다: {raw_detail}"
                         ));
                     }
                     fell_back_from_resume = true;
@@ -3508,16 +3521,18 @@ where
             let detail = failure.describe("");
             if config_id == THOUGHT_LEVEL_CONFIG_ID {
                 let message = if detail.is_empty() {
-                    format!("AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다.")
+                    format!(
+                        "Antigravity thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다."
+                    )
                 } else {
                     format!(
-                        "AGY thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다: {detail}"
+                        "Antigravity thought_level(\"{value}\") 설정이 거부되어 기본값으로 폴백합니다: {detail}"
                     )
                 };
                 state.record_diagnostic(message);
             } else if !detail.is_empty() {
                 state.record_diagnostic(format!(
-                    "AGY {config_id}(\"{value}\") 설정이 거부되었습니다: {detail}"
+                    "Antigravity {config_id}(\"{value}\") 설정이 거부되었습니다: {detail}"
                 ));
             }
             Ok(None)
@@ -3567,7 +3582,7 @@ fn ensure_active_model_not_placeholder<F>(state: &TurnState<F>) -> Result<(), Ac
         .filter(|model| is_placeholder_model_key(model))
     {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션이 플레이스홀더 모델({model})에 연결되어 작업을 계속할 수 없습니다."
+            "Antigravity 세션이 플레이스홀더 모델({model})에 연결되어 작업을 계속할 수 없습니다."
         )));
     }
     Ok(())
@@ -3586,7 +3601,7 @@ fn ensure_read_only_mode_confirmed<F>(state: &TurnState<F>) -> Result<(), AcpFai
         return Ok(());
     }
     Err(AcpFailure::Protocol(format!(
-        "AGY 읽기 전용 격리를 위한 plan 모드 전환이 확인되지 않았습니다 (현재 모드: {})",
+        "Antigravity 읽기 전용 격리를 위한 plan 모드 전환이 확인되지 않았습니다 (현재 모드: {})",
         state.active_mode.as_deref().unwrap_or("미확인")
     )))
 }
@@ -3643,7 +3658,7 @@ where
         return ensure_read_only_mode_confirmed(state);
     }
     Err(AcpFailure::Protocol(
-        "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다".to_string(),
+        "Antigravity 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다".to_string(),
     ))
 }
 
@@ -3695,7 +3710,7 @@ where
     };
     if is_placeholder_model_key(model) {
         return Err(AcpFailure::Protocol(format!(
-            "AGY 세션에 내부 플레이스홀더 모델({model})을 선택할 수 없습니다."
+            "Antigravity 세션에 내부 플레이스홀더 모델({model})을 선택할 수 없습니다."
         )));
     }
     if let ModelSelection::Config {
@@ -3918,7 +3933,7 @@ where
         }
     }
     Err(AcpFailure::Protocol(format!(
-        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: {})",
+        "Antigravity 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: {})",
         state.active_mode.as_deref().unwrap_or("미확인")
     )))
 }
@@ -4162,6 +4177,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: host_ctx.as_ref(),
             clear_inherited_env: false,
             auth_records: &AgyProvenanceUsageCache::default(),
@@ -4198,6 +4214,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: None,
             clear_inherited_env: false,
             auth_records: crate::providers::agy::process_agy_auth_records(),
@@ -4234,6 +4251,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
+            live_progress: None,
             sandbox_host: host,
             clear_inherited_env,
             auth_records: crate::providers::agy::process_agy_auth_records(),
@@ -4400,6 +4418,14 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
         policy,
         TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass
     )
+}
+
+fn child_home(command: &Command, clear_inherited_env: bool) -> Option<PathBuf> {
+    match command.as_std().get_envs().find(|(key, _)| *key == "HOME") {
+        Some((_, value)) => value.map(PathBuf::from),
+        None if clear_inherited_env => None,
+        None => std::env::var_os("HOME").map(PathBuf::from),
+    }
 }
 
 fn review_login_dirs(data_dir: &Path, profile: Option<&Path>) -> LoginDirs {
@@ -4782,14 +4808,14 @@ where
             .ok_or_else(|| {
                 CliTurnError::new(
                     crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                    "AGY 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
+                    "Antigravity 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
                 )
             })
             .and_then(|data_dir| {
                 prepare_review_home(data_dir, profile.as_deref()).map_err(|err| {
                     CliTurnError::new(
                         crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        format!("AGY 승인 관문 설정을 준비하지 못했습니다: {err}"),
+                        format!("Antigravity 승인 관문 설정을 준비하지 못했습니다: {err}"),
                     )
                 })
             })?;
@@ -4810,6 +4836,7 @@ where
     {
         command.process_group(0);
     }
+    let child_home = child_home(&command, request.clear_inherited_env);
     let mut child = match request.launch_gate {
         Some(launch) => launch(command).await?,
         None => command.spawn().map_err(|err| {
@@ -4855,11 +4882,15 @@ where
         .and_then(|host| host.data_dir.as_deref())
         .filter(|_| needs_server_review_home(request.plan.permission_policy))
         .map(|data_dir| review_login_dirs(data_dir, profile.as_deref()));
+    state.child_home = child_home;
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
+    state.todo_reader = request
+        .live_progress
+        .map(|live| AcpTodoReader::new(live.tx));
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     if let Some(ro) = &mut state.readonly_mcp {
@@ -4997,7 +5028,7 @@ where
             pgid_guard.disarm();
             Err(state.attach_usage(CliTurnError::new(
                 "turn_cancelled",
-                "AGY 응답이 취소되었습니다.",
+                "Antigravity 응답이 취소되었습니다.",
             )))
         }
         Err(TurnInterrupt::TimedOut) => {
@@ -5005,7 +5036,10 @@ where
             pgid_guard.disarm();
             Err(state.attach_usage(CliTurnError::new(
                 "cli_timeout",
-                format!("AGY 응답이 {}초 안에 끝나지 않았습니다", timeout.as_secs()),
+                format!(
+                    "Antigravity 응답이 {}초 안에 끝나지 않았습니다",
+                    timeout.as_secs()
+                ),
             )))
         }
     }
@@ -5961,6 +5995,56 @@ mod tests {
     }
 
     #[test]
+    fn to_do_signals_count_only_in_the_live_turn_of_this_session() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("s-todo".to_string());
+        state.todo_reader = Some(AcpTodoReader::new(tx));
+        let plan = |session: &str, text: &str, replay: bool| {
+            json!({
+                "sessionId": session,
+                "_meta": { "isReplay": replay },
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [{ "content": text, "status": "pending" }]
+                }
+            })
+        };
+
+        state.handle_notification("session/update", &plan("s-todo", "before prompt", false));
+        state.capture_updates = true;
+        state.loading_history = true;
+        state.handle_notification("session/update", &plan("s-todo", "old history", false));
+        state.loading_history = false;
+        state.handle_notification("session/update", &plan("s-todo", "replayed", true));
+        state.handle_notification("session/update", &plan("s-other", "other session", false));
+        assert!(rx.try_recv().is_err());
+
+        state.handle_notification("session/update", &plan("s-todo", "live", false));
+        let event = rx.try_recv().expect("live to-do list");
+        assert!(matches!(
+            event,
+            crate::providers::live_progress::NormalizedProgressEvent::TodoList { todos, .. }
+                if todos.len() == 1 && todos[0].to_wire_json()["text"] == "live"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        state.cancelling = true;
+        state.handle_notification("session/update", &plan("s-todo", "after cancel", false));
+        assert!(rx.try_recv().is_err());
+        state.cancelling = false;
+
+        state.todo_reader = None;
+        state.handle_notification("session/update", &plan("s-todo", "no listener", false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn effective_model_falls_back_to_config_options_current_value() {
         let setup = json!({
             "configOptions": [
@@ -6540,6 +6624,7 @@ done
                 launch_gate: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
@@ -6626,6 +6711,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: Some(&host),
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
@@ -8446,6 +8532,7 @@ done
                 cancel_rx: None,
                 tool_approval: None,
                 sandbox_host: None,
+                live_progress: None,
                 clear_inherited_env: false,
                 auth_records,
             },
@@ -8592,10 +8679,12 @@ done
             &cli,
             &crate::providers::TurnTransport::AcpSession {
                 spawn: crate::providers::ProcessSpec {
+                    input: None,
                     args: Vec::new(),
                     env: BTreeMap::new(),
                     env_remove: Vec::new(),
                     login_guard: Default::default(),
+                    settings_at: None,
                 },
                 plan: Box::new(turn_plan),
             },
@@ -8697,6 +8786,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
+                live_progress: None,
                 sandbox_host: None,
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
@@ -11178,6 +11268,7 @@ done
                     launch_gate: None,
                     cancel_rx: None,
                     tool_approval: None,
+                    live_progress: None,
                     sandbox_host: None,
                     clear_inherited_env: false,
                     auth_records: &AgyProvenanceUsageCache::default(),

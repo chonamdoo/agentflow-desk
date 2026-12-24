@@ -561,7 +561,7 @@ export function ProjectPage({
           className="flex-1"
           action={
             <Button size="sm" variant="outline" asChild>
-              <Link to="/">{t("nav.home")}</Link>
+              <Link to="/">{t("nav.lastConversation")}</Link>
             </Button>
           }
         >
@@ -968,9 +968,9 @@ export function ProjectPage({
                   setGithubTabState(projectId, effectiveWorkSection, { scrollTop: top });
                 }
               }}
-              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
+              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin"
             >
-              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-14 md:px-6 md:pt-4">
+              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-[calc(var(--s8u)+var(--s2u))] md:px-6 md:pt-4">
                 <AfHoldBanner projectId={effectiveAfProjId} />
 
                 {effectiveWorkSection === "tasks" ? (

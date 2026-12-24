@@ -196,6 +196,7 @@ impl LoginDirs {
 
 pub struct LoginDenyRun<'a> {
     pub dirs: &'a LoginDirs,
+    pub settings_at: Option<usize>,
     pub env: &'a BTreeMap<String, String>,
     pub env_remove: &'a [String],
     pub inherits_env: bool,
@@ -299,6 +300,25 @@ done
             isolation: IsolationScope,
             resume_token: Option<&str>,
         ) -> TurnTransport {
+            self.launched_saying(
+                provider,
+                profile,
+                policy,
+                isolation,
+                resume_token,
+                ("check", None),
+            )
+        }
+
+        fn launched_saying(
+            &self,
+            provider: SupportedProvider,
+            profile: ToolProfile,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+            resume_token: Option<&str>,
+            (prompt, role): (&str, Option<&str>),
+        ) -> TurnTransport {
             let profile_key = provider.descriptor().account_env.profile_dir.env_var_name();
             let account_env = AccountRuntimeEnv {
                 env: BTreeMap::from([(
@@ -307,11 +327,13 @@ done
                 )]),
                 env_remove: Vec::new(),
             };
-            let instructions =
-                TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+            let instructions = TurnInstructions::compose(
+                role.map(str::to_string),
+                EffectiveInstructions::empty_for_compat(),
+            );
             let cwd = resolved(&self.at("project"));
             provider.launch(&TurnRequest {
-                prompt: "check",
+                prompt,
                 resume_token,
                 model: None,
                 effort: None,
@@ -539,6 +561,7 @@ done
                         let dirs = LoginDirs::for_turn(&stage.at("data"), &spec.env);
                         let run = LoginDenyRun {
                             dirs: &dirs,
+                            settings_at: spec.settings_at,
                             env: &spec.env,
                             env_remove: &spec.env_remove,
                             inherits_env: false,
@@ -566,6 +589,72 @@ done
         }
     }
 
+    #[test]
+    fn user_text_that_reads_like_an_option_does_not_change_the_guard() {
+        const TEXT: &str = "afdesk-user-text";
+        let stage = Stage::new();
+        std::fs::write(
+            stage.at("data/profiles/acc-a/config.toml"),
+            "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [\"/opt/extra\"]\n",
+        )
+        .expect("write config");
+        for provider in SupportedProvider::ALL {
+            for (policy, isolation) in [
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::UnattendedReject,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+                (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+            ] {
+                let spawned = |prompt: &str, role: Option<&str>| {
+                    let turn = stage.launched_saying(
+                        provider,
+                        ToolProfile::WriteWorker,
+                        policy,
+                        isolation,
+                        None,
+                        (prompt, role),
+                    );
+                    stage.spawned(turn.spawn_spec())
+                };
+                for as_role in [false, true] {
+                    let say = |text: &str| {
+                        if as_role {
+                            spawned("check", Some(text))
+                        } else {
+                            spawned(text, None)
+                        }
+                    };
+                    let (program, args) = say(TEXT);
+                    for option in [
+                        "--settings",
+                        "--sandbox",
+                        "-c",
+                        "--ignore-user-config",
+                        "--allowedTools",
+                    ] {
+                        let expected: Vec<String> =
+                            args.iter().map(|arg| arg.replace(TEXT, option)).collect();
+                        assert_eq!(
+                            say(option),
+                            (program.clone(), expected),
+                            "{} {isolation:?} {policy:?} role={as_role} {option}",
+                            provider.descriptor().id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn guarded_turns_keep_their_own_login_and_can_still_start_a_nested_sandbox() {
         let mut stage = Stage::new();
@@ -587,6 +676,11 @@ done
         std::fs::set_permissions(&stage.cli.binary, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
         for provider in SupportedProvider::ALL {
+            let closed_by_the_system_only = cfg!(target_os = "macos")
+                && matches!(
+                    provider.descriptor().login_dir_rule,
+                    LoginDirRule::NoFileTools
+                );
             for (policy, isolation) in [
                 (TurnPermissionPolicy::Supervised, IsolationScope::Session),
                 (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
@@ -604,6 +698,26 @@ done
                     String::from_utf8_lossy(&output.stdout).into_owned()
                 };
                 let label = format!("{} {policy:?}", provider.descriptor().id);
+                if closed_by_the_system_only {
+                    assert_eq!(
+                        stage.spawned(&spec).0,
+                        Path::new(SANDBOX_EXEC_BIN),
+                        "{label}"
+                    );
+                    let output = stage
+                        .cli
+                        .command_from_spec(&spec)
+                        .output()
+                        .await
+                        .expect("run daily");
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{label}");
+                    assert!(
+                        error.contains("Operation not permitted"),
+                        "{label}: {error}"
+                    );
+                    continue;
+                }
                 assert_eq!(run(&spec).await, "fake\nnested\n", "{label}");
                 if cfg!(target_os = "macos") {
                     spec.login_guard = LoginDirGuard::Wrapper;
@@ -758,6 +872,34 @@ done
         }
     }
 
+    #[test]
+    fn the_accept_edits_retry_keeps_the_login_dir_rules() {
+        let stage = Stage::new();
+        let first = stage.launched(
+            SupportedProvider::Claude,
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            IsolationScope::Session,
+            None,
+        );
+        let retry = crate::providers::claude::transport_with_claude_accept_edits_fallback(&first)
+            .expect("retry");
+        let (program, args) = stage.spawned(retry.spawn_spec());
+        assert_eq!(program, stage.cli.binary);
+        assert_eq!(after(&args, "--permission-mode"), ["acceptEdits"]);
+        let raw = after(&args, "--settings");
+        assert_eq!(raw.len(), 1, "{args:?}");
+        let settings: Value = serde_json::from_str(raw[0]).expect("settings json");
+        let rule = json!(format!("Read(/{}/**)", stage.real("data/vault")));
+        let denied = settings["permissions"]["deny"].as_array().expect("deny");
+        assert!(denied.contains(&rule), "{denied:?}");
+        let other = json!(stage.real("data/profiles/acc-b"));
+        let os_denied = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead");
+        assert!(os_denied.contains(&other), "{os_denied:?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_provider_without_its_own_rule_is_closed_by_the_operating_system() {
@@ -804,7 +946,10 @@ done
                         .map(|path| path.display().to_string()),
                 );
                 args.extend(unparsable.clone());
+                let settings_at = Some(args.len() - 1);
                 let spec = ProcessSpec {
+                    input: None,
+                    settings_at,
                     args,
                     env: BTreeMap::from([(
                         "SYNTHETIC_HOME".to_string(),

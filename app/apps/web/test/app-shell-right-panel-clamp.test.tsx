@@ -87,7 +87,7 @@ async function renderShell(width: number) {
     routeTree: root.addChildren([sessionRoute]),
     history: createMemoryHistory({ initialEntries: [`/sessions/${ACTIVE_SESSION.id}`] }),
   });
-  render(
+  const view = render(
     <ClientProvider client={makeClient(ACTIVE_SESSION)}>
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -99,6 +99,7 @@ async function renderShell(width: number) {
     </ClientProvider>,
   );
   await screen.findByRole("button", { name: "More" });
+  return view;
 }
 
 beforeEach(() => {
@@ -188,6 +189,15 @@ describe("PM start shell", () => {
       expect(screen.queryByTestId("ambient-footer")).toBeNull();
     },
   );
+});
+
+describe("AppShell panel owner", () => {
+  it("records which chat its panel is for, and nothing once left", async () => {
+    const view = await renderShell(1440);
+    expect(useLayoutStore.getState().shellSessionId).toBe(ACTIVE_SESSION.id);
+    view.unmount();
+    expect(useLayoutStore.getState().shellSessionId).toBeNull();
+  });
 });
 
 describe("AppShell right panel width clamping", () => {

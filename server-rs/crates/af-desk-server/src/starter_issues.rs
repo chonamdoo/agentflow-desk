@@ -169,19 +169,21 @@ fn enforce_project_read_access(
                 ctx.skip_csp,
             )));
         }
-        if !verified.allowed_project_ids.is_empty()
-            && !verified
-                .allowed_project_ids
-                .iter()
-                .any(|allowed| allowed == project_id)
-        {
-            return Err(Box::new(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "project_forbidden",
-                "This session is not permitted to access this project.",
-                ctx.csp_host,
-                ctx.skip_csp,
-            )));
+        if !verified.allowed_project_ids.is_empty() {
+            let scope = crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                verified.allowed_project_ids,
+            ));
+            let aliases =
+                crate::features::read_api::registry::Registry::aliases(ctx.db).unwrap_or_default();
+            if !scope.allows(Some(project_id), &aliases) {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "project_forbidden",
+                    "This session is not permitted to access this project.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
         }
     }
     Ok(())

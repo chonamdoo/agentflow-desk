@@ -20,7 +20,7 @@ const scopeChip = "chip px-2 py-px text-3xs capitalize";
 const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
 const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
   ...providerLabel,
-  agy: "AGY",
+  agy: "Antigravity",
 };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;

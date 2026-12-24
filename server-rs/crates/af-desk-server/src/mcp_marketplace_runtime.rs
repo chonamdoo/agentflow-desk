@@ -403,6 +403,15 @@ pub fn prepare_install_payload(
                 )
             })?;
 
+        if persistence_mode == PersistenceMode::Remember
+            && provided_secrets.values().any(|v| !v.trim().is_empty())
+            && let Some(vault) = vault
+        {
+            vault
+                .check_remember_available()
+                .map_err(|e| (500, "vault_write_failed", e.to_string()))?;
+        }
+
         let intent = store
             .take_verified(intent_id, expected_hash)
             .map_err(|msg| (409, "intent_mismatch_or_expired", msg.to_string()))?;
@@ -1837,10 +1846,26 @@ fn validate_remote_catalog_entry(
     Ok(())
 }
 
+fn ensure_registry_host_allowed(url: &Url, allowed_hosts: &[String]) -> Result<(), RouteErr> {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    if allowed_hosts.is_empty() || allowed_hosts.iter().any(|allowed| allowed == host) {
+        return Ok(());
+    }
+    Err((
+        403,
+        "remote_registry_host_not_allowed",
+        format!(
+            "Remote catalog host '{host}' is not in the allowed list (mcp.remoteRegistryHosts). Allowed hosts: {}",
+            allowed_hosts.join(", ")
+        ),
+    ))
+}
+
 /// Fetches, digest-verifies, validates, and caches a remote MCP marketplace catalog (`P1-post`).
 pub async fn refresh_remote_catalog(
     cache: &McpRemoteCatalogCache,
     body: &Value,
+    allowed_hosts: &[String],
 ) -> Result<Value, RouteErr> {
     let Some(obj) = body.as_object() else {
         return Err((
@@ -1891,6 +1916,7 @@ pub async fn refresh_remote_catalog(
     };
 
     let url = validate_mcp_http_url(raw_url).map_err(|msg| (400, "invalid_url", msg))?;
+    ensure_registry_host_allowed(&url, allowed_hosts)?;
     let fetch_res = match url.scheme() {
         "https" => {
             exec_hardened_https_curl(
@@ -3188,6 +3214,31 @@ mod tests {
             ),
             Some("sess-42".to_string())
         );
+    }
+
+    #[test]
+    fn registry_hosts_match_exactly_and_an_empty_list_allows_every_host() {
+        let url = |raw: &str| Url::parse(raw).expect("url");
+        let listed = vec!["registry.example.com".to_string()];
+        for raw in [
+            "https://registry.example.com/catalog.json",
+            "https://REGISTRY.example.com:8443/catalog.json",
+            "https://registry.example.com./catalog.json",
+        ] {
+            assert_eq!(ensure_registry_host_allowed(&url(raw), &listed), Ok(()));
+        }
+        for raw in [
+            "https://other.example.com/catalog.json",
+            "https://a.registry.example.com/catalog.json",
+            "https://registry.example.com.evil.example/catalog.json",
+            "https://other.example.com/?next=registry.example.com",
+        ] {
+            assert_eq!(ensure_registry_host_allowed(&url(raw), &[]), Ok(()));
+            let (status, code, message) =
+                ensure_registry_host_allowed(&url(raw), &listed).expect_err(raw);
+            assert_eq!((status, code), (403, "remote_registry_host_not_allowed"));
+            assert!(message.contains("registry.example.com"), "{message}");
+        }
     }
 
     #[test]
