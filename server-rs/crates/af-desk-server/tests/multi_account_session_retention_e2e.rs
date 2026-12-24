@@ -1095,7 +1095,7 @@ async fn host_restart_reconnect_and_legacy_backup_restore_zero_auto_switch() {
 }
 
 const RECORDING_CLI: &str = r##"#!/usr/bin/python3
-import json, os, re, sys
+import json, os, re, sys, time
 
 ROOT = "__ROOT__"
 NAME = os.path.basename(sys.argv[0])
@@ -1146,11 +1146,18 @@ if "--version" in ARGS:
 elif NAME == "claude" and ARGS[:2] == ["auth", "status"]:
     signed_out = os.path.exists(os.path.join(ROOT, f"signed-out-{ACCOUNT}"))
     emit({"loggedIn": "canary" not in PLACES[0] and not signed_out, "authMethod": "claude.ai", "apiProvider": "firstParty",
-          "email": f"{ACCOUNT}@example.com", "orgId": f"org-{ACCOUNT}", "configDirectory": PLACES[0]})
+          "email": f"{ACCOUNT}@example.com", "orgId": f"org-{ACCOUNT}", "configDirectory": PLACES[0],
+          "subscriptionType": "max"})
+elif NAME == "claude" and ARGS[:1] == ["--print"]:
+    sys.stdin.readline()
+    emit({"type": "control_response", "response": {"subtype": "success", "request_id": "req_1", "response": {
+        "models": [{"value": "default", "displayName": "Default"}]}}})
 elif NAME == "claude" and ("-p" in ARGS or "--print" in ARGS):
     after = ARGS[ARGS.index("-p") + 1:] if "-p" in ARGS else []
     typed = bool(after) and not after[0].startswith("--")
     number = record(" ".join(ARGS) + ("" if typed else required(sys.stdin.read())))
+    while os.path.exists(os.path.join(ROOT, "hold")):
+        time.sleep(0.02)
     if os.path.exists(os.path.join(ROOT, f"broken-{ACCOUNT}")):
         sys.stderr.write("fake cli: broken\n")
         sys.exit(1)
@@ -1179,12 +1186,14 @@ elif NAME == "codex" and ARGS[:1] == ["app-server"]:
                          "account": {"type": "chatgpt", "email": f"{ACCOUNT}@example.com",
                                      "planType": "pro", "workspaceName": "ws"}})
         elif method == "model/list":
-            answer(mid, {"data": []})
+            answer(mid, {"data": [{"model": "gpt-5.4", "displayName": "GPT-5.4", "isDefault": True}]})
         elif method == "account/rateLimits/read":
             answer(mid, {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {
                 "usedPercent": 1, "windowDurationMins": 300, "resetsAt": 4102444800}}})
 elif NAME == "codex" and "exec" in ARGS:
     number = record(" ".join(ARGS) + (required(sys.stdin.read()) if ARGS[-1] == "-" else ""))
+    while os.path.exists(os.path.join(ROOT, "hold")):
+        time.sleep(0.02)
     if LOGGED_OUT:
         sys.stderr.write("401 Unauthorized: not logged in\n")
         sys.exit(1)
@@ -1214,6 +1223,15 @@ elif NAME == "agy" and "acp" in ARGS:
             if method == "session/close":
                 break
 "##;
+
+fn picks_host_login(text: &str) -> Value {
+    json!({
+        "text": text,
+        "modelSelection": {
+            "provider": "claude", "accountId": "host:claude", "model": "default"
+        }
+    })
+}
 
 const EARLIER_TEXT: &str = "EARLIER-PRIVATE-TEXT";
 const RECORDED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -1248,6 +1266,24 @@ impl ServerFx {
         let first = self.send_and_wait(&chat, EARLIER_TEXT).await;
         assert_eq!(first["turns"][0]["status"], "completed", "{first}");
         chat
+    }
+
+    async fn create_helper_bot(&self) {
+        let (st, bot) = self
+            .api(
+                Method::POST,
+                "/api/bots",
+                Some(json!({
+                    "botId": "bot-helper",
+                    "slug": "helper",
+                    "displayName": "Helper",
+                    "role": "assistant",
+                    "agentHarness": "codex",
+                    "subagentConfig": { "mode": "off" }
+                })),
+            )
+            .await;
+        assert!(st.is_success(), "{bot}");
     }
 
     async fn verify_account(&self, id: &str, provider: &str) {
@@ -1344,6 +1380,549 @@ async fn a_logged_out_host_is_not_kept_after_another_provider_answered() {
     let answered = fx.send_and_wait(&chat, "hello again").await;
     assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
     assert_eq!(fx.received().last().expect("call")["account"], "acc-later");
+}
+
+impl ServerFx {
+    async fn wait_for_turn(&self, chat: &str, turn: usize, status: &str) -> Value {
+        let path = format!("/api/sessions/{chat}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (_, detail) = self.api(Method::GET, &path, None).await;
+                if detail["turns"][turn]["status"] == status
+                    && detail["session"]["status"] != "running"
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("turn reaches the status")
+    }
+
+    async fn wait_for_calls(&self, account: &str, count: usize) {
+        tokio::time::timeout(TIMEOUT, async {
+            while self
+                .received()
+                .iter()
+                .filter(|call| call["account"] == account)
+                .count()
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("provider is called with the account")
+    }
+
+    async fn expect_account_unavailable(&self, chat: &str) {
+        let path = format!("/api/sessions/{chat}");
+        let calls = self.received().len();
+        let (_, before) = self.api(Method::GET, &path, None).await;
+        for action in ["messages", "respond"] {
+            let (st, refused) = self
+                .api(
+                    Method::POST,
+                    &format!("{path}/{action}"),
+                    Some(json!({ "text": "must not be kept" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["error"]["code"], "account_unavailable", "{refused}");
+            assert_eq!(
+                refused["error"]
+                    .as_object()
+                    .map(|error| error.keys().collect::<Vec<_>>()),
+                Some(vec![&"code".to_string(), &"message".to_string()])
+            );
+        }
+        let (_, after) = self.api(Method::GET, &path, None).await;
+        assert_eq!(after["turns"], before["turns"]);
+        assert_eq!(after["items"], before["items"]);
+        assert_eq!(self.received().len(), calls, "{:?}", self.received());
+    }
+}
+
+#[tokio::test]
+async fn chat_stops_when_its_account_is_gone_and_continues_on_the_login_the_user_picks() {
+    for provider in RECORDED_PROVIDERS {
+        for (removed, pinned) in [(false, false), (true, false), (false, true)] {
+            let fx = ServerFx::start_recording("account-gone", false).await;
+            let project = fx.create_project("Gone", "proj-a").await;
+            fx.create_account("acc-used", provider, "Used").await;
+            let made = fx
+                .create_session(&project, provider, pinned.then_some("acc-used"))
+                .await;
+            let chat = made["sessionId"].as_str().expect("chat").to_string();
+            let first = fx.send_and_wait(&chat, EARLIER_TEXT).await;
+            assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+            assert_eq!(fx.received()[0]["account"], "acc-used", "{provider}");
+            fx.create_account("acc-other", provider, "Other").await;
+
+            let account = "/api/provider-accounts/acc-used";
+            let (st, gone) = if removed {
+                fx.api(Method::DELETE, account, None).await
+            } else {
+                fx.api(Method::PATCH, account, Some(json!({ "enabled": false })))
+                    .await
+            };
+            assert_eq!(st, StatusCode::OK, "{gone}");
+            fx.expect_account_unavailable(&chat).await;
+
+            let path = format!("/api/sessions/{chat}");
+            let (st, picked) = fx
+                .api(
+                    Method::PATCH,
+                    &path,
+                    Some(json!({ "accountId": "acc-other" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{picked}");
+            let answered = fx.send_and_wait(&chat, "second question").await;
+            assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+            assert_eq!(fx.received()[1]["account"], "acc-other");
+
+            let (st, gone) = fx
+                .api(Method::DELETE, "/api/provider-accounts/acc-other", None)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{gone}");
+            fx.expect_account_unavailable(&chat).await;
+            let (st, picked) = fx
+                .api(
+                    Method::PATCH,
+                    &path,
+                    Some(json!({ "accountId": format!("default:{provider}") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{picked}");
+            fx.create_account("acc-later", provider, "Later").await;
+            let answered = fx.send_and_wait(&chat, "third question").await;
+            assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+            assert_eq!(fx.received()[2]["account"], "host", "{provider}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_whose_only_account_is_gone_continues_on_the_picked_default_login() {
+    let fx = ServerFx::start_recording("host-left", true).await;
+    let project = fx.create_project("Left", "proj-a").await;
+    fx.verify_account("acc-used", "codex").await;
+    let chat = fx.chat_with_earlier_text(&project, "codex").await;
+    assert_eq!(fx.received()[0]["account"], "acc-used");
+    let (st, gone) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-used", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{gone}");
+    fx.expect_account_unavailable(&chat).await;
+
+    let path = format!("/api/sessions/{chat}");
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            &format!("{path}/messages"),
+            Some(json!({
+                "text": "second question",
+                "modelSelection": {
+                    "provider": "codex", "accountId": "host:codex", "model": "default"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.api(Method::GET, &path, None).await.1["turns"][1]["status"] != "completed" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("answer on the default login");
+    let answered = fx.send_and_wait(&chat, "third question").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+    let received = fx.received();
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert!(received[1..].iter().all(|call| call["account"] == "host"));
+}
+
+#[tokio::test]
+async fn a_called_bot_still_answers_when_the_chat_account_is_gone() {
+    let fx = ServerFx::start_recording("bot-call", false).await;
+    let project = fx.create_project("Bot", "proj-a").await;
+    fx.create_account("acc-used", "claude", "Used").await;
+    fx.create_helper_bot().await;
+    let chat = fx.chat_with_earlier_text(&project, "claude").await;
+    assert_eq!(fx.received()[0]["account"], "acc-used");
+    let (st, gone) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-used", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{gone}");
+    fx.expect_account_unavailable(&chat).await;
+
+    let answered = fx.send_and_wait(&chat, "@helper check this").await;
+    assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+    let received = fx.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert_eq!(received[1]["cli"], "codex", "{received:?}");
+    fx.expect_account_unavailable(&chat).await;
+}
+
+#[tokio::test]
+async fn a_bot_call_with_a_picked_default_login_does_not_change_the_chat_login() {
+    let fx = ServerFx::start_recording("bot-pick", false).await;
+    let project = fx.create_project("BotPick", "proj-a").await;
+    fx.create_account("acc-used", "claude", "Used").await;
+    fx.create_helper_bot().await;
+    let chat = fx.chat_with_earlier_text(&project, "claude").await;
+    let called = fx
+        .post_and_wait(&chat, picks_host_login("@helper check this"))
+        .await;
+    assert_eq!(called["turns"][1]["status"], "completed", "{called}");
+    assert_eq!(fx.received()[1]["cli"], "claude", "{:?}", fx.received());
+    assert_eq!(fx.received()[1]["account"], "host", "{:?}", fx.received());
+    let answered = fx.send_and_wait(&chat, "next question").await;
+    assert_eq!(answered["turns"][2]["status"], "completed", "{answered}");
+    let received = fx.received();
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert_eq!(received[2]["account"], "acc-used", "{received:?}");
+}
+
+#[tokio::test]
+async fn a_bot_call_with_a_picked_default_login_keeps_the_chosen_account() {
+    for (provider, queued) in [("claude", false), ("claude", true), ("codex", false)] {
+        let fx = ServerFx::start_recording("bot-keeps", false).await;
+        let project = fx.create_project("Keeps", "proj-a").await;
+        fx.create_account("acc-other", provider, "Other").await;
+        fx.create_account("acc-used", provider, "Used").await;
+        fx.create_helper_bot().await;
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let chat = made["sessionId"].as_str().expect("chat");
+        let path = format!("/api/sessions/{chat}");
+        let first = fx.send_and_wait(chat, EARLIER_TEXT).await;
+        assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+        let call_bot = json!({
+            "text": "@helper check this",
+            "modelSelection": {
+                "provider": provider,
+                "accountId": format!("host:{provider}"),
+                "model": "default"
+            }
+        });
+        let called = if queued {
+            fs::write(fx.sub("hold"), "").expect("hold the running turn");
+            for message in [json!({ "text": "running question" }), call_bot] {
+                let (st, sent) = fx
+                    .api(Method::POST, &format!("{path}/messages"), Some(message))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{sent}");
+            }
+            let (_, waiting) = fx.api(Method::GET, &path, None).await;
+            assert_eq!(waiting["turns"][2]["status"], "queued", "{waiting}");
+            fs::remove_file(fx.sub("hold")).expect("release the running turn");
+            fx.wait_for_turn(chat, 2, "completed").await
+        } else {
+            fx.post_and_wait(chat, call_bot).await
+        };
+        let turns = called["turns"].as_array().expect("turns").len();
+        assert_eq!(
+            called["turns"][turns - 1]["status"],
+            "completed",
+            "{called}"
+        );
+        assert_eq!(
+            called["session"]["accountId"], "acc-used",
+            "{provider} queued={queued}: {called}"
+        );
+        let answered = fx.send_and_wait(chat, "next question").await;
+        assert_eq!(
+            answered["turns"][turns]["status"], "completed",
+            "{answered}"
+        );
+        let accounts: Vec<_> = fx
+            .received()
+            .iter()
+            .map(|call| call["account"].clone())
+            .collect();
+        let mut expected = vec!["acc-used", "host", "acc-used"];
+        if queued {
+            expected.insert(1, "acc-used");
+        }
+        assert_eq!(accounts, expected, "{provider} queued={queued}");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
+    for provider in ["claude", "codex"] {
+        let fx = ServerFx::start_recording("bot-runs", true).await;
+        let project = fx.create_project("Runs", "proj-a").await;
+        fx.verify_account("acc-used", provider).await;
+        fx.verify_account("acc-b", provider).await;
+        fx.create_helper_bot().await;
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let chat = made["sessionId"].as_str().expect("chat");
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let other = made["sessionId"].as_str().expect("other chat");
+        let to_chat = format!("/api/sessions/{chat}/messages");
+        let to_other = format!("/api/sessions/{other}/messages");
+        let call_bot = json!({
+            "text": "@helper check this",
+            "modelSelection": { "provider": provider, "accountId": "acc-b", "model": "default" }
+        });
+
+        fs::write(fx.sub("hold"), "").expect("hold the bot turn");
+        let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        fx.wait_for_calls("acc-b", 1).await;
+        for (account, in_use) in [("acc-b", true), ("acc-used", false)] {
+            let path = format!("/api/provider-accounts/{account}/impact");
+            let (st, impact) = fx.api(Method::GET, &path, None).await;
+            assert_eq!(st, StatusCode::OK, "{impact}");
+            assert_eq!(
+                impact["blockingWork"]["runningTurns"] != 0,
+                in_use,
+                "{provider} {account}: {impact}"
+            );
+        }
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/api/provider-accounts/acc-b/logout",
+                Some(json!({})),
+            ),
+            (Method::DELETE, "/api/provider-accounts/acc-b", None),
+        ] {
+            let (st, refused) = fx.api(method, path, body).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_eq!(refused["error"]["code"], "account_switch_blocked");
+            assert_eq!(refused["error"]["blockReason"], "turn_running");
+        }
+        for queued in [false, true] {
+            if queued {
+                let (st, sent) = fx
+                    .api(Method::POST, &to_chat, Some(json!({ "text": "next" })))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{sent}");
+            }
+            let (st, refused) = fx
+                .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_eq!(refused["error"]["code"], "account_concurrent_unsupported");
+        }
+        fs::remove_file(fx.sub("hold")).expect("release the bot turn");
+        fx.wait_for_turn(chat, 1, "completed").await;
+
+        fs::write(fx.sub("hold"), "").expect("hold the chat turn");
+        for message in [json!({ "text": "running question" }), call_bot.clone()] {
+            let (st, sent) = fx.api(Method::POST, &to_chat, Some(message)).await;
+            assert_eq!(st, StatusCode::OK, "{sent}");
+        }
+        let (st, refused) = fx
+            .api(Method::DELETE, "/api/provider-accounts/acc-b", None)
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "account_switch_blocked");
+        let (st, sent) = fx
+            .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        fs::remove_file(fx.sub("hold")).expect("release the chat turn");
+        fx.wait_for_turn(chat, 3, "completed").await;
+        fx.wait_for_turn(other, 0, "completed").await;
+
+        fs::write(fx.sub("hold"), "").expect("hold the bot turn");
+        let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot)).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        fx.wait_for_calls("acc-b", 3).await;
+        let (_, unused) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-used/logout",
+                Some(json!({})),
+            )
+            .await;
+        assert_ne!(
+            unused["error"]["code"], "account_switch_blocked",
+            "{provider}: {unused}"
+        );
+        fs::remove_file(fx.sub("hold")).expect("release the bot turn");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_default_pick_is_kept_when_the_claude_login_check_stops_its_turn() {
+    let env = [("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")];
+    for pinned in [true, false] {
+        let fx = ServerFx::start_recording_with("queued-check", &env).await;
+        let project = fx.create_project("Queued", "proj-a").await;
+        let chat = if pinned {
+            fx.create_account("acc-other", "claude", "Other").await;
+            fx.create_account("acc-used", "claude", "Used").await;
+            let made = fx
+                .create_session(&project, "claude", Some("acc-used"))
+                .await;
+            let chat = made["sessionId"].as_str().expect("chat").to_string();
+            let first = fx.send_and_wait(&chat, EARLIER_TEXT).await;
+            assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+            chat
+        } else {
+            fx.create_account("acc-used", "claude", "Used").await;
+            let chat = fx.chat_with_earlier_text(&project, "claude").await;
+            fx.create_account("acc-other", "claude", "Other").await;
+            chat
+        };
+        let path = format!("/api/sessions/{chat}");
+        fs::write(fx.sub("hold"), "").expect("hold the running turn");
+        for message in [
+            json!({ "text": "running question" }),
+            picks_host_login("picked question"),
+        ] {
+            let (st, sent) = fx
+                .api(Method::POST, &format!("{path}/messages"), Some(message))
+                .await;
+            assert_eq!(st, StatusCode::OK, "{sent}");
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            while fx.received().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("running turn reaches its CLI");
+        fs::write(fx.sub("signed-out-host"), "").expect("sign out host");
+        fs::remove_file(fx.sub("hold")).expect("release the running turn");
+        let stopped = fx.wait_for_turn(&chat, 2, "failed").await;
+        assert_eq!(
+            stopped["turns"][2]["error"]["code"], "account_login_required",
+            "{stopped}"
+        );
+        let refused = fx.send_and_wait(&chat, "next question").await;
+        assert_eq!(
+            refused["turns"][3]["error"]["code"], "account_login_required",
+            "pinned={pinned}: {refused}"
+        );
+        fs::remove_file(fx.sub("signed-out-host")).expect("sign in host");
+        let answered = fx.send_and_wait(&chat, "question after login").await;
+        assert_eq!(answered["turns"][4]["status"], "completed", "{answered}");
+        let accounts: Vec<_> = fx
+            .received()
+            .iter()
+            .map(|call| call["account"].clone())
+            .collect();
+        assert_eq!(
+            accounts,
+            ["acc-used", "acc-used", "host"],
+            "pinned={pinned}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_picked_default_login_is_kept_when_its_login_fails() {
+    for queued in [false, true] {
+        let fx = ServerFx::start_recording("pick-fails", false).await;
+        let project = fx.create_project("Pick", "proj-a").await;
+        fx.create_account("acc-used", "claude", "Used").await;
+        let chat = fx.chat_with_earlier_text(&project, "claude").await;
+        fx.create_account("acc-other", "claude", "Other").await;
+        fs::write(fx.sub("logged-out-host"), "").expect("log out host");
+        let path = format!("/api/sessions/{chat}");
+        let failed = if queued {
+            fs::write(fx.sub("hold"), "").expect("hold the running turn");
+            for message in [
+                json!({ "text": "running question" }),
+                picks_host_login("picked question"),
+            ] {
+                let (st, sent) = fx
+                    .api(Method::POST, &format!("{path}/messages"), Some(message))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{sent}");
+            }
+            let (_, waiting) = fx.api(Method::GET, &path, None).await;
+            assert_eq!(waiting["turns"][2]["status"], "queued", "{waiting}");
+            fs::remove_file(fx.sub("hold")).expect("release the running turn");
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let (_, detail) = fx.api(Method::GET, &path, None).await;
+                    if detail["turns"][2]["status"] == "failed" {
+                        return detail;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("picked turn fails")
+        } else {
+            let (st, gone) = fx
+                .api(Method::DELETE, "/api/provider-accounts/acc-used", None)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{gone}");
+            fx.expect_account_unavailable(&chat).await;
+            fx.post_and_wait(&chat, picks_host_login("picked question"))
+                .await
+        };
+        let last = failed["turns"].as_array().expect("turns").len();
+        let error = &failed["turns"][last - 1]["error"];
+        assert_eq!(error["code"], "auth_required", "{failed}");
+
+        let calls = fx.received().len();
+        let retried = fx.send_and_wait(&chat, "next question").await;
+        assert_eq!(
+            retried["turns"][last]["error"]["code"], "auth_required",
+            "{retried}"
+        );
+        fs::remove_file(fx.sub("logged-out-host")).expect("log in host");
+        let answered = fx.send_and_wait(&chat, "question after login").await;
+        assert_eq!(
+            answered["turns"][last + 1]["status"],
+            "completed",
+            "{answered}"
+        );
+        let received = fx.received();
+        assert!(received.len() > calls, "{received:?}");
+        assert!(
+            received[calls - 1..]
+                .iter()
+                .all(|call| call["account"] == "host"),
+            "queued={queued}: {received:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resending_a_stored_message_is_a_duplicate_after_its_account_is_gone() {
+    let fx = ServerFx::start_recording("resend", false).await;
+    let project = fx.create_project("Resend", "proj-a").await;
+    fx.create_account("acc-used", "claude", "Used").await;
+    let made = fx.create_session(&project, "claude", None).await;
+    let chat = made["sessionId"].as_str().expect("chat");
+    let message = json!({ "text": "stored once", "clientMessageId": "message-1" });
+    let first = fx.post_and_wait(chat, message.clone()).await;
+    assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+    let (st, gone) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-used", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{gone}");
+
+    let (st, again) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{chat}/messages"),
+            Some(message),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(again["turnId"], first["turns"][0]["id"], "{again}");
+    assert_eq!(fx.received().len(), 1);
+    fx.expect_account_unavailable(chat).await;
 }
 
 #[tokio::test]
@@ -1578,6 +2157,178 @@ async fn patching_to_an_api_key_account_starts_a_new_chat_and_checks_the_provide
             assert!(text.contains("next question"), "{text}");
             assert!(!text.contains(EARLIER_TEXT), "{text}");
         }
+    }
+}
+
+#[tokio::test]
+async fn patching_to_the_default_login_id_stays_refused_while_multi_account_is_on() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("patch-default", true).await;
+        let project = fx.create_project("Default", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        let path = format!("/api/sessions/{chat}");
+        let (_, before) = fx.api(Method::GET, &path, None).await;
+        let (st, refused) = fx
+            .api(
+                Method::PATCH,
+                &path,
+                Some(json!({ "accountId": format!("default:{provider}") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "invalid_account_id", "{refused}");
+        let (_, after) = fx.api(Method::GET, &path, None).await;
+        assert_eq!(
+            after["session"]["accountId"], before["session"]["accountId"],
+            "{provider}: {after}"
+        );
+        assert_eq!(after["turns"], before["turns"]);
+    }
+}
+
+impl ServerFx {
+    async fn allow_only_the_default_login(&self, provider: &str, model: &str) {
+        let (st, out) = self
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "allowlist": [
+                    { "provider": provider, "model": model, "account": "default" }
+                ] } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_default_entry() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("stored-default-id", false).await;
+        let project = fx.create_project("Stored", "proj-a").await;
+        fx.allow_only_the_default_login(provider, "default").await;
+        let named = format!("default:{provider}");
+        let picked = json!({ "accountId": named });
+
+        let host_chat = fx.chat_with_earlier_text(&project, provider).await;
+        let host_path = format!("/api/sessions/{host_chat}");
+        let (st, out) = fx
+            .api(Method::PATCH, &host_path, Some(picked.clone()))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {out}");
+        let answered = fx.send_and_wait(&host_chat, "second question").await;
+        assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
+        assert_eq!(fx.received()[1]["account"], "host", "{provider}");
+
+        let (st, queued) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/queue"),
+                Some(json!({ "text": "queued question" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {queued}");
+        let queued_id = queued["message"]["id"].as_str().expect("queued id");
+        let (st, sent) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/queue/{queued_id}/send-now"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (_, detail) = fx.api(Method::GET, &host_path, None).await;
+                if detail["turns"][2]["status"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("queued turn completes");
+        assert_eq!(fx.received()[2]["account"], "host", "{provider}");
+
+        let made = fx.create_session(&project, provider, None).await;
+        let waiting = made["sessionId"].as_str().expect("chat").to_string();
+        fx.create_account(&named, provider, "Named").await;
+        fx.allow_only_the_default_login(provider, "default").await;
+        let calls = fx.received().len();
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/messages"),
+                Some(json!({ "text": "third question" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let made = fx.create_session(&project, provider, None).await;
+        let chat = made["sessionId"].as_str().expect("chat").to_string();
+        let path = format!("/api/sessions/{chat}");
+        let (st, refused) = fx.api(Method::PATCH, &path, Some(picked)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                &format!("{path}/messages"),
+                Some(json!({ "text": "first message" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "model_not_allowed", "{refused}");
+
+        let stopped = fx.send_and_wait(&waiting, "picked by the server").await;
+        assert_ne!(stopped["turns"][0]["status"], "completed", "{stopped}");
+        assert!(
+            stopped.to_string().contains("model_not_allowed"),
+            "{provider}: {stopped}"
+        );
+        assert_eq!(fx.received().len(), calls, "{:?}", fx.received());
+    }
+}
+
+#[tokio::test]
+async fn an_unstored_default_login_id_is_refused_by_the_account_rules_while_multi_account_is_on() {
+    for provider in RECORDED_PROVIDERS {
+        let fx = ServerFx::start_recording("default-on", true).await;
+        let project = fx.create_project("Default", "proj-a").await;
+        let chat = fx.chat_with_earlier_text(&project, provider).await;
+        fx.allow_only_the_default_login(provider, "listed-model")
+            .await;
+        let named = format!("default:{provider}");
+
+        let (st, refused) = fx
+            .api(
+                Method::PATCH,
+                &format!("/api/sessions/{chat}"),
+                Some(json!({ "accountId": named, "model": "listed-model" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "invalid_account_id", "{refused}");
+
+        let (st, refused) = fx
+            .api(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project,
+                    "role": "agent",
+                    "provider": provider,
+                    "model": "listed-model",
+                    "accountId": named,
+                    "text": "first question"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
+        assert_eq!(refused["error"]["code"], "account_unavailable", "{refused}");
     }
 }
 
