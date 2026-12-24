@@ -276,7 +276,6 @@ fn legacy_readonly_subagent_invocation(
 
     let mut args = vec![
         "-p".to_string(),
-        frame_prompt(prompt, prefixed_role, handoff),
         "--output-format".to_string(),
         "json".to_string(),
     ];
@@ -295,8 +294,11 @@ fn legacy_readonly_subagent_invocation(
         }
         (_, ToolProfile::WriteWorker) => {}
     }
+    args.push("--".to_string());
+    args.push(frame_prompt(prompt, prefixed_role, handoff));
 
     crate::providers::ProcessSpec {
+        input: None,
         args,
         env: BTreeMap::new(),
         env_remove: Vec::new(),
@@ -1414,7 +1416,25 @@ pub(crate) fn bot_direct_message_provider_rejection_with_probe(
     }
     let context = bot_turn_context_for_direct_body(&bot, body);
     let owner_ok = is_owner && !body_is_non_owner_direct_origin(body);
-    bot_provider_rejection_for_bot(db, &bot, provider_override, context, None, probe, owner_ok)
+    let rejection = bot_provider_rejection_for_bot(
+        db,
+        &bot,
+        provider_override,
+        context,
+        None,
+        probe,
+        owner_ok,
+    )?;
+    if rejection.is_none()
+        && crate::direct_api::turn::body_requests_effort(body)
+        && matches!(
+            direct_api_selection_gate_with_probe(db, bot_id, None, probe)?,
+            BotSelectionGate::DirectApi(_)
+        )
+    {
+        return Err(crate::direct_api::turn::effort_unsupported_error());
+    }
+    Ok(rejection)
 }
 
 #[cfg(test)]
@@ -3034,12 +3054,14 @@ pub fn try_build_bot_pass_invocation(
         })?;
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
                 acp_turn: None,
             },
             TurnTransport::AcpSession { spawn, plan } => CliInvocation {
+                input: spawn.input,
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
@@ -3058,6 +3080,7 @@ pub fn try_build_bot_pass_invocation(
             effective_profile,
         );
         return Ok(CliInvocation {
+            input: spawn.input,
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -7666,6 +7689,11 @@ async fn resolve_bot_execution_target(
     let visual_decision = turn.visual_decision;
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
+    let requested_effort =
+        crate::direct_api::turn::requests_effort(turn.effort_override.as_deref())
+            || model_selection.as_ref().is_some_and(|selection| {
+                crate::direct_api::turn::requests_effort(selection.effort.as_deref())
+            });
 
     run_db(&runtime.db, move |db| {
         let probe_data =
@@ -7690,6 +7718,9 @@ async fn resolve_bot_execution_target(
                 code: "invalid_visual_decision",
                 message: "Direct API runtimes do not support visual decision turns".to_string(),
             });
+        }
+        if requested_effort {
+            return Err(crate::direct_api::turn::effort_unsupported_error());
         }
         if has_delegation {
             return Err(DbError::Conflict {
@@ -7872,6 +7903,25 @@ async fn verify_direct_api_turn_pin_unchanged(
     .map_err(bot_db_error)
 }
 
+fn direct_api_owner_cancelled(cancel: Option<&mut oneshot::Receiver<()>>) -> bool {
+    cancel.is_some_and(|rx| {
+        matches!(
+            rx.try_recv(),
+            Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+        )
+    })
+}
+
+fn direct_api_stopped_turn_error(
+    owner_cancelled: bool,
+    watch_stop: &OnceLock<(&'static str, String)>,
+) -> CliTurnError {
+    match watch_stop.get() {
+        Some((code, message)) if !owner_cancelled => CliTurnError::new(code, message.clone()),
+        _ => CliTurnError::new("direct_api_cancelled", "Direct API turn was cancelled"),
+    }
+}
+
 async fn run_direct_api_turn(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
@@ -7881,9 +7931,10 @@ async fn run_direct_api_turn(
     before_delivery: Option<&BeforeDeliveryGate>,
 ) -> Result<BotPassesOutcome, CliTurnError> {
     use crate::direct_api::DirectApiErrorDetails as _;
+    use crate::direct_api::turn::DirectApiNextStep;
     use crate::direct_api::{
         DirectApiCallContext, DirectApiCallOutcome, DirectApiMessage, DirectApiRequest,
-        DirectApiStopReason, DirectApiToolResult,
+        DirectApiToolResult,
     };
 
     if !matches!(turn.origin, BotChatOrigin::Direct)
@@ -7923,8 +7974,11 @@ async fn run_direct_api_turn(
     let poll_estop_epoch = turn.estop_epoch;
     let poll_target = vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())];
     let poll_tx = cancel_watch_tx.clone();
+    let watch_stop = Arc::new(OnceLock::new());
+    let poll_stop = Arc::clone(&watch_stop);
     let _poll_guard = DirectApiAbortOnDrop(tokio::spawn(async move {
-        let _ = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        let error = wait_for_bots_stop(&poll_runtime, poll_estop_epoch, poll_target).await;
+        poll_stop.get_or_init(|| (error.code, error.message));
         poll_tx.send_replace(true);
     }));
 
@@ -7942,18 +7996,9 @@ async fn run_direct_api_turn(
                 "Direct API turn exceeded its deadline",
             ));
         }
-        if *cancel_watch_rx.borrow()
-            || cancel.as_deref_mut().is_some_and(|rx| {
-                matches!(
-                    rx.try_recv(),
-                    Ok(()) | Err(oneshot::error::TryRecvError::Closed)
-                )
-            })
-        {
-            return Err(CliTurnError::new(
-                "direct_api_cancelled",
-                "Direct API turn was cancelled",
-            ));
+        let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+        if owner_cancelled || *cancel_watch_rx.borrow() {
+            return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
         }
         if let Some(gate) = before_delivery
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
@@ -7981,7 +8026,7 @@ async fn run_direct_api_turn(
             max_output_tokens: DIRECT_API_MAX_OUTPUT_TOKENS,
             max_input_tokens: None,
         };
-        let outcome = run_direct_api_executor_call(
+        let call_result = run_direct_api_executor_call(
             &executor,
             &call_ctx,
             &req,
@@ -7990,8 +8035,15 @@ async fn run_direct_api_turn(
             &cancel_watch_tx,
             &mut cancel_watch_rx,
         )
-        .await
-        .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+        .await;
+        let outcome = match call_result {
+            Ok(outcome) => outcome,
+            Err(err) if err.code() == "direct_api_cancelled" && watch_stop.get().is_some() => {
+                let owner_cancelled = direct_api_owner_cancelled(cancel.as_deref_mut());
+                return Err(direct_api_stopped_turn_error(owner_cancelled, &watch_stop));
+            }
+            Err(err) => return Err(CliTurnError::new(err.code(), err.message())),
+        };
         let (response, pin) = match outcome {
             DirectApiCallOutcome::Executed { response, turn_pin } => (response, turn_pin),
             DirectApiCallOutcome::Replayed(_) => {
@@ -8008,7 +8060,10 @@ async fn run_direct_api_turn(
             }
         };
         turn_pin = Some(pin.clone());
-        if response.stop_reason != DirectApiStopReason::ToolUse || response.tool_calls.is_empty() {
+        let next_step = crate::direct_api::turn::next_step(&response).map_err(|unfinished| {
+            CliTurnError::new(unfinished.code, redact_direct_api_text(&unfinished.message))
+        })?;
+        if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = redact_direct_api_text(&response.text);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
                 text: final_text,
@@ -9529,8 +9584,12 @@ mod tests {
                 "-c",
                 "skills.bundled.enabled=false",
                 "--",
-                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
+                "-",
             ]
+        );
+        assert_eq!(
+            codex.input.as_deref(),
+            Some("[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger")
         );
         assert_eq!(
             codex
@@ -9554,7 +9613,6 @@ mod tests {
             claude.args,
             vec![
                 "-p",
-                "audit ledger",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -9573,6 +9631,7 @@ mod tests {
                 "--no-session-persistence",
             ]
         );
+        assert_eq!(claude.input.as_deref(), Some("audit ledger"));
         assert_eq!(
             claude
                 .args
@@ -9817,12 +9876,7 @@ mod tests {
                         .find(|w| w[0] == "--append-system-prompt")
                         .map(|w| w[1].clone())
                         .expect("append system prompt");
-                    let user = spawn
-                        .args
-                        .windows(2)
-                        .find(|w| w[0] == "-p")
-                        .map(|w| w[1].clone())
-                        .expect("user prompt");
+                    let user = spawn.input.clone().expect("user prompt");
                     (sys, user)
                 }
                 other => panic!("expected OneShotCli for Claude, got {other:?}"),
@@ -10732,9 +10786,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-iso"));
         assert!(
-            pool.host_default_account_auth_generations
-                .get("acc-codex-iso")
-                .is_none()
+            !pool
+                .host_default_account_auth_generations
+                .contains_key("acc-codex-iso")
         );
         let mapped = pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(mapped, None);
@@ -11645,6 +11699,40 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
+    fn legacy_subagent_pass_sends_chat_text_as_written() {
+        let build = |text: &str| {
+            build_bot_pass_invocation(
+                "cursor",
+                text,
+                Some("model-x"),
+                None,
+                "",
+                None,
+                ToolProfile::NoTools,
+            )
+        };
+        let reference = build("reference").args;
+        let texts = [
+            "--help",
+            "-x value",
+            "--",
+            "- 첫 항목\n- 둘째 항목",
+            "  빈칸  ",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            let args = build(text).args;
+            let split = args.len() - 1;
+            assert_eq!(args[split - 1], "--", "text {index}");
+            assert_eq!(args[split], *text, "text {index}");
+            assert_eq!(
+                args[..split],
+                reference[..reference.len() - 1],
+                "text {index}"
+            );
+        }
+    }
+
+    #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
         for harness in ["cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(
@@ -11656,10 +11744,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 None,
                 ToolProfile::NoTools,
             );
-            let joined = inv
-                .acp_turn
-                .as_ref()
-                .map_or_else(|| inv.args.join(" "), |plan| plan.prompt.clone());
+            let joined = inv.acp_turn.as_ref().map_or_else(
+                || {
+                    format!(
+                        "{} {}",
+                        inv.args.join(" "),
+                        inv.input.as_deref().unwrap_or_default()
+                    )
+                },
+                |plan| plan.prompt.clone(),
+            );
             assert!(
                 joined.contains("<subagent_handback>"),
                 "{harness} missing handback instructions: {joined}"
@@ -12628,6 +12722,7 @@ done
             test_exec_env: None,
         };
         let spawn = ProcessSpec {
+            input: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             env_remove: Vec::new(),
@@ -12924,6 +13019,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"BLOCK_HEAD\"*)\n\
                      printf 'call:BLOCK_HEAD\\n' >> \"{}\"\n\
@@ -13176,6 +13272,7 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
                  set -eu\n\
                  last=\"\"\n\
                  for a in \"$@\"; do last=\"$a\"; done\n\
+                 if [ \"$last\" = - ]; then last=$(/bin/cat); if [ -z \"$last\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; fi\n\
                  case \"$last\" in\n\
                    *\"NEXT_OK\"*)\n\
                      printf 'call:NEXT\\n' >> \"{}\"\n\

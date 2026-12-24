@@ -2123,6 +2123,9 @@ pub(crate) fn inbox_item_in_scope(
     item: &InboxItemRecord,
 ) -> Result<bool, DbError> {
     let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
+    if item.id.starts_with("budget:") {
+        return Ok(scope.allows(project_id, aliases));
+    }
     record_in_scope(db, aliases, scope, project_id, session_id)
 }
 
@@ -2478,12 +2481,31 @@ impl<'a> ForeignOwners<'a> {
         Ok(())
     }
 
+    fn strip_scope_text(&self, value: &mut Value) -> Result<bool, DbError> {
+        let Some(raw) = value.as_str() else {
+            return self.strip_items(value);
+        };
+        let Ok(mut scope) = serde_json::from_str::<Value>(raw) else {
+            return Ok(true);
+        };
+        let saved = scope.clone();
+        let foreign = self.strip_items(&mut scope)?;
+        if scope != saved {
+            *value = Value::String(scope.to_string());
+        }
+        Ok(foreign)
+    }
+
     fn strip_items(&self, value: &mut Value) -> Result<bool, DbError> {
         match value {
             Value::Object(fields) => {
                 let mut foreign = false;
                 for (key, child) in fields.iter_mut() {
-                    foreign |= self.field_names_foreign(key, child)? || self.strip_items(child)?;
+                    foreign |= if key == "scopeJson" {
+                        self.strip_scope_text(child)?
+                    } else {
+                        self.field_names_foreign(key, child)? || self.strip_items(child)?
+                    };
                 }
                 Ok(foreign)
             }

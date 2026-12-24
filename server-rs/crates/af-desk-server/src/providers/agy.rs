@@ -171,7 +171,7 @@ impl ProviderAdapter for AgyAdapter {
             ),
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
-            live_todo_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
@@ -179,6 +179,11 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+        },
+        unrecorded_worker: false,
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: None,
         },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
@@ -354,6 +359,7 @@ impl TurnLauncher for AgyAdapter {
 
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
+                input: None,
                 args,
                 env,
                 env_remove,

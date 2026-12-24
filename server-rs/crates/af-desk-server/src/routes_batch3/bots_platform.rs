@@ -4688,6 +4688,12 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let grants_capabilities = body
+                .get("capabilities")
+                .is_some_and(|list| !list.is_null() && *list != json!([]));
+            if grants_capabilities && let Err(resp) = check_capability_change_access(ctx) {
+                return Some(*resp);
+            }
             let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let direct_api = Arc::clone(&ctx.state.direct_api);
@@ -5426,6 +5432,11 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if body.get("capabilities").is_some_and(|list| !list.is_null())
+                && let Err(resp) = check_capability_change_access(ctx)
+            {
+                return Some(*resp);
+            }
             let patch_actor = ctx.actor.to_string();
             let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let direct_api = Arc::clone(&ctx.state.direct_api);
@@ -5473,6 +5484,29 @@ pub async fn handle(
     }
 
     None
+}
+
+fn check_capability_change_access(
+    ctx: &Batch3Context<'_>,
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return Ok(());
+    }
+    let unrestricted_phone = ctx
+        .bearer_token
+        .and_then(|token| ctx.b2.verify_cds_token(token))
+        .is_some_and(|session| {
+            session.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD
+                && session.allowed_project_ids.is_empty()
+        });
+    if unrestricted_phone {
+        return Ok(());
+    }
+    Err(Box::new(ctx.err(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "This session is not permitted to change bot capabilities",
+    )))
 }
 
 async fn handle_bot_subroute(
@@ -6148,7 +6182,9 @@ async fn handle_bot_subroute(
                 }
                 if mode
                     != (if selection.as_ref().is_some_and(|m| {
-                        m.provider == crate::providers::SupportedProvider::Agy.id()
+                        crate::providers::feature_flags::chooses_screen_action_by_move_calls(
+                            &m.provider,
+                        )
                     }) {
                         "boxing"
                     } else {
@@ -7488,6 +7524,9 @@ async fn handle_bot_subroute(
             });
         }
         if matches!(*method, Method::PUT | Method::POST) {
+            if let Err(resp) = check_capability_change_access(ctx) {
+                return Some(*resp);
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
@@ -7522,6 +7561,9 @@ async fn handle_bot_subroute(
         && !cap_name.contains('/')
         && *method == Method::DELETE
     {
+        if let Err(resp) = check_capability_change_access(ctx) {
+            return Some(*resp);
+        }
         let cap = cap_name.to_string();
         let res = run_db(ctx.db, move |db| db.delete_bot_capability(&bot_id, &cap)).await;
         return Some(match res {

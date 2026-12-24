@@ -272,6 +272,11 @@ impl ProviderAdapter for CodexAdapter {
             hooks: false,
             skill_switches: true,
         },
+        unrecorded_worker: false,
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
@@ -793,17 +798,15 @@ impl TurnLauncher for CodexAdapter {
         }
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
-        args.push(frame_prompt(
-            &effective_prompt,
-            prefixed_role_prompt,
-            handoff_context,
-        ));
+        args.push("-".to_string());
+        let input = frame_prompt(&effective_prompt, prefixed_role_prompt, handoff_context);
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
 
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
+                input: Some(input),
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
@@ -1769,6 +1772,7 @@ pub(crate) async fn unarchive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
@@ -1782,6 +1786,7 @@ pub(crate) async fn unarchive_codex_thread(
     }
 
     let mut unarchive_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["unarchive".to_string(), thread_id.to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),
@@ -1810,6 +1815,7 @@ pub(crate) async fn archive_codex_thread(
     thread_id: &str,
 ) -> Result<(), String> {
     let rpc_cmd = cli.command_from_spec(&ProcessSpec {
+        input: None,
         args: vec!["app-server".to_string()],
         env: account_env.env.clone(),
         env_remove: account_env.env_remove.clone(),

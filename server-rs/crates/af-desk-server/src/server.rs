@@ -1039,6 +1039,20 @@ impl ServerState {
                     shutdown_tx.subscribe(),
                 );
             }
+            if startup_plan.allows(StartupStep::SpawnLimitResumeLoop)
+                && let Some(resume_db) = &db
+            {
+                executed_startup_steps.push(StartupStep::SpawnLimitResumeLoop);
+                crate::limit_resume::spawn_limit_resume_loop(
+                    crate::automation_engine::AutomationRuntime {
+                        db: Arc::clone(resume_db),
+                        state: Arc::clone(&batch3_state),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    shutdown_tx.subscribe(),
+                );
+            }
             if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
                 && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
                 && let Some(maint_db) = &db
@@ -1166,6 +1180,7 @@ impl ServerState {
             );
         }
         state.af_cli_probe.spawn_refresh();
+        crate::workflow_runtime::telegram_receive::spawn_telegram_receive(state);
         Ok(())
     }
 
@@ -1574,8 +1589,23 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_telegram_receive_interval(&self, interval: Option<Duration>) {
+        *self
+            .state
+            .batch3_state
+            .test_telegram_receive_interval
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = interval;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn notify_workflow_runtime(&self) {
         self.state.batch3_state.workflow_notify.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notify_limit_resume_loop(&self) {
+        self.state.batch3_state.limit_resume_notify.notify_one();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4165,8 +4195,15 @@ async fn dispatch_and_apply_lifecycle(
 ) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp =
-        crate::auth::enforce_cors_credentials_guard(dispatch_authenticated(args, state).await?);
+    let dispatched = if crate::phone_send::is_send_execute(&args.parts.method, &args.decoded_path) {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { dispatch_authenticated(args, &state).await })
+            .await
+            .map_err(std::io::Error::other)??
+    } else {
+        dispatch_authenticated(args, state).await?
+    };
+    let resp = crate::auth::enforce_cors_credentials_guard(dispatched);
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);

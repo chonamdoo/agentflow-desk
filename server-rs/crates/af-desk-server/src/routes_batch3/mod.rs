@@ -13,8 +13,11 @@ pub mod channels_connectors;
 pub mod channels_ops;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+mod messenger_rejection;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod outbound_delivery;
+mod mobile_push_events;
 pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub(crate) mod qa_evidence_contract;
@@ -105,7 +108,6 @@ pub struct Batch3State {
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub queued_turn_wakes:
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
@@ -161,7 +163,9 @@ pub struct Batch3State {
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
+    pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
+    pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
@@ -169,6 +173,8 @@ pub struct Batch3State {
     #[cfg(any(test, feature = "test-support"))]
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_telegram_receive_interval: Mutex<Option<Duration>>,
     pub(crate) direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
 }
 
@@ -330,46 +336,6 @@ impl Batch3State {
             .unwrap_or(true);
         if !has_active {
             self.unregister_active_account_turn(session_id);
-        }
-    }
-
-    /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
-    pub fn bump_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
-    }
-
-    /// Returns the current auto-retry generation for `session_id`.
-    pub fn current_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(session_id).copied().unwrap_or(0)
-    }
-
-    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard.entry(session_id.to_string()).or_insert(0)
-    }
-
-    pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
-        let mut guard = self
-            .session_limit_retry_epochs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (sid, epoch) in guard.iter_mut() {
-            if !af_bound_ids.contains(sid) {
-                *epoch = epoch.saturating_add(1);
-            }
         }
     }
 
