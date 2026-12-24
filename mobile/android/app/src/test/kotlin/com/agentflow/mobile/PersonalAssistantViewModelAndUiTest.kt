@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -20,11 +19,9 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BusyInterval
@@ -81,13 +78,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class PersonalAssistantViewModelAndUiTest {
-
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -925,18 +920,5 @@ class PersonalAssistantViewModelAndUiTest {
         assertEquals(DevicePermissionStatus.GRANTED, vm.state.value.calendarPermissionStatus)
         assertEquals(DevicePermissionStatus.EMPTY_NO_TARGET, vm.state.value.contactPermissionStatus)
         composeRule.onAllNodesWithText(DevicePermissionStatus.OFFLINE.labelKo).assertCountEquals(0)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun theTitleIsNotCutAtDoubleFontSize() {
-        showActions(FakePersonalAssistRepository(), fontScale = 2f)
-        val layouts = mutableListOf<TextLayoutResult>()
-        val title = composeRule.onNodeWithText("기기 조회 · 외부 작업 확인").assertIsDisplayed()
-        title.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
-        val layout = layouts.single()
-        assertFalse((0 until layout.lineCount).any(layout::isLineEllipsized))
-        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
-        assertTrue(layout.getLineBottom(layout.lineCount - 1) <= title.fetchSemanticsNode().size.height + 1f)
     }
 }

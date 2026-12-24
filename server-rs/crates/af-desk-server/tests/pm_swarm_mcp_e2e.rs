@@ -18,6 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+#[path = "support/pm_workflow_plan.rs"]
+mod workflow_plan;
 #[path = "support/pm_workflow_start.rs"]
 mod workflow_start;
 
@@ -1741,11 +1743,14 @@ async fn check_stage4_approval(provider: &str) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
     assert_eq!(err["error"]["code"], "plan_not_found", "{err}");
+    let elsewhere = fx
+        .create_project("Elsewhere", &fx.make_repo("elsewhere"))
+        .await;
     let (status, pair) = fx
         .api(
             Method::POST,
             "/api/network/mobile-pair",
-            Some(json!({"allowLoopback":true,"scope":"mobile:standard"})),
+            Some(json!({"allowLoopback":true,"scope":"mobile:standard","projectIds":[elsewhere]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1760,8 +1765,8 @@ async fn check_stage4_approval(provider: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
-    assert_eq!(denial["error"]["code"], "owner_required", "{denial}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denial}");
+    assert_eq!(denial["error"]["code"], "project_not_found", "{denial}");
     assert!(fx.af_start_lines().is_empty());
     let (first, second) = tokio::join!(
         fx.api(Method::POST, &path, Some(body.clone())),

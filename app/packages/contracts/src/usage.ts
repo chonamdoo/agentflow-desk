@@ -373,6 +373,14 @@ export const SessionContextUsage = z
   });
 export type SessionContextUsage = z.infer<typeof SessionContextUsage>;
 
+export const SessionCheckUsage = z.object({
+  turns: z.int().nonnegative(),
+  unknownTurns: z.int().nonnegative(),
+  usageStatus: z.enum(["observed", "partial", "unknown"]),
+  totals: UsageTotals.nullable(),
+});
+export type SessionCheckUsage = z.infer<typeof SessionCheckUsage>;
+
 export const SessionUsage = z.object({
   sessionId: Id,
   totals: UsageTotals,
@@ -383,6 +391,7 @@ export const SessionUsage = z.object({
   subagents: z.array(SubagentCost).default([]),
   latestTurnContextTokens: z.int().nonnegative().optional(),
   contextUsage: SessionContextUsage.optional(),
+  completionChecks: SessionCheckUsage.optional(),
 });
 export type SessionUsage = z.infer<typeof SessionUsage>;
 
