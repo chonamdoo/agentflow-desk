@@ -91,10 +91,10 @@ class WorkspaceRepository @Inject constructor(
 
     private fun <T> Response<T>.value(recheck: String = RECHECK_LIST): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
-        errorBody()?.close()
+        val refusal = errorBody()?.use { if (code() == 403) runCatching { it.string() }.getOrNull() else null }
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
-            403 -> "이 기기에는 권한이 없습니다."
+            403 -> refusal?.let(::parseApiError)?.message ?: "이 기기에는 권한이 없습니다."
             404, 409 -> "항목이 바뀌었습니다. $recheck"
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })

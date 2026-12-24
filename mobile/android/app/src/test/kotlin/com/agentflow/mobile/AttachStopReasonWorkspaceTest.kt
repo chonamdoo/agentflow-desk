@@ -95,7 +95,7 @@ class AttachStopReasonWorkspaceTest {
         }
     }
 
-    private object EmptyDesk : Workspace {
+    private object EmptyDesk : TestWorkspace {
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.success(ProjectRecord.Note(""))
         override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = Result.success(emptyList())
