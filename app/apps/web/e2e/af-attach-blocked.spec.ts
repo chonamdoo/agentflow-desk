@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
+const hostId = "0190a1b2-c3d4-7e5f-8a9b-000000003276";
+
 const cases = [
   {
     provider: "claude",
@@ -19,7 +21,10 @@ const cases = [
 test("a task the server cannot attach shows why and what to do next on a narrow screen", async ({
   page,
 }) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (_, env) => ({ ...env, AF_STUB_HOST_ID: hostId }),
+  });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const setup = await page.request.post(`${server.url}/api/setup/complete`, {
@@ -39,15 +44,6 @@ test("a task the server cannot attach shows why and what to do next on a narrow 
     });
     expect(created.ok(), await created.text()).toBe(true);
     const { project } = (await created.json()) as { project: { id: string; path: string } };
-
-    let hostId = "";
-    await expect
-      .poll(async () => {
-        const state = await page.request.get(`${server.url}/api/af/state`, { headers });
-        hostId = ((await state.json()) as { attach?: { host_id?: string } }).attach?.host_id ?? "";
-        return hostId;
-      })
-      .not.toBe("");
 
     const cards = cases.map(({ provider }) => ({
       key: `card:${provider}`,
