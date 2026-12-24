@@ -1381,6 +1381,23 @@ async fn a_logged_out_host_is_not_kept_after_another_provider_answered() {
 }
 
 impl ServerFx {
+    async fn wait_for_turn(&self, chat: &str, turn: usize, status: &str) -> Value {
+        let path = format!("/api/sessions/{chat}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (_, detail) = self.api(Method::GET, &path, None).await;
+                if detail["turns"][turn]["status"] == status
+                    && detail["session"]["status"] != "running"
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("turn reaches the status")
+    }
+
     async fn expect_account_unavailable(&self, chat: &str) {
         let path = format!("/api/sessions/{chat}");
         let calls = self.received().len();
@@ -1550,6 +1567,140 @@ async fn a_bot_call_with_a_picked_default_login_does_not_change_the_chat_login()
     let received = fx.received();
     assert_eq!(received.len(), 3, "{received:?}");
     assert_eq!(received[2]["account"], "acc-used", "{received:?}");
+}
+
+#[tokio::test]
+async fn a_bot_call_with_a_picked_default_login_keeps_the_chosen_account() {
+    for (provider, queued) in [("claude", false), ("claude", true), ("codex", false)] {
+        let fx = ServerFx::start_recording("bot-keeps", false).await;
+        let project = fx.create_project("Keeps", "proj-a").await;
+        fx.create_account("acc-other", provider, "Other").await;
+        fx.create_account("acc-used", provider, "Used").await;
+        fx.create_helper_bot().await;
+        let made = fx
+            .create_session(&project, provider, Some("acc-used"))
+            .await;
+        let chat = made["sessionId"].as_str().expect("chat");
+        let path = format!("/api/sessions/{chat}");
+        let first = fx.send_and_wait(chat, EARLIER_TEXT).await;
+        assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+        let call_bot = json!({
+            "text": "@helper check this",
+            "modelSelection": {
+                "provider": provider,
+                "accountId": format!("host:{provider}"),
+                "model": "default"
+            }
+        });
+        let called = if queued {
+            fs::write(fx.sub("hold"), "").expect("hold the running turn");
+            for message in [json!({ "text": "running question" }), call_bot] {
+                let (st, sent) = fx
+                    .api(Method::POST, &format!("{path}/messages"), Some(message))
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{sent}");
+            }
+            let (_, waiting) = fx.api(Method::GET, &path, None).await;
+            assert_eq!(waiting["turns"][2]["status"], "queued", "{waiting}");
+            fs::remove_file(fx.sub("hold")).expect("release the running turn");
+            fx.wait_for_turn(chat, 2, "completed").await
+        } else {
+            fx.post_and_wait(chat, call_bot).await
+        };
+        let turns = called["turns"].as_array().expect("turns").len();
+        assert_eq!(
+            called["turns"][turns - 1]["status"],
+            "completed",
+            "{called}"
+        );
+        assert_eq!(
+            called["session"]["accountId"], "acc-used",
+            "{provider} queued={queued}: {called}"
+        );
+        let answered = fx.send_and_wait(chat, "next question").await;
+        assert_eq!(
+            answered["turns"][turns]["status"], "completed",
+            "{answered}"
+        );
+        let accounts: Vec<_> = fx
+            .received()
+            .iter()
+            .map(|call| call["account"].clone())
+            .collect();
+        let mut expected = vec!["acc-used", "host", "acc-used"];
+        if queued {
+            expected.insert(1, "acc-used");
+        }
+        assert_eq!(accounts, expected, "{provider} queued={queued}");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_default_pick_is_kept_when_the_claude_login_check_stops_its_turn() {
+    let env = [("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")];
+    for pinned in [true, false] {
+        let fx = ServerFx::start_recording_with("queued-check", &env).await;
+        let project = fx.create_project("Queued", "proj-a").await;
+        let chat = if pinned {
+            fx.create_account("acc-other", "claude", "Other").await;
+            fx.create_account("acc-used", "claude", "Used").await;
+            let made = fx
+                .create_session(&project, "claude", Some("acc-used"))
+                .await;
+            let chat = made["sessionId"].as_str().expect("chat").to_string();
+            let first = fx.send_and_wait(&chat, EARLIER_TEXT).await;
+            assert_eq!(first["turns"][0]["status"], "completed", "{first}");
+            chat
+        } else {
+            fx.create_account("acc-used", "claude", "Used").await;
+            let chat = fx.chat_with_earlier_text(&project, "claude").await;
+            fx.create_account("acc-other", "claude", "Other").await;
+            chat
+        };
+        let path = format!("/api/sessions/{chat}");
+        fs::write(fx.sub("hold"), "").expect("hold the running turn");
+        for message in [
+            json!({ "text": "running question" }),
+            picks_host_login("picked question"),
+        ] {
+            let (st, sent) = fx
+                .api(Method::POST, &format!("{path}/messages"), Some(message))
+                .await;
+            assert_eq!(st, StatusCode::OK, "{sent}");
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            while fx.received().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("running turn reaches its CLI");
+        fs::write(fx.sub("signed-out-host"), "").expect("sign out host");
+        fs::remove_file(fx.sub("hold")).expect("release the running turn");
+        let stopped = fx.wait_for_turn(&chat, 2, "failed").await;
+        assert_eq!(
+            stopped["turns"][2]["error"]["code"], "account_login_required",
+            "{stopped}"
+        );
+        let refused = fx.send_and_wait(&chat, "next question").await;
+        assert_eq!(
+            refused["turns"][3]["error"]["code"], "account_login_required",
+            "pinned={pinned}: {refused}"
+        );
+        fs::remove_file(fx.sub("signed-out-host")).expect("sign in host");
+        let answered = fx.send_and_wait(&chat, "question after login").await;
+        assert_eq!(answered["turns"][4]["status"], "completed", "{answered}");
+        let accounts: Vec<_> = fx
+            .received()
+            .iter()
+            .map(|call| call["account"].clone())
+            .collect();
+        assert_eq!(
+            accounts,
+            ["acc-used", "acc-used", "host"],
+            "pinned={pinned}"
+        );
+    }
 }
 
 #[tokio::test]
