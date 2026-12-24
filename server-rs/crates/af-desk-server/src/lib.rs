@@ -16,6 +16,9 @@ pub use af_desk_core::auth;
 pub mod automation_engine;
 pub(crate) mod automation_scope;
 pub mod automations_catalog;
+#[cfg(any(test, feature = "test-support"))]
+pub mod batch1_context;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod batch1_context;
 pub mod batch2_state;
 pub use af_desk_core::body_limit;
@@ -28,6 +31,9 @@ pub use af_desk_core::capability_status;
 pub(crate) mod chain_summary;
 pub mod chat_attachments;
 pub(crate) mod cli_output;
+#[cfg(any(test, feature = "test-support"))]
+pub mod cli_turn_types;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod cli_turn_types;
 pub use af_desk_core::comment_policy;
 pub mod computer_use;
@@ -43,8 +49,10 @@ pub use af_desk_core::disk_guard;
 pub(crate) mod durable_json;
 pub mod event_hub;
 pub mod factory;
+pub mod fair_limits;
 pub mod features;
 pub mod file_line_check;
+pub mod fleet_projector;
 pub(crate) mod git_checkpoint;
 pub use af_desk_core::git_env;
 pub(crate) mod github_gh;
@@ -52,6 +60,7 @@ pub(crate) mod github_remote;
 pub(crate) mod harness_issue_tool;
 pub mod hill_climb_runs;
 pub(crate) mod hill_climb_value;
+pub(crate) mod hold_gate_scalars;
 pub(crate) mod home_text;
 pub use af_desk_core::host_adopt;
 pub mod host_cli;
@@ -145,14 +154,20 @@ pub mod test_support;
 pub mod tool_approvals;
 pub mod triangulation;
 pub(crate) mod turn_control_wire;
+#[cfg(any(test, feature = "test-support"))]
+pub mod turn_files;
+#[cfg(not(any(test, feature = "test-support")))]
 mod turn_files;
 pub(crate) mod turn_git_checkpoint;
 pub(crate) mod turn_wake;
 pub mod utility_model;
 pub use af_desk_core::vault;
 use af_desk_core::visual_choice;
+pub mod wake_coalesce;
 pub mod work_items;
 pub mod workflow_runtime;
 pub mod workspace_isolation;
 pub use af_desk_core::worktree_identity;
 pub mod worktree_retirement;
+#[cfg(test)]
+mod cross_layer_tests;

@@ -770,7 +770,17 @@ impl RoomRouteSpec {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn redact_clean_text(text: &str) -> String {
+    redact_clean_text_inner(text)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) fn redact_clean_text(text: &str) -> String {
+    redact_clean_text_inner(text)
+}
+
+fn redact_clean_text_inner(text: &str) -> String {
     if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
         return text.to_string();
     }

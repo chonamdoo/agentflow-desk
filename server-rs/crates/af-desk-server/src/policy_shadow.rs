@@ -1359,7 +1359,17 @@ impl WriteTargetsInput {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+    registered_provider_home_env_vars_inner()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
 fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+    registered_provider_home_env_vars_inner()
+}
+
+fn registered_provider_home_env_vars_inner() -> Vec<(&'static str, bool)> {
     let mut env_vars = Vec::new();
     for descriptor in crate::providers::registered_descriptors() {
         let entry = (
@@ -2737,6 +2747,42 @@ pub async fn activate_estop_and_sweep(
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;
     sweep_result?;
     Ok(res)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod login_guard_consts {
+    pub const CANARY: &str = "login-canary";
+
+    pub const DENIED_LOGIN_PATHS: &[&str] = &[
+        ".claude/settings.json",
+        ".claude/.credentials.json",
+        ".codex/config.toml",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+        ".gemini/antigravity-cli/settings.json",
+        ".gemini/antigravity-cli/oauth_creds.json",
+        ".config/agy/token",
+        ".agy/token",
+        ".synthetic/profile/token",
+        ".synthetic/synthetic-login.json",
+        ".synthetic-store/token",
+        ".synthetic-store/synthetic-store.json",
+        ".config/synthetic/token",
+    ];
+
+    pub const ALLOWED_PATHS: &[&str] = &[
+        ".claude-notes/a.md",
+        ".codex-notes/a.md",
+        ".gemini/GEMINI.md",
+        ".gemini/config/skills/a/SKILL.md",
+        ".gemini-notes/a.md",
+        ".config/agy-notes/a.md",
+        ".config/other/a.md",
+        ".agy-notes/a.md",
+        ".synthetic-notes/a.md",
+        ".synthetic-store-notes/a.md",
+        ".config/synthetic-notes/a.md",
+    ];
 }
 
 #[cfg(test)]

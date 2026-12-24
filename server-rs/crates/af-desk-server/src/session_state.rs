@@ -49,7 +49,7 @@ pub struct SessionRuntimeState {
     pub logging_out_accounts: Arc<Mutex<HashSet<String>>>,
     pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub queued_turn_wakes: Mutex<HashMap<String, HashMap<String, crate::turn_wake::TurnWake>>>,
-    pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
+    pub orchestration: crate::session_extensions::OrchestrationRuntime,
     pub af_attach: Mutex<Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>>,
 }
 
@@ -104,7 +104,7 @@ impl SessionRuntimeState {
         self.env.lsp_manager()
     }
 
-    pub fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+    pub fn orchestration(&self) -> &crate::session_extensions::OrchestrationRuntime {
         &self.orchestration
     }
 

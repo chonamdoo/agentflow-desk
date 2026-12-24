@@ -61,6 +61,9 @@ use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd};
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
+#[cfg(any(test, feature = "test-support"))]
+pub mod visual_decision;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod visual_decision;
 
 use self::turn_order::{

@@ -174,14 +174,14 @@ impl GlobalHoldGate {
             Some((epoch, was_active)) => (true, epoch, was_active),
             None => (false, 0, false),
         };
-        if super::hold_gate_scalars::should_record_estop_observation(
+        if crate::hold_gate_scalars::should_record_estop_observation(
             has_seen,
             seen_epoch,
             estop_epoch,
         ) {
             self.last_estop_observed = Some((estop_epoch, active));
         }
-        super::hold_gate_scalars::should_apply_estop_observation(
+        crate::hold_gate_scalars::should_apply_estop_observation(
             has_seen,
             seen_epoch,
             seen_active,
@@ -193,7 +193,7 @@ impl GlobalHoldGate {
 
     /// Activates a strictly monotonic Class A global hold generation in `mode`, clearing prior drain records.
     pub fn activate(&mut self, generation: u64, mode: HoldMode) -> Result<(), HoldGateError> {
-        if !super::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
+        if !crate::hold_gate_scalars::can_activate_generation(self.last_generation, generation) {
             return Err(HoldGateError::NonMonotonicGeneration {
                 last: self.last_generation,
                 got: generation,
@@ -204,7 +204,7 @@ impl GlobalHoldGate {
                 Some((epoch, _)) => (true, epoch),
                 None => (false, 0),
             };
-            if super::hold_gate_scalars::should_record_estop_observation(
+            if crate::hold_gate_scalars::should_record_estop_observation(
                 has_seen,
                 seen_epoch,
                 estop_epoch,
@@ -300,23 +300,23 @@ impl GlobalHoldGate {
     /// Lifts the active `pause` hold without drain confirmation when `observed_estop_epoch` is newer than the epoch that raised it; `cancel` holds and stale releases are refused.
     pub fn release_pause(&mut self, observed_estop_epoch: u64) -> Result<(), HoldGateError> {
         let (mode_tag, hold_epoch) = match self.active_mode {
-            None => (super::hold_gate_scalars::HOLD_MODE_NONE, 0),
-            Some(HoldMode::Cancel) => (super::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
+            None => (crate::hold_gate_scalars::HOLD_MODE_NONE, 0),
+            Some(HoldMode::Cancel) => (crate::hold_gate_scalars::HOLD_MODE_CANCEL, 0),
             Some(HoldMode::Pause { estop_epoch }) => {
-                (super::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
+                (crate::hold_gate_scalars::HOLD_MODE_PAUSE, estop_epoch)
             }
         };
-        match super::hold_gate_scalars::classify_pause_release(
+        match crate::hold_gate_scalars::classify_pause_release(
             mode_tag,
             hold_epoch,
             observed_estop_epoch,
         ) {
-            super::hold_gate_scalars::PAUSE_RELEASE_OK => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_OK => {
                 let (has_seen, seen_epoch) = match self.last_estop_observed {
                     Some((epoch, _)) => (true, epoch),
                     None => (false, 0),
                 };
-                if super::hold_gate_scalars::should_record_estop_observation(
+                if crate::hold_gate_scalars::should_record_estop_observation(
                     has_seen,
                     seen_epoch,
                     observed_estop_epoch,
@@ -328,10 +328,10 @@ impl GlobalHoldGate {
                 self.drained_projects.clear();
                 Ok(())
             }
-            super::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_ERR_CANCEL_NEEDS_DRAIN => {
                 Err(HoldGateError::CancelHoldNeedsDrain)
             }
-            super::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
+            crate::hold_gate_scalars::PAUSE_RELEASE_ERR_STALE_ESTOP => {
                 Err(HoldGateError::StaleEstopRelease {
                     hold_epoch,
                     observed: observed_estop_epoch,
@@ -2621,7 +2621,7 @@ mod tests {
 
     #[test]
     fn hold_gate_scalars_cover_boundaries_and_hold_transitions() {
-        use super::super::hold_gate_scalars::*;
+        use crate::hold_gate_scalars::*;
 
         assert!(!can_activate_generation(0, 0));
         assert!(can_activate_generation(0, 1));

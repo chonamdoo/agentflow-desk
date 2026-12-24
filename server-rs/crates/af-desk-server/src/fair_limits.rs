@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
+use crate::fleet_projector::{GlobalHoldGate, ProjectSyncHealth};
 pub use crate::mcp_schema_compat::{
     is_class_b_off as is_class_b_disabled, is_class_b_off_value as is_class_b_disabled_value,
 };
@@ -1168,7 +1168,7 @@ impl Drop for StartPermit {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fleet_projector::{HoldGateError, HoldMode};
+    use crate::fleet_projector::{HoldGateError, HoldMode};
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

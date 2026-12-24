@@ -31,7 +31,17 @@ impl Drop for DecisionFormat {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn supported_subscription(model: &ChatTurnModel) -> bool {
+    supported_subscription_inner(model)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+    supported_subscription_inner(model)
+}
+
+fn supported_subscription_inner(model: &ChatTurnModel) -> bool {
     if model.provider == crate::providers::SupportedProvider::Agy.id() {
         return model.subscription_only && model.model == "gemini-4-neon";
     }

@@ -516,6 +516,28 @@ impl SubagentControlCoordinator {
             .unwrap_or(false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_local_agent_handle_for_provider_check(
+        &self,
+        session_id: String,
+        provider: &str,
+    ) -> bool {
+        self.register_local_agent_handle(
+            SubagentTargetBinding {
+                project_id: None,
+                session_id,
+                parent_thread_id: "root".to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "item-1".to_string(),
+                child_thread_id: "child-1".to_string(),
+                provider: provider.to_string(),
+                task_id: "task-1".to_string(),
+                execution_gen: 0,
+            },
+            claude_control_channel().0,
+        )
+    }
+
     pub(crate) fn register_local_agent_handle(
         &self,
         mut binding: SubagentTargetBinding,

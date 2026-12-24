@@ -1229,6 +1229,73 @@ impl MobileTokenVerifier for Batch2State {
     }
 }
 
+pub struct Batch2RequestContext<'a> {
+    pub db: &'a Arc<af_desk_db::DeskDb>,
+    pub state: &'a Arc<Batch2State>,
+    pub ssh_attach: Option<&'a Arc<crate::ssh_attach::SshAttachManager>>,
+    pub ingress_mode: &'a crate::auth::IngressMode,
+    pub attach_session: Option<&'a crate::auth::VerifiedAttachSession>,
+    pub actor: &'a str,
+    pub origin: Option<&'a str>,
+    pub peer_ip: Option<std::net::IpAddr>,
+    pub bearer_token: Option<&'a str>,
+    pub tailscale_ingress_host: Option<&'a str>,
+    pub tailscale_authenticated: bool,
+    pub data_dir: &'a Path,
+    pub host_state: &'a crate::routes_wave0::HostRuntimeState,
+    pub model_discovery: Option<&'a Arc<crate::model_discovery::ModelDiscoveryCache>>,
+    pub install_token: &'a str,
+    pub version: &'a str,
+    pub port: u16,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub raw_query: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+impl<'a> Batch2RequestContext<'a> {
+    pub fn as_batch1(&self) -> crate::batch1_context::Batch1Context<'a> {
+        crate::batch1_context::Batch1Context {
+            grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),
+            actor: self.actor,
+            db: self.db,
+            af_attach: None,
+            data_dir: self.data_dir,
+            version: self.version,
+            started_at: Instant::now(),
+            host_state: self.host_state,
+            model_discovery: self.model_discovery,
+            usage_cache: Some(&self.state.usage_cache),
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+            host_mode: self.host_state.current_mode(),
+            raw_query: self.raw_query,
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: crate::approved_recall::recall_scope_for_bearer(
+                self.actor,
+                self.bearer_token,
+                |token| self.state.verify_cds_token(token),
+            ),
+            subagent_control: None,
+        }
+    }
+}
+
+impl crate::personal_access::InstallOwnerContext for Batch2RequestContext<'_> {
+    fn personal_state(&self) -> &Arc<Batch2State> {
+        self.state
+    }
+
+    fn ingress_mode(&self) -> &crate::auth::IngressMode {
+        self.ingress_mode
+    }
+
+    fn actor(&self) -> &str {
+        self.actor
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

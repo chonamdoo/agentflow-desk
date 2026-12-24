@@ -4,7 +4,6 @@ pub use crate::batch2_state::{
     QaNodeGrantScope, hosts_match, is_loopback_bound_host, is_valid_pair_scope,
     normalize_pair_host, normalize_pair_scope, pair_verification_code,
 };
-pub(crate) use crate::batch2_state::AccountLogoutInProgressGuard;
 pub use crate::features::af_cli::cli as af_cli;
 pub use crate::features::af_cli::compositions as af_compositions;
 pub use crate::features::af_cli::context::DiagnosticsState;

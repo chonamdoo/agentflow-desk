@@ -625,7 +625,7 @@ pub fn format_session_turn_context_for_date(
             format_utc_date_instruction(utc_date)
         )),
         "orchestrator" => Some(
-            crate::orchestration::home_binding::format_home_turn_context(
+            crate::home_text::format_home_turn_context(
                 utc_date,
                 project_names,
                 fleet_counter,
@@ -4560,8 +4560,8 @@ struct ModelTelemetryParams<'a> {
     attempted_models: &'a [String],
 }
 
-#[cfg(test)]
-pub(crate) fn capture_test_cli_stream(
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_test_cli_stream(
     provider: &str,
     stdout: &str,
 ) -> (ParsedCliOutput, Option<Value>) {
@@ -8269,7 +8269,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_read_budget = crate::orchestration::pm_mcp::SharedReadBudget::default_turn();
+        let pm_read_budget = crate::role_turn_types::SharedReadBudget::default_turn();
         let mut session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
             crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
                 Arc::clone(&db),
@@ -8310,10 +8310,10 @@ pub fn spawn_session_turn_with_provenance(
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
         }
-        let role_extras = crate::orchestration::pm_runtime::RoleTurnExtras {
+        let role_extras = crate::role_turn_types::RoleTurnExtras {
             pm_swarm: pm_swarm_attachment,
             read_budget: is_pm_or_orchestrator_role(&session.role).then_some(pm_read_budget),
-            role_scope: crate::orchestration::pm_runtime::RoleScopeExec::for_session(
+            role_scope: crate::turn_wake::RoleScopeExec::for_session(
                 cfg!(target_os = "linux"),
                 &data_dir,
                 &session.role,
@@ -10430,7 +10430,7 @@ struct SessionFailoverContext<'a> {
     data_dir: &'a Path,
     provider: SupportedProvider,
     cli: &'a ProviderCli,
-    role_extras: &'a crate::orchestration::pm_runtime::RoleTurnExtras,
+    role_extras: &'a crate::role_turn_types::RoleTurnExtras,
     preferred_cwd: &'a str,
     thread_id: &'a str,
     turn_id: &'a str,
@@ -18027,7 +18027,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+                role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
                 preferred_cwd: "/tmp/ws",
                 thread_id: "th-1",
                 turn_id: "turn-1",
@@ -19094,7 +19094,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &provider_cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+                role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
                 preferred_cwd: &dir.to_string_lossy(),
                 thread_id: &thread_id,
                 turn_id: &turn_id,
@@ -20253,7 +20253,7 @@ sys.stdout.flush()
             data_dir: &dir,
             provider: crate::providers::SupportedProvider::Claude,
             cli: &provider_cli,
-            role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+            role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
             preferred_cwd: &work_dir.to_string_lossy(),
             thread_id: &thread_id,
             turn_id: &turn_id,

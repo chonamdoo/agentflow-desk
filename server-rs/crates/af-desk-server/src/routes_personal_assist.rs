@@ -527,10 +527,175 @@ pub(crate) async fn handle_with_state<A: Access>(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod real_router_test_helpers {
+    use af_desk_db::DeskDb;
+    use bytes::Bytes;
+    use http::{Method, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use serde_json::{Value, json};
+
+    pub const TABLES: [&str; 6] = [
+        "personal_reply_drafts",
+        "personal_assist_server_receipts",
+        "personal_assist_signals",
+        "personal_assist_feature_prefs",
+        "personal_assist_exposures",
+        "personal_assist_style_examples",
+    ];
+
+    pub fn total_rows(db: &DeskDb) -> i64 {
+        TABLES
+            .iter()
+            .map(|table| {
+                db.with_conn(|conn| {
+                    Ok(
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                            r.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .expect("count")
+            })
+            .sum()
+    }
+
+    pub fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
+        vec![
+            (
+                Method::POST,
+                "/personal-assist/drafts/9af75cb2-27d8-4ad0-aa22-cc3dbc418e72/apply-style",
+                None,
+                json!({}),
+            ),
+            (
+                Method::POST,
+                "/personal-assist/drafts",
+                None,
+                json!({"clientRequestId":"9af75cb2-27d8-4ad0-aa22-cc3dbc418e72","input":"답장"}),
+            ),
+            (
+                Method::POST,
+                "/personal-assist/signals",
+                None,
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": "r1",
+                    "taskKind": "personal_reply",
+                    "outcome": "succeeded",
+                }),
+            ),
+            (
+                Method::POST,
+                "/personal-assist/suggestions/evaluate",
+                None,
+                json!({ "accountId": "acct-a", "deviceId": "dev-1", "requestId": "r1" }),
+            ),
+            (
+                Method::POST,
+                "/personal-assist/suggestions/pa-sug-1/shown",
+                None,
+                json!({ "deviceId": "dev-1" }),
+            ),
+            (
+                Method::POST,
+                "/personal-assist/suggestions/pa-sug-1/feedback",
+                None,
+                json!({ "action": "opt_out" }),
+            ),
+            (
+                Method::GET,
+                "/personal-assist/preferences",
+                Some("accountId=acct-a"),
+                Value::Null,
+            ),
+            (
+                Method::POST,
+                "/personal-assist/preferences/opt-in",
+                None,
+                json!({ "accountId": "acct-a" }),
+            ),
+            (
+                Method::GET,
+                "/personal-assist/style",
+                Some("accountId=acct-a"),
+                Value::Null,
+            ),
+            (
+                Method::POST,
+                "/personal-assist/style/examples",
+                None,
+                json!({ "accountId": "acct-a", "text": "hello" }),
+            ),
+            (
+                Method::DELETE,
+                "/personal-assist/style/examples/pa-ex-1",
+                Some("accountId=acct-a"),
+                Value::Null,
+            ),
+            (
+                Method::POST,
+                "/personal-assist/style/revoke",
+                None,
+                json!({ "accountId": "acct-a" }),
+            ),
+        ]
+    }
+
+    pub struct TempRoot(pub std::path::PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub async fn real_request(
+        port: u16,
+        method: &Method,
+        path: &str,
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).expect("encode")
+        };
+        let req = hyper::Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {REAL_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    pub const REAL_TOKEN: &str = "personal-assist-1082-router-token-0123456789abcdef";
+}
+
 #[cfg(test)]
 mod tests {
     use http_body_util::BodyExt;
 
+    use super::real_router_test_helpers::{REAL_TOKEN, TempRoot, every_route, real_request, total_rows};
     use super::*;
     use crate::capability::Reason;
 
@@ -656,161 +821,6 @@ mod tests {
         })
         .expect("count")
     }
-
-    const TABLES: [&str; 6] = [
-        "personal_reply_drafts",
-        "personal_assist_server_receipts",
-        "personal_assist_signals",
-        "personal_assist_feature_prefs",
-        "personal_assist_exposures",
-        "personal_assist_style_examples",
-    ];
-
-    fn total_rows(db: &DeskDb) -> i64 {
-        TABLES
-            .iter()
-            .map(|table| {
-                db.with_conn(|conn| {
-                    Ok(
-                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
-                            r.get::<_, i64>(0)
-                        })?,
-                    )
-                })
-                .expect("count")
-            })
-            .sum()
-    }
-
-    fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
-        vec![
-            (
-                Method::POST,
-                "/personal-assist/drafts/9af75cb2-27d8-4ad0-aa22-cc3dbc418e72/apply-style",
-                None,
-                json!({}),
-            ),
-            (
-                Method::POST,
-                "/personal-assist/drafts",
-                None,
-                json!({"clientRequestId":"9af75cb2-27d8-4ad0-aa22-cc3dbc418e72","input":"답장"}),
-            ),
-            (
-                Method::POST,
-                "/personal-assist/signals",
-                None,
-                json!({
-                    "accountId": "acct-a",
-                    "requestId": "r1",
-                    "taskKind": "personal_reply",
-                    "outcome": "succeeded",
-                }),
-            ),
-            (
-                Method::POST,
-                "/personal-assist/suggestions/evaluate",
-                None,
-                json!({ "accountId": "acct-a", "deviceId": "dev-1", "requestId": "r1" }),
-            ),
-            (
-                Method::POST,
-                "/personal-assist/suggestions/pa-sug-1/shown",
-                None,
-                json!({ "deviceId": "dev-1" }),
-            ),
-            (
-                Method::POST,
-                "/personal-assist/suggestions/pa-sug-1/feedback",
-                None,
-                json!({ "action": "opt_out" }),
-            ),
-            (
-                Method::GET,
-                "/personal-assist/preferences",
-                Some("accountId=acct-a"),
-                Value::Null,
-            ),
-            (
-                Method::POST,
-                "/personal-assist/preferences/opt-in",
-                None,
-                json!({ "accountId": "acct-a" }),
-            ),
-            (
-                Method::GET,
-                "/personal-assist/style",
-                Some("accountId=acct-a"),
-                Value::Null,
-            ),
-            (
-                Method::POST,
-                "/personal-assist/style/examples",
-                None,
-                json!({ "accountId": "acct-a", "text": "hello" }),
-            ),
-            (
-                Method::DELETE,
-                "/personal-assist/style/examples/pa-ex-1",
-                Some("accountId=acct-a"),
-                Value::Null,
-            ),
-            (
-                Method::POST,
-                "/personal-assist/style/revoke",
-                None,
-                json!({ "accountId": "acct-a" }),
-            ),
-        ]
-    }
-
-    struct TempRoot(std::path::PathBuf);
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    async fn real_request(
-        port: u16,
-        method: &Method,
-        path: &str,
-        body: &Value,
-    ) -> (StatusCode, Value) {
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect");
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .expect("handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let payload = if body.is_null() {
-            Vec::new()
-        } else {
-            serde_json::to_vec(body).expect("encode")
-        };
-        let req = hyper::Request::builder()
-            .method(method.clone())
-            .uri(path)
-            .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {REAL_TOKEN}"))
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(payload)))
-            .expect("request");
-        let resp = sender.send_request(req).await.expect("send");
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
-
-    const REAL_TOKEN: &str = "personal-assist-1082-router-token-0123456789abcdef";
 
     #[test]
     fn capability_is_registered_disabled_by_default() {
@@ -1231,78 +1241,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["code"], "style_example_not_found");
-    }
-
-    #[tokio::test]
-    async fn real_http_router_returns_503_by_default_without_writing() {
-        let root = TempRoot(std::env::temp_dir().join(format!(
-            "af-pa-1082-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        )));
-        let data_dir = root.0.join("data");
-        for dir in ["home", "data", "discovery-home", "discovery-bin"] {
-            std::fs::create_dir_all(root.0.join(dir)).expect("mkdir");
-        }
-        let config = crate::config::Config {
-            port: 0,
-            host: "127.0.0.1".to_string(),
-            token: REAL_TOKEN.to_string(),
-            allowed_origins: Vec::new(),
-            legacy_upstream: None,
-            shadow_log: None,
-            lock_home: root.0.join("home"),
-            data_dir: Some(data_dir.clone()),
-            web_dir: None,
-            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-            version: "0.0.0-test".to_string(),
-            instance_id: "pa-1082-inst".to_string(),
-            attach_port: None,
-            headless_host: true,
-            host_mode: crate::config::HostMode::Normal,
-            resume_cmd: None,
-        };
-        let server = crate::server::spawn_server_with_isolated_discovery(
-            config,
-            root.0.join("discovery-home"),
-            root.0.join("discovery-bin"),
-            true,
-        )
-        .await
-        .expect("spawn server");
-        let port = server.local_addr.port();
-        let (status, snapshot) =
-            real_request(port, &Method::GET, "/api/snapshot", &Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{snapshot}");
-        assert_eq!(
-            snapshot["capabilities"]["items"]["personal_assist.reply_style"],
-            json!({ "state": "unavailable", "reason": "disabled" })
-        );
-        for (method, path, query, body) in every_route() {
-            let uri = match query {
-                Some(q) => format!("/api{path}?{q}"),
-                None => format!("/api{path}"),
-            };
-            let (status, resp) = real_request(port, &method, &uri, &body).await;
-            assert_eq!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{method} {uri}: {resp}"
-            );
-            assert_eq!(resp["error"]["code"], "capability_unavailable", "{uri}");
-            assert_eq!(
-                resp["error"]["capability"], "personal_assist.reply_style",
-                "{uri}"
-            );
-            assert_eq!(resp["error"]["reason"], "disabled", "{uri}");
-        }
-        server.shutdown().await;
-        let db = DeskDb::open(
-            &data_dir.join("agentflow.db"),
-            Some(&af_desk_db::test_support::migrations_dir()),
-        )
-        .expect("reopen db");
-        assert_eq!(total_rows(&db), 0);
     }
 
     #[tokio::test]

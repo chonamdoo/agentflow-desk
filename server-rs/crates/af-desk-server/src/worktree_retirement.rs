@@ -3716,58 +3716,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
-        let fixture = Fixture::new();
-        let (_, db, _) = fixture.session_cleanup();
-        let data_dir = fixture.root.join("data");
-        fs::create_dir(&data_dir).expect("data dir");
-        db.patch_settings_json(
-            &data_dir,
-            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-        )
-        .expect("enable cleanup");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "terminals",
-                "path": fixture.repo.display().to_string()
-            }))
-            .expect("project");
-        let session_id = db
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
-                    [&project.id],
-                )?;
-                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
-            })
-            .expect("stale session");
-        let realtime = Arc::new(Batch4State::default());
-        let (entry, state) = terminal(Some(session_id));
-        assert!(
-            realtime
-                .pty_sessions
-                .insert_entry("pty-test".to_string(), entry)
-                .is_ok()
-        );
-        let tick = || {
-            crate::schedule::run_worktree_cleanup_tick(
-                &db,
-                &data_dir,
-                af_desk_db::write::now_millis(),
-                None,
-                Some(Arc::clone(&realtime)),
-            )
-        };
-
-        assert_eq!(tick().await, 0);
-        assert!(fixture.worktree.join("README.md").exists());
-
-        state.lock().expect("terminal state").exited = true;
-        assert_eq!(tick().await, 1);
-        assert!(!fixture.worktree.exists());
-    }
-
-    #[tokio::test]
     async fn worktree_retirement_reports_preserved_location_when_original_path_is_taken() {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;

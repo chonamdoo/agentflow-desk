@@ -1059,7 +1059,17 @@ impl ModelDiscoveryCache {
     }
 }
 
-fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_model_traits(provider: SupportedProvider, models: Vec<Value>) -> Vec<Value> {
+    with_model_traits_inner(provider, models)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn with_model_traits(provider: SupportedProvider, models: Vec<Value>) -> Vec<Value> {
+    with_model_traits_inner(provider, models)
+}
+
+fn with_model_traits_inner(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
             continue;
@@ -2146,57 +2156,6 @@ mod tests {
             };
             assert_eq!(visual, expected, "{}", provider.id());
         }
-    }
-
-    #[test]
-    fn context_window_matches_execution_when_id_and_resolved_id_disagree_on_1m() {
-        use crate::providers::SupportedProvider;
-
-        let models = super::with_model_traits(
-            SupportedProvider::Claude,
-            vec![
-                json!({ "id": "claude-opus-4-6[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "opus[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "default[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "default", "resolvedId": "claude-opus-4-6[1m]" }),
-                json!({ "id": "claude-opus-4-6", "resolvedId": "claude-opus-4-6" }),
-            ],
-        );
-
-        for (index, exec_model, expected_tokens) in [
-            (0, "claude-opus-4-6[1m]", 1_000_000_i64),
-            (1, "opus[1m]", 1_000_000_i64),
-            (2, "default[1m]", 1_000_000_i64),
-            (4, "claude-opus-4-6", 200_000_i64),
-        ] {
-            let ui_window = models[index]["contextWindow"]
-                .as_i64()
-                .expect("ui contextWindow");
-            let db_window =
-                af_desk_db::resolve_known_model_context_window("claude", Some(exec_model))
-                    .expect("db contextWindow");
-            let runtime_window =
-                crate::bot_chat_runner::model_context_window_for_id(Some(exec_model));
-            assert_eq!(ui_window, expected_tokens, "index {index}");
-            assert_eq!(ui_window, db_window, "index {index}");
-            assert_eq!(ui_window, runtime_window, "index {index}");
-            assert_eq!(models[index]["family"], "claude", "index {index}");
-        }
-
-        assert_eq!(
-            af_desk_db::resolve_known_model_context_window("claude", Some("default")),
-            None
-        );
-        let default_resolved = models[3]["resolvedId"].as_str().expect("resolvedId");
-        let default_ui_window = models[3]["contextWindow"]
-            .as_i64()
-            .expect("default ui contextWindow");
-        assert_eq!(default_ui_window, 1_000_000_i64);
-        assert_eq!(
-            af_desk_db::resolve_known_model_context_window("claude", Some(default_resolved)),
-            Some(default_ui_window)
-        );
-        assert_eq!(models[3]["family"], "claude");
     }
 
     #[test]
