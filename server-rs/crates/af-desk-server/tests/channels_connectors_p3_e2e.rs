@@ -14,7 +14,8 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{
-    InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, VAULT_FILE_NAME,
+    InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, UnavailableKeyStore,
+    VAULT_FILE_NAME,
 };
 use chrono::DateTime;
 use futures_util::StreamExt;
@@ -4039,4 +4040,302 @@ fn assert_remembered_on_disk(
     );
     reopened.load_persisted().expect("load vault file");
     assert_eq!(&saved_secrets(&reopened, id), expected, "{id} on disk");
+}
+
+fn reopen_vault(
+    srv: &RunningServer,
+    data_dir: &Path,
+    keystore: &Arc<InMemoryKeyStore>,
+) -> Arc<ServerVault> {
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(data_dir.to_path_buf()),
+        keystore.clone(),
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    let _ = vault.load_persisted();
+    srv.replace_test_vault(Arc::clone(&vault));
+    vault
+}
+
+fn gmail_start(persistence: &str, client_secret: &str) -> Value {
+    json!({
+        "kind": "gmail",
+        "label": "Gmail Kept",
+        "clientId": "google-client-id-1234",
+        "clientSecret": client_secret,
+        "mode": "paste_code",
+        "persistenceMode": persistence,
+        "authorizeUrl": "http://connector.test.example/oauth/authorize",
+        "tokenUrl": "http://connector.test.example/oauth/token"
+    })
+}
+
+fn gmail_complete(started: &Value) -> Value {
+    let state = started["state"].as_str().expect("oauth state");
+    json!({
+        "state": state,
+        "redirectUrl": format!("http://127.0.0.1/oauth/callback?code=authcode-123&state={state}")
+    })
+}
+
+#[tokio::test]
+async fn oauth_keeps_remembered_secrets_when_the_save_or_the_vault_file_fails() {
+    let root = temp_root("oauth-kept");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+    let start_path = "/api/connectors/gmail-kept/oauth/start";
+    let complete_path = "/api/connectors/gmail-kept/oauth/complete";
+    let post =
+        |path: &'static str, body: Value| http_req(srv.port(), Method::POST, path, Some(body));
+    let kept = |vault: &ServerVault, expected: &str| {
+        vault
+            .get_secret("connector.gmail-kept")
+            .is_some_and(|value| value.contains(expected))
+    };
+
+    let (status, _, started) =
+        post(start_path, gmail_start("remember", "first-client-secret")).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let (status, _, done) = post(complete_path, gmail_complete(&started)).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_oauth_insert BEFORE INSERT ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_upsert_failure'); END; \
+             CREATE TRIGGER fail_oauth_update BEFORE UPDATE ON external_connectors \
+             BEGIN SELECT RAISE(ABORT, 'injected_upsert_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install upsert fail triggers");
+    for mode in ["remember", "memory_only"] {
+        let vault = reopen_vault(&srv, &data_dir, &ks);
+        let (status, _, started) =
+            post(start_path, gmail_start(mode, "rejected-client-secret")).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (status, _, refused) = post(complete_path, gmail_complete(&started)).await;
+        assert!(status.is_server_error(), "{refused}");
+        assert!(kept(&vault, "first-client-secret"), "{mode}");
+        assert!(
+            kept(&reopen_vault(&srv, &data_dir, &ks), "first-client-secret"),
+            "{mode}"
+        );
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_oauth_insert; DROP TRIGGER fail_oauth_update;")?;
+        Ok(())
+    })
+    .expect("drop upsert fail triggers");
+
+    reopen_vault(&srv, &data_dir, &ks);
+    let (status, _, started) =
+        post(start_path, gmail_start("remember", "second-client-secret")).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    ks.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    reopen_vault(&srv, &data_dir, &ks);
+    let (status, _, refused) =
+        post(start_path, gmail_start("remember", "locked-client-secret")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    let (status, _, in_memory) = post(
+        start_path,
+        gmail_start("memory_only", "memory-client-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{in_memory}");
+    let (status, _, refused) = post(complete_path, gmail_complete(&started)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    ks.set_read_failure(None);
+    let (status, _, done) = post(complete_path, gmail_complete(&started)).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert!(kept(
+        &reopen_vault(&srv, &data_dir, &ks),
+        "second-client-secret"
+    ));
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_remembered_save_without_an_old_vault_file_or_keystore_still_warns_and_succeeds() {
+    let root = temp_root("no-vault-file");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, _, data_dir) = spawn_test_server(&root, ks).await;
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(data_dir.clone()),
+        Arc::new(UnavailableKeyStore),
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    srv.replace_test_vault(Arc::clone(&vault));
+    let (status, _, saved) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-nofile",
+            "kind": "slack",
+            "label": "Slack",
+            "persistenceMode": "remember",
+            "secrets": { "botToken": "synthetic-no-file-token" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        saved["vaultWarning"]["code"], "protected_storage_unavailable",
+        "{saved}"
+    );
+    assert!(vault.get_secret("connector.slack-nofile").is_some());
+    assert!(!data_dir.join(VAULT_FILE_NAME).exists());
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_keystore_locked_after_the_vault_was_read_refuses_remembered_connector_saves() {
+    let root = temp_root("locked-after-read");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let upstream = spawn_mock_upstream().await;
+    let (srv, vault, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    srv.set_connector_egress_override("connector.test.example:80", upstream.addr);
+    let start_path = "/api/connectors/gmail-late/oauth/start";
+    let complete_path = "/api/connectors/gmail-late/oauth/complete";
+    let post =
+        |path: &'static str, body: Value| http_req(srv.port(), Method::POST, path, Some(body));
+    let slack = |id: &str, mode: &str, token: &str| {
+        json!({
+            "id": id,
+            "kind": "slack",
+            "label": "Slack",
+            "persistenceMode": mode,
+            "secrets": { "botToken": token }
+        })
+    };
+    let (status, _, saved) = post(
+        "/api/connectors",
+        slack("slack-before", "remember", "synthetic-before-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let (status, _, started) =
+        post(start_path, gmail_start("remember", "late-client-secret")).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let on_disk = fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file");
+
+    ks.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    for (path, body) in [
+        (
+            "/api/connectors",
+            slack("slack-after", "remember", "synthetic-after-token"),
+        ),
+        (
+            "/api/connectors",
+            slack("slack-before", "remember", "synthetic-replaced-token"),
+        ),
+        (start_path, gmail_start("remember", "other-client-secret")),
+        (complete_path, gmail_complete(&started)),
+    ] {
+        let (status, _, refused) = post(path, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("열쇠 보관함을 풀고"), "{refused}");
+    }
+    assert!(
+        vault
+            .get_secret("connector.slack-before")
+            .is_some_and(|value| value.contains("synthetic-before-token"))
+    );
+    assert!(vault.get_secret("connector.slack-after").is_none());
+    assert!(vault.get_secret("connector.gmail-late").is_none());
+    let (_, _, listed) = http_req(srv.port(), Method::GET, "/api/connectors", None).await;
+    let listed = listed.to_string();
+    assert!(!listed.contains("slack-after"), "{listed}");
+    assert!(!listed.contains("gmail-late"), "{listed}");
+    let (status, _, in_memory) = post(
+        "/api/connectors",
+        slack("slack-memory", "memory_only", "synthetic-memory-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{in_memory}");
+    assert_eq!(
+        fs::read(data_dir.join(VAULT_FILE_NAME)).expect("vault file"),
+        on_disk
+    );
+
+    ks.set_read_failure(None);
+    let (status, _, done) = post(complete_path, gmail_complete(&started)).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let reopened = reopen_vault(&srv, &data_dir, &ks);
+    assert!(
+        reopened
+            .get_secret("connector.slack-before")
+            .is_some_and(|value| value.contains("synthetic-before-token"))
+    );
+    assert!(reopened.get_secret("connector.gmail-late").is_some());
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_refused_remembered_save_says_what_to_fix_without_showing_the_key_setting() {
+    let root = temp_root("refusal-reasons");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let (srv, _, data_dir) = spawn_test_server(&root, Arc::clone(&ks)).await;
+    let slack = json!({
+        "id": "slack-reason",
+        "kind": "slack",
+        "label": "Slack",
+        "persistenceMode": "remember",
+        "secrets": { "botToken": "synthetic-reason-token" }
+    });
+    let post = || {
+        http_req(
+            srv.port(),
+            Method::POST,
+            "/api/connectors",
+            Some(slack.clone()),
+        )
+    };
+    let (status, _, saved) = post().await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    ks.set_read_failure(Some(KeyStoreError::AccessFailed("locked".to_string())));
+    srv.replace_test_vault(Arc::new(ServerVault::with_backends(
+        Some(data_dir.clone()),
+        ks.clone(),
+        Arc::new(MapEnvLookup::from_pairs([(
+            "AFDESK_VAULT_KEY",
+            "synthetic-wrong-key-value-7Q",
+        )])),
+    )));
+    let (status, _, refused) = post().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("서버를 다시 켜고 저장해 주세요"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+
+    ks.set_read_failure(None);
+    reopen_vault(&srv, &data_dir, &ks);
+    let vault_file = data_dir.join(VAULT_FILE_NAME);
+    fs::rename(&vault_file, root.join("moved-vault")).expect("move the file away");
+    fs::create_dir(&vault_file).expect("put a folder in its place");
+    let (status, _, refused) = post().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(refused["error"]["code"], "vault_write_failed", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(VAULT_FILE_NAME), "{refused}");
+    assert!(message.contains("다시 저장해 주세요"), "{refused}");
+    assert!(!refused.to_string().contains("synthetic-"), "{refused}");
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
 }
