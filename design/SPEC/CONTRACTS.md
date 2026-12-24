@@ -3549,7 +3549,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `GET /api/sessions/:id/worktree-removal`: 인증된 소유자에게 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 `200`으로 반환한다. 조회는 세션, 등록 지문, 기간 정리 상태와 제거 시각을 변경하지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `404 worktree_missing`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`, `503 worktree_inspection_failed`이다. 삭제 대상이 없으면 확인값을 반환하지 않는다.
 - `POST /api/sessions/:id/worktree-removal`: `{ sessionId, projectId, worktreePath, expectedFingerprint, confirm: true }`를 엄격히 검증하며(`force`, `owned`, `managed`, `origin` 등 추가 필드 거절), 저장된 대상과 확인값을 다시 비교하고 §49.4의 모든 검사를 적용한다. 성공 응답은 `200` `{ session, worktree: { status: "removed", reason: null, message } }`이며, `session.worktreeRemovedAt`은 실제 제거 시각을 담는다.
 
-삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다.
+삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다. 대화 삭제는 §55를 따른다.
 
 | HTTP | `error.code` | 조건 |
 |---:|---|---|
@@ -4510,6 +4510,25 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 승인, 시작 근거, 한 번 시작, 사람만 완료, 정지, 발송 한 번은 Class A다. 표지를 끄면 새 시작과 새 턴이 0이고 이미 있는 행은 남는다.
 - 모델은 `pm_work_tasks_model`이다. 모델이 보지 않는 것: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈(코어의 보류 검사가 받는다), 커넥터 상대편의 중복 처리, 자리 계산의 정확성(`swarm_board_model` 17b, `#2579`), 대화·작업 세션·프로젝트의 보관(§54.7, 실제 서버 시험이 받는다), 화면.
 - 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8), `claude`·`codex` 밖의 작업자(`#2630`).
+
+---
+
+## 55. 일반 Desk 대화 삭제 (`#2977`)
+
+> **승인됨(2026-12-23).** 소유자 결정(2026-12-23): 삭제는 바로 영구이고, 끝나지 않은 일이 있으면 거절하며, 프로바이더 폴더는 건드리지 않고, 백업을 되돌릴 때 지운 목록을 다시 적용한다.
+
+대화에는 보관과 삭제가 있다. 보관은 되돌릴 수 있다. 삭제는 되돌릴 수 없다.
+
+- `DELETE /api/sessions/:id`는 로컬 소유자와 `mobile:standard`(허용 프로젝트 안)만 부른다. `mobile:readonly`는 `403`이다. 허용 프로젝트 밖의 대화는 없는 대화와 같은 `404`다.
+- 답하는 중, 미결 승인, 대기 중인 말, 열린 터미널, 끝나지 않은 `af` 결속 run(`done`·`aborted`를 확인하지 못하면 끝나지 않은 것이다. 보관해도 같다), 남은 작업 대화, 끝나지 않은 PM 작업, 도는 완료 검사, 예약한 이어 하기가 있으면 `409`와 까닭을 돌려주고 아무것도 바꾸지 않는다. `af` 원장은 고치지 않는다.
+- 삭제가 받아들여진 때부터 그 대화는 목록, 검색, 조회, 보내기, 되돌리기에 없다.
+- 삭제를 받아들이면 `session.deleted` 이벤트(`sessionId`, `projectId`)를 남긴다. 제한된 휴대폰은 허용 프로젝트의 대화와 프로젝트가 없는 대화의 이벤트만 받는다. 끊겼다 다시 이어도 같다.
+- 메시지, 첨부, 검색 색인, 대기 중인 말, 이어 쓰기 정보, 할 일을 지운다. 그 대화를 근거로 승인한 기억은 무효로 한다.
+- 사용량, 작업 원장, 실행 기록, PR, 커밋, 브랜치는 지우지 않는다.
+- 작업 폴더는 §49의 안전 검사와 올린 작업 검사를 모두 지날 때만 지운다. 폴더를 남기면 그 대화의 체크포인트도 남기고 까닭을 돌려준다.
+- 프로바이더 CLI가 자기 폴더에 남긴 기록은 지우지 않는다.
+- 서버가 중간에 멈추면 다시 켠 뒤 이어서 지운다. 백업을 되돌릴 때도 지운 목록을 다시 적용한다.
+- `capabilities`의 `sessions.delete`가 꺼지면 이 경로는 `503 capability_unavailable`이다. 이미 접수한 삭제의 배경 정리는 계속한다.
 
 ---
 

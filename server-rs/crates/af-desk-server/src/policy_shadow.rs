@@ -822,8 +822,8 @@ pub fn resolve_parent_cap_by_id(
         if !visited.insert(pid.clone()) {
             break;
         }
-        let Ok(parent) = db.get_session(&pid) else {
-            break;
+        let Ok(parent) = db.get_session_for_permission_cap(&pid) else {
+            return AutonomyLevel::ReadOnly;
         };
         let parent_req =
             crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);

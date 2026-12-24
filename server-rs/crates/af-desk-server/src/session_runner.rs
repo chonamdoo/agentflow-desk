@@ -5708,6 +5708,9 @@ async fn load_side_chat_parent_handoff_context(
     let parent_id = parent_session_id.to_string();
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     run_db(db, move |d| {
+        if let Err(DbError::NotFound { .. }) = d.get_session(&parent_id) {
+            return Ok(None);
+        }
         let mut turns_raw = d.list_turns(&parent_id)?;
         if let Some(cutoff) = cutoff_turn.as_deref()
             && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
@@ -22114,5 +22117,96 @@ sys.stdout.flush()
                 .and_then(|w| w.used_percent),
             Some(100.0)
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_source_neither_widens_its_fork_nor_reaches_its_side_chat() {
+        use crate::policy_shadow::{
+            TurnProvenance, evaluate_session_autonomy_on_db, resolve_parent_cap_by_id,
+        };
+        use af_protocol::policy::{AutonomyLevel, ElevationGrant};
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let open = |extra: serde_json::Value| {
+            let mut body = json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": "/tmp",
+                "autonomy": "full",
+            });
+            for (key, value) in extra.as_object().expect("extra fields") {
+                body[key] = value.clone();
+            }
+            db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("create session")
+                .0
+        };
+        let plain = open(json!({}));
+        let side = open(json!({
+            "parentSessionId": plain.id,
+            "forkedFrom": { "sessionId": plain.id, "kind": "side_chat" },
+        }));
+        let phone = open(json!({ "startMeta": { "elevationGrant": "mobile_standard" } }));
+        let fork = open(json!({
+            "parentSessionId": side.id,
+            "forkedFrom": { "sessionId": side.id, "kind": "fork" },
+        }));
+        db.append_session_turn_message(
+            &plain.id,
+            "messages",
+            &json!({ "text": "SOURCE-ONLY" }),
+            TurnOrigin::Host,
+        )
+        .expect("source turn");
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE turns SET status = 'completed' WHERE session_id = '{0}';
+                 UPDATE sessions SET status = 'idle' WHERE id = '{0}';",
+                plain.id
+            ))?;
+            Ok(())
+        })
+        .expect("finish source turn");
+
+        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context before");
+        assert!(before.is_some_and(|context| context.contains("SOURCE-ONLY")));
+        let settings = json!({});
+        let caps = || {
+            let paired = TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            };
+            (
+                resolve_parent_cap_by_id(&db, &settings, Some(&plain.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&side.id)),
+                resolve_parent_cap_by_id(&db, &settings, Some(&phone.id)),
+                evaluate_session_autonomy_on_db(&db, &settings, &fork, None, Some(paired)).0,
+            )
+        };
+        let expected = (
+            AutonomyLevel::Full,
+            AutonomyLevel::ReadOnly,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::ReadOnly,
+        );
+        assert_eq!(caps(), expected);
+
+        for id in [&side.id, &phone.id, &plain.id] {
+            db.delete_session(id, |_| None).expect("delete source");
+        }
+
+        assert_eq!(caps(), expected);
+        assert_eq!(
+            resolve_parent_cap_by_id(&db, &settings, Some("s-never")),
+            AutonomyLevel::ReadOnly
+        );
+        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+            .await
+            .expect("context after");
+        assert_eq!(after, None);
     }
 }

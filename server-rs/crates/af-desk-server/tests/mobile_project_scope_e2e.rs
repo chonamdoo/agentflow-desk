@@ -7834,3 +7834,198 @@ async fn an_ambiguous_project_registration_stops_only_limited_phones_from_saving
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+type PhoneSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn deletion_socket(port: u16, token: &str, replay: bool) -> PhoneSocket {
+    let mut ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(token)).await;
+    let hello = ws.next().await.expect("hello").expect("hello ok");
+    let parsed: Value = serde_json::from_str(hello.to_text().expect("txt")).expect("json");
+    assert_eq!(parsed["type"], "hello");
+    if replay {
+        ws.send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send replay subscribe");
+    }
+    ws
+}
+
+fn assert_deletions(label: &str, text: &str, told: &[&str], hidden: &[&str]) {
+    assert_eq!(
+        text.matches("\"session.deleted\"").count(),
+        told.len(),
+        "{label}: {text}"
+    );
+    for id in told {
+        assert!(text.contains(id), "{label} missing {id}: {text}");
+    }
+    for id in hidden {
+        assert!(!text.contains(id), "{label} leaked {id}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn scoped_phone_hears_of_deletions_only_in_allowed_or_no_project_live_and_on_replay() {
+    let (port, root, _data_dir, state, srv_task) = start_test_server("ws-delete").await;
+    let db = state.db.as_ref().expect("db");
+    let new_session = |label: &str, project: Option<&str>| {
+        let dir = root.join(format!("work-{label}"));
+        fs::create_dir_all(&dir).expect("mkdir work");
+        let mut body = json!({ "provider": "claude", "cwd": dir.to_string_lossy() });
+        if let Some(id) = project {
+            db.create_project(&json!({ "id": id, "name": label, "path": dir.to_string_lossy() }))
+                .expect("create project");
+            body["projectId"] = json!(id);
+        }
+        db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("create session")
+            .0
+            .id
+    };
+    let allowed = new_session("alpha", Some("proj-alpha"));
+    let foreign = new_session("bravo", Some("proj-bravosecret"));
+    let loose = new_session("loose", None);
+
+    let mut open = [
+        ("owner", deletion_socket(port, TEST_TOKEN, false).await),
+        (
+            "unrestricted",
+            deletion_socket(port, "cds_2616_unrestricted", false).await,
+        ),
+    ];
+    let mut scoped = deletion_socket(port, "cds_2616_alpha_std", false).await;
+
+    for id in [&allowed, &foreign, &loose] {
+        let (status, body, _) = send_json(
+            port,
+            TEST_TOKEN,
+            "DELETE",
+            &format!("/api/sessions/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let everything = [allowed.as_str(), foreign.as_str(), loose.as_str()];
+    let kept = [allowed.as_str(), loose.as_str()];
+    let window = Duration::from_millis(800);
+    for (label, ws) in &mut open {
+        let live = collect_ws_texts(ws, window).await.join("\n");
+        assert_deletions(label, &live, &everything, &[]);
+    }
+    let live = collect_ws_texts(&mut scoped, window).await.join("\n");
+    assert_deletions("scoped live", &live, &kept, &[foreign.as_str()]);
+
+    for (token, told, hidden) in [
+        ("cds_2616_unrestricted", &everything[..], &[][..]),
+        ("cds_2616_alpha_std", &kept[..], &everything[1..2]),
+    ] {
+        let mut again = deletion_socket(port, token, true).await;
+        let replay = collect_ws_texts(&mut again, window).await.join("\n");
+        assert_deletions(token, &replay, told, hidden);
+    }
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn scoped_phone_drops_a_deletion_event_that_records_no_project() {
+    let (port, root, _data_dir, state, srv_task) = start_test_server("ws-delete-keyless").await;
+    let db = state.db.as_ref().expect("db");
+    let mut owner = deletion_socket(port, TEST_TOKEN, false).await;
+    let mut scoped = deletion_socket(port, "cds_2616_alpha_std", false).await;
+
+    db.append_event(
+        None,
+        "session.deleted",
+        &json!({ "sessionId": "no-project-key" }),
+    )
+    .expect("keyless event");
+    db.append_event(
+        None,
+        "session.deleted",
+        &json!({ "sessionId": "odd-project-key", "projectId": 7 }),
+    )
+    .expect("odd event");
+    state.batch4_state.notify_db_changed();
+
+    let window = Duration::from_millis(800);
+    let hidden = ["no-project-key", "odd-project-key"];
+    let told = collect_ws_texts(&mut owner, window).await.join("\n");
+    assert_deletions("owner", &told, &hidden, &[]);
+    let text = collect_ws_texts(&mut scoped, window).await.join("\n");
+    assert_deletions("scoped", &text, &[], &hidden);
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn scoped_phone_deletes_no_conversation_outside_its_projects() {
+    let fx = start_scope_fixture("delete-conversation").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let plain = |project: &str, title: &str| {
+        db.create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": project,
+                "cwd": fx.root.to_string_lossy(),
+                "title": title
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session")
+        .0
+        .id
+    };
+    let foreign = plain("proj-bravosecret", "Bravo Secret Deletable");
+    let own = plain("proj-alpha", "Alpha Deletable");
+    let kept = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(title, ''), \
+                 (SELECT COUNT(*) FROM history_purge WHERE owner_id = ?1) \
+                 FROM sessions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("session row")
+    };
+
+    let path = format!("/api/sessions/{foreign}");
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?}");
+        let (status, body, raw) = send_json(fx.port, token, "DELETE", &path, None).await;
+        let (missing_status, missing, _) =
+            send_json(fx.port, token, "DELETE", "/api/sessions/missing-2977", None).await;
+        let expected = if scope == "mobile:standard" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{context}: {raw}");
+        assert_eq!(status, missing_status, "{context}: {raw}");
+        assert_eq!(body["error"]["code"], missing["error"]["code"], "{context}");
+        assert!(!raw.contains("Bravo Secret"), "{context}: {raw}");
+    }
+    assert_eq!(kept(&foreign), ("Bravo Secret Deletable".to_string(), 0));
+
+    let (status, _, raw) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "DELETE",
+        &format!("/api/sessions/{own}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(kept(&own), (String::new(), 1));
+    fx.stop().await;
+}
