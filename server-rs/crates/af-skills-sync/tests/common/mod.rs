@@ -23,6 +23,9 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn desk_skills() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
+        if let Some(prebuilt) = prebuilt_desk_skills() {
+            return prebuilt;
+        }
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let output = Command::new(cargo)
             .args([
@@ -49,6 +52,18 @@ pub fn desk_skills() -> &'static Path {
             .find_map(|message| message["executable"].as_str().map(PathBuf::from))
             .expect("desk-skills executable in cargo output")
     })
+}
+
+fn prebuilt_desk_skills() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = PathBuf::from(std::env::var_os("AFDESK_DESK_SKILLS_BIN")?);
+    assert!(
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0),
+        "AFDESK_DESK_SKILLS_BIN is not an executable file: {}",
+        path.display()
+    );
+    Some(path)
 }
 
 pub fn run_cli(args: &[&str]) -> Output {
