@@ -80,10 +80,7 @@ fi
     await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
       waitUntil: "networkidle",
     });
-    if (new URL(page.url()).pathname !== "/") {
-      await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
-    }
-    await expect(page.getByTestId("sidebar-home")).toBeVisible();
+    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
     await expect(page.getByTestId("sidebar-inbox")).toBeVisible();
     await expect(page.getByTestId("statusbar-today")).toHaveAttribute("href", "/reports");
     const homeTextarea = page.locator("main textarea").first();
@@ -145,7 +142,7 @@ fi
       page.getByTestId("project-title-menu-list").locator('[data-current="true"]'),
     ).toHaveAttribute("href", `/projects/${projectId}`);
     await page.keyboard.press("Escape");
-    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
 
     const targetModel = "gpt-5.4";
     const configured = await fetchJson(server, "PATCH", "/settings", {

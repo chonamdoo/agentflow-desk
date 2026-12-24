@@ -948,6 +948,7 @@ done
                 args.extend(unparsable.clone());
                 let settings_at = Some(args.len() - 1);
                 let spec = ProcessSpec {
+                    input: None,
                     settings_at,
                     args,
                     env: BTreeMap::from([(

@@ -50,14 +50,50 @@ bash deploy/vm/test-static.sh
 | `quarantine` | Absent | `ro` | Blocked (`ConditionPathExists`) | Missing/unreadable binding, empty `lsblk SERIAL`, or binding mismatch. Runs `tailscale serve reset`. |
 | `adopting` | Absent | `rw` | Blocked | `adopt-begin --original-retired <id>` -> `af hold --global --pause` -> `af-desk-host host adopt --commit` (`adopt-commit` writes new binding and enters `boot-hold`, never `normal`). |
 
-`/etc/sudoers.d/afdesk-hostctl` grants `afdesk` passwordless sudo **only** for `/usr/local/sbin/afdesk-hostctl` (`status`, `resume`, `adopt-begin`, `adopt-commit`) with `env_reset` and `!env_keep`.
+`/etc/sudoers.d/afdesk-hostctl` grants `afdesk` passwordless sudo **only** for `/usr/local/sbin/afdesk-hostctl` (`status`, `resume`, `adopt-begin`, `adopt-commit`) with `env_reset` and `!env_keep`. `deploy`, `rollback`, and `deploy-recover` are root-only and must stay out of sudoers: agents run as `afdesk`.
+
+## Server Releases: `deploy`, `rollback`, `deploy-recover` (`CONTRACTS.md` §23.1)
+
+| Path | Content |
+|---|---|
+| `/opt/afdesk/releases/<version>-<sha8>/` | One release: `af-desk-server`, `af-desk-host`, `drizzle/`, `release.json`. Never deleted automatically. |
+| `/opt/afdesk/current` | Link to the selected release. `/usr/local/bin/af-desk-server` and `/usr/local/bin/af-desk-host` link through it. |
+| `/var/lib/afdesk/deploy/record.json` | The last deploy: phase, result, reason, and the release to return to. |
+| `/var/lib/afdesk/deploy/server-hold` | While it exists, `afdesk-server.service` does not start. Other units keep running. |
+| `/data/deploy-backups/<deploy id>.db` | Database copy made before the new release starts. It holds secrets (`0600`). |
+
+```bash
+sudo afdesk-hostctl deploy --release <bundle.tar.gz> --sha256 <value>
+sudo afdesk-hostctl rollback
+sudo afdesk-hostctl rollback --restore-db
+sudo afdesk-hostctl deploy-recover
+sudo afdesk-hostctl status --json
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The requested release is selected. |
+| `1` | Refused or cancelled. The selected release did not change. |
+| `2` | Usage error. |
+| `3` | The new release failed. The previous release is selected again. |
+| `4` | Halted. The server stays stopped until a person chooses. |
+
+- `deploy` refuses to start while a run is unfinished, while the host mode is not `normal`, or when the new release does not know a migration that is already in the database.
+- The new release is confirmed only after `/readyz`, the version, the process, and the port agree three times in a row within 120 seconds.
+- The return is automatic only when both releases have the same migrations **and** the database schema did not change. Otherwise the deploy halts, because the previous release may not read the new database.
+- From a halt, deploy a fixed release, or run `rollback --restore-db`. **`--restore-db` discards everything written after the backup.** The restored host starts in `boot-hold`: check it, then run `resume`.
+- After a release is confirmed, its backup is gone and `--restore-db` is refused. Use `RESTORE-DRILL.md` for older data.
+- The deploy unit calls `deploy-recover --only <deploy id>` when it ends. It touches only the deploy that this unit started, so a refused command changes nothing. Run `deploy-recover` without arguments by hand.
+- Running turns are cut off by a deploy, like in any restart. No mobile notification is sent while the server is down.
+
+**First switch of an existing VM.** `deploy` answers `layout_not_initialized` until `provision.sh` has moved the installed server into a first release. With zero active runs, run `provision.sh`: it stops the server, moves the files, and starts the server from the new path. It refuses when a run is active. If the server is not running, pass `--server-version <version>`, because the version cannot be read. The first release has no known commit, so the first `deploy` cannot tell whether the bundle is newer. Check that yourself.
 
 ## Systemd Units & Safe Deployment Rule (§6.3)
 
 - System unit: `afdesk-boot-guard.service` + drop-in `user@<uid>.service.d/afdesk-boot-guard.conf`.
 - User units (under `afdesk`'s lingering user manager, all gated by `ConditionPathExists=/run/afdesk/start-ok` and `UMask=0022`):
   - `afdesk-root.service` (installed by `af scope init --delegate` into `~/.config/systemd/user/`)
-  - `afdesk-server.service` (pure-Rust `af-desk-server` embeds the runner hub; `/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327`, `AFDESK_HEADLESS_HOST=1`, `AFDESK_TAILSCALE_MOBILE=1`, `CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential`)
+  - `afdesk-server.service` (pure-Rust `af-desk-server` embeds the runner hub; `/opt/afdesk/current/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327 --migrations-dir /opt/afdesk/current/drizzle`, `ConditionPathExists=!/var/lib/afdesk/deploy/server-hold`, `AFDESK_HEADLESS_HOST=1`, `AFDESK_TAILSCALE_MOBILE=1`, `CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential`)
   - `afdesk-reconcile-all.timer` (`OnBootSec=30s`, `OnUnitActiveSec=10s`, `AccuracySec=1s`) + `afdesk-reconcile-all.service` (`af reconcile --all --timeout 5`)
 
 **Unit update safety rule:** Never reload or replace systemd units (`daemon-reload`, user manager restart, or `afdesk-root.service` restart) while unfinished runs exist. Check `af status --all --board` and wait until active runs == 0 before applying unit changes, because restarting `afdesk-root.service` terminates all worker cgroups (`KillMode=control-group`).

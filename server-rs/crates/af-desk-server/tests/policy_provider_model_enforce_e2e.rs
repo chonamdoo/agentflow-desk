@@ -211,6 +211,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 const DEFAULT_FAKE_SCRIPT: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "$*" in
   *"--model unsupported-codex-model"*|*"-m unsupported-codex-model"*)
@@ -667,6 +668,7 @@ fn login_dir_of(invocation: &str) -> &str {
 }
 
 const FAILOVER_FAKE_SCRIPT: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf 'dir=%s args=%s\n' "${CLAUDE_CONFIG_DIR:-default}" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
 case "${CLAUDE_CONFIG_DIR:-}" in
   *acc-m8-primary*)
@@ -1930,6 +1932,76 @@ async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refuse
         json!(["api.anthropic.com"]),
         "{saved}"
     );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_registry_hosts_setting_is_owner_only_and_other_mcp_keys_stay_open() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile_token = pair_mobile_token(&fx, "registry-hosts-mobile-device").await;
+    let settings_path = fx.root.join("data/settings.json");
+    let saved_mcp = || {
+        let bytes = fs::read(&settings_path).expect("read settings");
+        serde_json::from_slice::<Value>(&bytes).expect("settings json")["mcp"].clone()
+    };
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {"remoteRegistryHosts": ["registry.example.com"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let before = fs::read(&settings_path).expect("read settings");
+
+    for body in [
+        json!({"mcp": {"remoteRegistryHosts": ["other.example.com"]}}),
+        json!({"mcp": {"remoteRegistryHosts": ["registry.example.com", "other.example.com"]}}),
+        json!({"mcp": {"remoteRegistryHosts": []}}),
+        json!({"mcp": {"remoteRegistryHosts": null}}),
+        json!({"mcp": {"futureKey": true, "remoteRegistryHosts": []}}),
+        json!({"mcp": null}),
+        json!({"mcp": []}),
+    ] {
+        let (st, denied) = fx
+            .req_with_token(
+                Method::PATCH,
+                "/api/settings",
+                Some(body.clone()),
+                &mobile_token,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "owner_required",
+            "{body}: {denied}"
+        );
+    }
+    assert_eq!(fs::read(&settings_path).expect("read settings"), before);
+
+    let (st, saved) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {}})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved_mcp(),
+        json!({"remoteRegistryHosts": ["registry.example.com"]})
+    );
+
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"mcp": {"remoteRegistryHosts": []}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved_mcp()["remoteRegistryHosts"], json!([]));
     fx.shutdown().await;
 }
 
