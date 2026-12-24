@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.AttachedQuoteDraft
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallContract
 import com.agentflow.mobile.core.model.ConversationRecallPolicy
@@ -823,6 +824,10 @@ class ProjectSessionViewModel internal constructor(
             errorMessage = null,
             starter = nextStarter,
         )
+        if (pendingRecallFingerprint?.let { it.text != text.trim() } == true) {
+            pendingRecallFingerprint = null
+            pendingRecallClientMessageId = null
+        }
         saveCurrentSessionDraft()
     }
 
@@ -1697,7 +1702,15 @@ class ProjectSessionViewModel internal constructor(
         val isFirstTurn = snapshot.messages.isEmpty() && snapshot.session?.isArchived != true
         val rawExcludedIds = if (isFirstTurn) snapshot.recall.excludedMemoryIds else emptySet()
         if (attachedQuotes.isEmpty() && rawExcludedIds.isEmpty()) {
-            send(sentText, sentAttachments)
+            send(
+                sentText = sentText,
+                sentAttachments = sentAttachments,
+                clientMessageId = resolveRecallClientMessageId(
+                    sessionId = sessionId,
+                    text = sentText,
+                    attachmentIds = sentAttachments.mapTo(HashSet()) { it.id },
+                ),
+            )
             return
         }
         val host = hostRepository?.activeProfile?.value
@@ -1885,17 +1898,13 @@ class ProjectSessionViewModel internal constructor(
             if (latestText.isEmpty() && latest.attachments.isEmpty()) {
                 return@launch
             }
-            val clientMessageId = if (finalQuotes.isNotEmpty() || finalExcludes.isNotEmpty()) {
-                resolveRecallClientMessageId(
-                    sessionId = sessionId,
-                    text = latestText,
-                    attachmentIds = latest.attachments.mapTo(HashSet()) { it.id },
-                    quoteRefs = finalQuotes,
-                    excludeMemoryIds = finalExcludes,
-                )
-            } else {
-                null
-            }
+            val clientMessageId = resolveRecallClientMessageId(
+                sessionId = sessionId,
+                text = latestText,
+                attachmentIds = latest.attachments.mapTo(HashSet()) { it.id },
+                quoteRefs = finalQuotes,
+                excludeMemoryIds = finalExcludes,
+            )
             send(
                 sentText = latestText,
                 sentAttachments = latest.attachments,
@@ -1910,8 +1919,8 @@ class ProjectSessionViewModel internal constructor(
         sessionId: String,
         text: String,
         attachmentIds: Set<String>,
-        quoteRefs: List<QuoteRef>,
-        excludeMemoryIds: List<String>,
+        quoteRefs: List<QuoteRef> = emptyList(),
+        excludeMemoryIds: List<String> = emptyList(),
     ): String {
         val fingerprint = PendingRecallSendFingerprint(
             sessionId = sessionId,
@@ -2751,9 +2760,21 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun submitChoice(optionText: String) {
-        if (!mutableState.value.canSubmitChoice) return
-        send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastOrNull()?.messageId)
+        val current = mutableState.value
+        if (!current.canSubmitChoice) return
+        val answer = optionText.trim()
+        val questionId = current.messages.last().messageId
+        send(
+            sentText = answer,
+            sentAttachments = persistentListOf(),
+            preservesDraft = true,
+            choiceMessageId = questionId,
+            clientMessageId = choiceClientMessageId(current.sessionId, questionId, answer),
+        )
     }
+
+    private fun choiceClientMessageId(sessionId: String, questionId: String, answer: String): String =
+        "and-choice-${UUID.nameUUIDFromBytes("$sessionId\n$questionId\n$answer".toByteArray())}"
 
     private fun send(
         sentText: String,
@@ -2762,7 +2783,7 @@ class ProjectSessionViewModel internal constructor(
         choiceMessageId: String? = null,
         quoteRefs: List<QuoteRef> = emptyList(),
         excludeMemoryIds: List<String> = emptyList(),
-        clientMessageId: String? = null,
+        clientMessageId: String,
     ) {
         val current = mutableState.value
         val sentSessionId = current.sessionId
@@ -2784,23 +2805,17 @@ class ProjectSessionViewModel internal constructor(
             scrollToLatestSignal = current.scrollToLatestSignal + 1,
             errorMessage = null,
         )
-        val usesRecallPayload = quoteRefs.isNotEmpty() || excludeMemoryIds.isNotEmpty() || clientMessageId != null
         val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
-            val sendResult = if (usesRecallPayload) {
-                repository.sendMessage(
-                    sessionId = sentSessionId,
-                    text = sentText,
-                    selection = current.selectedModel,
-                    attachments = sentAttachments,
-                    quoteRefs = quoteRefs,
-                    excludeMemoryIds = excludeMemoryIds,
-                    clientMessageId = clientMessageId,
-                )
-            } else {
-                repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
-            }
-            sendResult
+            repository.sendMessage(
+                sessionId = sentSessionId,
+                text = sentText,
+                selection = current.selectedModel,
+                attachments = sentAttachments,
+                quoteRefs = quoteRefs,
+                excludeMemoryIds = excludeMemoryIds,
+                clientMessageId = clientMessageId,
+            )
                 .onSuccess {
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val latest = mutableState.value
@@ -2853,8 +2868,10 @@ class ProjectSessionViewModel internal constructor(
                             )
                         }
                     } else if (!pending.preservesDraft) {
-                        pendingRecallFingerprint = null
-                        pendingRecallClientMessageId = null
+                        if (clientMessageId == pendingRecallClientMessageId) {
+                            pendingRecallFingerprint = null
+                            pendingRecallClientMessageId = null
+                        }
                         if (latest.sessionId == pending.sessionId) {
                             if (!latest.isSending) {
                                 val remainingText = if (latest.inputText.trim() == pending.submittedText) "" else latest.inputText
@@ -2919,7 +2936,18 @@ class ProjectSessionViewModel internal constructor(
                             )
                             effectChannel.trySend(reason.userFacingMessageKo)
                         } else {
-                            val msg = error.message ?: "메시지를 보내지 못했습니다"
+                            val isKeyConflict = error is ConversationRecallApiException &&
+                                ConversationRecallPolicy.classifyError(error) ==
+                                ConversationRecallBlockReason.IdempotencyKeyConflict
+                            if (isKeyConflict && clientMessageId == pendingRecallClientMessageId) {
+                                pendingRecallFingerprint = null
+                                pendingRecallClientMessageId = null
+                            }
+                            val msg = if (isKeyConflict) {
+                                ConversationRecallBlockReason.IdempotencyKeyConflict.userFacingMessageKo
+                            } else {
+                                error.message ?: "메시지를 보내지 못했습니다"
+                            }
                             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                             mutableState.value = latest.copy(
                                 isSending = false,

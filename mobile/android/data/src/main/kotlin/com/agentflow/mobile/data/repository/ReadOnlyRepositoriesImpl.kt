@@ -841,7 +841,7 @@ private suspend fun dispatchSessionTurn(
     if (response.code() == 401) throw UnauthorizedSessionException()
     if (!response.isSuccessful) {
         val err = parseApiError(response.errorBody()?.string())
-        if (classifyRecallSend &&
+        if ((classifyRecallSend || err?.code == "idempotency_key_conflict") &&
             com.agentflow.mobile.core.model.ConversationRecallPolicy.isRecallSpecificErrorCode(
                 code = err?.code,
                 capability = err?.capability,
