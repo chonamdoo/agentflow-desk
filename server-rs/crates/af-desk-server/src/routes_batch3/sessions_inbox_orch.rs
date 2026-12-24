@@ -2871,6 +2871,7 @@ pub async fn handle(
             ) {
                 return Err(agy_ro_conflict_err());
             }
+            crate::session_runner::require_start_folder(db, role, &resolved)?;
             let initial_guard = if has_initial_turn {
                 authorize_session_turn_with_host_mode(db, host_mode_create, role, project_id)?
             } else {

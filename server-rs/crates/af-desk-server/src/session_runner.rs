@@ -3820,16 +3820,46 @@ async fn located_session_folder(
             Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
             None => None,
         };
-        let message = if project
-            .is_some_and(|project| normalized_session_path_eq(&folder, &project.path))
-        {
-            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
-        } else {
-            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
-        };
+        let message =
+            if project.is_some_and(|project| normalized_session_path_eq(&folder, &project.path)) {
+                crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE
+            } else {
+                "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
+            };
         return Err(("invalid_session_cwd", message.to_string()));
     }
     Ok(folder)
+}
+
+pub(crate) fn require_start_folder(db: &DeskDb, role: &str, input: &Value) -> Result<(), DbError> {
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if role.eq_ignore_ascii_case("pm") || text("worktreePath").is_some() {
+        return Ok(());
+    }
+    let folder = match text("cwd").filter(|cwd| !is_placeholder_session_cwd(cwd)) {
+        Some(cwd) => cwd.to_string(),
+        None => {
+            let Some(project) = text("projectId").and_then(|id| db.get_project(id).ok()) else {
+                return Ok(());
+            };
+            if is_placeholder_session_cwd(&project.path) {
+                return Ok(());
+            }
+            project.path
+        }
+    };
+    crate::providers::drivers::require_working_folder(Path::new(&folder)).map_err(|err| {
+        DbError::Conflict {
+            code: err.code,
+            message: err.message,
+        }
+    })
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {

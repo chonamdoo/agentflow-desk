@@ -305,6 +305,19 @@ pub struct ProviderCli {
     pub(crate) test_exec_env: Option<TestProviderExecEnv>,
 }
 
+pub(crate) const UNLOCATED_PROJECT_FOLDER_MESSAGE: &str =
+    "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요.";
+
+pub(crate) fn require_working_folder(folder: &Path) -> Result<(), CliTurnError> {
+    if folder.is_absolute() && folder.is_dir() {
+        return Ok(());
+    }
+    Err(CliTurnError::new(
+        "invalid_session_cwd",
+        UNLOCATED_PROJECT_FOLDER_MESSAGE,
+    ))
+}
+
 impl ProviderCli {
     pub(crate) fn resolve(
         state: &Batch3State,
@@ -323,6 +336,7 @@ impl ProviderCli {
         data_dir: &Path,
         cwd: &Path,
     ) -> Result<Self, CliTurnError> {
+        require_working_folder(cwd)?;
         #[cfg(any(test, feature = "test-support"))]
         let test_exec_env = state
             .test_provider_exec_env
@@ -367,7 +381,7 @@ impl ProviderCli {
         Ok(Self {
             binary,
             path,
-            cwd: if cwd.is_dir() { cwd } else { data_dir }.to_path_buf(),
+            cwd: cwd.to_path_buf(),
             sandbox_host,
             clear_inherited_env,
             project_ci_env: false,
@@ -482,9 +496,7 @@ impl ProviderCli {
         {
             cmd.process_group(0);
         }
-        if self.cwd.is_dir() {
-            cmd.current_dir(&self.cwd);
-        }
+        cmd.current_dir(&self.cwd);
         cmd
     }
 }
@@ -4601,6 +4613,33 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             login_guard: Default::default(),
             settings_at: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_provider_cli_runs_without_its_working_folder() {
+        let state = Batch3State::default();
+        let data_dir = std::env::temp_dir();
+        let missing = data_dir.join(format!("af-no-folder-{}", uuid::Uuid::new_v4()));
+        for label in SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+            .chain([crate::providers::tests::LOCAL_DESCRIPTOR.id])
+        {
+            for folder in [missing.as_path(), Path::new("./")] {
+                let refused = ProviderCli::resolve_named(&state, label, label, &data_dir, folder)
+                    .err()
+                    .unwrap_or_else(|| panic!("{label}: resolved"));
+                assert_eq!(refused.code, "invalid_session_cwd", "{label}");
+            }
+        }
+        let cli = test_cli_for_script(PathBuf::from("/usr/bin/true"), missing);
+        assert!(
+            cli.command_from_spec(&empty_process_spec())
+                .status()
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
