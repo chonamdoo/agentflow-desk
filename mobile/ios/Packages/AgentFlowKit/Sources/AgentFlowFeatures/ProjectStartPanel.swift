@@ -63,7 +63,6 @@ struct ProjectStartPanel: View {
     let onBrowseMaterials: () -> Void
     let onSuggest: (String) -> Void
     var isProjectPM = true
-    @State private var opened = Date()
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -92,13 +91,6 @@ struct ProjectStartPanel: View {
                     }
                     .frame(minHeight: AgentFlowSpace.u6 + AgentFlowSpace.u0_5, alignment: .leading)
                 }
-            }
-            if isProjectPM {
-                Text(opened, format: .verbatim("\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)", timeZone: .current, calendar: .current))
-                    .font(AgentFlowFont.monoSmall)
-                    .frame(minHeight: AgentFlowSpace.u4 + AgentFlowSpace.u0_5)
-                    .foregroundStyle(palette.fg3)
-                    .padding(.bottom, AgentFlowSpace.u1_5)
             }
             if canBrowse {
                 if let item = content.material {
