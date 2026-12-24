@@ -50,6 +50,7 @@ use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::run_db;
 use crate::routes_wave0::HostModeHandle;
 
+mod post_merge_revert;
 pub mod post_merge_watch;
 
 pub const FACTORY_WORKER_GH_UNAUTHENTICATED_REASON: &str = "gh_unauthenticated";
@@ -3121,6 +3122,7 @@ impl FactorySupervisor {
                             .flatten()
                             .is_some();
                         if !already_open
+                            && !row.state.has_failed_after_merge()
                             && !matches!(notice.kind, InboxKind::LoopPaused { .. })
                             && let Some(detail_text) = notice.detail.as_deref()
                             && detail_text.chars().count() > 200
@@ -4175,17 +4177,16 @@ fn build_inbox_notice(
     kind: InboxKind,
     priority: InboxPriority,
 ) -> InboxNotice {
-    let merged_pr = item
-        .post_merge
-        .as_ref()
-        .and_then(|record| record.pr.as_ref());
     let pr = item
         .attached_pr()
-        .map(|pr| (pr, "open"))
-        .or(merged_pr.map(|pr| (pr, "merged")))
-        .map(|(pr, state)| InboxPrRef {
-            number: pr.number,
-            url: pr.url.clone(),
+        .map(|pr| (pr.number, pr.url.as_str(), "open"))
+        .or(item
+            .post_merge
+            .as_ref()
+            .and_then(post_merge_watch::notice_pr))
+        .map(|(number, url, state)| InboxPrRef {
+            number,
+            url: url.to_string(),
             state: state.to_string(),
             title: Some(format!("#{} {}", item.issue.number, item.issue.title)),
         });
@@ -4199,11 +4200,21 @@ fn build_inbox_notice(
         },
         _ => None,
     };
+    let failed_watch = item
+        .post_merge
+        .as_ref()
+        .filter(|_| item.has_failed_after_merge());
     let (title, detail) = match kind {
-        InboxKind::ReadyToMerge => (
-            format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
-            pr_detail,
-        ),
+        InboxKind::ReadyToMerge => match failed_watch {
+            Some(record) => {
+                let (title, detail) = post_merge_watch::post_merge_notice_text(item, record);
+                (title, Some(detail))
+            }
+            None => (
+                format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
+                pr_detail,
+            ),
+        },
         InboxKind::Held { reason } => {
             let reason_label = match reason {
                 HeldReason::ProtectedPath => "보호 경로 수정",
@@ -4840,6 +4851,7 @@ mod tests {
         AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
         FakeGithub, FakeInbox, GithubCall, PrMergeable,
     };
+    use crate::factory::revert_port::RevertPort;
     use crate::routes_wave0::HostRuntimeState;
 
     const MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -5917,6 +5929,10 @@ mod tests {
         ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             self.inner.commit_runs(repo, sha, limit)
         }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            self.inner.reverts()
+        }
     }
 
     #[tokio::test]
@@ -6391,6 +6407,10 @@ mod tests {
             _limit: usize,
         ) -> PortFuture<'a, Result<Vec<WorkflowRun>, PortError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn reverts(&self) -> &dyn RevertPort {
+            unreachable!("this test watches no merge")
         }
     }
 
@@ -7258,36 +7278,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "incomplete",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![failed_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "timeout",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![failed_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "timeout",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             2,
             vec![incomplete],
-            true,
         );
         let mut exhausted = make_v2_round(
             1,
@@ -7295,19 +7313,20 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "infra_human_review_required",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![
-                failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
-                failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![
+                    failed_attempt(1, "s2", &sha_head, &sha_base, &manifest_sha, "timeout"),
+                    failed_attempt(2, "s3", &sha_head, &sha_base, &manifest_sha, "nonzero_exit"),
+                ],
             ],
         );
         exhausted["infraHold"] =
@@ -7318,24 +7337,28 @@ mod tests {
             &sha_base,
             &"9".repeat(64),
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &"9".repeat(64),
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): &rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &"9".repeat(64),
+                    "approve",
+                )],
+            ],
         );
 
         let repo_dir = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
@@ -7348,24 +7371,25 @@ mod tests {
                     &sha_base,
                     &manifest_sha,
                     "incomplete",
-                    None,
-                    None,
-                    vec![ok_attempt(
-                        1,
-                        "s1",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "approve",
-                    )],
-                    vec![failed_attempt(
-                        1,
-                        "s2",
-                        &sha_head,
-                        &sha_base,
-                        &manifest_sha,
-                        "timeout",
-                    )],
+                    (None, None),
+                    [
+                        vec![ok_attempt(
+                            1,
+                            "s1",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "approve",
+                        )],
+                        vec![failed_attempt(
+                            1,
+                            "s2",
+                            &sha_head,
+                            &sha_base,
+                            &manifest_sha,
+                            "timeout",
+                        )],
+                    ],
                 ),
                 "incomplete_round",
             ),
@@ -7374,15 +7398,12 @@ mod tests {
         ] {
             write_v2_history_and_checkpoint(
                 &signer,
-                &signed_dir,
-                &history_dir,
+                (&signed_dir, &history_dir),
                 &h.project_id,
                 &repo_slug,
-                "main",
                 701,
                 rev,
                 vec![round],
-                true,
             );
             let obs = super::super::signed_readiness::Observation {
                 repo: repo_slug.clone(),
@@ -7421,36 +7442,37 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "passed",
-            Some(&sha_base),
-            Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (
+                Some(&sha_base),
+                Some(serde_json::json!({ af_review_gate::sha256_hex(b"run-701"): rid })),
+            ),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             6,
             vec![current],
-            true,
         );
         let ready = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
@@ -7476,36 +7498,34 @@ mod tests {
             &sha_base,
             &manifest_sha,
             "verification_failed",
-            None,
-            None,
-            vec![ok_attempt(
-                1,
-                "s1",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
-            vec![ok_attempt(
-                1,
-                "s2",
-                &sha_head,
-                &sha_base,
-                &manifest_sha,
-                "approve",
-            )],
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_head,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
         );
         write_v2_history_and_checkpoint(
             &signer,
-            &signed_dir,
-            &history_dir,
+            (&signed_dir, &history_dir),
             &h.project_id,
             &repo_slug,
-            "main",
             701,
             7,
             vec![revoked],
-            true,
         );
         let reverted = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
