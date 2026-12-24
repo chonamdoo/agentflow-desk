@@ -36,7 +36,7 @@ struct WorkspaceMenuButton: View {
 
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
-    var title: String = "AgentFlow"
+    var title: String = "Nara"
     let pillState: HomeConnectionPillState
     let hasAttentionDot: Bool
     let estopActive: Bool
@@ -812,7 +812,7 @@ struct HomeQuickAccessSheet: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         BrandLogoView(size: AgentFlowComponentSize.avatarSm, showTile: true)
-                        Text("AgentFlow")
+                        Text("Nara")
                             .font(AgentFlowFont.title)
                         Spacer()
                         Button(action: onClose) {

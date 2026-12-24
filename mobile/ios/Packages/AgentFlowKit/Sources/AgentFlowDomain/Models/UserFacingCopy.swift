@@ -31,7 +31,7 @@ public enum UserFacingCopy {
     public static let projectsTitle = "프로젝트"
     public static let botsTitle = "봇"
     public static let projectWorkPrSectionTitle = "작업 · PR"
-    public static let homeAssistantName = "AgentFlow 홈"
+    public static let homeAssistantName = "Nara 홈"
     public static let verifiedCompleteLabel = "완료·검증됨"
     public static let readyToMergeLabel = "머지 준비"
     public static let awaitingVerificationLabel = "변경 검증 대기"

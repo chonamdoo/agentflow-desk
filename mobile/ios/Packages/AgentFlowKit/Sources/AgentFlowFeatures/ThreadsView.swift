@@ -2808,7 +2808,7 @@ public struct BotThreadQaCardView: View {
         self.onOpenDetail = onOpenDetail
     }
 
-    public static let appSourceBadgeText = "AgentFlow가 만든 카드"
+    public static let appSourceBadgeText = "Nara가 만든 카드"
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)

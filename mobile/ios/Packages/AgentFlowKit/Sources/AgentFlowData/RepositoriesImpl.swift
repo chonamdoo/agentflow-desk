@@ -168,7 +168,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         let resolvedScope = MobileScope(rawValue: response.scope) ?? payload.scope
         let canonicalId = RemoteHostProfile.canonicalProfileId(for: payload.primaryURL)
         let label = response.boundHost.isEmpty
-            ? (payload.primaryURL.host ?? "AgentFlow Desk")
+            ? (payload.primaryURL.host ?? "Nara")
             : response.boundHost
         let profile = RemoteHostProfile(
             id: canonicalId,

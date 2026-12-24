@@ -1255,7 +1255,7 @@ private struct SettingsAboutSectionContent: View {
             SectionHeading(text: "정보")
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
-                    Text("AgentFlow Mobile")
+                    Text("Nara")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Spacer(minLength: 0)

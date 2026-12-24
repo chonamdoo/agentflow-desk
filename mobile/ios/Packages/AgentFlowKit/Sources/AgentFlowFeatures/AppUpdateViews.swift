@@ -158,7 +158,7 @@ public struct AppUpdateCardView: View {
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
             HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                Text("AgentFlow · iOS")
+                Text("Nara · iOS")
                     .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: AgentFlowSpace.u2)

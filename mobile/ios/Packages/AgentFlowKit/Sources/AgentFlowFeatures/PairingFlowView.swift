@@ -471,7 +471,7 @@ public struct PairingFlowView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     ForEach(Array([
-                        "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
+                        "데스크톱의 Nara에서 설정의 기기 연결 화면을 엽니다.",
                         "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
                         "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
                     ].enumerated()), id: \.offset) { index, text in
