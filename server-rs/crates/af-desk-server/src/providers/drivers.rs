@@ -769,12 +769,11 @@ where
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    let mut input_writer = tokio::task::JoinSet::new();
     if let Some(input) = spawn.input.clone() {
-        let (reader, mut writer) = std::io::pipe().map_err(spawn_failed)?;
-        cmd.stdin(reader);
-        tokio::task::spawn_blocking(move || {
-            std::io::Write::write_all(&mut writer, input.as_bytes())
-        });
+        let (mut sender, receiver) = tokio::net::unix::pipe::pipe().map_err(spawn_failed)?;
+        cmd.stdin(receiver.into_blocking_fd().map_err(spawn_failed)?);
+        input_writer.spawn(async move { sender.write_all(input.as_bytes()).await });
     }
     let mut child = match handles.launch_gate {
         Some(launch) => launch(cmd).await?,
