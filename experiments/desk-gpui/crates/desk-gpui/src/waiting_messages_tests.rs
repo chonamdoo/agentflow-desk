@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use desk_protocol::SessionSnapshot;
@@ -5,7 +6,9 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::backend::build_thread_items;
+use crate::composer::ComposerAttachmentKind;
 use crate::thread_pane::build_thread_working_card_data;
+use crate::thread_pane::chat_send::{Chat, Origin, SendContent, SendOutbox};
 
 const PROVIDERS: [&str; 4] = ["claude", "codex", "agy", "never-seen-local"];
 
@@ -140,4 +143,46 @@ fn the_next_answer_is_timed_even_if_its_message_was_never_seen_waiting() {
     assert!(next_prompt_began(&before, &picked_up, false));
     assert!(!next_prompt_began(&before, &picked_up, true));
     assert!(!next_prompt_began(&picked_up[1..], &picked_up, false));
+}
+
+#[test]
+fn only_the_message_that_was_cancelled_gives_up_its_files() {
+    let file = ComposerAttachment {
+        path: PathBuf::from("fix.txt"),
+        name: "fix.txt".into(),
+        size_bytes: 1,
+        kind: ComposerAttachmentKind::File,
+        media_type: "text/plain".into(),
+    };
+    let mut outbox = SendOutbox::default();
+    outbox.active = Some(Origin {
+        server: "desk".into(),
+        chat: Chat::Existing("session-1".into()),
+    });
+    let intent = outbox
+        .capture(Arc::new(SendContent {
+            text: "fix".into(),
+            files: vec![file.clone()],
+            start: None,
+            model_selection: None,
+        }))
+        .expect("sent");
+    let mut waiting = WaitingSends::default();
+    waiting.add(&intent);
+    let cancelled = |body: &str| ThreadItemView {
+        id: body.into(),
+        badge: NOT_SENT_BADGE.into(),
+        role_kind: ThreadRoleKind::User,
+        body: body.into(),
+        meta: None,
+        error_summary: None,
+        file_evidence: None,
+        genui_blocks: None,
+    };
+    for other in ["fix this\n📎 other.txt", "fix\nthis\n📎 other.txt", "fix"] {
+        let dropped = waiting.drop_cancelled(&[], &[cancelled(other)]);
+        assert!(dropped.is_empty(), "{other}");
+    }
+    let dropped = waiting.drop_cancelled(&[], &[cancelled("fix\n📎 fix.txt")]);
+    assert_eq!(dropped, [file]);
 }

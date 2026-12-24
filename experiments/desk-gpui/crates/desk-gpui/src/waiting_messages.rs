@@ -69,9 +69,18 @@ pub fn same_prompt(typed: &str, shown: &str) -> bool {
 
 fn shows(item: &ThreadItemView, intent: &SendIntent) -> bool {
     let text = sanitize_user_prompt(&intent.content.text);
-    item.body
-        .strip_prefix(text.as_str())
-        .is_some_and(|files| files.is_empty() == intent.content.files.is_empty())
+    let Some(rest) = item.body.strip_prefix(text.as_str()) else {
+        return false;
+    };
+    if intent.content.files.is_empty() {
+        return rest.is_empty();
+    }
+    let labels = if text.is_empty() {
+        Some(rest)
+    } else {
+        rest.strip_prefix('\n')
+    };
+    labels.is_some_and(|labels| labels.starts_with("📎 "))
 }
 
 #[derive(Default)]
