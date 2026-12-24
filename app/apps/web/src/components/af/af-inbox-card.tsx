@@ -3,6 +3,7 @@ import {
   type AfAttachRetryCleared,
   afActionChoiceKey,
   type InboxItem,
+  isKnownInboxItemKind,
   type Snapshot,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
@@ -23,6 +24,7 @@ import { Badge, type DsStatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import {
   extractAttachRetryTarget,
@@ -81,6 +83,7 @@ function kindLabel(kind: string): string {
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const afState = useSnapshotData((s) => s.af, undefined);
   const [busy, setBusy] = useState(false);
   const [bestEffortNotice, setBestEffortNotice] = useState(false);
@@ -179,9 +182,14 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         ? afPayload.cardKey
         : null;
 
-  const tone = kindTone(item.kind);
+  const known = isKnownInboxItemKind(item.kind);
+  const tone = known ? kindTone(item.kind) : "idle";
   const summaryItems: KeyValueItem[] = [
-    { key: "kind", label: "Kind", value: <span className="mono">{item.kind}</span> },
+    {
+      key: "kind",
+      label: "Kind",
+      value: known ? <span className="mono">{item.kind}</span> : t("inbox.badgeNotice"),
+    },
     ...(op
       ? [
           {
@@ -230,7 +238,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       }
     >
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone={tone}>{kindLabel(item.kind)}</Badge>
+        <Badge tone={tone}>{known ? kindLabel(item.kind) : t("inbox.badgeNotice")}</Badge>
         <h3 className="min-w-0 flex-1 text-sm font-semibold text-[var(--fg,var(--foreground))]">
           {item.title}
         </h3>

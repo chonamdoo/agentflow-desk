@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { type E2eServer, startE2eServer } from "./support/server";
+import { LOST_CONNECTION, type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 
 const SESSION_TOGGLE_REPLY = [
   "세션 체크리스트를 확인해 주세요.",
@@ -92,7 +92,7 @@ function writeClaudeDefaultDiscoveryBin(base: string): string {
   return bin;
 }
 
-let server: E2eServer;
+let server: ProxiedServer;
 let projectsRoot = "";
 
 async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
@@ -198,7 +198,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
   test.beforeAll(async () => {
     test.setTimeout(120_000);
     projectsRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "afdesk-1194-phase-b-e2e-")));
-    server = await startE2eServer({
+    server = await startProxiedServer({
       useAfStub: true,
       env: (base, e2eEnv) => {
         const providerBin = writePhaseBProviderBin(base);
@@ -621,16 +621,12 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
         }
       });
       const forwardedStatuses: number[] = [];
-      await page.route(
-        (url) => url.pathname === `/api${itemPath}`,
-        async (route) => {
-          if (route.request().method() !== "PATCH") return route.fallback();
-          const saved = await route.fetch();
-          forwardedStatuses.push(saved.status());
-          await page.context().setOffline(true);
-          await route.abort("connectionreset");
-        },
-      );
+      const stopLosing = server.onPageRequest(`/api${itemPath}`, async (ctx) => {
+        if (ctx.method !== "PATCH") return undefined;
+        forwardedStatuses.push((await ctx.forward()).status);
+        await page.context().setOffline(true);
+        return LOST_CONNECTION;
+      });
 
       try {
         const lostResponse = page.waitForEvent("requestfailed", (req) =>
@@ -665,6 +661,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
         await expect(cateringSwitch).toHaveAttribute("aria-checked", "false");
         await expect(rollbackNotice).toHaveCount(0);
       } finally {
+        stopLosing();
         await page.context().setOffline(false);
       }
 
