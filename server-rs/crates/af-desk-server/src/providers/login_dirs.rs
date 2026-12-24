@@ -299,6 +299,25 @@ done
             isolation: IsolationScope,
             resume_token: Option<&str>,
         ) -> TurnTransport {
+            self.launched_saying(
+                provider,
+                profile,
+                policy,
+                isolation,
+                resume_token,
+                ("check", None),
+            )
+        }
+
+        fn launched_saying(
+            &self,
+            provider: SupportedProvider,
+            profile: ToolProfile,
+            policy: TurnPermissionPolicy,
+            isolation: IsolationScope,
+            resume_token: Option<&str>,
+            (prompt, role): (&str, Option<&str>),
+        ) -> TurnTransport {
             let profile_key = provider.descriptor().account_env.profile_dir.env_var_name();
             let account_env = AccountRuntimeEnv {
                 env: BTreeMap::from([(
@@ -307,11 +326,13 @@ done
                 )]),
                 env_remove: Vec::new(),
             };
-            let instructions =
-                TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+            let instructions = TurnInstructions::compose(
+                role.map(str::to_string),
+                EffectiveInstructions::empty_for_compat(),
+            );
             let cwd = resolved(&self.at("project"));
             provider.launch(&TurnRequest {
-                prompt: "check",
+                prompt,
                 resume_token,
                 model: None,
                 effort: None,
@@ -566,6 +587,72 @@ done
         }
     }
 
+    #[test]
+    fn user_text_that_reads_like_an_option_does_not_change_the_guard() {
+        const TEXT: &str = "afdesk-user-text";
+        let stage = Stage::new();
+        std::fs::write(
+            stage.at("data/profiles/acc-a/config.toml"),
+            "[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [\"/opt/extra\"]\n",
+        )
+        .expect("write config");
+        for provider in SupportedProvider::ALL {
+            for (policy, isolation) in [
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::UnattendedReject,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::Supervised, IsolationScope::Session),
+                (
+                    TurnPermissionPolicy::WorkspaceAutoEdit,
+                    IsolationScope::Session,
+                ),
+                (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
+                (TurnPermissionPolicy::ReadOnly, IsolationScope::Bot),
+                (TurnPermissionPolicy::BotWorkspaceWrite, IsolationScope::Bot),
+            ] {
+                let spawned = |prompt: &str, role: Option<&str>| {
+                    let turn = stage.launched_saying(
+                        provider,
+                        ToolProfile::WriteWorker,
+                        policy,
+                        isolation,
+                        None,
+                        (prompt, role),
+                    );
+                    stage.spawned(turn.spawn_spec())
+                };
+                for as_role in [false, true] {
+                    let say = |text: &str| {
+                        if as_role {
+                            spawned("check", Some(text))
+                        } else {
+                            spawned(text, None)
+                        }
+                    };
+                    let (program, args) = say(TEXT);
+                    for option in [
+                        "--settings",
+                        "--sandbox",
+                        "-c",
+                        "--ignore-user-config",
+                        "--allowedTools",
+                    ] {
+                        let expected: Vec<String> =
+                            args.iter().map(|arg| arg.replace(TEXT, option)).collect();
+                        assert_eq!(
+                            say(option),
+                            (program.clone(), expected),
+                            "{} {isolation:?} {policy:?} role={as_role} {option}",
+                            provider.descriptor().id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn guarded_turns_keep_their_own_login_and_can_still_start_a_nested_sandbox() {
         let mut stage = Stage::new();
@@ -587,6 +674,11 @@ done
         std::fs::set_permissions(&stage.cli.binary, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
         for provider in SupportedProvider::ALL {
+            let closed_by_the_system_only = cfg!(target_os = "macos")
+                && matches!(
+                    provider.descriptor().login_dir_rule,
+                    LoginDirRule::NoFileTools
+                );
             for (policy, isolation) in [
                 (TurnPermissionPolicy::Supervised, IsolationScope::Session),
                 (TurnPermissionPolicy::FullBypass, IsolationScope::Session),
@@ -604,6 +696,26 @@ done
                     String::from_utf8_lossy(&output.stdout).into_owned()
                 };
                 let label = format!("{} {policy:?}", provider.descriptor().id);
+                if closed_by_the_system_only {
+                    assert_eq!(
+                        stage.spawned(&spec).0,
+                        Path::new(SANDBOX_EXEC_BIN),
+                        "{label}"
+                    );
+                    let output = stage
+                        .cli
+                        .command_from_spec(&spec)
+                        .output()
+                        .await
+                        .expect("run daily");
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{label}");
+                    assert!(
+                        error.contains("Operation not permitted"),
+                        "{label}: {error}"
+                    );
+                    continue;
+                }
                 assert_eq!(run(&spec).await, "fake\nnested\n", "{label}");
                 if cfg!(target_os = "macos") {
                     spec.login_guard = LoginDirGuard::Wrapper;
