@@ -37,6 +37,12 @@ final class MobileDesignTests: XCTestCase {
     // MARK: - SVG glyphs
 
     @MainActor
+    func testMainTabBarExposesThreeDestinationsAndKeepsBotsAsDrawerRoute() {
+        XCTAssertEqual(AgentFlowTabBar.items, [.home, .confirmations, .projects])
+        XCTAssertTrue(AppTab.allCases.contains(.bots))
+    }
+
+    @MainActor
     func testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone() {
         let phone: [AppTab] = [.home, .confirmations, .projects]
         let tablet = phone + [.bots]

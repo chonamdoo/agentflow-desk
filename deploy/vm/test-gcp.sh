@@ -70,6 +70,9 @@ else
   echo "INFO: shellcheck not installed; skipped optional lint"
 fi
 
+assert_grep "create-vm.sh keeps /data disk on VM delete" 'auto-delete=no' "$GCP_DIR/create-vm.sh"
+assert_grep "snapshot-schedule.sh preserves auto snapshots on disk delete" 'keep-auto-snapshots' "$GCP_DIR/snapshot-schedule.sh"
+
 assert_grep "restore-volume.sh uses af-desk-host adopt" 'af-desk-host host adopt --original-retired' "$GCP_DIR/restore-volume.sh"
 assert_grep "restore-volume.sh uses af-desk-host resume" 'af-desk-host host resume' "$GCP_DIR/restore-volume.sh"
 assert_not_grep "gcp scripts have no legacy codeden binary refs" 'codeden' "$GCP_DIR/restore-volume.sh"
