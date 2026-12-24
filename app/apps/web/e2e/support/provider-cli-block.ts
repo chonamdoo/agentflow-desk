@@ -8,7 +8,7 @@ export interface ProviderClis {
 
 const SERVER_CRATES_DIR = resolve(import.meta.dirname, "../../../../../server-rs/crates");
 const ADAPTERS = /^supported_providers!\s*\{([^}]*)\}/m;
-const BINARY_NAME = /binary_name: "([^"]+)"/g;
+const BINARY_NAME = /binary_name: "([^"]*)"/g;
 const REGISTRY_ID = /=>\s*ProviderRegistration\s*\{\s*id: "([^"]+)"/g;
 
 function captures(source: string, pattern: RegExp): string[] {
@@ -51,11 +51,13 @@ export function blockProviderClis(
     }
     return blocked;
   }
-  for (const binaryName of binaryNames) {
+  for (const binaryName of binaryNames.filter(Boolean)) {
     writeFileSync(join(dir, binaryName), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   }
   const entries = (env.PATH ?? "").split(delimiter).filter((entry) => entry && entry !== dir);
-  const outside = entries.findIndex((entry) => !entry.startsWith(`${runDir}${sep}`));
+  const outside = entries.findIndex(
+    (entry) => entry !== runDir && !entry.startsWith(`${runDir}${sep}`),
+  );
   entries.splice(outside < 0 ? entries.length : outside, 0, dir);
   return { ...env, PATH: entries.join(delimiter) };
 }

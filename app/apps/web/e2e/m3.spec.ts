@@ -79,7 +79,8 @@ test("a template added on a project runs now on a supported provider stub and sh
   writeFileSync(calls, "");
   const server = await startE2eServer({
     legacyFixture: true,
-    env: (base, baseEnv) => {
+    env: (base, serverEnv) => {
+      const { AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: _, ...baseEnv } = serverEnv;
       const bin = join(base, "m3-provider-stub");
       writeFileSync(
         bin,
