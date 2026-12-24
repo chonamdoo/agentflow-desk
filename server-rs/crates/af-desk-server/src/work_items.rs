@@ -103,34 +103,7 @@ impl Drop for ActiveSessionWorkItemsMcp {
     }
 }
 
-/// Removes stale `<file_prefix>-*.json` temporary config files left in `<data_dir>/tmp`.
-pub fn cleanup_stale_tmp_mcp_files_with_prefix(data_dir: &Path, file_prefix: &str) -> usize {
-    let tmp_dir = data_dir.join("tmp");
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
-        return 0;
-    };
-    let prefix = format!("{file_prefix}-");
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
+pub use crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix;
 
 /// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
 pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
@@ -214,7 +187,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             let server = ReportMcpServer::start(
                 Arc::clone(db),
                 Arc::clone(state),
-                Arc::clone(state.report_mcp_host.as_ref()?),
+                Arc::clone(state.session.report_mcp_host.as_ref()?),
                 &token,
             )
             .await

@@ -25,25 +25,16 @@ use crate::mobile_project_scope::{
 use crate::mobile_project_writes::{
     Refusal, WriteCheck, foreign_write_refusal, is_fixed_path_word,
 };
+use crate::recall_scope::REQUEST_SCOPE;
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2State, VerifiedMobileSession};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_error_opts;
 
-tokio::task_local! {
-    static REQUEST_SCOPE: RecallProjectScope;
-}
+pub(crate) use crate::recall_scope::read_scope;
 
 pub(crate) async fn with_request_scope<F: Future>(scope: RecallProjectScope, work: F) -> F::Output {
     REQUEST_SCOPE.scope(scope, work).await
-}
-
-pub(crate) fn read_scope(fallback: &RecallScope) -> RecallProjectScope {
-    REQUEST_SCOPE.try_with(Clone::clone).unwrap_or_else(|_| {
-        fallback
-            .clone()
-            .unwrap_or_else(|_| RecallProjectScope::nothing())
-    })
 }
 
 pub(crate) fn request_read_scope(ctx: &Batch3Context<'_>) -> RecallProjectScope {

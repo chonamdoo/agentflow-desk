@@ -1964,7 +1964,7 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
     write_executable(&fake_cli, &script);
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let runtime = BotChatRuntime {
         db: Arc::clone(&fixture.db),
@@ -2833,7 +2833,7 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
     write_executable(&fake_cli, script);
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let runtime = BotChatRuntime {
         db: Arc::clone(&fixture.db),

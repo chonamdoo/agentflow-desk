@@ -40,9 +40,10 @@ const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 const MOBILE_SESSION_DAYS: i64 = 30;
 const MAX_ACTIVE_PAIR_CODES: usize = 64;
 
-pub const SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
-pub const SCOPE_MOBILE_READONLY: &str = "mobile:readonly";
-pub const SCOPE_QA_NODE: &str = "qa:node";
+pub use crate::http_primitives::{
+    SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, VerifiedMobileSession,
+    is_valid_mobile_scope,
+};
 
 #[derive(Default)]
 pub struct DiagnosticsState {
@@ -147,17 +148,6 @@ pub enum PairExchangeTxError<E> {
     Persist(E),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedMobileSession {
-    pub session_id: String,
-    pub label: String,
-    pub scope: String,
-    pub bound_host: String,
-    pub node_id: Option<String>,
-    pub allowed_project_ids: Vec<String>,
-    pub allowed_platforms: Vec<String>,
-}
-
 #[derive(Default)]
 pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
@@ -205,6 +195,12 @@ impl Drop for AccountLogoutInProgressGuard {
         if let Ok(mut guard) = self.set.lock() {
             guard.remove(&self.account_id);
         }
+    }
+}
+
+impl crate::runtime_state::RoomDeviceRoster for Batch2State {
+    fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool {
+        self.has_mobile_sender(valid)
     }
 }
 
@@ -1093,10 +1089,6 @@ impl Batch2State {
     }
 }
 
-pub fn is_valid_mobile_scope(scope: &str) -> bool {
-    matches!(scope, SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY)
-}
-
 pub fn is_valid_pair_scope(scope: &str) -> bool {
     matches!(
         scope,
@@ -1297,25 +1289,7 @@ pub fn parse_json_body(
     body: &[u8],
     ctx: &Batch2Context<'_>,
 ) -> Result<Value, Box<Response<Full<Bytes>>>> {
-    if body.is_empty() {
-        return Err(Box::new(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Expected JSON request body",
-            ctx.csp_host,
-            ctx.skip_csp,
-        )));
-    }
-    match serde_json::from_slice::<Value>(body) {
-        Ok(val) => Ok(val),
-        Err(err) => Err(Box::new(json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_json",
-            &format!("Invalid JSON: {err}"),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ))),
-    }
+    crate::http_primitives::parse_json_body_opts(body, ctx.csp_host, ctx.skip_csp)
 }
 
 #[cfg(feature = "skills-sync")]
@@ -1346,10 +1320,7 @@ pub fn parse_json_body_or_empty_obj(
     body: &[u8],
     ctx: &Batch2Context<'_>,
 ) -> Result<Value, Box<Response<Full<Bytes>>>> {
-    if body.is_empty() {
-        return Ok(Value::Object(Default::default()));
-    }
-    parse_json_body(body, ctx)
+    crate::http_primitives::parse_json_body_or_empty_obj_opts(body, ctx.csp_host, ctx.skip_csp)
 }
 
 async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {

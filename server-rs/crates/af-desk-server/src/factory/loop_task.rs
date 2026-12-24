@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -4397,62 +4398,10 @@ pub fn classify_by_keywords(title: &str) -> WorkType {
     WorkType::Chore
 }
 
-pub fn resolve_project_repo(project: &ProjectRecord) -> Option<RepoRef> {
-    if let Some(gh) = project.github.as_ref() {
-        if let (Some(owner), Some(name)) = (
-            gh.get("owner").and_then(Value::as_str),
-            gh.get("repo")
-                .or_else(|| gh.get("name"))
-                .and_then(Value::as_str),
-        ) && let Ok(parsed) = RepoRef::new(owner, name)
-        {
-            return Some(parsed);
-        }
-        if let Some(slug) = gh
-            .get("fullName")
-            .or_else(|| gh.get("slug"))
-            .and_then(Value::as_str)
-            && let Ok(parsed) = RepoRef::parse(slug)
-        {
-            return Some(parsed);
-        }
-    }
-    parse_github_origin_from_git_config(Path::new(&project.path))
-}
-
-fn parse_github_origin_from_git_config(repo_root: &Path) -> Option<RepoRef> {
-    let config_path = repo_root.join(".git").join("config");
-    let raw = fs::read_to_string(config_path).ok()?;
-    let mut in_origin = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_origin = trimmed == "[remote \"origin\"]";
-            continue;
-        }
-        if !in_origin {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("url") {
-            return parse_github_remote_url(value.trim());
-        }
-    }
-    None
-}
-
-pub(crate) fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
-    let stripped = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-        .or_else(|| url.strip_prefix("git@github.com:"))?;
-    let without_git = stripped.strip_suffix(".git").unwrap_or(stripped);
-    let clean = without_git.trim_end_matches('/');
-    RepoRef::parse(clean).ok()
-}
+#[cfg(test)]
+use crate::github_remote::parse_github_origin_from_git_config;
+pub(crate) use crate::github_remote::parse_github_remote_url;
+pub use crate::github_remote::resolve_project_repo;
 
 pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
     match raw.trim().to_ascii_lowercase().as_str() {

@@ -856,7 +856,7 @@ async fn dispatch_session_turn_action_locked(
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
     let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
-    let provider_update_action = Arc::clone(&env.state.provider_update);
+    let provider_update_action = Arc::clone(&env.state.env.provider_update);
     let state_for_concurrency = Arc::clone(env.state);
     let reserved_account_turn: Arc<
         std::sync::Mutex<Option<crate::routes_batch3::ActiveAccountTurnReservation>>,
@@ -1495,7 +1495,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     }
 
     fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
-        Some(&self.ctx.state.provider_update)
+        Some(&self.ctx.state.env.provider_update)
     }
 }
 
@@ -1521,7 +1521,7 @@ impl RoleWakePort for EnvRoleWakePort {
     }
 
     fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
-        Some(&self.state.provider_update)
+        Some(&self.state.env.provider_update)
     }
 
     fn ensure_role_session(
@@ -2416,7 +2416,7 @@ pub async fn handle(
                 body.get("startMeta").or_else(|| body.get("start_meta")),
             );
         crate::policy_shadow::strip_client_policy_start_meta(&mut body_create);
-        let provider_update_create = Arc::clone(&ctx.state.provider_update);
+        let provider_update_create = Arc::clone(&ctx.state.env.provider_update);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
                 && let Err(reason) =
@@ -3341,6 +3341,7 @@ pub async fn handle(
                 let _guard = lock.lock().await;
                 let has_live_runner = ctx
                     .state
+                    .session
                     .active_turns
                     .lock()
                     .ok()
@@ -3349,7 +3350,7 @@ pub async fn handle(
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let host_mode_rec = ctx.host_state.current_mode();
                 let rec_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-                let provider_update_rec = Arc::clone(&ctx.state.provider_update);
+                let provider_update_rec = Arc::clone(&ctx.state.env.provider_update);
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
                     current.validate_wire_role()?;
@@ -4149,6 +4150,7 @@ async fn handle_session_switch_account(
     };
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -4160,6 +4162,7 @@ async fn handle_session_switch_account(
     let lock_guard = lock.lock().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -4236,7 +4239,7 @@ async fn handle_session_switch_account(
     let sid_db = sid.clone();
     let switch_host_mode = ctx.host_state.current_mode();
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-    let provider_update_switch = Arc::clone(&ctx.state.provider_update);
+    let provider_update_switch = Arc::clone(&ctx.state.env.provider_update);
     let actor_label = ctx.actor.to_string();
     let mobile_device_id = mobile_verified.as_ref().map(|v| v.session_id.clone());
     let mobile_allowed_projects = mobile_verified
@@ -4478,7 +4481,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let question_for_create = question.clone();
     let turn_id_for_create = turn_id_ref.clone();
     let side_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-    let provider_update_side = Arc::clone(&ctx.state.provider_update);
+    let provider_update_side = Arc::clone(&ctx.state.env.provider_update);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
@@ -4741,7 +4744,7 @@ async fn handle_queue(
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
         let send_now_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-        let provider_update_peek = Arc::clone(&ctx.state.provider_update);
+        let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
@@ -5609,7 +5612,11 @@ mod tests {
         }
 
         assert!(
-            b3.active_turns.lock().expect("active_turns").is_empty(),
+            b3.session
+                .active_turns
+                .lock()
+                .expect("active_turns")
+                .is_empty(),
             "fail-closed route must not spawn a parent turn"
         );
         assert_eq!(
@@ -5635,7 +5642,7 @@ mod tests {
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
         let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
-        *b3.test_provider_exec_env.lock().expect("exec env") =
+        *b3.env.test_provider_exec_env.lock().expect("exec env") =
             Some(crate::providers::drivers::TestProviderExecEnv {
                 bin_dir: no_cli.clone(),
                 home_dir: no_cli,
@@ -6008,7 +6015,7 @@ mod tests {
             .expect("lookup")
             .expect("pm session id");
         let state = Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let port = EnvRoleWakePort {
             db: Arc::clone(&db),
             state,
@@ -6128,7 +6135,7 @@ mod tests {
                 .expect("db"),
         );
         let state = Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = Arc::new(crate::event_hub::Batch4State::default());
 
         let host_sid = seed_decision_card_session(&db, &dir);

@@ -18,7 +18,7 @@ fn canonical(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
-pub(crate) fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), DbError> {
+pub fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), DbError> {
     if projects.is_empty() {
         return Ok(());
     }
@@ -54,7 +54,7 @@ pub(crate) fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), D
 }
 
 #[derive(Default)]
-pub(crate) struct Registry {
+pub struct Registry {
     pub projects: Vec<ProjectRecord>,
     public: HashMap<String, String>,
     storage: HashMap<String, String>,
@@ -83,7 +83,7 @@ impl Registry {
         Ok(registry)
     }
 
-    pub(crate) fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
+    pub fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
         let Some(dir) = db.data_dir() else {
             return Ok(None);
         };

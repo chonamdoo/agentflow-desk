@@ -19,12 +19,12 @@ use tokio::sync::watch;
 
 use crate::automation_engine::{AutomationRuntime, dispatch_automation_event_with_outcome};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::factory::github_gh::GhCli;
 use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
 use crate::factory::ports::{PortError, RepoRef};
 use crate::features::browser_core::sanitizer::{
     sanitize_untrusted_web_body, wrap_untrusted_web_content,
 };
+use crate::github_gh::GhCli;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::derived_sessions::{git_resolve_commit, git_top_level, run_isolated_git};
 use crate::utility_model::{
@@ -3268,7 +3268,7 @@ mod tests {
         let mut child_env = BTreeMap::new();
         child_env.insert("PATH".to_string(), bin_dir.display().to_string());
         child_env.insert("HOME".to_string(), home_dir.display().to_string());
-        *state.test_provider_exec_env.lock().expect("lock") =
+        *state.env.test_provider_exec_env.lock().expect("lock") =
             Some(crate::providers::drivers::TestProviderExecEnv {
                 bin_dir,
                 home_dir,

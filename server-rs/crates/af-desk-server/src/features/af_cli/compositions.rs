@@ -15,8 +15,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::http_primitives::parse_json_body_opts;
 use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
+use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::resolve_workflow_models;
 
@@ -485,7 +486,7 @@ pub async fn handle(
     }
 
     if path == "/af/compositions/check" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -493,7 +494,7 @@ pub async fn handle(
     }
 
     if path == "/af/compositions/resolve-models" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -536,7 +537,7 @@ pub async fn handle(
                 Some(handle_get(project_id, id, ctx).await)
             }
             Method::PUT => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };

@@ -13,10 +13,11 @@ use crate::features::af_cli::attach::{
 };
 use crate::features::af_cli::conflict_inbox::CONFLICT_KIND;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{AF_INBOX_ID_PREFIX, AfAttachReadView, run_db};
+use crate::routes_batch1::{AfAttachReadView, run_db};
+
+pub use crate::af_inbox_id::{AF_INBOX_FRAME_DB_LIMIT, is_af_inbox_id};
 
 pub const AF_INBOX_READ_ONLY_CODE: &str = "af_inbox_read_only";
-pub const AF_INBOX_FRAME_DB_LIMIT: usize = 500;
 
 struct AfInboxVersion {
     server_id: String,
@@ -55,10 +56,6 @@ pub fn versioned_af_inbox_with_dir(
     AF_INBOX_VERSION
         .get_or_init(AfInboxVersion::new)
         .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor, pr_notices))
-}
-
-pub fn is_af_inbox_id(id: &str) -> bool {
-    id.starts_with(AF_INBOX_ID_PREFIX)
 }
 
 pub fn split_af_inbox_ids(ids: Vec<String>) -> (Vec<String>, Vec<String>) {

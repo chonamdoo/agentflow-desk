@@ -229,6 +229,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             };
             let _provider_turn_guard = self
                 .state
+                .env
                 .provider_update
                 .try_acquire_turn_guard(checker.provider)
                 .map_err(|_| {
@@ -498,14 +499,7 @@ pub(crate) fn genui_block_project_id(block: &Value) -> Option<String> {
     .find_map(|p| non_empty(block.pointer(p)))
 }
 
-pub(crate) fn registered_repo_root(db: &DeskDb, project_id: Option<&str>) -> Option<PathBuf> {
-    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
-    db.list_projects(false)
-        .ok()?
-        .into_iter()
-        .find(|p| p.id == pid)
-        .map(|p| PathBuf::from(p.path))
-}
+pub(crate) use crate::registered_repo::registered_repo_root;
 
 fn bot_configured_provider(db: &DeskDb, bot_id: &str) -> Option<SupportedProvider> {
     let pref = db

@@ -9,7 +9,7 @@ use std::time::Duration;
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{
     DbError, KNOWN_PROVIDER_IDS, RateLimitWindowRecord, is_known_provider_id, is_provider_disabled,
-    is_setup_completed, normalize_provider_id, read_disabled_providers, read_settings_json,
+    is_setup_completed, read_disabled_providers, read_settings_json,
 };
 use af_redact::redact_sensitive_text;
 use bytes::Bytes;
@@ -24,6 +24,12 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use url::Url;
 
+use crate::account_selection::{
+    PROBE_CACHE_LOCK, normalize_account_provider_kind, write_private_json_file,
+};
+pub(crate) use crate::account_selection::{
+    persist_probe_entry, select_active_account_for_provider,
+};
 use crate::agy_account::{
     AgyDir, is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir,
     valid_isolated_agy_profile,
@@ -2942,7 +2948,6 @@ pub(crate) fn detect_current_host_kind() -> &'static str {
 }
 
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct AccountStatusContext {
     secrets_map: BTreeMap<String, String>,
@@ -3049,29 +3054,6 @@ async fn build_account_status_context(
         window_meta,
         usage_snapshots,
         account_generations,
-    }
-}
-
-pub(crate) fn persist_probe_entry(
-    data_dir: &Path,
-    account_id: &str,
-    snapshot: &AccountProbeSnapshot,
-) {
-    let _guard = PROBE_CACHE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_probes_map(data_dir);
-    if let Some(existing) = map.get(account_id)
-        && let (Some(existing_gen), Some(incoming_gen)) =
-            (existing.auth_generation, snapshot.auth_generation)
-        && incoming_gen < existing_gen
-    {
-        return;
-    }
-    map.insert(account_id.to_string(), snapshot.clone());
-    if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
-        let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
     }
 }
 
@@ -4522,46 +4504,6 @@ fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvid
     })
 }
 
-fn normalize_account_provider_kind(raw: &str) -> &str {
-    match SupportedProvider::from_id(raw) {
-        Ok(provider) => provider.id(),
-        Err(_) => normalize_provider_id(raw),
-    }
-}
-
-fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
-    account.get("enabled").and_then(Value::as_bool) == Some(true)
-        && account
-            .get("providerKind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
-}
-
-pub(crate) fn select_active_account_for_provider(
-    accounts: &[Value],
-    provider: &str,
-    requested_account_id: Option<&str>,
-) -> Option<Value> {
-    let norm_provider = normalize_account_provider_kind(provider);
-    if let Some(req_id) = requested_account_id {
-        if SupportedProvider::from_id(norm_provider)
-            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
-        {
-            return None;
-        }
-        if let Some(exact) = accounts.iter().find(|a| {
-            a.get("id").and_then(Value::as_str) == Some(req_id)
-                && account_matches_enabled_provider(a, norm_provider)
-        }) {
-            return Some(exact.clone());
-        }
-    }
-    accounts
-        .iter()
-        .find(|a| account_matches_enabled_provider(a, norm_provider))
-        .cloned()
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ProfileDirError {
     Invalid(String),
@@ -5488,38 +5430,6 @@ fn remove_secret_entry(ctx: &Batch2Context<'_>, key: &str) -> Result<(), ()> {
 fn write_secrets_map(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ()> {
     let encoded = serde_json::to_vec_pretty(map).map_err(|_| ())?;
     write_private_json_file(data_dir, "secrets.json", &encoded)
-}
-
-fn write_private_json_file(data_dir: &Path, file_name: &str, encoded: &[u8]) -> Result<(), ()> {
-    fs::create_dir_all(data_dir).map_err(|_| ())?;
-    let file = data_dir.join(file_name);
-    let tmp = file.with_extension(format!("{}.tmp", new_uuid()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = opts.open(&tmp)?;
-        f.write_all(encoded)?;
-        f.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        drop(f);
-        fs::rename(&tmp, &file)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err(());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

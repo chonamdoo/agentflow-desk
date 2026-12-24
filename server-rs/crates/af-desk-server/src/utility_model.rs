@@ -480,7 +480,7 @@ pub(crate) fn make_utility_executor(
     data_dir: PathBuf,
 ) -> Arc<dyn UtilityModelExecutor> {
     #[cfg(any(test, feature = "test-support"))]
-    if let Ok(guard) = state.test_utility_executor.lock()
+    if let Ok(guard) = state.session.test_utility_executor.lock()
         && let Some(exec) = guard.as_ref()
     {
         return Arc::clone(exec);
@@ -538,6 +538,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let resolved_model =
                 crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
             let _turn_guard = state
+                .env
                 .provider_update
                 .try_acquire_turn_guard(provider)
                 .map_err(|_| {

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,30 +37,27 @@ use crate::features::af_cli::attach_plan::{
     BoardCard, BoardProject, BoardRun, BoardSnapshot, parse_all_board_snapshot,
 };
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, ScopeExecRole, WorkerAutonomyPreset, apply_af_start_worker_pin,
-    build_af_op_argv, desk_host_id, invoke_af_with_options, is_canonical_uuid,
-    resolve_af_executable_with_default_xdg, resolve_af_project_cwd,
-    resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
-    with_exec_args, with_host_arg, worker_pin_from_start_body,
+    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, apply_af_start_worker_pin, build_af_op_argv,
+    desk_host_id, invoke_af_with_options, is_canonical_uuid, resolve_af_project_cwd,
+    resolve_project_autonomy_for_af_start, start_provider_from_argv, with_exec_args, with_host_arg,
+    worker_pin_from_start_body,
 };
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
-use crate::providers::drivers::ProviderCli;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
-use crate::readonly_brief_mcp::{
-    BoxBackendFuture, MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget,
-};
+use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch3::sessions_inbox_orch::deliver_user_message_to_session;
 use crate::swarm_scope_core::{
     CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
 };
+use crate::turn_wake::GLOBAL_ROLE_PROJECT;
+pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
-const GLOBAL_ROLE_PROJECT: &str = "global";
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
@@ -2837,129 +2833,7 @@ pub async fn start_pm_turn_mcp(
     Some(PmTurnMcp { handle })
 }
 
-/// Per-turn PM role additions shared by every launch path of one turn: the `afdesk_pm` attachment, the shared read budget, and the Linux role scope.
-#[derive(Debug, Clone, Default)]
-pub struct RoleTurnExtras {
-    pub pm_swarm: Option<PmSwarmMcpAttachment>,
-    pub read_budget: Option<SharedReadBudget>,
-    pub role_scope: Option<RoleScopeExec>,
-}
-
-impl RoleTurnExtras {
-    /// Returns the `afdesk_ro` budget that consumes the same per-turn read budget as `afdesk_pm`.
-    pub fn read_only_budget(&self) -> Option<TurnReadOnlyCallBudget> {
-        self.read_budget.clone().map(|shared| {
-            TurnReadOnlyCallBudget::with_shared_reads(MAX_READONLY_CALLS_PER_TURN, shared)
-        })
-    }
-
-    /// Returns the CLI and transport to spawn, wrapped by the role scope when available.
-    pub fn exec_target<'a>(
-        &self,
-        cli: &'a ProviderCli,
-        transport: &'a TurnTransport,
-    ) -> (Cow<'a, ProviderCli>, Cow<'a, TurnTransport>) {
-        match self
-            .role_scope
-            .as_ref()
-            .and_then(|scope| scope.wrap(cli, transport))
-        {
-            Some((wrapped_cli, wrapped_transport)) => {
-                (Cow::Owned(wrapped_cli), Cow::Owned(wrapped_transport))
-            }
-            None => (Cow::Borrowed(cli), Cow::Borrowed(transport)),
-        }
-    }
-}
-
-/// Linux scope wrapper that runs a PM or Orchestrator provider process under `af scope exec --role`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleScopeExec {
-    af_bin: PathBuf,
-    provider_bin: PathBuf,
-    role: ScopeExecRole,
-    project: String,
-}
-
-/// Builds the `af` arguments that run `provider_bin args…` under a role scope; `None` off Linux or for unsafe inputs.
-pub fn role_scope_exec_args(
-    linux: bool,
-    role: ScopeExecRole,
-    project: &str,
-    provider_bin: &Path,
-    args: &[String],
-) -> Option<Vec<String>> {
-    if !linux {
-        return None;
-    }
-    let mut argv = vec![provider_bin.display().to_string()];
-    argv.extend(args.iter().cloned());
-    role_scope_exec_argv(role, project, None, &argv)
-}
-
-impl RoleScopeExec {
-    /// Returns the wrapper for a PM or Orchestrator session when running on Linux with a resolvable `af` binary.
-    pub fn for_session(
-        linux: bool,
-        home_dir: &Path,
-        role: &str,
-        project_id: Option<&str>,
-        provider_bin: &Path,
-    ) -> Option<Self> {
-        if !linux {
-            return None;
-        }
-        let (role, project) = match role.trim().to_ascii_lowercase().as_str() {
-            "pm" => (ScopeExecRole::Pm, project_id?.trim().to_string()),
-            "orchestrator" => (ScopeExecRole::Orchestrator, GLOBAL_ROLE_PROJECT.to_string()),
-            _ => return None,
-        };
-        let af_bin = resolve_af_executable_with_default_xdg(home_dir, None).ok()?;
-        Some(Self {
-            af_bin,
-            provider_bin: provider_bin.to_path_buf(),
-            role,
-            project,
-        })
-    }
-
-    /// Rewrites a one-shot transport so the provider runs under `af scope exec`; ACP transports are left untouched.
-    pub fn wrap(
-        &self,
-        cli: &ProviderCli,
-        transport: &TurnTransport,
-    ) -> Option<(ProviderCli, TurnTransport)> {
-        let TurnTransport::OneShotCli {
-            spawn,
-            dialect,
-            startup_timeout,
-            interactive_control,
-        } = transport
-        else {
-            return None;
-        };
-        let args = role_scope_exec_args(
-            true,
-            self.role,
-            &self.project,
-            &self.provider_bin,
-            &spawn.args,
-        )?;
-        let mut wrapped_cli = cli.clone();
-        wrapped_cli.binary = self.af_bin.clone();
-        let mut wrapped_spawn = spawn.clone();
-        wrapped_spawn.args = args;
-        Some((
-            wrapped_cli,
-            TurnTransport::OneShotCli {
-                spawn: wrapped_spawn,
-                dialect: *dialect,
-                startup_timeout: *startup_timeout,
-                interactive_control: interactive_control.clone(),
-            },
-        ))
-    }
-}
+pub use crate::role_turn_types::RoleTurnExtras;
 
 #[cfg(test)]
 mod tests {
@@ -2970,6 +2844,7 @@ mod tests {
     use super::super::wake_coalesce::WakeCoalesceConfig;
     use super::*;
     use crate::features::af_cli::attach_plan::BoardProject;
+    use crate::features::af_cli::cli::ScopeExecRole;
 
     fn project(id: &str, card_key: &str, run: &str) -> BoardProject {
         BoardProject {

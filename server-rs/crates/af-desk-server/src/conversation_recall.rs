@@ -21,31 +21,7 @@ use crate::capability::{
 use crate::routes_batch1::{Batch1Context, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-#[derive(Debug, Clone)]
-pub struct RecallError {
-    pub status: StatusCode,
-    pub code: &'static str,
-    pub message: String,
-    pub capability: Option<(Capability, Reason)>,
-}
-
-impl RecallError {
-    pub fn capability(capability: Capability, reason: Reason) -> Self {
-        Self {
-            status: crate::capability::reason_status(reason),
-            code: CAPABILITY_UNAVAILABLE_CODE,
-            message: "This feature is turned off.".to_string(),
-            capability: Some((capability, reason)),
-        }
-    }
-
-    pub fn into_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
-        if let Some((capability, reason)) = self.capability {
-            return unavailable_response(capability, reason, csp_host, skip_csp);
-        }
-        json_error_opts(self.status, self.code, &self.message, csp_host, skip_csp)
-    }
-}
+pub use crate::recall_scope::RecallError;
 
 #[derive(Debug, Clone)]
 pub struct PendingRecallAllowAudit {

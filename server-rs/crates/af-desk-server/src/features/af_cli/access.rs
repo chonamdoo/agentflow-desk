@@ -9,9 +9,10 @@ use serde_json::Value;
 use af_desk_db::ProjectionReader;
 
 use crate::approved_recall::RecallProjectScope;
+use crate::http_primitives::parse_json_body_or_empty_obj_opts;
 use crate::oncall_repro::is_owner_approval_actor;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, SCOPE_MOBILE_STANDARD, parse_json_body_or_empty_obj};
+use crate::routes_batch2::{Batch2Context, SCOPE_MOBILE_STANDARD};
 use crate::routes_wave0::json_error_opts;
 
 use super::cli::{non_empty_body_str, resolve_af_project_cwd};
@@ -130,7 +131,7 @@ async fn check(method: &Method, route: &str, ctx: &Batch2Context<'_>) -> Result<
             ctx,
         )
     })?;
-    let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
+    let body = parse_json_body_or_empty_obj_opts(ctx.body, ctx.csp_host, ctx.skip_csp)?;
     check_phone(access, route, &body, ctx).await?;
     let is_op = *method == Method::POST && !route.contains('/');
     if is_op && body.get("argv").is_some() {

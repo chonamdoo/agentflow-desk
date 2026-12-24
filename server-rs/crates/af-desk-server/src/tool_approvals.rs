@@ -21,16 +21,21 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::db_error_response_opts;
 use crate::providers::SupportedProvider;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
+pub use crate::turn_control_wire::{
+    CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
+    LiveToolApprovalInput, ToolApprovalVerdict, build_claude_control_response,
+    parse_claude_can_use_tool_request,
+};
 
 pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 120_000;
 pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
 pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 600_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
-pub const CLAUDE_ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
@@ -41,22 +46,6 @@ const MAX_USER_QUESTION_OPTION_LABEL_LEN: usize = 256;
 const MAX_USER_QUESTION_OPTION_DESC_LEN: usize = 1_024;
 const MAX_USER_QUESTION_TITLE_CHARS: usize = 120;
 const MAX_USER_QUESTION_BODY_CHARS: usize = 512;
-
-pub const CLAUDE_SUPERVISED_ASK_TOOLS: &[&str] = &[
-    "Bash",
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "WebFetch",
-    "WebSearch",
-    "Read",
-    "Glob",
-    "Grep",
-    "Task",
-    "Agent",
-    "mcp__*",
-];
 
 const HARD_DENY_SENSITIVE_PATTERNS: &[&str] = &[
     "/.ssh/",
@@ -134,21 +123,6 @@ const CRITICAL_COMMAND_PATTERNS: &[&str] = &[
     "shutdown",
     "reboot",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolApprovalVerdict {
-    Allow,
-    Deny { message: String },
-    DeniedByUser { message: String },
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeCanUseToolRequest {
-    pub request_id: String,
-    pub tool_name: String,
-    pub tool_input: Value,
-}
 
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,13 +319,6 @@ pub async fn resolve_public_project_id(
     .await
     .ok()
     .flatten()
-}
-
-pub struct LiveToolApprovalInput<'a> {
-    pub request_id: &'a str,
-    pub tool_name: &'a str,
-    pub acp_kind: Option<&'a str>,
-    pub tool_input: &'a Value,
 }
 
 impl TurnToolApprovalContext {
@@ -1177,67 +1144,6 @@ pub fn classify_tool_risk(
     }
 }
 
-pub fn parse_claude_can_use_tool_request(val: &Value) -> Option<ClaudeCanUseToolRequest> {
-    if val.get("type").and_then(Value::as_str) != Some("control_request") {
-        return None;
-    }
-    let request_id = val
-        .get("request_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let request = val.get("request")?;
-    if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-        return None;
-    }
-    let tool_name = request
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let tool_input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-    Some(ClaudeCanUseToolRequest {
-        request_id,
-        tool_name,
-        tool_input,
-    })
-}
-
-pub fn build_claude_control_response(
-    request_id: &str,
-    tool_input: &Value,
-    verdict: &ToolApprovalVerdict,
-) -> String {
-    let inner = match verdict {
-        ToolApprovalVerdict::Allow => json!({
-            "behavior": "allow",
-            "updatedInput": tool_input,
-        }),
-        ToolApprovalVerdict::Deny { message } | ToolApprovalVerdict::DeniedByUser { message } => {
-            json!({
-                "behavior": "deny",
-                "message": message,
-            })
-        }
-        ToolApprovalVerdict::Cancelled => json!({
-            "behavior": "deny",
-            "message": "Turn cancelled",
-            "interrupt": true,
-        }),
-    };
-    json!({
-        "type": "control_response",
-        "response": {
-            "subtype": "success",
-            "request_id": request_id,
-            "response": inner,
-        }
-    })
-    .to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidatedAskUserQuestionOption {
     id: String,
@@ -1621,7 +1527,6 @@ pub async fn handle_route(
     trimmed: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let b1 = ctx.as_batch1();
     if *method == Method::GET && trimmed == "/tool-approvals" {
         let scope = crate::mobile_project_guard::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
@@ -1638,7 +1543,7 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let broker = Arc::clone(&ctx.state.tool_approvals);
+        let broker = Arc::clone(&ctx.state.session.tool_approvals);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
@@ -1656,7 +1561,7 @@ pub async fn handle_route(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
         });
     }
 
@@ -1695,7 +1600,7 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let broker = Arc::clone(&ctx.state.tool_approvals);
+            let broker = Arc::clone(&ctx.state.session.tool_approvals);
             let res = run_db(ctx.db, move |d| {
                 list_approvals(
                     d,
@@ -1713,7 +1618,7 @@ pub async fn handle_route(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
             });
         }
         if *method == Method::POST
@@ -1743,7 +1648,6 @@ async fn handle_decision(
     approval_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
@@ -1797,7 +1701,7 @@ async fn handle_decision(
                 &format!("Tool approval {approval_id} not found"),
             );
         }
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
     if let Some(sid) = expected_session_id
         && existing.session_id != sid
@@ -1862,11 +1766,12 @@ async fn handle_decision(
     .await
     {
         Ok(updated) => updated,
-        Err(err) => return db_error_response(err, &b1),
+        Err(err) => return db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
     };
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     ctx.state
+        .session
         .tool_approvals
         .notify_decided(&decided.approval_id);
     json_response_opts(

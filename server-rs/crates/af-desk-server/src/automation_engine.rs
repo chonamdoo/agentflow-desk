@@ -96,6 +96,7 @@ fn lock_admission<'a>(
     state: &'a Batch3State,
 ) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
     let guard = state
+        .session
         .automation_admission
         .lock()
         .map_err(|_| DbError::Poisoned)?;
@@ -388,12 +389,7 @@ pub enum ManualRunOutcome {
     },
 }
 
-pub fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub use crate::automation_scope::jstr;
 
 pub fn bad_db(code: &'static str, msg: impl Into<String>) -> DbError {
     DbError::InvalidInput {
@@ -580,14 +576,7 @@ pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
     v
 }
 
-pub(crate) fn target_project_id(target: &Value) -> Option<&str> {
-    target
-        .get("projectId")
-        .or_else(|| target.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub(crate) use crate::automation_scope::target_project_id;
 
 fn compute_next_run_iso(
     auto: &AutomationRecord,
@@ -658,14 +647,7 @@ pub(crate) fn resolve_project_schedule_state(
     }
 }
 
-fn is_bot_targeted_automation(target: &Value) -> bool {
-    target
-        .get("botId")
-        .or_else(|| target.get("bot_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-}
+use crate::automation_scope::is_bot_targeted_automation;
 
 fn build_project_state_value(
     auto: &AutomationRecord,
@@ -1502,22 +1484,7 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn resolve_effective_project_id(
-    db: &DeskDb,
-    auto: &AutomationRecord,
-    explicit: Option<&str>,
-) -> Option<String> {
-    explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| jstr(&auto.target, "projectId"))
-        .map(ToString::to_string)
-        .or_else(|| {
-            db.list_projects(false)
-                .ok()
-                .and_then(|l| l.into_iter().next().map(|p| p.id))
-        })
-}
+pub(crate) use crate::automation_scope::resolve_effective_project_id;
 
 fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
     let val = ctx
@@ -1684,7 +1651,7 @@ pub async fn execute_manual_automation_run(
             let wait_host_mode = runtime.state.current_host_mode();
             let wait_db = Arc::clone(&runtime.db);
             let wait_data_dir_for_db = wait_data_dir.clone();
-            let wait_provider_update = Arc::clone(&runtime.state.provider_update);
+            let wait_provider_update = Arc::clone(&runtime.state.env.provider_update);
             let wait_state = Arc::clone(&runtime.state);
             let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
@@ -2025,7 +1992,7 @@ async fn execute_automation_run_inner(
     let promote_run_id = opts.promote_run_id.map(ToString::to_string);
     let override_now_ms = opts.now_ms;
     let actor_grant = opts.actor_grant;
-    let provider_update_exec = Arc::clone(&runtime.state.provider_update);
+    let provider_update_exec = Arc::clone(&runtime.state.env.provider_update);
     let state = Arc::clone(&runtime.state);
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
@@ -3606,9 +3573,7 @@ pub async fn dispatch_automation_event(
         .0
 }
 
-pub(crate) fn runs_in_every_project(target: &Value) -> bool {
-    target_project_id(target).is_none() && !is_bot_targeted_automation(target)
-}
+pub(crate) use crate::automation_scope::runs_in_every_project;
 
 pub(crate) fn automation_run_project(
     db: &DeskDb,

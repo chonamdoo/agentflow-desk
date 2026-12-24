@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -25,6 +25,8 @@ use crate::artifact_security::{
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::is_forbidden_ip;
+pub use crate::http_primitives::validate_ssrf_remote_image_url;
 use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
@@ -4148,81 +4150,6 @@ async fn qa_lease_error_response(
         b1.csp_host,
         b1.skip_csp,
     )
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-                || v4.octets()[0] == 0
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
-                || v4.octets()[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0x64 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0))
-                || (segs[0] == 0x64 && segs[1] == 0xff9b && segs[2] == 1)
-                || segs[0] == 0x2002
-        }
-    }
-}
-
-pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Only http and https URLs are allowed".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Credentials in image URL are not allowed".to_string());
-    }
-    let Some(host) = parsed.host() else {
-        return Err("URL missing host".to_string());
-    };
-    match host {
-        Host::Ipv4(v4) => {
-            if is_forbidden_ip(IpAddr::V4(v4)) {
-                return Err("Blocked private/loopback IPv4 host".to_string());
-            }
-        }
-        Host::Ipv6(v6) => {
-            if is_forbidden_ip(IpAddr::V6(v6)) {
-                return Err("Blocked private/loopback IPv6 host".to_string());
-            }
-        }
-        Host::Domain(dom) => {
-            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
-                return Err("Blocked local hostname".to_string());
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            if let Ok(addrs) = (dom, port).to_socket_addrs() {
-                for sa in addrs {
-                    if is_forbidden_ip(sa.ip()) {
-                        return Err("Blocked resolved private/loopback IP".to_string());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 struct RemoteImageFailure {

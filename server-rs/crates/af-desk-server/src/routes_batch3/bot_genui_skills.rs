@@ -774,6 +774,7 @@ impl HostTextOnlyModelExecutor {
             crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
         let _provider_turn_guard = self
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard(provider)
             .map_err(|_| crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE)?;

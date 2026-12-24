@@ -23,6 +23,7 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
+use crate::recall_scope::recall_error;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_batch3::Batch3Context;
@@ -40,164 +41,7 @@ const DIRECT_OWNER_BLOCKING_KEYS: &[&str] = &[
     "forkedFrom",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecallProjectScope {
-    Unrestricted,
-    Projects(Vec<String>),
-}
-
-impl RecallProjectScope {
-    pub fn from_allowed(allowed: Option<Vec<String>>) -> Self {
-        match allowed {
-            Some(list) if !list.is_empty() => Self::Projects(list),
-            _ => Self::Unrestricted,
-        }
-    }
-
-    pub(crate) fn nothing() -> Self {
-        Self::Projects(Vec::new())
-    }
-
-    pub(crate) fn is_restricted(&self) -> bool {
-        matches!(self, Self::Projects(_))
-    }
-
-    pub(crate) fn allows(&self, project_id: Option<&str>, aliases: &Registry) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Projects(allowed) => project_id.is_some_and(|raw| {
-                let mut stored = raw.to_string();
-                aliases.storage_id(&mut stored);
-                let mut public = stored.clone();
-                aliases.public_id(&mut public);
-                allowed.iter().any(|candidate| {
-                    let mut candidate_stored = candidate.clone();
-                    aliases.storage_id(&mut candidate_stored);
-                    let mut candidate_public = candidate_stored.clone();
-                    aliases.public_id(&mut candidate_public);
-                    candidate == raw
-                        || candidate == &stored
-                        || candidate == &public
-                        || candidate_stored == stored
-                        || candidate_public == public
-                })
-            }),
-        }
-    }
-
-    pub(crate) fn allows_projectless(&self) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Projects(allowed) => !allowed.is_empty(),
-        }
-    }
-
-    pub(crate) fn allows_or_projectless(
-        &self,
-        project_id: Option<&str>,
-        aliases: &Registry,
-    ) -> bool {
-        match project_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => self.allows(Some(id), aliases),
-            None => self.allows_projectless(),
-        }
-    }
-
-    pub(crate) fn same_project_id(a: &str, b: &str, aliases: &Registry) -> bool {
-        if a == b {
-            return true;
-        }
-        let mut a_stored = a.to_string();
-        aliases.storage_id(&mut a_stored);
-        let mut b_stored = b.to_string();
-        aliases.storage_id(&mut b_stored);
-        a_stored == b_stored
-    }
-
-    pub(crate) fn allows_requested(
-        &self,
-        requested: Option<&str>,
-        project_id: Option<&str>,
-        aliases: &Registry,
-    ) -> bool {
-        if !self.is_restricted() {
-            return requested.is_none_or(|wanted| project_id == Some(wanted));
-        }
-        self.allows_or_projectless(project_id, aliases)
-            && requested.is_none_or(|wanted| {
-                project_id.is_some_and(|id| Self::same_project_id(wanted, id, aliases))
-            })
-    }
-
-    pub(crate) fn allowed_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
-        let mut ids = self.owned_ids(requested, aliases)?;
-        if requested.is_none() && self.allows_projectless() {
-            ids.push(String::new());
-        }
-        Some(ids)
-    }
-
-    pub(crate) fn owned_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
-        let Self::Projects(allowed) = self else {
-            return None;
-        };
-        let visible: Vec<&str> = match requested {
-            Some(id) if self.allows(Some(id), aliases) => vec![id],
-            Some(_) => Vec::new(),
-            None => allowed.iter().map(String::as_str).collect(),
-        };
-        let mut ids = std::collections::BTreeSet::new();
-        for id in visible {
-            let mut stored = id.to_string();
-            aliases.storage_id(&mut stored);
-            let mut public = stored.clone();
-            aliases.public_id(&mut public);
-            ids.extend([id.to_string(), stored, public]);
-        }
-        Some(ids.into_iter().collect())
-    }
-
-    pub(crate) fn aliases_in(&self, db: &DeskDb) -> Result<Registry, DbError> {
-        if self.is_restricted() {
-            Registry::aliases(db)
-        } else {
-            Ok(Registry::default())
-        }
-    }
-
-    pub(crate) fn allowed_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
-        if !self.is_restricted() {
-            return Ok(None);
-        }
-        Ok(self.allowed_ids(None, &Registry::aliases(db)?))
-    }
-
-    pub(crate) fn owned_in(&self, db: &DeskDb) -> Result<Option<Vec<String>>, DbError> {
-        if !self.is_restricted() {
-            return Ok(None);
-        }
-        Ok(self.owned_ids(None, &Registry::aliases(db)?))
-    }
-
-    pub(crate) fn project_filter(
-        self,
-        db: &DeskDb,
-    ) -> Result<impl Fn(&str) -> bool + use<>, DbError> {
-        let aliases = match self {
-            Self::Unrestricted => Registry::default(),
-            Self::Projects(_) => Registry::aliases(db)?,
-        };
-        Ok(move |project_id: &str| self.allows(Some(project_id), &aliases))
-    }
-}
+pub use crate::recall_scope::{RecallProjectScope, RecallScope, recall_scope_unverified};
 
 pub struct ApproveMemoryRequest {
     pub source: QuoteRef,
@@ -236,15 +80,6 @@ pub fn actor_can_use_approved_recall(actor: &str) -> bool {
 
 fn record_audit_best_effort(db: &DeskDb, entry: &RecallAuditEntry) {
     let _ = db.record_recall_audit(entry);
-}
-
-fn recall_error(status: StatusCode, code: &'static str, message: &str) -> RecallError {
-    RecallError {
-        status,
-        code,
-        message: message.to_string(),
-        capability: None,
-    }
 }
 
 fn permission_denied(message: &str) -> RecallError {
@@ -970,22 +805,12 @@ fn scope_from_bearer(
     )))
 }
 
-pub type RecallScope = Result<RecallProjectScope, RecallError>;
-
 pub fn recall_scope_for_bearer(
     actor: &str,
     bearer: Option<&str>,
     verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
 ) -> RecallScope {
     scope_from_bearer(actor, bearer, verify)
-}
-
-pub fn recall_scope_unverified() -> RecallScope {
-    Err(recall_error(
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-        "Missing or invalid token",
-    ))
 }
 
 #[cfg(test)]
@@ -1759,9 +1584,12 @@ mod tests {
         );
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
-        *state.session_auto_retry_delays.lock().expect("delays") =
-            Some(vec![std::time::Duration::from_millis(10)]);
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
+        *state
+            .session
+            .session_auto_retry_delays
+            .lock()
+            .expect("delays") = Some(vec![std::time::Duration::from_millis(10)]);
         crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
             db: std::sync::Arc::clone(&db),
             state,
@@ -1995,7 +1823,7 @@ mod tests {
             .expect("approve")
             .memory;
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
         run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;

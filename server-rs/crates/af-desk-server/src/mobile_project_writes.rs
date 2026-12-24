@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::try_decode_uri_component;
-use crate::automation_engine::runs_in_every_project;
+use crate::automation_scope::runs_in_every_project;
 use crate::features::read_api::registry::Registry;
 use crate::mobile_project_guard::BoundResource;
 use crate::mobile_project_scope::{

@@ -20,10 +20,10 @@ use af_redact::strip_untrusted_control_and_bidi_chars;
 use crate::agy_routing::redact_clean_text;
 use crate::conversation_grounding::{ConversationRefVerifier, ConversationScope};
 use crate::decision_evidence::{
-    EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
+    GENUI_CONTAINER_PATHS, genui_block_kind, non_empty_str_field,
     normalize_genui_block_agent_input, resolve_genui_options_key,
 };
-use crate::decision_grounding::{FileLineGrounder, GroundingSummary, container_at};
+use crate::decision_grounding::{FileLineGrounder, container_at};
 use crate::decision_grounding_scalars::{admit_genui_block, fence_closes};
 
 pub const A2UI_CATALOG_ID: &str = af_protocol::a2ui_express::A2UI_CATALOG_ID;
@@ -696,17 +696,7 @@ fn strip_option_name_controls(block: &mut Value) {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SessionGenuiBlocks {
-    pub entries: Vec<Value>,
-    pub stats: Vec<SessionBlockStats>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SessionBlockStats {
-    pub normalization: EvidenceNormalizationSummary,
-    pub grounding: GroundingSummary,
-}
+pub use crate::session_genui_blocks::{SessionBlockStats, SessionGenuiBlocks};
 
 enum DocumentA2UiBlockKind {
     Express,

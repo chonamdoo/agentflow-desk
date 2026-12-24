@@ -21,9 +21,10 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::FeatureSupport;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::parse_json_body_opts;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
+use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::{
@@ -246,7 +247,7 @@ async fn handle_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 }
 
 async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let body = match parse_json_body(ctx.body, ctx) {
+    let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
     };
@@ -516,7 +517,7 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
 }
 
 async fn handle_set_floor(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let body = match parse_json_body(ctx.body, ctx) {
+    let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
         Ok(v) => v,
         Err(r) => return *r,
     };

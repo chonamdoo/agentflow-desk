@@ -5,9 +5,10 @@ use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use af_desk_db::{
     DbError, DeskDb, NewPmSwarmSlice, PmSwarmSlice, SliceMode, SliceProvenance, SliceState,
@@ -63,8 +64,7 @@ pub const PM_WORKER_DIGEST_SCHEMA_ID: &str = "afdesk.pm-worker-digest/1";
 /// Hard byte ceiling for the `data` object of every bounded `afdesk_pm` read result.
 pub const PM_MCP_OUTPUT_LIMIT_BYTES: usize = 4096;
 
-/// Default per-turn call cap shared by `afdesk_ro` and the `afdesk_pm` read tools.
-pub const MAX_SHARED_READS_PER_TURN: usize = 12;
+pub use crate::role_turn_types::{MAX_SHARED_READS_PER_TURN, SharedReadBudget};
 
 /// Fixed label prefixed to every worker digest so the PM treats it as unverified.
 pub const WORKER_DIGEST_LABEL: &str = "[에이전트 보고(미검증)]";
@@ -78,75 +78,6 @@ const MAX_PROMPT_LEN: usize = 8000;
 const MAX_MESSAGE_LEN: usize = 4000;
 const MAX_ERROR_MESSAGE_LEN: usize = 512;
 pub(super) const INVALID_PARAMS_CODE: &str = "invalid_params";
-
-/// Per-turn read-call counter shared between `afdesk_ro` and `afdesk_pm` read tools.
-#[derive(Clone, Debug)]
-pub struct SharedReadBudget {
-    max: usize,
-    used: Arc<AtomicUsize>,
-    started_at: Instant,
-}
-
-impl SharedReadBudget {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            used: Arc::new(AtomicUsize::new(0)),
-            started_at: Instant::now(),
-        }
-    }
-
-    pub fn default_turn() -> Self {
-        Self::new(MAX_SHARED_READS_PER_TURN)
-    }
-
-    pub fn try_reserve(&self) -> Result<(), (&'static str, &'static str)> {
-        loop {
-            let current = self.used.load(Ordering::Acquire);
-            if current >= self.max {
-                return Err((
-                    "call_cap_reached",
-                    "Read tool call limit reached for this turn.",
-                ));
-            }
-            if self
-                .used
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    pub fn max(&self) -> usize {
-        self.max
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.used())
-    }
-
-    pub fn elapsed_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
-    }
-
-    pub fn budget_meta(&self) -> Value {
-        let used = self.used();
-        json!({
-            "com.agentflow.desk/budget": {
-                "sharedReadsUsed": used,
-                "sharedReadsRemaining": self.max.saturating_sub(used),
-                "sharedReadLimit": self.max,
-                "elapsedSecs": self.elapsed_secs(),
-            }
-        })
-    }
-}
 
 fn with_budget_meta(mut result: Value, meta: Value) -> Value {
     if let Some(obj) = result.as_object_mut() {

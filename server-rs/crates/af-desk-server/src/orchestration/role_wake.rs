@@ -9,62 +9,7 @@ use crate::routes_batch1::run_db;
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
 
-/// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnWake {
-    pub grant: WakeGrant,
-    pub user_turn_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RoleTarget {
-    Orchestrator,
-    Pm(String),
-}
-
-impl RoleTarget {
-    pub fn role(&self) -> &'static str {
-        match self {
-            Self::Orchestrator => "orchestrator",
-            Self::Pm(_) => "pm",
-        }
-    }
-
-    pub fn project_id(&self) -> Option<&str> {
-        match self {
-            Self::Orchestrator => None,
-            Self::Pm(project_id) => Some(project_id),
-        }
-    }
-
-    pub fn from_session(role: &str, project_id: Option<&str>) -> Option<Self> {
-        match role.trim().to_ascii_lowercase().as_str() {
-            "orchestrator" => Some(Self::Orchestrator),
-            "pm" => project_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| Self::Pm(id.to_string())),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeProvenance {
-    User,
-    TransitionNotice,
-    Relay,
-}
-
-impl WakeProvenance {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::TransitionNotice => "transition_notice",
-            Self::Relay => "relay",
-        }
-    }
-}
+pub use crate::turn_wake::{RoleTarget, TurnWake, WakeGrant, WakeProvenance};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeOrigin<'a> {
@@ -76,70 +21,6 @@ pub enum WakeOrigin<'a> {
     SharedTurn {
         binding_id: &'a str,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WakeGrant {
-    home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
-    target: RoleTarget,
-    provenance: WakeProvenance,
-    estop_epoch: i64,
-    binding_id: Option<String>,
-    pending_consume: Option<String>,
-    turn_index: i64,
-    may_start_sessions: bool,
-}
-
-impl WakeGrant {
-    pub fn target(&self) -> &RoleTarget {
-        &self.target
-    }
-
-    pub fn provenance(&self) -> WakeProvenance {
-        self.provenance
-    }
-
-    pub fn estop_epoch(&self) -> i64 {
-        self.estop_epoch
-    }
-
-    pub fn binding_id(&self) -> Option<&str> {
-        self.binding_id.as_deref()
-    }
-
-    pub fn turn_index(&self) -> i64 {
-        self.turn_index
-    }
-
-    pub fn may_start_sessions(&self) -> bool {
-        self.may_start_sessions
-    }
-
-    pub fn user_turn_id<'a>(&'a self, local_turn: &'a str) -> &'a str {
-        self.home_relay
-            .as_ref()
-            .map_or(local_turn, |relay| &relay.home_turn)
-    }
-
-    pub fn turn_guard(&self) -> RoleTurnGuard {
-        RoleTurnGuard {
-            home_relay: self.home_relay.clone(),
-            estop_epoch: self.estop_epoch,
-            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({
-            "role": self.target.role(),
-            "projectId": self.target.project_id(),
-            "provenance": self.provenance.as_str(),
-            "estopEpoch": self.estop_epoch,
-            "bindingId": self.binding_id,
-            "turnIndex": self.turn_index,
-            "mayStartSessions": self.may_start_sessions,
-        })
-    }
 }
 
 fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Result<i64, DbError> {
