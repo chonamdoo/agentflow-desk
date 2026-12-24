@@ -2984,15 +2984,25 @@ pub(crate) mod tests {
                 descriptor.models.visual_decision
             );
 
-            for model in ["opus", "sonnet", "claude-opus-4-6", "gpt-5.4", "never-seen"] {
-                let window = crate::account_failover::model_window_id_for(provider.id(), model);
-                let scope = window.and_then(|id| descriptor.limit_scope.model_scope(id));
-                assert_eq!(
-                    window.is_some(),
-                    scope.is_some_and(|scope| model.contains(scope)),
-                    "{} {model}",
-                    provider.id()
-                );
+            for model in [
+                "opus",
+                "sonnet",
+                "claude-haiku-5-5",
+                "gpt-5.4",
+                "never-seen",
+            ] {
+                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
+                    let scope = window
+                        .strip_prefix("model:")
+                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
+                        .or_else(|| descriptor.limit_scope.model_scope(window));
+                    assert_eq!(
+                        af_protocol::providers::window_covers_model(provider.id(), window, model),
+                        scope.is_some_and(|scope| model.contains(scope)),
+                        "{} {window} {model}",
+                        provider.id()
+                    );
+                }
                 assert_eq!(
                     af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
                     af_protocol::providers::model_traits(model).context_window,
@@ -3002,7 +3012,10 @@ pub(crate) mod tests {
             }
             for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
                 if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(window));
+                    assert!(!crate::account_failover::is_account_wide_window_id(
+                        provider.id(),
+                        window
+                    ));
                 }
             }
             for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
