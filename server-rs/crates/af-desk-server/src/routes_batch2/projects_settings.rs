@@ -201,13 +201,17 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
             for id in &mut ids {
                 registry.storage_id(id);
             }
+            ids.retain(|id| scope.allows(Some(id), &registry));
             db.reorder_projects(&ids)?;
-            Ok(Registry::load(db, false)?.projects)
+            let mut projects = Registry::load(db, false)?.projects;
+            projects.retain(|project| scope.allows(Some(&project.id), &registry));
+            Ok(projects)
         })
         .await;
         return Some(match res {
@@ -591,7 +595,20 @@ pub async fn handle(
         let personal_state = std::sync::Arc::clone(ctx.state);
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
+        let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+        let write_scope = scope.clone();
         let res = run_db(ctx.db, move |db| {
+            let mut body = body;
+            let aliases = write_scope.aliases_in(db)?;
+            crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
+            if let Some(usage) = body.get_mut("usage") {
+                crate::mobile_project_scope::keep_hidden_budgets(
+                    &aliases,
+                    &write_scope,
+                    &af_desk_db::read_settings_json(&data_dir_for_write)["usage"],
+                    usage,
+                );
+            }
             crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
@@ -602,7 +619,7 @@ pub async fn handle(
         })
         .await;
         return Some(match res {
-            Ok(settings) => {
+            Ok(mut settings) => {
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
@@ -612,6 +629,17 @@ pub async fn handle(
                     srv.lsp_manager
                         .on_settings_patched(lsp_patch.as_ref())
                         .await;
+                }
+                if scope.is_restricted() {
+                    let aliases = match run_db(ctx.db, Registry::aliases).await {
+                        Ok(aliases) => aliases,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    crate::mobile_project_scope::filter_settings_value(
+                        &aliases,
+                        &scope,
+                        &mut settings,
+                    );
                 }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
@@ -796,16 +824,11 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                 Err(err) => return db_error_response(err, &b1),
             };
             (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
-        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
-            let root_enum = match provider {
-                SupportedProvider::Claude => ConfigWriteRoot::Claude,
-                SupportedProvider::Codex => ConfigWriteRoot::Codex,
-                SupportedProvider::Agy => ConfigWriteRoot::Agy,
-            };
+        } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,
-                root_enum,
+                cr.write_root,
             )
         } else {
             return json_error_opts(

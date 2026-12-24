@@ -256,6 +256,16 @@ impl Drop for Env {
 }
 
 async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    http_as(port, TOKEN, method, path, body).await
+}
+
+async fn http_as(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -272,7 +282,7 @@ async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (St
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Full::new(bytes::Bytes::from(bytes)))
         .expect("request");
@@ -285,6 +295,27 @@ async fn http(port: u16, method: Method, path: &str, body: Option<Value>) -> (St
         .expect("body")
         .to_bytes();
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn pair_phone(port: u16, projects: Value) -> String {
+    let scope = "mobile:standard";
+    let request = json!({"scope": scope, "allowLoopback": true, "projectIds": projects});
+    let (code, issued) = http(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(request),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{issued}");
+    let exchange = json!({"code": issued["code"], "deviceName": "phone", "scope": scope});
+    let path = "/api/auth/pair/exchange";
+    let (code, exchanged) = http_as(port, "", Method::POST, path, Some(exchange)).await;
+    assert_eq!(code, StatusCode::OK, "{exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("session token")
+        .to_string()
 }
 
 async fn wait_for_status(port: u16, mut done: impl FnMut(&Value) -> bool) -> Value {
@@ -548,5 +579,71 @@ async fn proposals_name_bots_with_an_older_owner_pin_and_never_touch_the_pins() 
         "proposals never change a bot pin"
     );
     assert!(!env.calls_log().contains("pin"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
+    let env = Env::new("proposals-scope");
+    env.publish("alpha", "1.0.0", "a");
+    env.publish("alpha", "1.1.0", "a2");
+    env.activate("alpha@1.1.0", 0);
+    env.write_config();
+    let server = env.start().await;
+    let port = server.port();
+    wait_for_status(port, |body| body["state"] == "ok").await;
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open(&env.home.join("agentflow.db"), Some(&migrations)).expect("open db");
+    for id in ["proj-a", "proj-b"] {
+        let dir = env.root.join(id);
+        fs::create_dir_all(&dir).expect("project dir");
+        db.create_project(&json!({"id": id, "name": id, "path": s(&dir)}))
+            .expect("create project");
+    }
+    let ids = ["bot-of-a", "bot-of-b", "bot-of-none"];
+    for (bot_id, project) in ids.into_iter().zip([Some("proj-a"), Some("proj-b"), None]) {
+        db.create_bot_with_actor(
+            &json!({"botId": bot_id, "slug": bot_id, "displayName": bot_id, "projectId": project}),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_skill_catalog \
+                 (bot_id, skill_id, git_commit, tree_sha256, name, description, manifest_json, instructions_bytes, version, origin, pinned_by, pinned_at) \
+                 VALUES (?1, 'alpha', ?2, ?3, 'alpha', 'd', '{}', 10, '1.0.0', 'owner', 'owner', 1)",
+                params![bot_id, "0".repeat(40), "0".repeat(64)],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                 VALUES (?1, 'alpha', ?2, ?3, 'owner', 1)",
+                params![bot_id, "0".repeat(40), "0".repeat(64)],
+            )?;
+            Ok(())
+        })
+        .expect("seed bot");
+    }
+
+    let open = pair_phone(port, json!([])).await;
+    let limited = pair_phone(port, json!(["proj-a"])).await;
+    for (token, expected) in [
+        (TOKEN, vec![ids[0], ids[1], ids[2]]),
+        (open.as_str(), vec![ids[0], ids[1], ids[2]]),
+        (limited.as_str(), vec![ids[0], ids[2]]),
+    ] {
+        let (code, body) =
+            http_as(port, token, Method::GET, "/api/skills/sync/proposals", None).await;
+        assert_eq!(code, StatusCode::OK, "{token}: {body}");
+        let mut seen: Vec<&str> = body["proposals"]
+            .as_array()
+            .expect("proposals")
+            .iter()
+            .filter_map(|row| row["botId"].as_str())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, expected, "{token}");
+        let (code, _) = http_as(port, token, Method::GET, "/api/skills/sync/status", None).await;
+        assert_eq!(code, StatusCode::OK, "{token}");
+    }
     server.shutdown().await;
 }
