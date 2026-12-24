@@ -633,17 +633,14 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.offToast": "네트워크 접근이 꺼졌습니다",
   "settings.network.changeError": "네트워크 접근을 변경하지 못했습니다",
   "settings.network.signOutError": "로그아웃하지 못했습니다",
-  "settings.network.unavailable":
-    "이 AgentFlow 서버는 아직 네트워크 접근을 지원하지 않습니다. Tailscale 모바일 페어링을 활성화하려면 AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 옵션으로 시작하세요.",
+  "settings.network.unavailable": "이 Nara 서버는 아직 네트워크 접근을 지원하지 않아요.",
   "settings.network.kindLocal": "이 컴퓨터",
   "settings.network.kindLan": "로컬 네트워크",
   "settings.network.kindVpn": "VPN",
   "settings.network.tsTitle": "Tailscale 모바일 페어링",
-  "settings.network.tsRemoteDesc":
-    "개인 Tailscale HTTPS 인그레스를 통해 Nara를 페어링합니다.",
+  "settings.network.tsRemoteDesc": "개인 Tailscale HTTPS 인그레스를 통해 Nara를 페어링합니다.",
   "settings.network.tsRemoteBody": "호스트 컴퓨터에서 로컬로 Tailscale 페어링을 관리하세요.",
-  "settings.network.tsDisabledBody":
-    "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다. 활성화하려면 AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 옵션으로 시작하세요.",
+  "settings.network.tsDisabledBody": "이 서버에서는 Tailscale 모바일 페어링이 꺼져 있어요.",
   "settings.network.tsDesc":
     "일회용 QR 코드를 사용해 Tailscale Serve HTTPS로 Nara 앱을 페어링합니다.",
   "settings.network.tsIngress": "Tailscale 모바일 인그레스",

@@ -2,6 +2,7 @@ import { messageFrom, type UserInput } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UserMessage } from "@/components/thread/messages";
+import { APP_SENDER } from "@/lib/app-sender";
 import { renderWithClient } from "./utils";
 
 const body = ["Please **rebase** first, then:", "", "1. Run `pnpm test`", "2. Open the PR"].join(
@@ -85,7 +86,7 @@ describe("messages from a PM, the orchestrator, the factory, an automation or Co
     const senders = [
       ["factory", "Message from the factory", "Factory"],
       ["automation", "Message from an automation", "Automation"],
-      ["codeden", "Message from AgentFlow", "AgentFlow"],
+      [APP_SENDER, "Message from Nara", "Nara"],
     ] as const;
     for (const [from, name, label] of senders) {
       const { unmount } = render({ text: body, attachments: [], from });

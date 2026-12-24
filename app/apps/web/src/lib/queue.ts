@@ -5,6 +5,8 @@ import { toast } from "sonner";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { usePrRequestsStore } from "@/stores/pr-requests";
 import { useClient } from "./api";
+import { APP_SENDER } from "./app-sender";
+import { APP_TITLE } from "./attention/title";
 import { isOpenPrPrompt } from "./pull-request";
 import { onLiveEvent } from "./realtime";
 
@@ -35,7 +37,7 @@ const SENDERS: Record<QueueSender, string | null> = {
   pm: "From the PM",
   factory: "From the factory",
   automation: "From an automation",
-  codeden: "From AgentFlow",
+  [APP_SENDER]: `From ${APP_TITLE}`,
 };
 
 /** Who queued a message, for its label; `null` for the user's own messages. */

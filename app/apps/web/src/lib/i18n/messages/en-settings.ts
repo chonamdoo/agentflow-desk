@@ -645,17 +645,14 @@ export const enSettings = {
   "settings.network.offToast": "Network access is off",
   "settings.network.changeError": "Network access not changed",
   "settings.network.signOutError": "Not signed out",
-  "settings.network.unavailable":
-    "This AgentFlow server doesn't offer network access yet. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable Tailscale mobile pairing.",
+  "settings.network.unavailable": "This Nara server doesn't offer network access yet.",
   "settings.network.kindLocal": "This computer",
   "settings.network.kindLan": "Local network",
   "settings.network.kindVpn": "VPN",
   "settings.network.tsTitle": "Tailscale mobile pairing",
-  "settings.network.tsRemoteDesc":
-    "Pair Nara over your private Tailscale HTTPS ingress.",
+  "settings.network.tsRemoteDesc": "Pair Nara over your private Tailscale HTTPS ingress.",
   "settings.network.tsRemoteBody": "Manage Tailscale pairing locally on the host machine.",
-  "settings.network.tsDisabledBody":
-    "Tailscale mobile pairing is disabled on this server. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable it.",
+  "settings.network.tsDisabledBody": "Tailscale mobile pairing is turned off on this server.",
   "settings.network.tsDesc":
     "Pair the Nara app over Tailscale Serve HTTPS using a one-time QR code.",
   "settings.network.tsIngress": "Tailscale mobile ingress",
