@@ -321,5 +321,8 @@ export const enShell = {
   "approval.cancelled": "Cancelled",
   "approval.decidedBy": "by {actor}",
   "approval.sendFailed": "Couldn't send the decision",
+  "diff.restoreFileTitle": "Restore this file?",
+  "diff.restoreFileRemovesAdded": "This file is new, so restoring deletes it.",
+  "diff.restoreFileConfirm": "Restore",
   "transcript.latest": "Latest",
 } as const;

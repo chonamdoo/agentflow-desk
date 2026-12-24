@@ -1,0 +1,116 @@
+import type { DiffFile, DiffResult, Session, Snapshot } from "@codeden/contracts";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { type ReactNode, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DiffPanel } from "@/components/workbench/diff-panel";
+import { createMockClient } from "@/lib/api/mock";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+vi.mock("@pierre/diffs/react", () => ({
+  PatchDiff: (props: { renderHeaderMetadata?: () => ReactNode }) => (
+    <div>{props.renderHeaderMetadata?.()}</div>
+  ),
+}));
+
+const file = (path: string, change: DiffFile["change"]): DiffFile => ({
+  path,
+  change,
+  additions: 1,
+  deletions: 0,
+  patch: `diff --git a/${path} b/${path}\n@@ -1,1 +1,2 @@\n+line\n`,
+});
+
+const files = [file("src/kept.ts", "modify"), file("src/new.ts", "add")];
+
+const sessions = ["s-one", "s-two"].map(
+  (id) => ({ id, role: "agent", status: "idle", provider: "claude", title: id }) as Session,
+);
+
+function TwoSessions() {
+  const [id, setId] = useState("s-two");
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="switch-session"
+        onClick={() => setId((v) => (v === "s-one" ? "s-two" : "s-one"))}
+      >
+        {id}
+      </button>
+      <DiffPanel sessionId={id} />
+    </>
+  );
+}
+
+function renderPanel() {
+  const restoreFiles = vi.fn(async (_id: string, req: { paths?: string[] }) => ({
+    index: 0,
+    restored: req.paths ?? [],
+    deleted: [],
+  }));
+  const client = {
+    ...createMockClient(),
+    restoreFiles,
+    getSnapshot: async () => ({ sessions, projects: [] }) as unknown as Snapshot,
+    gitStatus: async () => ({ branch: "feat", baseBranch: "main", ahead: 0, behind: 0, files: [] }),
+    getDiff: async (_id: string, scope: DiffResult["scope"]): Promise<DiffResult> => ({
+      scope,
+      files,
+      turns: [],
+    }),
+  };
+  renderWithClient(<TwoSessions />, client);
+  return restoreFiles;
+}
+
+const restoreButton = (path: string) =>
+  screen.findByRole("button", { name: `Restore ${path}`, hidden: true });
+
+beforeEach(() => {
+  useLocaleStore.getState().setLanguage("ko");
+});
+
+afterEach(() => {
+  useLocaleStore.getState().setLanguage("en");
+});
+
+describe("restoring one file from the diff", () => {
+  it("sends nothing until the answer is yes, then only that file", async () => {
+    const restoreFiles = renderPanel();
+
+    fireEvent.click(await restoreButton("src/kept.ts"));
+    const first = await screen.findByRole("alertdialog", { name: "파일을 되돌릴까요?" });
+    expect(within(first).queryByText("새로 만든 파일이라 지워져요.")).toBeNull();
+    fireEvent.click(within(first).getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(restoreFiles).not.toHaveBeenCalled();
+
+    fireEvent.click(await restoreButton("src/kept.ts"));
+    const second = await screen.findByRole("alertdialog");
+    fireEvent.click(within(second).getByRole("button", { name: "되돌리기" }));
+    await waitFor(() => expect(restoreFiles).toHaveBeenCalledTimes(1));
+    expect(restoreFiles).toHaveBeenCalledWith("s-two", { index: 0, paths: ["src/kept.ts"] });
+  });
+
+  it("says a new file is deleted", async () => {
+    renderPanel();
+    fireEvent.click(await restoreButton("src/new.ts"));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("새로 만든 파일이라 지워져요.")).toBeTruthy();
+  });
+
+  it("drops the question when the panel moves to another session", async () => {
+    const restoreFiles = renderPanel();
+    await restoreButton("src/kept.ts");
+    fireEvent.click(screen.getByTestId("switch-session"));
+    await waitFor(() => expect(screen.getByTestId("switch-session").textContent).toBe("s-one"));
+    fireEvent.click(await restoreButton("src/kept.ts"));
+    await screen.findByRole("alertdialog");
+
+    fireEvent.click(screen.getByTestId("switch-session"));
+
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(restoreFiles).not.toHaveBeenCalled();
+  });
+});
