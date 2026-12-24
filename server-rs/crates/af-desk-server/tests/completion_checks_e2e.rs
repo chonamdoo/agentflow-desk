@@ -2830,6 +2830,54 @@ async fn switching_off_while_a_failure_waits_sends_nothing() {
 }
 
 #[tokio::test]
+async fn changing_the_checks_while_a_failure_waits_sends_nothing() {
+    let chat = Chat::start(
+        "changed-waiting",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_NEVER_FIXES,
+    )
+    .await;
+    let hash = chat.approve().await;
+    chat.srv.set_test_completion_checks_enabled(false);
+    let session = chat.ask("claude", "full").await;
+    wait_until("the first turn", || {
+        (chat.provider_calls() == 1).then_some(())
+    })
+    .await;
+    chat.turns_settled(&session).await;
+    let (turn, thread) = chat.first_turn(&session);
+    let chain = create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
+    chat.db
+        .try_start_completion_check(&chain, None)
+        .expect("start check");
+    let queued = chat
+        .db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &chain,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-1",
+            failure_signature: "sig",
+            failures: &[sample_failure(0, 1)],
+            prompt: "fix it",
+            origin_thread_id: &thread,
+            origin_elevation_grant: "owner",
+        })
+        .expect("queue retry");
+    assert!(matches!(queued, EnqueueRetryTurnOutcome::Enqueued { .. }));
+    let marker = chat.root.join("changed-ran");
+    write_project_checks(&chat.repo, json!([format!("touch '{}'", marker.display())]));
+    chat.srv.set_test_completion_checks_enabled(true);
+    reconcile_on_boot(&chat.check_env()).await;
+    let chains = chat.reported(&session, 1).await;
+    chat.turns_settled(&session).await;
+    assert_eq!(chat.provider_calls(), 1);
+    assert_eq!(chains[0].reason.as_deref(), Some(REASON_STOPPED));
+    assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_APPROVAL_CHANGED));
+    assert!(!marker.exists());
+    chat.stop().await;
+}
+
+#[tokio::test]
 async fn a_chat_shows_the_switch_only_while_the_owner_approves_the_commands() {
     let chat = Chat::start(
         "switch-shown",
