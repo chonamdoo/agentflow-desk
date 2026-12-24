@@ -154,18 +154,18 @@ impl AgyPmSandboxSupport {
 
     pub const fn diagnostic_message(self) -> &'static str {
         match self {
-            Self::Supported => "AGY PM OS sandbox is supported on this host.",
+            Self::Supported => "Antigravity PM OS sandbox is supported on this host.",
             Self::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled) => {
-                "AGY PM OS sandbox requires providers.agyReadOnlySandbox or AFDESK_AGY_PM_SANDBOX=1."
+                "Antigravity PM OS sandbox requires providers.agyReadOnlySandbox or AFDESK_AGY_PM_SANDBOX=1."
             }
             Self::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled) => {
-                "AGY PM OS sandbox is disabled because Class B workarounds are turned off (AFDESK_B_OFF=1 or AF_B_OFF=1)."
+                "Antigravity PM OS sandbox is disabled because Class B workarounds are turned off (AFDESK_B_OFF=1 or AF_B_OFF=1)."
             }
             Self::Unsupported(AgyPmSandboxUnsupportedReason::UnsupportedPlatform) => {
-                "AGY PM OS sandbox requires macOS Seatbelt (/usr/bin/sandbox-exec) and is not supported on this platform."
+                "Antigravity PM OS sandbox requires macOS Seatbelt (/usr/bin/sandbox-exec) and is not supported on this platform."
             }
             Self::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing) => {
-                "AGY PM OS sandbox requires an executable /usr/bin/sandbox-exec binary on this host."
+                "Antigravity PM OS sandbox requires an executable /usr/bin/sandbox-exec binary on this host."
             }
         }
     }
@@ -199,11 +199,11 @@ pub enum AgyPmSandboxError {
         reason: AgyPmSandboxUnsupportedReason,
         message: String,
     },
-    #[error("Invalid AGY PM sandbox path for {field}: {detail}")]
+    #[error("Invalid Antigravity PM sandbox path for {field}: {detail}")]
     InvalidPath { field: &'static str, detail: String },
-    #[error("Nested sandbox-exec wrapping is forbidden for AGY PM sandbox")]
+    #[error("Nested sandbox-exec wrapping is forbidden for Antigravity PM sandbox")]
     NestedSandboxRejected,
-    #[error("AGY PM sandbox {context} failed: {detail}")]
+    #[error("Antigravity PM sandbox {context} failed: {detail}")]
     Io {
         context: &'static str,
         detail: String,
