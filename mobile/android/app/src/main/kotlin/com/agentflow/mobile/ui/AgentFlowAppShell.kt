@@ -85,7 +85,6 @@ import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
-import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
@@ -1559,13 +1558,6 @@ fun AgentFlowAppShell(
                             qaViewModel.loadRequests()
                             push(AppDestination.QaList)
                         },
-                    )
-                }
-                entry<AppDestination.StopHandoff> { key ->
-                    StopHandoffScreen(
-                        runId = key.runId,
-                        exitCode = key.exitCode,
-                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.AppUpdates> {
