@@ -295,8 +295,8 @@ impl ReleaseGate {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn check(&self, db: &DeskDb) -> Result<(), DbError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn check(&self, db: &DeskDb) -> Result<(), DbError> {
         match self.check_live(db)? {
             SafetyAccessVerdict::Allowed => Ok(()),
             SafetyAccessVerdict::Blocked(_) => Err(unavailable()),
@@ -552,6 +552,6 @@ impl ReleaseGate {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod fixtures;
+pub mod fixtures;
 #[cfg(test)]
 pub(crate) mod tests;

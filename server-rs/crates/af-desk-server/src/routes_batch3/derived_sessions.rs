@@ -40,9 +40,7 @@ use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
 pub(crate) use crate::git_checkpoint::git_top_level;
 pub use crate::git_checkpoint::{checkpoint_ref, ref_component};
 pub(crate) use crate::isolated_git::{git_resolve_commit, run_isolated_git};
-pub(crate) use crate::turn_git_checkpoint::{
-    capture_git_checkpoint_for_turn, ensure_baseline_git_checkpoint, is_af_run_session,
-};
+pub(crate) use crate::turn_git_checkpoint::is_af_run_session;
 
 const TITLE_MAX: usize = 200;
 const BRIEF_MAX: usize = 16_000;

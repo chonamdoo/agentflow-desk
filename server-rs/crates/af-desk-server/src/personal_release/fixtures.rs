@@ -1,7 +1,7 @@
 use super::{CONTRACT_REVISION, MANIFEST_SCHEMA};
 use serde_json::{Value, json};
 
-pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
+pub fn synthetic_manifest(deployment: &str) -> Value {
     let app = json!({
         "version": "1.2.3",
         "commit": "a".repeat(40),
