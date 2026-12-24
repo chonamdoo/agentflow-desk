@@ -22,6 +22,8 @@ mod bot_turn_context;
 mod channel_pairings_db;
 #[path = "../codeden_678_685.rs"]
 mod codeden_678_685;
+#[path = "../completion_checks_db.rs"]
+mod completion_checks_db;
 #[path = "../db_batch2_writes.rs"]
 mod db_batch2_writes;
 #[path = "../db_batch3_sessions_bots.rs"]
@@ -48,6 +50,8 @@ mod migrations_location;
 mod no_comment_policy_db;
 #[path = "../pm_swarm_db.rs"]
 mod pm_swarm_db;
+#[path = "../post_merge_watch_db.rs"]
+mod post_merge_watch_db;
 #[path = "../project_agent_ci_env_db.rs"]
 mod project_agent_ci_env_db;
 #[path = "../project_brief_read.rs"]
