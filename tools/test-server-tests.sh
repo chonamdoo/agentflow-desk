@@ -68,12 +68,13 @@ if [ "\${1:-}" = --exec-path ] && [ -n "\${FAKE_DIR:-}" ]; then
 fi
 exec "$REAL_GIT" "\$@"
 SH
-for line in GIT_SHIM=/usr/bin/git XCRUN_BIN=/usr/bin/xcrun VOLUMES_DIR=/Volumes; do
+for line in GIT_SHIM=/usr/bin/git XCRUN_BIN=/usr/bin/xcrun VOLUMES_DIR=/Volumes MEMORY_DISK_DIR=/var/tmp; do
   [ "$(grep -cx "$line" "$RUNNER")" = 1 ] || { echo "FAIL: runner does not set $line" >&2; exit 1; }
 done
 sed -e "s|^GIT_SHIM=/usr/bin/git\$|GIT_SHIM=$SHIM_GIT|" \
   -e "s|^XCRUN_BIN=/usr/bin/xcrun\$|XCRUN_BIN=$FAKE_BIN/xcrun|" \
   -e "s|^VOLUMES_DIR=/Volumes\$|VOLUMES_DIR=$TMP_DIR/volumes|" \
+  -e "s|^MEMORY_DISK_DIR=/var/tmp\$|MEMORY_DISK_DIR=$TMP_DIR/mem-link|" \
   "$RUNNER" > "$FAKE_REPO/tools/server-tests.sh"
 git init -q "$FAKE_REPO"
 git -C "$FAKE_REPO" config core.excludesFile /dev/null
@@ -352,6 +353,12 @@ echo "${FAKE_MEMSIZE:-68719476736}"
 SH
 chmod +x "$FAKE_BIN/sysctl"
 
+cat > "$FAKE_BIN/ps" <<'SH'
+#!/bin/sh
+[ -z "${FAKE_NO_PS:-}" ] || exit 1
+exec /bin/ps "$@"
+SH
+chmod +x "$FAKE_BIN/ps"
 cat > "$FAKE_BIN/mount" <<'SH'
 #!/usr/bin/env bash
 [ "$#" -eq 0 ] || exit 2
@@ -473,8 +480,9 @@ server_layout() {
 
 reset_fixtures() {
   server_layout
-  rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes"
-  mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes"
+  rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/mem-link" "$TMP_DIR/elsewhere"
+  mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/elsewhere"
+  ln -s "$TMP_DIR/mem" "$TMP_DIR/mem-link"
   mkdir -p "$FAKE_DIR"
   : > "$CALLS"
   : > "$RAN"
@@ -923,7 +931,7 @@ disk_commands() {
   printf '%s\n' "hdiutil attach -nomount ram://12582912" \
     "diskutil eraseDisk APFS afm-N /dev/disk9" \
     "diskutil unmount /dev/disk11s1" \
-    "diskutil mount nobrowse -mountPoint $TMP_DIR/scratch/afm-N /dev/disk11s1" \
+    "diskutil mount nobrowse -mountPoint $TMP_DIR/mem-link/afm-N/P /dev/disk11s1" \
     "hdiutil detach /dev/disk11s1 -force"
 }
 
@@ -934,7 +942,7 @@ no_memory_disk_left() {
 
 find_left() {
   local point
-  for point in "$TMP_DIR"/scratch/afm-*; do
+  for point in "$TMP_DIR"/mem/afm-*; do
     [ ! -e "$point" ] || echo "$point"
   done
 }
@@ -1427,7 +1435,8 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
 
   scratch_tmp="$TMP_DIR/scratch"
   disk_db="$scratch_tmp/af-server-tests\.[^/]+/db-template"
-  memory_tmp="$scratch_tmp/afm-[0-9]+"
+  mem="$TMP_DIR/mem/afm-$UID"
+  memory_tmp="$TMP_DIR/mem-link/afm-$UID/[0-9]+"
 
   CASE="Linux keeps the temporary folder and calls no disk command"
   reset_fixtures
@@ -1441,7 +1450,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   run_ok FAKE_UNAME=Darwin "${run[@]}" run
   test_env_is "$memory_tmp" "$memory_tmp/db-template"
   lacks "$OUT" "보통 디스크"
-  [ "$(sed 's/afm-[0-9]*/afm-N/g' "$FAKE_DIR/disks")" = "$(disk_commands)" ] \
+  [ "$(sed -e 's/afm-[0-9]*/afm-N/g' -e 's|afm-N/[0-9]*|afm-N/P|' "$FAKE_DIR/disks")" = "$(disk_commands)" ] \
     || fail "disk commands: $(cat "$FAKE_DIR/disks")"
   [ "$(LC_ALL=C sort -u "$FAKE_DIR/mode" | tr '\n' ' ')" = "nested mode=drwx------ other mode=drwx------ server mode=drwx------ " ] \
     || fail "mount folder mode: $(cat "$FAKE_DIR/mode")"
@@ -1493,8 +1502,9 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   true &
   dead=$!
   wait "$dead"
-  mkdir "$scratch_tmp/afm-$dead"
-  echo "/dev/disk26s1 on $scratch_tmp/afm-$dead (apfs)" > "$FAKE_DIR/mounts"
+  mkdir -m 700 "$mem"
+  mkdir "$mem/$dead"
+  echo "/dev/disk26s1 on $mem/$dead (apfs)" > "$FAKE_DIR/mounts"
   run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=0 "${run[@]}" run
   disks_are "hdiutil detach /dev/disk26s1 -force"
   test_env_is "$scratch_tmp" "$disk_db"
@@ -1550,22 +1560,21 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   true &
   kept=$!
   wait "$kept"
-  mkdir "$scratch_tmp/afm-$dead" "$scratch_tmp/afm-$unmounted" "$scratch_tmp/afm-$halfway" \
-    "$scratch_tmp/afm-$kept" "$scratch_tmp/afm-$$" "$scratch_tmp/afm-mine"
-  : > "$scratch_tmp/afm-$kept/file"
-  printf '%s\n' "/dev/disk21s1 on $scratch_tmp/afm-$dead (apfs)" \
+  mkdir -m 700 "$mem"
+  mkdir "$mem/$dead" "$mem/$unmounted" "$mem/$halfway" \
+    "$mem/$kept" "$mem/$$" "$mem/mine"
+  : > "$mem/$kept/file"
+  printf '%s\n' "/dev/disk21s1 on $mem/$dead (apfs)" \
     "/dev/disk22s1 on $TMP_DIR/volumes/afm-$halfway (apfs)" \
-    "/dev/disk23s1 on $scratch_tmp/afm-$$ (apfs)" \
-    "/dev/disk24s1 on $scratch_tmp/afm-mine (apfs)" > "$FAKE_DIR/mounts"
-  ln -s "$scratch_tmp" "$TMP_DIR/scratch-link"
-  run_ok FAKE_UNAME=Darwin TMPDIR="$TMP_DIR/scratch-link/" SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
-  rm "$TMP_DIR/scratch-link"
+    "/dev/disk23s1 on $mem/$$ (apfs)" \
+    "/dev/disk24s1 on $mem/mine (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
   disks_are_sorted="$(cat "$FAKE_DIR/disks" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
   [ "$disks_are_sorted" = "hdiutil detach /dev/disk21s1 -force hdiutil detach /dev/disk22s1 -force " ] \
     || fail "detached: $disks_are_sorted"
-  [ ! -e "$scratch_tmp/afm-$dead" ] && [ ! -e "$scratch_tmp/afm-$unmounted" ] && [ ! -e "$scratch_tmp/afm-$halfway" ] \
+  [ ! -e "$mem/$dead" ] && [ ! -e "$mem/$unmounted" ] && [ ! -e "$mem/$halfway" ] \
     || fail "folder of a dead run is left"
-  [ -f "$scratch_tmp/afm-$kept/file" ] && [ -d "$scratch_tmp/afm-$$" ] && [ -d "$scratch_tmp/afm-mine" ] \
+  [ -f "$mem/$kept/file" ] && [ -d "$mem/$$" ] && [ -d "$mem/mine" ] \
     || fail "another folder was removed"
 
   CASE="a volume whose name only starts the same is not detached"
@@ -1573,7 +1582,8 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   true &
   dead=$!
   wait "$dead"
-  mkdir "$scratch_tmp/afm-$dead"
+  mkdir -m 700 "$mem"
+  mkdir "$mem/$dead"
   printf '%s\n' "/dev/disk27s1 on $TMP_DIR/volumes/afm-$dead 1 (apfs)" \
     "/dev/disk28s1 on $TMP_DIR/volumes/afm-$dead backup (apfs)" \
     "/dev/disk29s1 on $TMP_DIR/volumes/afm-$dead (old) (apfs)" > "$FAKE_DIR/mounts"
@@ -1586,11 +1596,64 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   true &
   dead=$!
   wait "$dead"
-  mkdir "$scratch_tmp/afm-foo-$dead"
-  echo "/dev/disk30s1 on $scratch_tmp/afm-foo-$dead (apfs)" > "$FAKE_DIR/mounts"
+  mkdir -m 700 "$mem"
+  mkdir "$mem/foo-$dead"
+  echo "/dev/disk30s1 on $mem/foo-$dead (apfs)" > "$FAKE_DIR/mounts"
   run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
   disks_are ""
-  [ -d "$scratch_tmp/afm-foo-$dead" ] || fail "another folder was removed"
+  [ -d "$mem/foo-$dead" ] || fail "another folder was removed"
+
+  CASE="a linked folder is left alone"
+  reset_fixtures
+  true &
+  dead=$!
+  wait "$dead"
+  mkdir -m 700 "$mem"
+  ln -s "$TMP_DIR/elsewhere" "$mem/$dead"
+  echo "/dev/disk32s1 on $TMP_DIR/elsewhere (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
+  disks_are ""
+  [ -L "$mem/$dead" ] && [ -d "$TMP_DIR/elsewhere" ] || fail "a linked folder was removed"
+
+  CASE="a live run keeps its disk when ps cannot be used"
+  reset_fixtures
+  sleep 60 &
+  live=$!
+  mkdir -m 700 "$mem"
+  mkdir "$mem/$live" "$mem/1"
+  printf '%s\n' "/dev/disk33s1 on $mem/$live (apfs)" "/dev/disk34s1 on $mem/1 (apfs)" > "$FAKE_DIR/mounts"
+  run_ok FAKE_UNAME=Darwin FAKE_NO_PS=1 SERVER_TESTS_MEMORY_DISK_GB=4 "${run[@]}" run
+  kill "$live"
+  wait "$live" 2>/dev/null || true
+  disks_are ""
+  [ -d "$mem/$live" ] && [ -d "$mem/1" ] || fail "the folder of a live process was removed"
+
+  CASE="the memory disk folder leaves room for a helper socket"
+  folder="$(sed -n 's/^MEMORY_DISK_DIR=//p' "$RUNNER")"
+  socket="$folder/afm-4294967295/99999/af-cu-$(printf '%032d' 0)/provider.sock"
+  [ "${#socket}" -le 103 ] || fail "socket path is ${#socket} bytes: $socket"
+  [ "$folder" = /var/tmp ] || fail "memory disks are mounted under '$folder'"
+
+  for unsafe in mode link; do
+    CASE="an unsafe parent folder is neither used nor cleaned: $unsafe"
+    reset_fixtures
+    true &
+    dead=$!
+    wait "$dead"
+    if [ "$unsafe" = mode ]; then
+      mkdir -m 755 "$mem"
+    else
+      mkdir -m 700 "$TMP_DIR/elsewhere/root"
+      ln -s "$TMP_DIR/elsewhere/root" "$mem"
+    fi
+    mkdir "$mem/$dead"
+    echo "/dev/disk35s1 on $(cd "$mem/$dead" && pwd -P) (apfs)" > "$FAKE_DIR/mounts"
+    run_ok FAKE_UNAME=Darwin "${run[@]}" run
+    disks_are ""
+    has "$OUT" "시험 임시 폴더: 보통 디스크"
+    test_env_is "$scratch_tmp" "$disk_db"
+    [ -d "$mem/$dead" ] && [ "$(ls -A "$mem")" = "$dead" ] || fail "the unsafe folder was changed"
+  done
 
   for taken in folder mount; do
     CASE="no disk is made when the volume name is taken: $taken"
@@ -1610,16 +1673,16 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
 
   CASE="a disk left under the same process id is detached first"
   reset_fixtures
-  run_ok FAKE_UNAME=Darwin bash -c 'mkdir "$TMPDIR/afm-$$" && echo "/dev/disk25s1 on $TMPDIR/afm-$$ (apfs)" > "$FAKE_DIR/mounts" && exec "$@"' _ "${run[@]}" run
+  run_ok FAKE_UNAME=Darwin bash -c 'mkdir -m 700 "$FAKE_ROOT/mem/afm-$UID" && mkdir "$FAKE_ROOT/mem/afm-$UID/$$" && echo "/dev/disk25s1 on $FAKE_ROOT/mem/afm-$UID/$$ (apfs)" > "$FAKE_DIR/mounts" && exec "$@"' _ "${run[@]}" run
   has "$FAKE_DIR/disks" "hdiutil detach /dev/disk25s1 -force"
   test_env_is "$memory_tmp" "$memory_tmp/db-template"
 
   CASE="a folder that stays taken is not reused"
   reset_fixtures
-  run_ok FAKE_UNAME=Darwin bash -c 'mkdir "$TMPDIR/afm-$$" && : > "$TMPDIR/afm-$$/file" && exec "$@"' _ "${run[@]}" run
+  run_ok FAKE_UNAME=Darwin bash -c 'mkdir -m 700 "$FAKE_ROOT/mem/afm-$UID" && mkdir "$FAKE_ROOT/mem/afm-$UID/$$" && : > "$FAKE_ROOT/mem/afm-$UID/$$/file" && exec "$@"' _ "${run[@]}" run
   disks_are ""
   test_env_is "$scratch_tmp" "$disk_db"
-  [ -n "$(find_left)" ] || fail "a folder with content was removed"
+  compgen -G "$mem/*/file" > /dev/null || fail "a folder with content was removed"
 
   for stop in INT=130 TERM=143 HUP=129; do
     CASE="${stop%%=*} detaches the memory disk"

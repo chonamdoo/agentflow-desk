@@ -14,6 +14,7 @@ FALLBACK_CPUS=4
 COUNT_PATTERN='^[1-9][0-9]*$'
 HASH_PATTERN='^[0-9a-f]{40}$'
 MEMORY_DISK_NAME="afm"
+MEMORY_DISK_DIR=/var/tmp
 MEMORY_DISK_MIN_GB=5
 MEMORY_DISK_MAX_GB=6
 MEMORY_DISK_DEVICE_PATTERN='^/dev/disk[0-9]+$'
@@ -115,6 +116,7 @@ drop_memory_disk() {
     MEMORY_DISK=""
   fi
   [ -z "$MEMORY_POINT" ] || rmdir "$MEMORY_POINT" 2>/dev/null || true
+  [ -z "$MEMORY_ROOT" ] || rmdir "$MEMORY_ROOT" 2>/dev/null || true
   MEMORY_POINT=""
 }
 
@@ -125,12 +127,25 @@ mounted_device() {
   '
 }
 
+process_gone() {
+  local message
+  message="$(LC_ALL=C kill -0 "$1" 2>&1)" && return 1
+  case "$message" in *"No such process"*) return 0 ;; esac
+  return 1
+}
+
+claim_memory_root() {
+  [ ! -L "$1" ] || return 1
+  [ -d "$1" ] || mkdir -m 700 "$1" 2>/dev/null || return 1
+  [ ! -L "$1" ] && [ -d "$1" ] && [ -O "$1" ] && [ "$(ls -ld "$1" | cut -c1-10)" = drwx------ ]
+}
+
 drop_left_memory_disks() {
-  local base="$1" point pid physical device
-  for point in "$base/$MEMORY_DISK_NAME"-*; do
-    pid="${point#"$base/$MEMORY_DISK_NAME-"}"
-    [ -d "$point" ] && [ ! -L "$point" ] && [[ "$pid" =~ $COUNT_PATTERN ]] || continue
-    [ "$pid" = "$$" ] || ! ps -p "$pid" > /dev/null 2>&1 || continue
+  local root="$1" point pid physical device
+  for point in "$root"/*; do
+    pid="${point#"$root/"}"
+    [ -d "$point" ] && [ ! -L "$point" ] && [ -O "$point" ] && [[ "$pid" =~ $COUNT_PATTERN ]] || continue
+    [ "$pid" = "$$" ] || process_gone "$pid" || continue
     physical="$(cd "$point" && pwd -P)" || continue
     device="$(mounted_device "$physical")" || continue
     [ -n "$device" ] || device="$(mounted_device "$VOLUMES_DIR/$MEMORY_DISK_NAME-$pid")" || continue
@@ -159,21 +174,23 @@ mount_memory_disk() {
 }
 
 use_memory_disk() {
-  local limit="${SERVER_TESTS_MEMORY_DISK_GB:-$MEMORY_DISK_MAX_GB}" base="${TMPDIR:-/tmp}" bytes size name point
+  local limit="${SERVER_TESTS_MEMORY_DISK_GB:-$MEMORY_DISK_MAX_GB}" root="$MEMORY_DISK_DIR/$MEMORY_DISK_NAME-$UID" bytes size name point
   TEST_TMP_DIR=""
   if [ "$(uname -s)" = Darwin ]; then
     [ "$limit" = 0 ] || [[ "$limit" =~ $COUNT_PATTERN ]] \
       || die "SERVER_TESTS_MEMORY_DISK_GB 는 0 이상의 정수여야 합니다: '$limit'"
-    base="${base%/}"
-    drop_left_memory_disks "$base"
+    if claim_memory_root "$root"; then
+      MEMORY_ROOT="$root"
+      drop_left_memory_disks "$root"
+    fi
   fi
   if [ "$(uname -s)" = Darwin ] && [ "$limit" != 0 ]; then
     bytes="$(sysctl -n hw.memsize 2>/dev/null)" || bytes=0
     size=$((bytes / 1073741824 / 4))
     [ "$size" -le "$limit" ] || size="$limit"
     name="$MEMORY_DISK_NAME-$$"
-    point="$base/$name"
-    if [ "$size" -ge "$MEMORY_DISK_MIN_GB" ] && mkdir -m 700 "$point" 2>/dev/null; then
+    point="$root/$$"
+    if [ -n "$MEMORY_ROOT" ] && [ "$size" -ge "$MEMORY_DISK_MIN_GB" ] && mkdir -m 700 "$point" 2>/dev/null; then
       MEMORY_POINT="$point"
       if mount_memory_disk "$size" "$name" "$point"; then
         TEST_TMP_DIR="$point"
@@ -206,6 +223,7 @@ use_direct_git() {
 
 MEMORY_DISK=""
 MEMORY_POINT=""
+MEMORY_ROOT=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
 trap cleanup EXIT
 trap 'exit 130' INT
