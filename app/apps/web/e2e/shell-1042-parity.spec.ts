@@ -80,10 +80,7 @@ fi
     await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
       waitUntil: "networkidle",
     });
-    if (new URL(page.url()).pathname !== "/") {
-      await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
-    }
-    await expect(page.getByTestId("sidebar-home")).toBeVisible();
+    await page.goto(`${server.url}/home`, { waitUntil: "networkidle" });
     await expect(page.getByTestId("sidebar-inbox")).toBeVisible();
     await expect(page.getByTestId("statusbar-today")).toHaveAttribute("href", "/reports");
     const homeTextarea = page.locator("main textarea").first();
@@ -138,10 +135,14 @@ fi
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`, {
       waitUntil: "domcontentloaded",
     });
-    const projectTitleLink = page.getByTestId("ambient-route-title").locator("a");
-    await expect(projectTitleLink).toBeVisible({ timeout: 10_000 });
-    await expect(projectTitleLink).toHaveAttribute("href", `/projects/${projectId}`);
-    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    const projectTitle = page.getByTestId("ambient-bar").getByTestId("project-title-menu");
+    await expect(projectTitle).toBeVisible({ timeout: 10_000 });
+    await projectTitle.click();
+    await expect(
+      page.getByTestId("project-title-menu-list").locator('[data-current="true"]'),
+    ).toHaveAttribute("href", `/projects/${projectId}`);
+    await page.keyboard.press("Escape");
+    await page.goto(`${server.url}/home`, { waitUntil: "domcontentloaded" });
 
     const targetModel = "gpt-5.4";
     const configured = await fetchJson(server, "PATCH", "/settings", {

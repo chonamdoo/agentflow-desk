@@ -134,7 +134,7 @@ export function ConflictCard({
           <AlertTriangle className="size-3.5 shrink-0" />
           <span>Already running</span>
         </span>
-        <span className="t-3xs ink4">{ago(conflict.createdAt)}</span>
+        <span className="t-3xs ink4">{ago(conflict.createdAt, "en")}</span>
         <code className="chip t-3xs ml-auto py-0.5 font-mono">{conflict.request.workKey}</code>
       </div>
       <div className="space-y-3">
@@ -155,7 +155,7 @@ export function ConflictCard({
               <div className="min-w-0">
                 <div className="truncate t-ui text-[var(--fg)]">{work.purpose}</div>
                 <div className="mt-0.5 font-mono text-3xs text-[var(--fg4)]">
-                  {startedBy[work.startedBy.kind]} · {work.status} · {ago(work.startedAt)}
+                  {startedBy[work.startedBy.kind]} · {work.status} · {ago(work.startedAt, "en")}
                   {work.progress && ` · ${work.progress.text}`}
                 </div>
               </div>

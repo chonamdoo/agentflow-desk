@@ -584,7 +584,7 @@ export function BotPagesViewer({
           title={bundle.title}
           sandbox=""
           srcDoc={bundle.html}
-          className="min-h-[280px] w-full rounded-[12px] border border-[var(--line,var(--border))] bg-white"
+          className="min-h-[280px] w-full rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-white"
         />
       )}
     </section>

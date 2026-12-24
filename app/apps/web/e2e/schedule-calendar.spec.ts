@@ -1,5 +1,5 @@
 import { expect, type Page, type TestInfo, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { startProxiedServer } from "./support/proxied-server";
 
 test.use({ locale: "ko-KR", timezoneId: "Asia/Seoul", reducedMotion: "reduce" });
 test("scheduled runs use server occurrences across calendar views", async ({ page }, info) => {
@@ -16,7 +16,7 @@ test.describe("mobile calendar", () => {
 async function inspectViews(page: Page, info: TestInfo, touch: boolean) {
   expect(await page.evaluate(() => navigator.maxTouchPoints > 0)).toBe(touch);
 
-  const server = await startE2eServer({ useAfStub: true, pinPath: true });
+  const server = await startProxiedServer({ useAfStub: true, pinPath: true });
   try {
     const request = async (method: string, path: string, data?: object) => {
       const response = await page.request.fetch(`${server.url}/api/${path}`, {
@@ -65,18 +65,17 @@ async function inspectViews(page: Page, info: TestInfo, touch: boolean) {
     );
     await page.clock.setFixedTime(new Date("2026-12-12T07:00:00Z"));
     let fail = false;
-    await page.route("**/api/automations/upcoming?*", (route) =>
-      route.fulfill(
-        fail
-          ? { status: 503, json: { error: "offline" } }
-          : {
-              json: [
-                { ...upcoming[0], at: "2026-12-12T07:30:00Z", name: "주간 요약" },
-                { ...upcoming[0], at: "2026-12-13T15:00:00Z", skipped: true },
-                { ...upcoming[0], at: "2027-01-01T07:30:00Z", name: "새해 점검" },
-              ],
-            },
-      ),
+    server.onPageRequest("/api/automations/upcoming", () =>
+      fail
+        ? { status: 503, json: { error: "offline" } }
+        : {
+            status: 200,
+            json: [
+              { ...upcoming[0], at: "2026-12-12T07:30:00Z", name: "주간 요약" },
+              { ...upcoming[0], at: "2026-12-13T15:00:00Z", skipped: true },
+              { ...upcoming[0], at: "2027-01-01T07:30:00Z", name: "새해 점검" },
+            ],
+          },
     );
     const click = async (label: string) =>
       calendar.getByRole("button", { name: label, exact: true }).click();
@@ -208,7 +207,7 @@ for (const [zone, local, calendarDate] of [
   test.describe(zone, () => {
     test.use({ timezoneId: zone, hasTouch: true });
     test("the same UTC run lands on the local device date", async ({ page }) => {
-      const server = await startE2eServer({ useAfStub: true, pinPath: true });
+      const server = await startProxiedServer({ useAfStub: true, pinPath: true });
       try {
         const headers = { authorization: `Bearer ${server.token}` };
         expect(
@@ -225,20 +224,19 @@ for (const [zone, local, calendarDate] of [
         });
         expect(ready.ok()).toBe(true);
         await page.clock.setFixedTime(new Date("2026-12-31T15:01:00Z"));
-        await page.route("**/api/automations/upcoming?*", (r) =>
-          r.fulfill({
-            json: [
-              {
-                automationId: "calendar-check",
-                projectId: null,
-                name: "Local midnight",
-                workKey: "automation:calendar-test",
-                at: "2026-12-31T15:30:00Z",
-                skipped: false,
-              },
-            ],
-          }),
-        );
+        server.onPageRequest("/api/automations/upcoming", () => ({
+          status: 200,
+          json: [
+            {
+              automationId: "calendar-check",
+              projectId: null,
+              name: "Local midnight",
+              workKey: "automation:calendar-test",
+              at: "2026-12-31T15:30:00Z",
+              skipped: false,
+            },
+          ],
+        }));
         await page.goto(server.launchUrl);
         await page.goto(`${server.url}/schedules`);
         const calendar = page.getByTestId("schedule-calendar");
@@ -265,7 +263,7 @@ test.describe("device zone changes without a reload", () => {
   test("keeps the selected date and regroups runs, including a skipped local date", async ({
     page,
   }) => {
-    const server = await startE2eServer({ useAfStub: true, pinPath: true });
+    const server = await startProxiedServer({ useAfStub: true, pinPath: true });
     try {
       const headers = { authorization: `Bearer ${server.token}` };
       expect(
@@ -284,20 +282,19 @@ test.describe("device zone changes without a reload", () => {
         cdp.send("Emulation.setTimezoneOverride", { timezoneId });
       await setZone("Asia/Seoul");
       await page.clock.setFixedTime(new Date("2011-12-29T07:00:00Z"));
-      await page.route("**/api/automations/upcoming?*", (r) =>
-        r.fulfill({
-          json: [
-            {
-              automationId: "calendar-check",
-              projectId: null,
-              name: "기기 시간 점검",
-              workKey: "automation:calendar-test",
-              at: "2011-12-30T11:00:00Z",
-              skipped: false,
-            },
-          ],
-        }),
-      );
+      server.onPageRequest("/api/automations/upcoming", () => ({
+        status: 200,
+        json: [
+          {
+            automationId: "calendar-check",
+            projectId: null,
+            name: "기기 시간 점검",
+            workKey: "automation:calendar-test",
+            at: "2011-12-30T11:00:00Z",
+            skipped: false,
+          },
+        ],
+      }));
       await page.goto(server.launchUrl);
       await page.goto(`${server.url}/schedules`);
       const calendar = page.getByTestId("schedule-calendar");
