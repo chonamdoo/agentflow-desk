@@ -3712,23 +3712,29 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
-fn real_project_folder(registered: &str) -> PathBuf {
+fn real_project_folder(registered: &str) -> Option<PathBuf> {
     let registered = PathBuf::from(registered.trim());
-    if !registered.is_absolute()
+    let folder = if !registered.is_absolute()
         || registered
             .components()
             .any(|part| part == Component::ParentDir)
         || verify_dir_no_symlinks_from_root(&registered)
     {
-        return registered;
-    }
-    std::fs::canonicalize(&registered).unwrap_or(registered)
+        registered
+    } else {
+        std::fs::canonicalize(&registered).unwrap_or(registered)
+    };
+    resolve_path_for_policy_strict(&folder)
+        .is_some()
+        .then_some(folder)
 }
 
 fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
-    let real = real_project_folder(registered);
-    match Path::new(cwd).strip_prefix(registered.trim()) {
-        Ok(inside) if real != Path::new(registered.trim()) => real
+    match (
+        real_project_folder(registered),
+        Path::new(cwd).strip_prefix(registered.trim()),
+    ) {
+        (Some(real), Ok(inside)) if real != Path::new(registered.trim()) => real
             .components()
             .chain(inside.components())
             .collect::<PathBuf>()
@@ -4117,11 +4123,12 @@ async fn resolve_session_project_metadata(
         };
     };
     let proj_path = real_project_folder(&project.path);
-    let project_path = (project.archived_at.is_none()
-        && !is_placeholder_session_cwd(&project.path)
-        && resolve_path_for_policy_strict(&proj_path).is_some())
-    .then(|| proj_path.clone());
-    let clean_proj_root = normalize_non_traversing_path(&proj_path.to_string_lossy());
+    let project_path = proj_path
+        .clone()
+        .filter(|_| project.archived_at.is_none() && !is_placeholder_session_cwd(&project.path));
+    let clean_proj_root = proj_path
+        .as_deref()
+        .and_then(|dir| normalize_non_traversing_path(&dir.to_string_lossy()));
     let clean_worktree_root = worktree_path
         .and_then(normalize_non_traversing_path)
         .filter(|wt| verify_dir_no_symlinks_from_root(wt));
@@ -4133,16 +4140,19 @@ async fn resolve_session_project_metadata(
                 .as_deref()
                 .is_some_and(|root| verify_dir_within_allowed_root(dir, root))
     });
-    let instructions_dir = if project_instructions_path(&proj_path).is_file() {
-        Some(proj_path.clone())
+    let instructions_dir = if proj_path
+        .as_deref()
+        .is_some_and(|dir| project_instructions_path(dir).is_file())
+    {
+        proj_path.clone()
     } else if let Some(ref cwd_dir) = bounded_cwd_dir
         && project_instructions_path(cwd_dir).is_file()
     {
         Some(cwd_dir.clone())
     } else {
-        Some(proj_path.clone())
+        proj_path.clone()
     };
-    let skill_scan_dir = bounded_cwd_dir.or(Some(proj_path));
+    let skill_scan_dir = bounded_cwd_dir.or(proj_path);
     SessionProjectMetadata {
         project_name: Some(project.name),
         project_path,
@@ -4860,7 +4870,7 @@ async fn prepare_session_turn_context_with_options(
                     .await
                     .ok()
                     .filter(|p| p.archived_at.is_none() && !is_placeholder_session_cwd(&p.path))
-                    .map(|p| real_project_folder(&p.path))
+                    .and_then(|p| real_project_folder(&p.path))
             }
             None => None,
         };
@@ -19631,8 +19641,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         }
         for registered in ["", ".", "app", "/af-no-such-folder/app"] {
             assert_eq!(
-                super::real_project_folder(registered),
-                std::path::Path::new(registered)
+                super::real_project_folder(registered).as_deref(),
+                Some(std::path::Path::new(registered))
             );
         }
 
@@ -20054,6 +20064,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 );
                 assert!(leader.is_ok(), "{leader:?}");
                 assert_eq!(metadata.project_path.as_ref(), Some(&plain));
+                assert_eq!(metadata.instructions_dir.as_ref(), Some(&plain));
+                assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&plain));
             } else {
                 folders.push(leader);
                 for found in folders {
@@ -20062,6 +20074,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     assert!(message.contains("다시 추가"), "{message}");
                 }
                 assert_eq!(metadata.project_path, None, "{}", folder.display());
+                assert_eq!(metadata.instructions_dir, None, "{}", folder.display());
+                assert_eq!(metadata.skill_scan_dir, None, "{}", folder.display());
+            }
+            for role in ["orchestrator", "worker", "agent"] {
+                session.role = role.to_string();
+                let turn = super::prepare_session_turn_context(
+                    &db,
+                    &data_dir,
+                    &session,
+                    &plain.to_string_lossy(),
+                    "plan",
+                )
+                .await;
+                assert_eq!(
+                    turn.project_path.as_ref(),
+                    (folder == &plain).then_some(&plain),
+                    "{role} {}",
+                    folder.display()
+                );
             }
         }
         let kept = base.join("kept");
@@ -20156,7 +20187,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 &leader,
             )
             .await;
-            assert_eq!(metadata.project_path, Some(folder));
+            assert_eq!(metadata.project_path.as_ref(), Some(&folder));
+            assert_eq!(metadata.instructions_dir.as_ref(), Some(&folder));
+            assert_eq!(metadata.skill_scan_dir.as_ref(), Some(&folder));
+            for role in ["orchestrator", "worker", "agent"] {
+                let mut session = session.clone();
+                session.role = role.to_string();
+                let turn =
+                    super::prepare_session_turn_context(&db, &data_dir, &session, &leader, "plan")
+                        .await;
+                assert_eq!(turn.project_path.as_ref(), Some(&folder), "{role}");
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }
