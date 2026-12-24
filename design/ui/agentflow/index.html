@@ -5130,7 +5130,7 @@ function installGapScreens(){
   const done={saved:['‘'+F.name+'’ 작업 흐름을 저장했어요','이 순서로 시작했어요. 다음에도 PM이 골라 쓰고, 작업 흐름 화면에서 고칠 수 있어요.','run'],plain:['작업 흐름 없이 시작했어요','PM이 이 대화에서 바로 써요. 결과를 보고 끝낼지 정하면 돼요.','run'],picked:[F.pick===W.plain?'작업 흐름 없이 시작했어요':'‘'+F.pick+'’ 순서로 시작했어요','진행 상황은 이 대화에 나와요.','run'],end:['작업을 끝냈어요','결과는 이 대화에 남아 있어요.','done']}[F.done]
   const views={
    offer:()=>card('이 순서를 작업 흐름으로 만들까요?','지난 후기 3개를 모두 이 순서로 썼어요. 다음부터 골라 쓸 수 있어요.',(F.edit?input('flow2.name','이름','예: 모임 후기 쓰기'):'')+flowLines('모임 후기 쓰기')+(F.edit?rows(row('단계별 모델','',b('jump:g-stages','정하기')),row('YAML','',b('flip:flow2.yaml',F.yaml?'접기':'보기')))+(F.yaml?yaml('meetup-review',F.name):''):'')+acts(b('do:flowSaveNew','저장하고 시작','afw-primary'),b('put:flow2.done:plain','저장하지 않고 시작'),b('flip:flow2.edit',F.edit?'접기':'고치기')),chip('ask','확인 필요'),'afw-ask'),
-   mine:()=>card(F.pick===W.plain?'작업 흐름 없이 시작할까요?':'‘'+E(F.pick)+'’ 순서로 시작할까요?',F.pick===W.plain?'이 대화에서 바로 해요.':flowEnds[F.pick]||'내가 만든 작업 흐름이에요.',flowLines(F.pick)+rows(row('작업 흐름','',pick('flow2.pick','작업 흐름',['기본 개발',...F.mine,'문서 작성','조사 보고서',W.plain])))+(F.all?rows(row('YAML 파일','',b('do:flowLoad','불러오기')),row('작업 흐름 관리','',b('jump:base-nav1','열기'))):'')+acts(b('put:flow2.done:picked','시작','afw-primary'),b('flip:flow2.all',F.all?'접기':'더 보기')),chip('ask','확인 필요'),'afw-ask'),
+   mine:()=>card(F.pick===W.plain?'작업 흐름 없이 시작할까요?':'‘'+F.pick+'’ 순서로 시작할까요?',F.pick===W.plain?'이 대화에서 바로 해요.':flowEnds[F.pick]||'내가 만든 작업 흐름이에요.',flowLines(F.pick)+rows(row('작업 흐름','',pick('flow2.pick','작업 흐름',['기본 개발',...F.mine,'문서 작성','조사 보고서',W.plain])))+(F.all?rows(row('YAML 파일','',b('do:flowLoad','불러오기')),row('작업 흐름 관리','',b('jump:base-nav1','열기'))):'')+acts(b('put:flow2.done:picked','시작','afw-primary'),b('flip:flow2.all',F.all?'접기':'더 보기')),chip('ask','확인 필요'),'afw-ask'),
    none:()=>card('초대 문구 두 문장','맞는 작업 흐름이 없어서 이 대화에서 바로 썼어요.','<p class="afg-quote">토요일 저녁 7시, 모퉁이 책방에서 함께 읽어요. 스무 자리를 준비했으니 오실 분은 미리 알려 주세요.</p>'+acts(b('put:flow2.done:end','작업 끝내기','afw-primary'),b('do:flowKind:offer','이 순서를 작업 흐름으로 만들기')),chip('ask','확인 필요'),'afw-ask'),
    bad:()=>card('이 작업 흐름은 아직 쓸 수 없어요','불러온 YAML의 9번째 줄에서 문제를 찾았어요. 저장하지 않았어요.','<pre class="afg-code afg-yaml" tabindex="0" aria-label="YAML 오류"><span> 8   findings: {kind: findings}</span><del> 9   done:     {kind: finish}</del></pre>'+note('<code>finish</code>는 없는 단계예요. <code>done</code>으로 바꾸면 돼요.','warn')+acts(b('do:flowFix','고쳐서 저장하기','afw-primary'),b('do:flowKind:mine','다른 작업 흐름 고르기'),b('put:flow2.done:plain','작업 흐름 없이 하기')),chip('fail','오류'),'afw-ask')}
   const main=done?W.card({label:'작업 흐름',title:done[0],note:done[1],state:done[2],actions:b('put:flow2.done:','다시 고르기')}):views[K]()
@@ -5191,7 +5191,7 @@ function installGapScreens(){
  const fmFiles=m=>S.tools[m]??S.makers[makerOf(m)]?.files
  const fmBad=(m,name)=>m.startsWith('자동')?'':fmOut(m)?'login':fmWrites[S.fm.flow].includes(name)&&fmFiles(m)===false?'files':''
  P.stages={t:'단계별 모델',d:'따로 고르지 않은 단계는 기본 모델을 써요.',at:7,body:()=>{const F=S.fm,names=fms[F.flow],all=F.step[F.flow],base=i=>all[i]==='기본 모델',used=i=>base(i)?F.base:all[i],bad=names.map((n,i)=>all[i]?fmBad(used(i),n):''),wrong=bad.some(Boolean),out=fmOut(F.base)&&names.some((n,i)=>base(i))
-  const part=n=>flowParts[F.flow].find(x=>x[1].includes(n))[0],login=m=>b('do:fmLogin:'+E(makerOf(m)),E(makerOf(m))+' 로그인','afw-primary')
+  const part=n=>flowParts[F.flow].find(x=>x[1].includes(n))[0],login=m=>b('do:fmLogin:'+makerOf(m),E(makerOf(m))+' 로그인','afw-primary')
   const fix=(text,...z)=>'<div class="afg-fix">'+note(text,'warn')+(z.length?acts(...z):'')+'</div>'
   const why=(n,i)=>!bad[i]||base(i)&&out?'':bad[i]==='login'?fix(E(makerOf(used(i)))+' 로그인이 풀렸어요. 로그인하거나 다른 모델을 고르세요.',login(used(i)),...(fmBad(F.base,n)?[]:[b('do:fmBase:'+i,'기본 모델로 바꾸기')])):
    base(i)?fix('기본 모델은 답만 하고 파일은 바꾸지 못해요. 이 단계의 모델을 따로 고르거나 위에서 기본 모델을 바꾸세요.'):fix('이 모델은 답만 하고 파일은 바꾸지 못해요. 이 단계에서는 다른 모델을 고르세요.',...(fmBad(F.base,n)?[]:[b('do:fmBase:'+i,'기본 모델로 바꾸기')]))
@@ -5298,7 +5298,7 @@ function installGapScreens(){
   return main+looks('ins.state','다른 상태 보기',[['ready','넣기 전'],['done','넣은 뒤'],['off','허용이 바뀜']],K)}}
  const dashOn=P.dash.body
  P.dash.body=()=>{const D=S.dsh,K=D.view,ends=acts(b('put:dsh.view:del','대시보드 지우기','afw-danger'),b('put:dsh.view:cut','영구히 막기','afw-danger'))
-  const goal=()=>card(E(D.set[0]),'첫 단계 · '+E(D.set[1]),'',chip('done','확정'))
+  const goal=()=>card(D.set[0],'첫 단계 · '+E(D.set[1]),'',chip('done','확정'))
   const main={
    on:()=>goal()+dashOn()+h('대시보드 관리')+note('지우면 나중에 되살릴 수 있어요. 영구히 막으면 되살릴 수 없어요.')+ends,
    none:()=>card('아직 대시보드가 없어요','목표와 첫 단계를 적으면 초안을 만들어요. 확정하기 전에는 봇이 쓰지 않아요.',input('dsh.goal','봇의 목표','예: 이번 달 낭독회 신청자 20명 모으기')+input('dsh.step','첫 단계','예: 신청 페이지 열기')+(D.bad?note(D.bad,'warn'):'')+acts(b('do:dashMake','초안 만들기','afw-primary')),chip('wait','없음')),
@@ -5724,10 +5724,10 @@ const afMarkScript='<script>window.afMark=('+brandIcon.toString()+').bind(null,'
 
 function mountAccountDesk(mobile,web){
  const q=window.afQuota,s=q.state
- const list=Object.keys(s.abilities)
- const free=p=>s.abilities[p]?.login===false&&!!s.abilities[p].free
+ const list=()=>Object.keys(s.abilities)
+ const free=p=>!!s.abilities[p]?.free
  const supported=p=>!!s.abilities?.[p]?.login
- const eligible=a=>a&&a.billing==='subscription'&&supported(a.provider)&&!q.reason(a)
+ const eligible=a=>a&&(free(a.provider)||a.billing==='subscription'&&supported(a.provider))&&!q.reason(a)
  const mark=p=>window.afMark(p,'',22)
  const safe=t=>String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
  const button=(key,text,style='',attr='')=>'<button type="button" class="ac-button '+style+'" data-ac="'+key+'" '+attr+'>'+text+'</button>'
@@ -5745,7 +5745,7 @@ function mountAccountDesk(mobile,web){
  const title=a=>safe(a.provider+' · '+a.alias)
  const ready=id=>eligible(user(id))
  const projectSelect=()=>mobile?'<strong>'+safe(projects[project])+'</strong>':'<select aria-label="프로젝트 선택" id="acProject">'+projects.map((n,i)=>'<option value="'+i+'" '+(i===project?'selected':'')+'>'+safe(n)+'</option>').join('')+'</select>'
- const aid=a=>a.status==='expired'?'다시 로그인':a.status==='signedOut'?'로그아웃됨':!supported(a.provider)?'계정 미확인':q.reason(a)
+ const aid=a=>a.status==='expired'?'다시 로그인':a.status==='signedOut'?'로그아웃됨':!supported(a.provider)&&!free(a.provider)?'계정 미확인':q.reason(a)
  const canSwitch=()=>!mobile||(s.allowConversationAccountSwitch===true&&!s.busy&&ready(assigned()))
  const canStart=id=>ready(id)&&canSwitch()&&(!mobile||user(id).provider===user(assigned()).provider)
  const toggle=(key,name,on)=>button(key,'<span></span>','ac-toggle','role="switch" aria-checked="'+on+'" aria-label="'+name+'"')
@@ -5788,20 +5788,20 @@ function mountAccountDesk(mobile,web){
   const id=assigned(),a=user(id)
   const selected=ready(id)?title(a):'계정 선택 필요'
   const projectsBar='<div class="ac-context"><div>'+sub('프로젝트')+projectSelect()+'</div><div>'+sub('새 대화 기본 계정')+'<strong>'+selected+'</strong></div>'+(canSwitch()?button('choose',mobile?'계정 선택':'변경','quiet'):'')+'</div>'
-  const groups=list.map(p=>{
+  const groups=list().map(p=>{
    const rows=q.group(p).filter(a=>a.status!=='disconnected')
-   return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(p+(rows.length?' <span class="ac-total">'+rows.length+'</span>':''),free(p)?'로그인 없이 써요':supported(p)?'':'이 Mac에서 로그인 확인 필요')+(free(p)?'':button('add:'+p,mobile?'연결 안내':supported(p)?'＋ 추가':'연결 확인','ac-more','aria-label="'+p+' '+(mobile?'연결 안내':supported(p)?'계정 추가':'연결 확인')+'"'))+'</div>'+rows.map(row).join('')+'</section>'
+   return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(safe(p)+(rows.length?' <span class="ac-total">'+rows.length+'</span>':''),free(p)?'로그인 없이 써요':supported(p)?'':'이 Mac에서 로그인 확인 필요')+(free(p)?'':button('add:'+safe(p),mobile?'연결 안내':supported(p)?'＋ 추가':'연결 확인','ac-more','aria-label="'+safe(p)+' '+(mobile?'연결 안내':supported(p)?'계정 추가':'연결 확인')+'"'))+'</div>'+rows.map(row).join('')+'</section>'
   }).join('')
   return projectsBar+mobileAccess()+'<div class="ac-statusbar"><span><i class="ac-dot"></i>Studio Mac · 14:00 확인</span>'+button('help','연결 문제 확인','ac-more')+'</div><div class="ac-list">'+groups+'</div><div class="ac-tail">'+(mobile?sub('예시 계정'):button('devices','기기 관리','ac-more'))+button('usage','내 사용량 보기','ac-more')+'</div>'
  }
  function tools(){
   return sub(mobile?'Studio Mac · 14:00 기준 · 조회 전용 예시. 업데이트는 컴퓨터에서 관리하세요.':'자동 업데이트는 배포 24시간 뒤에 실행합니다. 작업이나 승인 대기가 있으면 미룹니다.')+
-  list.map(p=>{
+  list().filter(p=>!free(p)).map(p=>{
    const [v,next]=version[p]||['버전 확인 안 됨',''],installed=s.updated.includes(p),current=installed?next:v
    const status=!next?'새 버전 확인 불가':next===current?'최신 버전':s.busy?'작업 종료 대기':'새 버전 '+next
-   if(mobile)return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(p+' '+current,next?status:'컴퓨터에서 확인')+'</div></section>'
+   if(mobile)return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(safe(p)+' '+current,next?status:'컴퓨터에서 확인')+'</div></section>'
    const enabled=s.scheduled.includes(p)
-   return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(p+' '+current,status)+(!mobile&&next&&current!==next?button('update:'+p,'지금 업데이트','quiet'):'')+'</div><div class="ac-line">'+stack('자동 업데이트',!next?'공식 배포 정보가 필요합니다.':enabled?'일시 오류는 하루 뒤 한 번 더 시도합니다.':'')+(next?toggle('auto:'+p,p+' 자동 업데이트',enabled):label('꺼짐'))+'</div></section>'
+   return '<section class="ac-group"><div class="ac-head">'+mark(p)+stack(safe(p)+' '+current,status)+(!mobile&&next&&current!==next?button('update:'+p,'지금 업데이트','quiet'):'')+'</div><div class="ac-line">'+stack('자동 업데이트',!next?'공식 배포 정보가 필요합니다.':enabled?'일시 오류는 하루 뒤 한 번 더 시도합니다.':'')+(next?toggle('auto:'+p,p+' 자동 업데이트',enabled):label('꺼짐'))+'</div></section>'
   }).join('')+(!mobile?button('busy',s.busy?'작업 완료로 보기':'작업 중 상태 보기','ac-more'):'')
  }
  function body(){
@@ -5863,7 +5863,7 @@ function mountAccountDesk(mobile,web){
   provider=p;pending=id
   const name=id?title(user(id)):p
   if(mobile||!supported(p)){
-   show(p+' 연결 안내',stack('Studio Mac에서 확인하세요',supported(p)?'컴퓨터의 설정 → 모델·계정에서 '+p+' 로그인을 마친 뒤 이 기기에서 다시 확인하세요.':'공식 Antigravity CLI에서 로그인한 계정을 확인하세요. 계정별 연결이 확인되기 전에는 이 Mac에서 여러 계정을 선택할 수 없습니다.')+sub('로그인 정보는 이 화면에 입력하지 않습니다.'),primary('check','다시 확인'))
+   show(p+' 연결 안내',stack('Studio Mac에서 확인하세요',supported(p)?'컴퓨터의 설정 → 모델·계정에서 '+safe(p)+' 로그인을 마친 뒤 이 기기에서 다시 확인하세요.':'공식 '+safe(p)+' CLI에서 로그인한 계정을 확인하세요. 계정별 연결이 확인되기 전에는 이 Mac에서 여러 계정을 선택할 수 없습니다.')+sub('로그인 정보는 이 화면에 입력하지 않습니다.'),primary('check','다시 확인'))
    return
   }
   show(p+(id?' 다시 로그인':' 계정 추가'),(id?stack(name):aliasField(p))+stack('Studio Mac에서 공식 로그인','예시 화면입니다. 비밀번호나 인증 코드를 입력하지 마세요.'),cancel()+primary('login','공식 로그인 예시'))
@@ -6214,7 +6214,7 @@ const accountStyles=`#acView,#acDialog{--ac-hit:var(--af-control_md);--ac-border
 
 
 const afUsageDemo={
- abilities:{Codex:{login:true},Claude:{login:true},Antigravity:{login:false}},
+ abilities:{Codex:{login:true},Claude:{login:true},Antigravity:{login:false},'로컬 모델':{login:false,free:true}},
  active:'cx2',initial:null,allowConversationAccountSwitch:false,sampleDeviceRemoved:false,defaults:{Claude:'cl1',Codex:'cx2',Antigravity:'ag1'},scopes:{},scheduled:[],updated:[],threshold:85,apiBudget:null,
  accounts:[
   ['cl1','Claude','계정 1',18,'12.15 15:10',12,'12.21 10:00',51000,0.323],
@@ -6241,7 +6241,7 @@ function installPlanUsage(state,desktop=false,previewMark=null){
  const resolve=v=>get(v)?v:def(v)
  const account=()=>window.afFirstConfig?.currentAccount?.()??window.afScopeAccount?.()??state.active
  const name=id=>{const a=get(id);return a?a.provider+' · '+a.alias:''}
- const reason=a=>!a?'계정 미연결':a.status==='disconnected'?'연결 해제됨':a.status==='signedOut'?'로그아웃됨':!canLogin(a.provider)?'계정 확인 필요':a.status==='expired'?'로그인 만료':a.billing==='subscription'&&a.status==='exhausted'?'한도 도달':''
+ const reason=a=>!a?'계정 미연결':a.status==='disconnected'?'연결 해제됨':a.status==='signedOut'?'로그아웃됨':!canLogin(a.provider)&&!state.abilities?.[a.provider]?.free?'계정 확인 필요':a.status==='expired'?'로그인 만료':a.billing==='subscription'&&a.status==='exhausted'?'한도 도달':''
  const periods=id=>{
   const a=get(resolve(id))
   if(!a||a.billing!=='subscription'||['disconnected','signedOut','expired'].includes(a.status))return []

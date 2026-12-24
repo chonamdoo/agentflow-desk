@@ -126,7 +126,48 @@ const verdict = device => async page => {
   same(await picks.nth(1).isChecked(), true, "the new choice stays");
 };
 
-const jobs = [...devices.flatMap(device => [verdict, stages, places, lessons, goal].map(run => run(device))), ...["Mac", "Web"].map(decline)];
+const providers = device => async page => {
+  const frame = await open(page, device, "base-pref1");
+  const view = frame.locator("#acView"), dialog = frame.locator("#acDialog"), mobile = ["iOS", "Android"].includes(device);
+  const group = name => view.locator(".ac-list .ac-group").filter({ hasText: name });
+  await view.waitFor();
+  assert.match(await group("로컬 모델").innerText(), /로그인 없이 써요/, device);
+  same(await group("로컬 모델").getByRole("button").count(), 0, `${device} a tool without a login asks for nothing`);
+  const reasons = await view.evaluate(() => {
+    const { state, reason } = window.afQuota;
+    state.abilities["새 도구 & 하나"] = { login: false };
+    state.abilities["새 로컬 도구"] = { login: false, free: true };
+    return ["새 도구 & 하나", "새 로컬 도구"].map(provider => reason({ provider, status: "ok", billing: "subscription" }));
+  });
+  assert.deepEqual(reasons, ["계정 확인 필요", ""], device);
+  await view.locator('[data-ac="tab:account"]').click();
+  assert.match(await group("새 로컬 도구").innerText(), /로그인 없이 써요/, device);
+  const unknown = group("새 도구 & 하나");
+  assert.match(await unknown.innerText(), /로그인 확인 필요/, device);
+  await unknown.getByRole("button", { name: `새 도구 & 하나 ${mobile ? "연결 안내" : "연결 확인"}` }).click();
+  const text = await dialog.innerText();
+  assert.match(text, /공식 새 도구 & 하나 CLI/, device);
+  same(text.includes("Antigravity"), false, `${device} the guide names the chosen tool`);
+  await dialog.locator('[data-ac="close"]').first().click();
+  await view.locator('[data-ac="tab:updates"]').click();
+  same(await view.getByText("로컬 모델").count(), 0, `${device} a tool without a CLI has no update row`);
+};
+
+const names = device => async page => {
+  let frame = await open(page, device, "g-stages");
+  await frame.locator(".afg[data-page=stages]").waitFor();
+  await redraw(frame, "S.makers['A & B']={login:true,signed:false,files:true}; S.fm.flow='기능 만들기'; S.fm.base='A & B · 모델'", null);
+  await frame.getByRole("button", { name: "A & B 로그인" }).first().click();
+  same(await frame.getByRole("button", { name: "A & B 로그인" }).count(), 0, `${device} login works for any name`);
+  frame = await open(page, device, "g-dash");
+  await redraw(frame, "S.dsh.set=['책 & 차','표 & 글']", null);
+  assert.match(await frame.locator(".afg[data-page=dash]").innerText(), /책 & 차[\s\S]*표 & 글/, device);
+  frame = await open(page, device, "g-flow");
+  await redraw(frame, "S.flow2.kind='mine'; S.flow2.pick='후기 & 사진'", null);
+  same((await frame.locator(".afg[data-page=flow]").innerText()).includes("&amp;"), false, `${device} names are shown as written`);
+};
+
+const jobs = [...devices.flatMap(device => [verdict, stages, places, lessons, goal, providers, names].map(run => run(device))), ...["Mac", "Web"].map(decline)];
 try {
   await Promise.all([0, 1, 2, 3].map(async () => {
     for (let job = jobs.shift(); job; job = jobs.shift()) {
