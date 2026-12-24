@@ -9,6 +9,7 @@ export const CapabilityId = z.enum([
   "sessions.handoff",
   "sessions.promote",
   "sessions.checkpoints",
+  "sessions.delete",
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
