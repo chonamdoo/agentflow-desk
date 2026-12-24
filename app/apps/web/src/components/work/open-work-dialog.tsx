@@ -63,7 +63,7 @@ export function OpenWorkDialog({
                   <span className="truncate font-medium">{task.title}</span>
                   <span className="truncate text-2xs text-fg3">
                     {[
-                      task.parentArchived ? t("work.fromArchivedChat") : taskLine(task, t),
+                      task.fromArchivedChat ? t("work.fromArchivedChat") : taskLine(task, t),
                       elapsedLabel(task, work.at, t),
                     ]
                       .filter(Boolean)

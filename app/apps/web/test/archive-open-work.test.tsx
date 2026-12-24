@@ -20,6 +20,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { notStoppedCount } from "@/lib/api/work-tasks-api";
 import { type MessageParams, translate } from "@/lib/i18n";
+import { findOpenWork, projectWorkSources } from "@/lib/open-work";
 import { useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { InboxPage } from "@/routes/inbox";
@@ -245,7 +246,7 @@ function SnapshotLoader() {
 }
 
 describe("removing a project with open tasks", () => {
-  async function setup(read?: (sessionId: string, parentId: string) => WorkTask[] | Error) {
+  async function setup(read?: (sessionId: string) => WorkTask[] | Error) {
     const client = createMockClient();
     const { snapshot, session, parent } = await workSession(client);
     const project = snapshot.projects.find((p) => p.id === session.projectId) as Project;
@@ -256,11 +257,7 @@ describe("removing a project with open tasks", () => {
       af: undefined,
       sessions: [oldParent, running],
     } as Snapshot);
-    const board = boards(client, (sessionId) =>
-      read
-        ? read(sessionId, parent.id)
-        : [open({ parentSessionId: parent.id, parentArchived: true }), open({ id: "b" })],
-    );
+    const board = boards(client, read ?? (() => [open(), open({ id: "b" })]));
     const render = async (isAfProject = false) => {
       renderWithClient(
         <>
@@ -365,6 +362,45 @@ describe("removing a project with open tasks", () => {
     await render();
     await waitFor(() => expect(remove.mock.calls).toEqual([[project.id]]));
   });
+});
+
+it("calls a chat's tasks archived only when that chat is no longer open", () => {
+  const pm = (id: string, archivedAt: string | null) =>
+    ({ id, role: "pm", projectId: "p-1", archivedAt }) as Session;
+  const taskSession = {
+    id: "work",
+    role: "worker",
+    projectId: "p-1",
+    purpose: WORK_TASK_PURPOSE,
+    parentSessionId: "not-listed",
+    archivedAt: null,
+  } as Session;
+  const sessions = [pm("now", null), pm("earlier", "2026-12-01T00:00:00.000Z"), taskSession];
+  expect(projectWorkSources(sessions, "p-1", { includeArchived: true })).toEqual([
+    { sessionId: "now", archived: false },
+    { sessionId: "earlier", archived: true },
+    { sessionId: "not-listed", archived: true },
+  ]);
+});
+
+it.each([
+  [{ code: "capability_unavailable", capability: "sessions.pm_work_tasks", reason: "disabled" }, 0],
+  [{ code: "http_error" }, 1],
+])("treats a turned-off feature as no task list, but not another 503: %o", async (error, asked) => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: { message: "no", ...error } }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+    ),
+  );
+  const client = createHttpClient("http://127.0.0.1:4999");
+  const found = await findOpenWork(client.workTasks, [{ sessionId: "pm" }]);
+  vi.unstubAllGlobals();
+  expect(found?.unread ? 1 : 0).toBe(asked);
 });
 
 it("reads how many tasks did not stop from the server's refusal", async () => {

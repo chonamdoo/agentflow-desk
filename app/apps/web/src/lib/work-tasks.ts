@@ -203,8 +203,10 @@ export function elapsedLabel(task: WorkTask, now: number, t: Translate): string 
   return t("work.elapsedHoursMinutes", { hours, minutes });
 }
 
+export type OpenTask = WorkTask & { fromArchivedChat?: boolean };
+
 export interface OpenWork {
-  tasks: WorkTask[];
+  tasks: OpenTask[];
   unread: boolean;
   at: number;
   left?: number;
