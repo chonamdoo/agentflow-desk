@@ -9,6 +9,7 @@ import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
+import { shownAutonomy } from "@/lib/fork-origin";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
@@ -146,7 +147,7 @@ function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
 export function DetailsPanel({ session }: { session: Session }) {
   const { t, lang } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
-  const lowered = useCapNote(useOwnerCap())(session.autonomy);
+  const lowered = useCapNote(useOwnerCap())(shownAutonomy(session));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const sideChats = useSideChats(session.id);
@@ -173,7 +174,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           {
             key: "autonomy",
             label: t("details.field.autonomy"),
-            value: <AutonomyBadge level={session.autonomy} />,
+            value: <AutonomyBadge level={shownAutonomy(session)} />,
           },
           ...(session.checks && session.checks.commands.length > 0
             ? [
@@ -225,7 +226,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           </span>
         </Row>
         <Row label={t("details.field.autonomy")}>
-          <AutonomyBadge level={session.autonomy} />
+          <AutonomyBadge level={shownAutonomy(session)} />
           {lowered && <span className="block text-2xs text-muted-foreground">{lowered}</span>}
         </Row>
         {session.checks && session.checks.commands.length > 0 && (

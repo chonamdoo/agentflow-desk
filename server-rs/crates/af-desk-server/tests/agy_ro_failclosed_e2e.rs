@@ -156,6 +156,7 @@ fn write_escape_trap(path: &Path, marker: &Path) {
 fn write_fake_acp_cli(path: &Path, root: &Path) {
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 ROOT='{}'
 COUNT_FILE="$ROOT/count"
@@ -225,12 +226,16 @@ async fn snapshot_reports_agy_read_only_unavailable_and_runner_capability_false(
         .find(|p| p["id"] == "agy")
         .expect("agy descriptor");
     assert_eq!(agy["capabilities"]["readOnly"], false);
+    assert_eq!(agy["capabilities"]["planMode"], false);
+    assert_eq!(agy["capabilities"]["compact"], true);
     for ro_provider in ["claude", "codex"] {
         let p = providers
             .iter()
             .find(|p| p["id"] == ro_provider)
             .expect("provider descriptor");
         assert_eq!(p["capabilities"]["readOnly"], true, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["planMode"], false, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["compact"], true, "{ro_provider}: {p}");
     }
     fx.finish().await;
 }
@@ -385,14 +390,20 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         assert_agy_ro_refused(status, &refused, "read-only attachment");
         assert!(!fx.root.join("data/chat-attachments/sessions").join(&legacy.id).exists());
         assert!(db.list_items(&legacy.id).unwrap().is_empty());
-        let (st, forked) = fx
-            .req(
-                Method::POST,
-                &format!("/api/sessions/{}/fork", legacy.id),
-                Some(json!({})),
-            )
-            .await;
-        assert_agy_ro_refused(st, &forked, &format!("legacy session fork {idx}"));
+        for fork_body in [json!({}), json!({ "autonomy": "not-a-level" })] {
+            let (st, forked) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/sessions/{}/fork", legacy.id),
+                    Some(fork_body.clone()),
+                )
+                .await;
+            assert_agy_ro_refused(
+                st,
+                &forked,
+                &format!("legacy session fork {idx} {fork_body}"),
+            );
+        }
         let (st, rec) = fx
             .req(
                 Method::POST,
@@ -505,6 +516,36 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             )
             .await;
         assert_agy_ro_refused(st, &resp, label);
+    }
+
+    let (read_only_chat, _) = db
+        .create_session(
+            &json!({
+                "role": "worker",
+                "provider": "claude",
+                "autonomy": "read_only",
+                "cwd": fx.root.join("repo").display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("seed read-only chat");
+    for patch in [
+        json!({ "provider": "agy" }),
+        json!({ "provider": "agy", "autonomy": "not-a-level" }),
+    ] {
+        let (st, resp) = fx
+            .req(
+                Method::PATCH,
+                &format!("/api/sessions/{}", read_only_chat.id),
+                Some(patch.clone()),
+            )
+            .await;
+        assert_agy_ro_refused(st, &resp, &format!("read-only chat {patch}"));
+        let kept = db.get_session(&read_only_chat.id).expect("read chat");
+        assert_eq!(
+            (kept.provider.as_str(), kept.autonomy.as_str()),
+            ("claude", "read_only")
+        );
     }
 
     let (st, ro_bot) = fx

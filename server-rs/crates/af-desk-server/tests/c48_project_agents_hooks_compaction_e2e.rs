@@ -241,7 +241,7 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
     let dir = calls_dir.display();
     let mode_path = mode_file.display();
     let common_head = format!(
-        "#!/bin/sh\n\
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
          set -eu\n\
          CALLS_DIR=\"{dir}\"\n\
          MODE_FILE=\"{mode_path}\"\n\
@@ -1091,6 +1091,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 3).await;
 
         let turn3 = read_captured_turn_text(provider, &calls_dir.join("call-3.txt"));
+        assert!(turn3.contains("Turn 3 resumed steady"), "{turn3}");
         assert!(!turn3.contains("TEMP_RULE_DELETE_ME_551"));
         assert!(
             !turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
@@ -1117,6 +1118,7 @@ async fn deleted_instructions_agents_and_hooks_are_never_injected_across_all_thr
         wait_for_turns_settled(srv.port, &sid, 4).await;
 
         let turn4 = read_captured_turn_text(provider, &calls_dir.join("call-4.txt"));
+        assert!(turn4.contains("Turn 4 after compact"), "{turn4}");
         assert!(
             !turn4.contains("TEMP_RULE_DELETE_ME_551"),
             "{provider}: deleted instructions must never return after compact: {turn4}"
@@ -1357,10 +1359,14 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 )
                 .await;
                 assert_eq!(st_ev, StatusCode::OK);
-                if snap_ev["items"]
-                    .to_string()
-                    .contains("src/interrupted_work.rs")
-                {
+                let evidence_saved = snap_ev["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry["item"]["fileEvidence"]
+                            .to_string()
+                            .contains("src/interrupted_work.rs")
+                    })
+                });
+                if evidence_saved {
                     break;
                 }
                 assert!(
@@ -1451,11 +1457,7 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 assert!(!turn6.contains("--dangerously-skip-permissions"), "{turn6}");
             }
             "codex" => {
-                assert!(
-                    turn6.contains("--sandbox\nread-only")
-                        || turn6.contains("sandbox_mode=\"read-only\""),
-                    "{turn6}"
-                );
+                assert!(turn6.contains("sandbox_mode=\"read-only\""), "{turn6}");
                 assert!(
                     !turn6.contains("--dangerously-bypass-approvals-and-sandbox"),
                     "{turn6}"
@@ -1577,7 +1579,7 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
         "codex session_not_found reseed must preserve work items and completion evidence: {reseed_call}"
     );
     assert!(
-        reseed_call.contains("--sandbox\nread-only"),
+        reseed_call.contains("-c\nsandbox_mode=\"read-only\""),
         "codex reseed must preserve read-only permission scope: {reseed_call}"
     );
 
@@ -1831,6 +1833,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(srv.port, &sid, 4).await;
 
     let turn4 = read_captured_turn_text("codex", &calls_dir.join("call-4.txt"));
+    assert!(turn4.contains("Turn 4 steady resumed"), "{turn4}");
     assert!(
         !turn4.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "steady resumed turn after clear must omit clear directive: {turn4}"
@@ -1888,6 +1891,7 @@ async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_o
     wait_for_turns_settled(restarted.port, &sid, 7).await;
 
     let turn7 = read_captured_turn_text("codex", &calls_dir.join("call-7.txt"));
+    assert!(turn7.contains("Turn 7 steady after restart"), "{turn7}");
     assert!(
         !turn7.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
         "second resumed turn after restart must omit clear directive: {turn7}"

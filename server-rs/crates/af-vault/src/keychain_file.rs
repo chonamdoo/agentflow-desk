@@ -141,6 +141,11 @@ impl KeychainOnlyFile {
         write_file_atomic_0600(&self.path, &encoded)
     }
 
+    pub fn values(&self) -> Result<Vec<Zeroizing<String>>, VaultError> {
+        let (entries, _) = self.read_entries()?;
+        Ok(entries.into_values().map(|entry| entry.value).collect())
+    }
+
     pub fn registrations(&self) -> Result<BTreeMap<String, String>, VaultError> {
         let (entries, _) = self.read_entries()?;
         Ok(entries

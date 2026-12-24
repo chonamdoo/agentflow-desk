@@ -1387,6 +1387,7 @@ async fn p1_4_floating_session_account_switch_does_not_reuse_old_resume_token() 
     let fake_claude = root.join("fake-claude.sh");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -1490,7 +1491,27 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
 
     db.update_provider_account(&acct_a_id, &json!({ "enabled": false }))
         .expect("disable acct a");
-    let _ = acct_b_id;
+    let (st_refused, refused) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "SECOND_TURN_PROMPT" })),
+    )
+    .await;
+    assert_eq!(st_refused, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "account_unavailable");
+    assert!(
+        !calls_dir.join("call-2.env").exists(),
+        "a disabled account must not hand the chat to acct-b by itself"
+    );
+    let (st_pick, picked) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "accountId": acct_b_id })),
+    )
+    .await;
+    assert_eq!(st_pick, StatusCode::OK, "{picked}");
 
     let (st_m2, _) = http_req(
         port,
@@ -1530,6 +1551,7 @@ async fn p2_3_handoff_caps_giant_assistant_and_preserves_latest_user_and_prior_t
     let fake_claude = root.join("fake-claude-handoff.sh");
     let script = format!(
         r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 CALLS_DIR="{}"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
@@ -2798,6 +2820,7 @@ async fn manual_removal_error_precedence_and_safety_gates() {
 }
 
 const FAKE_BOT_CLI: &str = r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 here=$(dirname "$0")
 case "$1" in
   --version | app-server)
