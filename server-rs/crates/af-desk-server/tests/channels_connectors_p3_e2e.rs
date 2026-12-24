@@ -16,6 +16,7 @@ use af_desk_server::vault::{
     InMemoryKeyStore, KeyStoreError, MapEnvLookup, ServerVault, VAULT_FILE_NAME,
 };
 use chrono::DateTime;
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, StatusCode};
@@ -23,6 +24,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "channels-connectors-p3-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2360,6 +2363,171 @@ async fn pa09_slack_connector_sync_management_and_chat_read_e2e() {
             .contains("channels:history")
     );
     assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn outbound_send_request_announces_its_approval_once_without_the_message() {
+    let root = temp_root("send-live");
+    let (srv, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let port = srv.port();
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.expect("upstream");
+    srv.set_connector_egress_override(
+        "connector.test.example:80",
+        upstream.local_addr().expect("upstream addr"),
+    );
+    let (status, _, created) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-live",
+            "kind": "slack",
+            "label": "Slack Live",
+            "accountLabel": "AcmeOps",
+            "apiBaseUrl": "http://connector.test.example/api",
+            "secrets": { "botToken": "xoxb-valid-slack-token-001" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    for (bot_id, mode) in [
+        ("bot-live", "send_with_approval"),
+        ("bot-readonly", "read_only"),
+    ] {
+        let (status, _, bot) = http_req(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "agentHarness": "codex",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+        let (status, _, bound) = http_req(
+            port,
+            Method::PUT,
+            &format!("/api/connectors/bots/{bot_id}/bindings/slack-live"),
+            Some(json!({ "mode": mode, "ownerOnlyChat": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{bound}");
+    }
+
+    let mut upgrade = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws request");
+    upgrade.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("auth header"),
+    );
+    let (mut screen, _) = tokio_tungstenite::connect_async(upgrade)
+        .await
+        .expect("connect ws");
+    let wait = std::time::Duration::from_secs(10);
+    tokio::time::timeout(wait, screen.next())
+        .await
+        .expect("first frame")
+        .expect("open socket")
+        .expect("readable frame");
+
+    let request_send = |bot_id: &'static str| async move {
+        http_req(
+            port,
+            Method::POST,
+            "/api/connectors/slack-live/send-request",
+            Some(json!({
+                "botId": bot_id,
+                "runId": format!("run-{bot_id}"),
+                "preview": {
+                    "connectorId": "slack-live",
+                    "kind": "slack",
+                    "accountLabel": "AcmeOps",
+                    "recipientsOrTarget": ["C_PRIVATE_TARGET"],
+                    "subject": "Private subject line",
+                    "bodyPreview": "Private body text",
+                    "attachmentCount": 0,
+                    "attachmentSha256s": []
+                }
+            })),
+        )
+        .await
+    };
+    let (status, _, refused) = request_send("bot-readonly").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, _, asked) = request_send("bot-live").await;
+    assert_eq!(status, StatusCode::CREATED, "{asked}");
+    let approval_id = asked["approvalId"].as_str().expect("approvalId");
+
+    let (status, _, listed) = http_req(port, Method::GET, "/api/bots/approvals", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let cards = listed["cards"].as_array().expect("cards");
+    assert_eq!(cards.len(), 1, "{listed}");
+    assert_eq!(cards[0]["approvalId"], approval_id);
+
+    let (status, _, denied) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-live/approvals/{approval_id}/deny"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+
+    let mut events: Vec<Value> = Vec::new();
+    while !events.iter().any(|ev| ev["type"] == "bot.approval.denied") {
+        let frame = tokio::time::timeout(wait, screen.next())
+            .await
+            .expect("the denial reaches the open screen")
+            .expect("open socket")
+            .expect("readable frame");
+        if let Message::Text(text) = frame {
+            let frame: Value = serde_json::from_str(&text).expect("json frame");
+            if frame["type"] == "events" {
+                events.extend(frame["events"].as_array().expect("events").iter().cloned());
+            }
+        }
+    }
+    let sent = |kind: &str| -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|ev| ev["type"] == kind)
+            .map(|ev| &ev["payload"])
+            .collect()
+    };
+    assert_eq!(
+        sent("connector.send_requested"),
+        [&json!({
+            "approvalId": approval_id,
+            "connectorId": "slack-live",
+            "botId": "bot-live",
+            "runId": "run-bot-live"
+        })]
+    );
+    assert_eq!(
+        sent("bot.approval.created"),
+        [&json!({
+            "approvalId": approval_id,
+            "botId": "bot-live",
+            "runId": "run-bot-live",
+            "actionId": asked["actionId"]
+        })]
+    );
+    let raw = json!(events).to_string();
+    for private in [
+        "C_PRIVATE_TARGET",
+        "Private subject line",
+        "Private body text",
+    ] {
+        assert!(!raw.contains(private), "{private} leaked: {raw}");
+    }
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

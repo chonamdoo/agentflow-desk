@@ -19,13 +19,13 @@ import {
   type RoutineScheduleMode,
   runBotRoutineSafeDryRun,
 } from "./bot-templates-api";
+import { type RoutineSayDraft, RoutineSayField } from "./routine-say-field";
 
 export interface RoutineEditorItem {
   readonly routineId: string;
   readonly name: string;
   readonly triggerKind: string;
-  readonly precheckStatus: "ok" | "quiet" | "failed" | "paused";
-  readonly lastTickResult: string;
+  readonly paused: boolean;
   readonly promptMd?: string;
   readonly scheduleMode?: RoutineScheduleMode;
   readonly timezone?: string;
@@ -216,6 +216,9 @@ export function RoutineEditor({
   const [quietStart, setQuietStart] = useState("22:00");
   const [quietEnd, setQuietEnd] = useState("07:00");
   const [workflowId, setWorkflowId] = useState("");
+  const [deepDrill, setDeepDrill] = useState(false);
+  const [creatorSeq, setCreatorSeq] = useState(0);
+  const lastSaidRef = useRef({ title: "", promptMd: "" });
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const dryRunSeqRef = useRef<Record<string, number>>({});
@@ -283,6 +286,23 @@ export function RoutineEditor({
     setQuietStart("22:00");
     setQuietEnd("07:00");
     setWorkflowId("");
+    setDeepDrill(false);
+    setCreatorSeq((seq) => seq + 1);
+    lastSaidRef.current = { title: "", promptMd: "" };
+    setErrorMsg(null);
+  };
+
+  const fillFromSaid = (draft: RoutineSayDraft) => {
+    const last = lastSaidRef.current;
+    lastSaidRef.current = { title: draft.title, promptMd: draft.promptMd };
+    setTitleDraft((cur) => (cur.trim() && cur !== last.title ? cur : draft.title));
+    setPromptDraft((cur) => (cur.trim() && cur !== last.promptMd ? cur : draft.promptMd));
+    setScheduleMode(draft.scheduleMode);
+    setDeepDrill(draft.deepDrill);
+    if (draft.timeOfDay) setTimeDraft(draft.timeOfDay);
+    if (draft.daysOfWeek.length > 0) setDaysOfWeek(draft.daysOfWeek);
+    if (draft.dayOfMonth) setDayOfMonth(draft.dayOfMonth);
+    if (draft.scheduleMode === "custom") setCustomCron(draft.cron);
     setErrorMsg(null);
   };
 
@@ -359,6 +379,7 @@ export function RoutineEditor({
         ...buildPayload(),
         title: titleDraft.trim(),
         paused: true,
+        ...(deepDrill ? { deepDrill } : {}),
       });
       setCreating(false);
       onRoutineSaved?.();
@@ -436,6 +457,9 @@ export function RoutineEditor({
       disabled={viewOnly}
       className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
     >
+      {creating ? (
+        <RoutineSayField key={creatorSeq} timezone={timezoneDraft} onFill={fillFromSaid} />
+      ) : null}
       <label className="flex flex-col gap-1">
         <span className="font-semibold text-muted-foreground">스케줄 이름</span>
         <input
@@ -788,7 +812,7 @@ export function RoutineEditor({
       ) : null}
 
       {routines.map((routine) => {
-        const isPaused = routine.precheckStatus === "paused";
+        const isPaused = routine.paused;
         const isEditing = editingId === routine.routineId;
         const dryRun = dryRunResultById[routine.routineId];
         const isDryRunning = busyKeys.has(`dry:${routine.routineId}`);
@@ -800,7 +824,7 @@ export function RoutineEditor({
             className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
+              <div className="min-w-40 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate font-semibold text-foreground">{routine.name}</span>
                   <ToneBadge
@@ -810,10 +834,11 @@ export function RoutineEditor({
                     {isPaused ? "멈춤" : "활성"}
                   </ToneBadge>
                 </div>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  {routine.triggerKind} · {routine.lastTickResult}
-                  {routine.cron ? ` · ${routine.cron}` : ""}
-                </p>
+                {routine.cron ? (
+                  <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                    {routine.cron}
+                  </p>
+                ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
