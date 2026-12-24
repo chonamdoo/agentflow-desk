@@ -6997,7 +6997,7 @@ struct ReceiveFixture {
     h: Harness,
     messenger: FakeMessenger,
     root: PathBuf,
-    woken: Arc<Mutex<Vec<(String, i64, i64, String)>>>,
+    woken: Arc<Mutex<Vec<WebhookWakeEntry>>>,
 }
 
 impl ReceiveFixture {
