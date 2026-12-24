@@ -365,6 +365,7 @@ impl WorkSupervisor {
         }
         let deliverable = task.runs_in_session()
             && !task.has_active_turn()
+            && task.slice.state != SliceState::Withdrawn
             && task.request.is_none()
             && task.failure_code.is_none()
             && !task.outbox.is_empty();
