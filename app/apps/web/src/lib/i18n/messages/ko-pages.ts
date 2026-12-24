@@ -737,6 +737,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.holdStopped": "작업 종료를 요청하고 자동 작업을 잠갔어요.",
   "project.holdFailed": "자동 작업 잠금을 변경하지 못했어요.",
   "project.mergeUnconfirmed": "병합됐는지 확인하지 못했어요",
+  "project.gcCacheNote": "빌드 캐시도 함께 지워져요.",
+  "project.gcUnsupported":
+    "이 AgentFlow는 run 하나의 워크트리 정리를 지원하지 않아 아무것도 지우지 않았습니다. AgentFlow와 프로젝트 kit을 afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요.",
   "project.newSession": "새 작업 시작",
   "project.settingsBtn": "설정",
   "project.schedules": "예약",

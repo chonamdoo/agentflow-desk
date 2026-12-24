@@ -48,7 +48,7 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 - 설계 §1.4의 가짜 응답 경로는 이름을 새로 붙여 `not_built`로 넣었다: `images.connection_test`, `automations.import`, `automations.starter`, `automations.templates`, `automations.upcoming`, `automations.power_gate`, `agent_config.diff`, `mcp_marketplace.preview`, `setup.claude_sdk`, `providers.history`, `studios.backup_verify`, `studios.bot_command`, `bots.onboarding`.
 - 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 `not_built`다. `POST /api/bots/workspace/scan`과 `/api/bots/media-slots`는 핸들러가 지워져 404이므로 행을 두지 않는다(설계 F2).
 - `images.remote_fetch`는 `available`이다. 원격 이미지 가져오기는 설계 P3에서 구현했다. 그래서 관문은 `POST /api/remote-image`와 `GET /api/remote-image/*`를 더는 막지 않는다. 행의 `routes`는 비어 있다. 행은 지우지 않는다. 클라이언트가 id 없는 표지를 `not_built`로 보고 닫기 때문이다(§3).
-- `af.gc_run`(`POST /api/af/gc`)은 `missing_dependency`(503)다. af 코어의 워크트리 정리 규칙이 들어오기 전까지 닫는다(설계 U12′). 이 판정은 이 표에서만 한다. `features/af_cli/cli.rs`에는 따로 거절하는 분기를 두지 않는다.
+- `af.gc_run`(`POST /api/af/gc`)의 상태는 `af_gc_run_state`가 코어의 `af gc --run` 지원을 살펴 정한다(`#2726`). 지원하지 않으면 `missing_dependency`(503)다. 살핀 값이 비어 있을 수 있어 관문 앞에서 `refuse_unconfirmed_core`가 누른 순간 코어를 한 번 살핀다. 살피기 자체가 실패하면 `503`이 아니라 `409 workspace_unverified`다. 프로젝트 kit의 `afdesk/11`과 그 프로젝트가 쓰는 `af`는 표가 볼 수 없으므로 `features/af_cli/gc.rs`가 한 번 더 본다. `features/af_cli/cli.rs`에는 따로 거절하는 분기를 두지 않는다.
 - `providers.anthropic_messages`, `providers.openai_responses`, `providers.google_generate_content`는 `disabled`다(`#2358`). 키를 저장해도 모델 호출은 허용되지 않으며, `CONTRACTS.md` §26.6·§30과 `ADR-0013` §2.4 조건을 충족하기 전까지 닫아 둔다.
 - `app.self_update`는 `disabled`로 유지한다(`#2358`). `CONTRACTS.md` §38의 업데이트·복구 조건이 검증되기 전까지는 수동 외부 배포만 허용한다.
 - 막지 않는 경로: `POST`/`DELETE /api/mobile/push-token`은 이미 `mobile.push`(`not_built`)가 막는다. 고정 `{"ok":true}`를 돌려주는 핸들러는 지금 닿지 않는다. `DELETE /api/mobile/biometric-key`는 실제로 키를 지우고(`delete_mobile_biometric_key`), `POST /api/auth/sign-in`은 서버에서 지워졌으므로 행이 필요 없다.
@@ -83,7 +83,7 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 | `oncall_repro` 상태 함수 | B (지울 수 있음) | 이 함수는 온콜 재현의 Class B 끄개 `AFDESK_B_OFF`(`oncall_repro.rs` `CLASS_B_OFF_ENV`)만 읽는다. 그 끄개를 지우면 이 함수를 `available`로 바꾸거나, 온콜 재현 자체를 지울 때 행과 id를 함께 지운다 |
 | `providers.agy_read_only` 상태 함수 | A (영구): 옵트인 허가, 플랫폼·샌드박스 실행 도구 검사, 닫는 쪽 판정 / B (지울 수 있음): Class B 끄개 `AFDESK_B_OFF` 분기 | A 부분은 없음. 옵트인이 없거나 지원하지 않는 플랫폼이거나 도구가 없으면 계속 닫는다. B 부분은 그 끄개를 지울 때 `disabled` 분기만 지운다. 끄개를 지워도 `available`로 바꾸지 않고 어떤 권한도 열지 않는다. 남은 A 판정이 그대로 닫는다 |
 | `providers.agy.usage_probe` (K14 제안, 은퇴) | 해당 없음 | 독립 id로 두지 않으므로 이 표의 부류와 삭제 조건이 없다. 호스트 사용량 프로브(`agy usage --json` 해석기, `AFDESK_B_OFF=1`로 끔)의 부류와 삭제 조건은 `ADR-0028` §4 B3를 따른다 |
-| 고정 답(`state: not_built`, `app.self_update`의 `state: disabled`, `af.gc_run`의 `state: missing_dependency`)과 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 고정 답을 지운다. `app.self_update`는 자체 업데이트(설치·재시작·되돌리기)를 구현하고 켤 때, `af.gc_run`은 af 코어가 워크트리 정리(§7.5 규칙의 `gc --run`)를 구현해 설치된 코어가 그것을 낼 때다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
+| 고정 답(`state: not_built`, `app.self_update`의 `state: disabled`)과 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 고정 답을 지운다. `app.self_update`는 자체 업데이트(설치·재시작·되돌리기)를 구현하고 켤 때다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
 
 ## 4. 버린 대안
 
