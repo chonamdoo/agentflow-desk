@@ -846,6 +846,8 @@ card_state(req, run):
 
 §26.1의 봇 워크플로 조건식 오류는 Desk DB/HTTP 실행 기록에만 적용한다. 정의 검증 실패는 HTTP `400 invalid_workflow_definition`으로 거절하고 실행이나 인계 소비를 진행하지 않는다. 실행 중 `check`의 거짓 결과는 `E_WORKFLOW_CHECK_FAILED`다. 실행 중 조건식 입력 오류(`PredicateError`)는 `E_WORKFLOW_PREDICATE_INVALID`, `E_WORKFLOW_PREDICATE_STATE_MISSING`, `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`로 구분해 해당 단계와 실행을 `failed`/`FAILED`로 기록한다. 기존 CLI 종료 코드는 유지한다.
 
+장애 `link`·`merge`·`reassign`·`tracking`은 필요한 값이 없으면 `400 invalid_request`로 거절하고 아무것도 바꾸지 않는다. `tracking`에서 `assigned`의 `false`와, `coreTrack`·`deskTrack`·트랙 안 `issueRef`·`independentReview`의 `reviewer`·`reviewedSha`의 `null`은 지우는 값으로 받는다. 그 밖의 칸의 `null`은 바꿀 값으로 치지 않는다. 지우기도 기존 기록 보호와 리뷰 판정 검사를 통과해야 한다. 병합된 트랙을 통째로 지우면 `409 immutable_merge_history`(트랙 안 `issueRef`의 `null`은 병합 뒤에도 받는다), 판정에 필요한 리뷰어나 SHA를 비우면 `400 reviewer_required`·`400 review_sha_required`로 거절한다.
+
 ---
 
 ## 12. 기한
@@ -1170,6 +1172,9 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - **`afdesk_pm` 5-도구 루프백 MCP 계약 (`M2`/`M3`, `HD-3 (가)`, 2026-12-09).**
   - 프로젝트 PM 세션의 루프백 MCP 서버(`afdesk_pm`)는 `M2` C16 상위 호환 5개 도구(`get_project_status`, `start_session`, `message_session`, `plan_slices`, `read_worker_digest`)만 노출한다. 기존 외부 터미널 `stdio` 브리지 `af-leader-mcp`(`ADR-0030`)는 2026-12-09 소유자 승인(`HD-3 (가)`)에 따라 선제 Unship(삭제)하며, 본 `afdesk_pm` 계약과 후속 서버 구현으로 대체한다. 1단계에서 `C-2` `af` 코딩 워커 프로바이더(`--provider claude | codex`)는 변경하지 않는다(`HD-2 (나)`는 `agentFlow` `afdesk/7` 이후 2단계 범위).
   - 단계 ④의 `plan_slices`는 각 슬라이스의 작업 지시 `task`를 필수로 받는다. 앞뒤 공백을 제거한 값은 1~8,000바이트다. `af start`의 위치 인자로 전달할 수 있도록 첫 글자 `-`와 NUL 문자를 거절한다. 호스트는 이 값을 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시하고, 호스트는 승인 뒤 같은 값을 `af start`의 작업 인자로 전달한다.
+  - **작업 흐름 고르기 (#2874, 2026-12-23).** `start_session`은 `composition`을 선택으로 받는다. 값은 `GET /api/af/compositions`가 주는 `selector`이고, 내장 흐름과 사용자가 만든 흐름을 똑같이 다룬다. 값이 없으면 지금과 같은 인자로 시작한다.
+    - 호스트는 슬라이스를 만들기 전에 그 프로젝트의 목록과 같은 검사로 확인한다. 없으면 `composition_not_found`, 쓸 수 없으면 `composition_invalid`, 관리형 시작에서만 되는 흐름이면 `composition_needs_managed`이고 쓰기 0, 시작 0이다.
+    - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
   - **Class A 호스트 브리지 7대 가드:** (1) `127.0.0.1` 루프백 전용 + 턴별 Bearer 토큰 상수 시간 대조·`Host` 검증·`Origin` 거절, (2) `accept()` 동시 연결 세마포어 상한 `>= 32` 및 요청 본문·읽기 기한 제한, (3) `provenance == user`와 `user_turn_id` 결속(단계 ③ `K=1` 단일 슬라이스 즉시 슬롯; 비사용자 턴 및 `message_pm` 연쇄 시작 차단), (4) 단계 ④(`K >= 2`) `plan_slices` 보호 경로·`frozen[]`·`ACTIVE` 임대 교집합 차단 및 사람 승인 CAS(`plan_sha`) 선행, (5) `start_attempted=1` 선영속 + `estop_epoch` 재확인 및 취소된 카드/origin 재기동·메시지(`409`) 차단, (6) `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 경유하며 카드 고정 `(provider, model, effort)` 임의 대체 금지, (7) 출력 `af-redact` 마스킹 후 바이트 상한 `<= 4,096 B` 강제(`read_worker_digest`는 `[에이전트 보고(미검증)]` 표식 포함).
@@ -1836,7 +1841,7 @@ gates:
     | `expectedVersion` 지정 후 불일치 | 낙관적 동시성 위반 차단 | `409 account_switch_blocked`, `blockReason: "switch_conflict"` |
     | 실행 중 턴 / 승인 대기 / CLI 갱신 중 | `#1983`부터 기존 `409 turn_running`을 `account_switch_blocked` + `blockReason`으로 통합(§28 `reason`과 미중복) | `409 account_switch_blocked`, `blockReason: "turn_running" \| "approval_pending" \| "provider_update_in_progress"` |
 
-  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다.
+  - **동시 실행·외부 변경 차단:** 서로 다른 프로젝트 A·B가 같은 프로바이더의 서로 다른 격리 계정으로 동시 실행·역순 완료할 때 실행 환경·모델·권한·초안·승인 대상·캐시·기록·사용량 귀속이 섞이지 않아야 하며, 동시 다중 계정 실행을 지원하지 않는 조합(`concurrentMultiAccount: false`)은 두 번째 실행 전에 `409 account_concurrent_unsupported`로 중단한다. 실행 직전·앱 복귀·설정 진입 때 외부 로그인 변경이나 권한 세대 불일치가 감지되면 입력을 보존하고 `409 account_identity_unverified`로 재확인을 요청한다. 로그인 실패 뒤 기존 대화를 재개하지 않고 새 대화를 열 때는, 신원이 같거나 비교할 신원 값이 없으면(프로바이더가 주지 않거나, 서버를 다시 켜서 기록이 없을 때) Desk에 저장된 그 대화의 이전 내용을 새 대화로 보내고, 신원이 다르다고 확인되거나 기억하는 신원이 있는데 확인하지 못하면 보내지 않는다(`#2738`). 한 번 보내지 않기로 한 대화와 거기서 이어진 새 대화에는, 서버를 다시 켤 때까지 신원이 같아도 보내지 않는다. 이 규칙은 로그인 실패 때문에 새로 여는 대화에만 적용하고, 계정 전환, 인용, 자동 압축, 봇이 실패한 뒤의 다음 말이 이전 내용을 보내는 동작은 정하지 않는다.
 - **개별 로그아웃 · 앱 연결 해제 · 기기 연결 해제 분리 (`#1982`).**
   - **공식 개별 로그아웃 (소유자·호스트 전용, `POST /api/provider-accounts/:id/logout`):** 제공자 능력 표에서 `individualLogout == true`가 확인된 조합에서만 해당 격리 프로필에 공식 로그아웃을 실행한다. 공식 개별 로그아웃이 불가능하면 **전체 로그아웃을 대신 실행하지 않고** `409 account_logout_unsupported`로 거절한다. 대상 계정에 실행 중 작업·승인 대기가 있으면 해당 요청만 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 보류하며, 다른 계정 B가 실행 중이어도 유휴 계정 A만 격리 로그아웃할 수 있어야 한다.
   - **이 앱의 연결 해제 (소유자 전용, 기존 `DELETE /api/provider-accounts/:id`):** Desk의 계정 등록·프로젝트 기본 지정·캐시만 해제한다(호스트 OS 자격 증명 파일 삭제나 전체 로그아웃 미실행). 대상 계정에 실행 중인 턴이나 미결 승인 대기가 있으면 개별 로그아웃과 동일하게 `409 account_switch_blocked`(`blockReason: "turn_running" | "approval_pending"`)로 거절하고 진행 중 작업을 강제 종료하지 않는다. 유휴 상태에서 해제가 성공하면 같은 트랜잭션에서 해당 계정이 지정된 프로젝트 기본값(`projects.defaultAccounts`)을 `null`로 비우고 권한·캐시를 무효화하며, 이 계정을 명시 지정한 루틴·자동화의 다음 실행은 자동 대체 없이 §30.2 순서 6의 `account_unavailable`로 실패 종결한다. 다른 계정의 CLI와 기존 대화·계정별 사용량 기록은 보존하고 지연 응답을 재표시하지 않는다.
@@ -4247,6 +4252,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-23 · #2577 배포 기록을 읽는 위치
 
 §38의 5번에 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`를 적었다. 값이 없으면 표지 `updates.server_deployment`는 전처럼 꺼져 있다. 실제 배포와 권한은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
+
+### 2026-12-23 · #2738 로그인 실패 뒤 새 대화로 보내는 이전 내용
+
+`§26.7`의 "동시 실행·외부 변경 차단"에 로그인 실패 뒤의 규칙을 더했다. 로그인이 한 번 실패하면 서버는 기존 대화를 재개하지 않는데, 이때 이전 내용까지 빠져 같은 계정으로 다시 로그인한 사용자도 맥락을 잃었다. 비교할 신원 값이 없으면 다른 계정으로 로그인했어도 이전 내용이 간다. 프로바이더가 신원 값을 주지 않는 경우는 소유자가 2026-12-23에 승인했고([기록](https://github.com/chonamdoo/agentflow-desk/issues/2738#issuecomment-7976440293)), 서버를 다시 켜서 기록이 없는 경우는 PM이 2026-12-23에 확인했다. 구현은 `#2886`이다. 계정 전환, 인용, 자동 압축, 봇의 일반적인 다음 말이 이전 내용을 보내는 동작은 이 결정에 들어가지 않는다. `retryPrompt`·`lastPrompt` 금지도 그대로다.
+
+### 2026-12-23 · #2874 PM이 작업을 시작할 때 작업 흐름을 고르는 계약
+
+`§18.4`의 `afdesk_pm` 계약에 `start_session`의 선택 인자 `composition`과 거절 코드 3개, `get_project_status`의 `filter: "workflow"` 목록을 더했다. 근거는 PM 승인(2026-12-23)이다: PM이 작업 흐름을 고르고, 사용자가 만든 흐름도 포함한다. 프로젝트의 kit가 `afdesk/5`를 지원하지 않으면 사용자가 만든 흐름은 화면과 똑같이 쓸 수 없는 흐름이고 `composition_invalid`다. 흐름을 고르지 않은 시작은 `af`로 가는 인자가 전과 같다. `plan_slices`는 전처럼 `composition`을 받지 않는다. 계획 본문, `plan_sha`, 승인 화면을 함께 바꾸는 것은 다음 PR의 몫이다. 도구 수, 권한, `af` 동사와 판은 바뀌지 않는다. 영향 범위는 `af-desk-server`다.
 
 ### 2026-12-22 · #2567 여러 커밋을 옮긴 병합과 읽지 못한 옛 이름의 판정 보충
 

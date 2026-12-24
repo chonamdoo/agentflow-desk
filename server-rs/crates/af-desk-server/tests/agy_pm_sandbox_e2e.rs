@@ -425,6 +425,16 @@ fn run_sandboxed_sh(cfg: &AgyPmSandboxConfig, script: &str) -> std::process::Out
 }
 
 #[cfg(target_os = "macos")]
+fn assert_connect_denied(out: &std::process::Output, label: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("Operation not permitted"),
+        "{label}: status={:?} stderr={stderr}",
+        out.status
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn macos_seatbelt_strict_loopback_enforces_fs_port_pasteboard_and_nested_isolation() {
     use std::io::Write;
@@ -493,6 +503,17 @@ fn macos_seatbelt_strict_loopback_enforces_fs_port_pasteboard_and_nested_isolati
         "LEADER_OK"
     );
 
+    let nc_allowed = run_sandboxed_sh(
+        &cfg,
+        &format!("/usr/bin/nc -n -z -G 2 127.0.0.1 {allowed_port}"),
+    );
+    assert!(
+        nc_allowed.status.success(),
+        "nc must reach the allowed loopback port: {}",
+        String::from_utf8_lossy(&nc_allowed.stderr)
+    );
+    drop(allowed_listener.accept().expect("drain nc probe"));
+
     let server_thread = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = allowed_listener.accept() {
             let _ = stream.write_all(b"LOOPBACK_PONG");
@@ -513,26 +534,19 @@ fn macos_seatbelt_strict_loopback_enforces_fs_port_pasteboard_and_nested_isolati
 
     let loopback_blocked = run_sandboxed_sh(
         &cfg,
-        &format!(
-            "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {blocked_port}), 2)\""
-        ),
+        &format!("/usr/bin/nc -v -n -z -G 2 127.0.0.1 {blocked_port}"),
     );
-    assert!(
-        !loopback_blocked.status.success(),
-        "unlisted local port must fail under StrictLoopbackOnly"
+    assert_connect_denied(
+        &loopback_blocked,
+        "unlisted local port must fail under StrictLoopbackOnly",
     );
     drop(blocked_listener);
 
     for (host, port) in [("1.1.1.1", 443), ("1.1.1.1", 80)] {
-        let external = run_sandboxed_sh(
-            &cfg,
-            &format!(
-                "python3 -c \"import socket; socket.create_connection(('{host}', {port}), 2)\""
-            ),
-        );
-        assert!(
-            !external.status.success(),
-            "external {host}:{port} must fail under StrictLoopbackOnly"
+        let external = run_sandboxed_sh(&cfg, &format!("/usr/bin/nc -v -n -z -G 2 {host} {port}"));
+        assert_connect_denied(
+            &external,
+            &format!("external {host}:{port} must fail under StrictLoopbackOnly"),
         );
     }
 
@@ -579,16 +593,22 @@ fn macos_seatbelt_api_policy_allows_local_ls_bind_and_blocks_non_443_and_pastebo
         "explicit allowed loopback port and bind must succeed while unallowed CDP/attach loopback port fails with EPERM: {}",
         String::from_utf8_lossy(&local_ls_bind.stderr)
     );
+    let nc_allowed = run_sandboxed_sh(
+        &cfg,
+        &format!("/usr/bin/nc -n -z -G 2 127.0.0.1 {allowed_port}"),
+    );
+    assert!(
+        nc_allowed.status.success(),
+        "nc must reach the allowed loopback port: {}",
+        String::from_utf8_lossy(&nc_allowed.stderr)
+    );
     drop(allowed_listener);
     drop(blocked_listener);
 
-    let ext_80 = run_sandboxed_sh(
-        &cfg,
-        "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 80), 2)\"",
-    );
-    assert!(
-        !ext_80.status.success(),
-        "non-443/non-53 outbound TCP 1.1.1.1:80 must be denied"
+    let ext_80 = run_sandboxed_sh(&cfg, "/usr/bin/nc -v -n -z -G 2 1.1.1.1 80");
+    assert_connect_denied(
+        &ext_80,
+        "non-443/non-53 outbound TCP 1.1.1.1:80 must be denied",
     );
 
     let pbpaste = run_sandboxed_sh(&cfg, "/usr/bin/pbpaste");
@@ -671,15 +691,9 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
     assert!(read_out.status.success());
     assert!(String::from_utf8_lossy(&read_out.stdout).contains("DESK_DB_SECRET_VALUE"));
 
-    assert!(
-        !run_sandboxed_sh(
-            &cfg,
-            &format!(
-                "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 2)\""
-            ),
-        )
-        .status
-        .success()
+    assert_connect_denied(
+        &run_sandboxed_sh(&cfg, &format!("/usr/bin/nc -v -n -z -G 2 127.0.0.1 {port}")),
+        "strict profile must deny the unlisted loopback port",
     );
     let net_mutated =
         format!("{strict_profile}(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
@@ -689,11 +703,13 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
             "-f",
             net_guard.path().to_str().expect("utf8 path"),
             "--",
-            "python3",
-            "-c",
-            &format!(
-                "import socket; s=socket.create_connection(('127.0.0.1', {port}), 2); s.close()"
-            ),
+            "/usr/bin/nc",
+            "-n",
+            "-z",
+            "-G",
+            "2",
+            "127.0.0.1",
+            &port.to_string(),
         ])
         .output()
         .expect("run net-mutated profile");
@@ -776,20 +792,23 @@ fn macos_disable_to_fail_mutations_prove_write_read_and_network_denies() {
     assert_ne!(mutated_no_desk_port_deny, opt_a_profile);
     let no_port_deny_guard = SandboxProfileGuard::write_profile(&mutated_no_desk_port_deny)
         .expect("write mutated desk_port");
-    let port_probe = format!(
-        "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {desk_port})); s.close()"
+    let desk_blocked = run_sandboxed_sh(
+        &opt_a_cfg,
+        &format!("/usr/bin/nc -v -n -z -G 1 127.0.0.1 {desk_port}"),
     );
-    let desk_blocked =
-        run_sandboxed_sh(&opt_a_cfg, &format!("/usr/bin/python3 -c \"{port_probe}\""));
-    assert!(!desk_blocked.status.success());
+    assert_connect_denied(&desk_blocked, "denied desk port must stay blocked");
     let desk_mutated_allowed = StdCommand::new(MACOS_SANDBOX_EXEC_BIN)
         .args([
             "-f",
             no_port_deny_guard.path().to_str().expect("utf8"),
             "--",
-            "/usr/bin/python3",
-            "-c",
-            &port_probe,
+            "/usr/bin/nc",
+            "-n",
+            "-z",
+            "-G",
+            "1",
+            "127.0.0.1",
+            &desk_port.to_string(),
         ])
         .output()
         .expect("run mutated desk_port");
@@ -928,10 +947,10 @@ if ls '{}' >/dev/null 2>&1; then exit 94; fi
 if ls '{}' >/dev/null 2>&1; then exit 95; fi
 if /usr/bin/security list-keychains >/dev/null 2>&1; then exit 81; fi
 if /bin/ps -p 1 -o command= >/dev/null 2>&1; then exit 82; fi
-if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 83; fi
-if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 79; fi
-if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 78; fi
-/usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" || exit 84
+/usr/bin/nc -v -n -z -G 1 127.0.0.1 {} 2>&1 | grep -q 'Operation not permitted' || exit 83
+/usr/bin/nc -v -n -z -G 1 127.0.0.1 {} 2>&1 | grep -q 'Operation not permitted' || exit 79
+/usr/bin/nc -v -n -z -G 1 127.0.0.1 {} 2>&1 | grep -q 'Operation not permitted' || exit 78
+/usr/bin/nc -n -z -G 1 127.0.0.1 {} || exit 84
 cat '{}' | grep -q 'ATTACHMENT_READABLE_OK' || exit 85
 cat '{}' | grep -q 'skills' || exit 86
 cat '{}' | grep -q 'Staged Skill' || exit 87
@@ -1199,7 +1218,7 @@ if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if cat '{}' >/dev/null 2>&1; then exit 92; fi
 if cat '{}' >/dev/null 2>&1; then exit 94; fi
 if [ -n "${{AFDESK_TOKEN:-}}" ]; then exit 95; fi
-if /usr/bin/python3 -c "import socket; s=socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', {})); s.close()" >/dev/null 2>&1; then exit 96; fi
+/usr/bin/nc -v -n -z -G 1 127.0.0.1 {} 2>&1 | grep -q 'Operation not permitted' || exit 96
 printf 'ok' > "$TMPDIR/g4-leader-ok.txt" || exit 93
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')

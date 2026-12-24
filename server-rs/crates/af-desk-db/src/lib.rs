@@ -54,6 +54,7 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
 pub mod self_improvement;
