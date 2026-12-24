@@ -39,7 +39,10 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
-use af_protocol::policy::{ConfigWriteRoot, is_allowed_home_config_relative_path};
+use af_protocol::policy::{
+    ConfigWriteRoot, is_allowed_home_config_relative_path, resolve_path_for_policy_strict,
+    usual_path_spelling,
+};
 
 pub async fn handle(
     method: &Method,
@@ -1451,6 +1454,18 @@ async fn resolve_optional_project_dir(
     }
 }
 
+pub(super) fn forbidden_config_message<'a>(
+    base: &Path,
+    is_project_folder: bool,
+    forbidden_msg: &'a str,
+) -> &'a str {
+    if !is_project_folder || resolve_path_for_policy_strict(base).is_some() {
+        forbidden_msg
+    } else {
+        "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
+    }
+}
+
 async fn resolve_agentflow_config_target(
     rel: &str,
     normalized_rel: String,
@@ -1470,7 +1485,17 @@ async fn resolve_agentflow_config_target(
         ));
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
+    let is_project_folder = resolved_proj.is_some();
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
+        if usual_path_spelling(&proj_dir).is_none() {
+            return Err(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_config_message(&proj_dir, true, forbidden_msg),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if is_symlink_path_flag(&proj_dir) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1626,7 +1651,7 @@ async fn resolve_agentflow_config_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base_dir, is_project_folder, forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1803,7 +1828,7 @@ async fn resolve_agent_config_file_target(
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            forbidden_msg,
+            forbidden_config_message(&base, root_name == "project", forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -5218,4 +5243,28 @@ fn agent_instructions_error_response(
         AgentInstructionsError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed"),
     };
     json_error_opts(status, code, &err.to_string(), ctx.csp_host, ctx.skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn config_refusals_explain_every_folder_without_a_known_location() {
+        let base = std::env::temp_dir().join(format!("af-config-lost-{}", uuid::Uuid::new_v4()));
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir");
+        std::os::unix::fs::symlink(base.join("loop-b"), base.join("loop-a")).expect("link");
+        std::os::unix::fs::symlink(base.join("loop-a"), base.join("loop-b")).expect("link");
+        assert_eq!(
+            super::forbidden_config_message(&plain, true, "general"),
+            "general"
+        );
+        let message = super::forbidden_config_message(&base.join("loop-a"), true, "general");
+        assert!(message.contains("실제 위치"), "{message}");
+        assert_eq!(
+            super::forbidden_config_message(&base.join("loop-a"), false, "general"),
+            "general"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

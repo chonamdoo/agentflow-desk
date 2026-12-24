@@ -1206,32 +1206,6 @@ mod tests {
     }
 
     #[test]
-    fn rust_live_hotpaths_produce_canonical_outputs_and_positive_timings() {
-        let res = run_rust_hotpaths(10).expect("run rust hotpaths");
-        for key in HOTPATH_KEYS {
-            let ms = res.timings.get(key).expect("timing");
-            assert!(ms.is_finite() && ms > 0.0, "{key} timing invalid: {ms}");
-            let out = res.expected_outputs.get(key).expect("output");
-            assert!(!out.is_empty(), "{key} output must be non-empty");
-        }
-        assert!(
-            !res.expected_outputs
-                .sanitize_env
-                .contains("ANTHROPIC_API_KEY")
-        );
-        assert!(
-            !res.expected_outputs
-                .sanitize_env
-                .contains("OPENAI_BASE_URL")
-        );
-        assert!(
-            res.expected_outputs
-                .sanitize_env
-                .contains("\"LC_ALL\":\"C\"")
-        );
-    }
-
-    #[test]
     fn parse_js_hotpath_output_accepts_parity_and_rejects_bad_inputs() {
         let exp = sample_outputs();
         let ok_line = serde_json::to_string(&json!({

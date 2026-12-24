@@ -10,7 +10,16 @@ import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { useSideChatTitle } from "@/lib/side-chat";
 import { activeTurn } from "@/lib/transcript/reducer";
+import { useLayoutStore } from "@/stores/layout";
 import { SideChatTellPm } from "./side-chat-tell-pm";
+
+function markOnScreen(node: HTMLDivElement | null) {
+  if (!node) return;
+  useLayoutStore.setState({ sideChatOnScreen: true });
+  return () => {
+    useLayoutStore.setState({ sideChatOnScreen: false });
+  };
+}
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useI18n();
@@ -25,7 +34,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
   );
 
   return (
-    <div className="flex h-full flex-col" data-testid="side-chat-panel">
+    <div ref={markOnScreen} className="flex h-full flex-col" data-testid="side-chat-panel">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
           <MessageSquareText className="size-3.5" />

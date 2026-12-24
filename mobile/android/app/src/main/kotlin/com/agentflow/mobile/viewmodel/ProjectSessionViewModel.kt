@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.RecallMemory
+import com.agentflow.mobile.core.model.ReportedTodoList
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
@@ -175,6 +176,7 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val reportedTodo: ReportedTodoList? = null,
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -295,6 +297,7 @@ class ProjectSessionViewModel internal constructor(
     private val subagentStopJobs = mutableMapOf<String, Job>()
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
+    private var reportedTodoRevision: Long = 0L
 
     val subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(
         onStopSubagent = ::stopSubagent,
@@ -676,6 +679,12 @@ class ProjectSessionViewModel internal constructor(
                             subagentCoordinator.applyRealtimeEvent(event)?.let { next ->
                                 mutableState.value = mutableState.value.copy(subagents = next)
                             }
+                        }
+                    }
+                    is DeskRealtimeEvent.ReportedTodoUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            reportedTodoRevision += 1L
+                            mutableState.value = mutableState.value.copy(reportedTodo = event.todoList)
                         }
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
@@ -2963,6 +2972,7 @@ class ProjectSessionViewModel internal constructor(
     ): LoadOutcome {
         val requestGeneration = ++loadGeneration
         val capturedSubagentEpoch = subagentStopEpoch
+        val capturedTodoRevision = reportedTodoRevision
         val result = repository.loadSession(sessionId)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
@@ -2975,6 +2985,7 @@ class ProjectSessionViewModel internal constructor(
             applyLoadedDetail(
                 detail = detail,
                 stripSubagentControls = capturedSubagentEpoch != subagentStopEpoch,
+                keepLiveTodo = capturedTodoRevision != reportedTodoRevision,
             )
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
@@ -3015,6 +3026,7 @@ class ProjectSessionViewModel internal constructor(
     private fun applyLoadedDetail(
         detail: ProjectSessionDetail,
         stripSubagentControls: Boolean = false,
+        keepLiveTodo: Boolean = false,
     ) {
         val current = mutableState.value
         val resolvedTitle = detail.session.title.ifBlank {
@@ -3089,6 +3101,7 @@ class ProjectSessionViewModel internal constructor(
             starter = nextStarter,
             recall = nextRecall,
             subagents = nextSubagents,
+            reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
