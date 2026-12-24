@@ -515,7 +515,10 @@ impl DeviceQueryService {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune(now);
-        if inner.pending.contains_key(&request_id) || inner.tombstones.contains_key(&request_id) {
+        if inner.pending.contains_key(&request_id)
+            || inner.tombstones.contains_key(&request_id)
+            || inner.answered.contains_key(&request_id)
+        {
             return Err(EnqueueError::DuplicateRequest);
         }
         let Some(presence) = inner.presence.get(&permit.device_id) else {
@@ -2062,8 +2065,17 @@ mod tests {
             .complete_response("request", "phone", 1, outcome)
             .unwrap_or_else(|_| panic!("respond"));
         assert!(service.answered("request").is_none());
-        service.record_delivered("request", permit, scope);
+        service.record_delivered("request", permit.clone(), scope.clone());
         assert!(service.answered("request").is_some());
+        service.inner.lock().expect("inner").tombstones.clear();
+        let again = service.enqueue(
+            "request".into(),
+            permit,
+            QueryKind::CalendarBusy,
+            scope,
+            Duration::from_secs(30),
+        );
+        assert!(matches!(again, Err(EnqueueError::DuplicateRequest)));
     }
 
     #[test]
