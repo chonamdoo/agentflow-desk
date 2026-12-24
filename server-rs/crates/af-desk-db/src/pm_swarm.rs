@@ -15,8 +15,11 @@ use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 
 macro_rules! str_enum {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        str_enum!("camelCase" $name { $($variant => $text),+ });
+    };
+    ($case:tt $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[serde(rename_all = $case)]
         pub enum $name {
             $($variant),+
         }
@@ -37,6 +40,8 @@ macro_rules! str_enum {
         }
     };
 }
+
+pub(crate) mod work;
 
 str_enum!(SliceMode {
     Single => "single",
@@ -646,7 +651,7 @@ fn claim_slot_on_conn(
         if approval == Some(WITHDRAWN) {
             conn.execute(
                 "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
-                 WHERE slice_id = ?1 AND state = 'approved'",
+                 WHERE slice_id = ?1 AND state = 'approved' AND parent_session_id IS NULL",
                 params![slice_id, now],
             )?;
             return Ok(Committed::Refused(conflict(
@@ -726,6 +731,160 @@ fn claim_slot_on_conn(
         ));
     }
     Ok(Committed::Done(require_slice(conn, slice_id)?))
+}
+
+fn create_plan_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    plan_sha: &str,
+    body_json: &str,
+    slices: &[NewPmSwarmSlice],
+) -> Result<Vec<PmSwarmSlice>, DbError> {
+    for slice in slices {
+        validate_new_slice(slice)?;
+    }
+    insert_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json)?;
+    let mut out = Vec::with_capacity(slices.len());
+    for input in slices {
+        let created = insert_slice_on_conn(conn, input)?;
+        out.push(transition_slice_on_conn(
+            conn,
+            &created.slice_id,
+            SliceState::Draft,
+            SliceState::Scoped,
+        )?);
+    }
+    Ok(out)
+}
+
+fn revise_plan_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    expected_plan_sha: Option<&str>,
+    new_plan_sha: &str,
+    body_json: &str,
+    slices: Vec<NewPmSwarmSlice>,
+) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
+    if slices.len() < 2 {
+        return Err(conflict(
+            "batch_not_proposed",
+            "A revised batch requires at least two slices",
+        ));
+    }
+    for slice in &slices {
+        validate_new_slice(slice)?;
+        if slice.project_id != project_id
+            || slice.mode != SliceMode::Plan
+            || slice.plan_id.as_deref() != Some(plan_id)
+            || slice.plan_sha.as_deref() != Some(new_plan_sha)
+            || slice.provenance != SliceProvenance::User
+        {
+            return Err(conflict(
+                "batch_plan_mismatch",
+                "Revised slice does not match target plan",
+            ));
+        }
+    }
+    let plan = require_plan(conn, plan_id)?;
+    if plan.project_id != project_id {
+        return Err(conflict("plan_not_found", "PM plan not found"));
+    }
+    if plan.consumed_at.is_some() {
+        return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+    }
+    if let Some(want) = expected_plan_sha
+        && plan.plan_sha != want
+    {
+        return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(DbError::Forbidden {
+            code: "estop_active",
+            message: "Desk emergency stop is active".to_string(),
+        });
+    }
+    let epoch = estop_epoch_on_conn(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices \
+         WHERE project_id = ?1 AND plan_id = ?2 ORDER BY rowid ASC"
+    ))?;
+    let existing = stmt
+        .query_map(params![project_id, plan_id], row_to_slice)?
+        .collect::<Result<Vec<_>, _>>()?;
+    if existing.len() < 2
+        || existing.iter().any(|s| {
+            s.mode != SliceMode::Plan
+                || s.state != SliceState::Scoped
+                || s.plan_sha.as_deref() != Some(plan.plan_sha.as_str())
+        })
+    {
+        return Err(conflict(
+            "batch_not_proposed",
+            "Batch is no longer proposed",
+        ));
+    }
+    conn.execute(
+        "DELETE FROM pm_swarm_slices WHERE project_id = ?1 AND plan_id = ?2 AND state = 'scoped'",
+        params![project_id, plan_id],
+    )?;
+    let now = now_iso();
+    let changed = conn.execute(
+        "UPDATE pm_swarm_notes SET plan_sha = ?3, body_json = ?4, approved_at = NULL, \
+         approved_estop_epoch = NULL, updated_at = ?5 \
+         WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND consumed_at IS NULL",
+        params![project_id, plan_id, new_plan_sha, body_json, now],
+    )?;
+    if changed != 1 {
+        return Err(classify_plan_update_failure(
+            conn,
+            project_id,
+            plan_id,
+            &plan.plan_sha,
+        ));
+    }
+    let mut out = Vec::with_capacity(slices.len());
+    for mut input in slices {
+        input.authorized_estop_epoch = epoch;
+        let created = insert_slice_on_conn(conn, &input)?;
+        out.push(transition_slice_on_conn(
+            conn,
+            &created.slice_id,
+            SliceState::Draft,
+            SliceState::Scoped,
+        )?);
+    }
+    let updated = require_plan(conn, plan_id)?;
+    Ok((updated, out))
+}
+
+fn recover_slices_on_conn(
+    conn: &Connection,
+    keep_work_plans: bool,
+) -> Result<Vec<PmSwarmSlice>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT slice_id FROM pm_swarm_slices WHERE af_run_id IS NULL AND
+         ((state = 'submitting' AND start_attempted = 1) OR
+          (state = 'approved' AND mode = 'plan' AND start_attempted = 0
+           AND (?1 = 0 OR parent_session_id IS NULL) AND plan_id IN
+           (SELECT plan_id FROM pm_swarm_notes WHERE kind = 'plan' AND consumed_at IS NOT NULL)))
+         ORDER BY slice_id",
+    )?;
+    let ids = stmt
+        .query_map([i64::from(keep_work_plans)], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let slice = require_slice(conn, &id)?;
+        let next = if slice.start_attempted {
+            SliceState::Unknown
+        } else {
+            SliceState::Withdrawn
+        };
+        out.push(transition_slice_on_conn(conn, &id, slice.state, next)?);
+    }
+    Ok(out)
 }
 
 fn is_role_session(role: &str) -> bool {
@@ -1198,94 +1357,16 @@ impl DeskDb {
         body_json: &str,
         slices: Vec<NewPmSwarmSlice>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
-        if slices.len() < 2 {
-            return Err(conflict(
-                "batch_not_proposed",
-                "A revised batch requires at least two slices",
-            ));
-        }
-        for slice in &slices {
-            validate_new_slice(slice)?;
-            if slice.project_id != project_id
-                || slice.mode != SliceMode::Plan
-                || slice.plan_id.as_deref() != Some(plan_id)
-                || slice.plan_sha.as_deref() != Some(new_plan_sha)
-                || slice.provenance != SliceProvenance::User
-            {
-                return Err(conflict(
-                    "batch_plan_mismatch",
-                    "Revised slice does not match target plan",
-                ));
-            }
-        }
         self.with_write_tx(|conn| {
-            let plan = require_plan(conn, plan_id)?;
-            if plan.project_id != project_id {
-                return Err(conflict("plan_not_found", "PM plan not found"));
-            }
-            if plan.consumed_at.is_some() {
-                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
-            }
-            if let Some(want) = expected_plan_sha
-                && plan.plan_sha != want
-            {
-                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
-            }
-            if is_estop_on_conn(conn)? {
-                return Err(DbError::Forbidden {
-                    code: "estop_active",
-                    message: "Desk emergency stop is active".to_string(),
-                });
-            }
-            let epoch = estop_epoch_on_conn(conn)?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices \
-                 WHERE project_id = ?1 AND plan_id = ?2 ORDER BY rowid ASC"
-            ))?;
-            let existing = stmt
-                .query_map(params![project_id, plan_id], row_to_slice)?
-                .collect::<Result<Vec<_>, _>>()?;
-            if existing.len() < 2
-                || existing.iter().any(|s| {
-                    s.mode != SliceMode::Plan
-                        || s.state != SliceState::Scoped
-                        || s.plan_sha.as_deref() != Some(plan.plan_sha.as_str())
-                })
-            {
-                return Err(conflict("batch_not_proposed", "Batch is no longer proposed"));
-            }
-            conn.execute(
-                "DELETE FROM pm_swarm_slices WHERE project_id = ?1 AND plan_id = ?2 AND state = 'scoped'",
-                params![project_id, plan_id],
-            )?;
-            let now = now_iso();
-            let changed = conn.execute(
-                "UPDATE pm_swarm_notes SET plan_sha = ?3, body_json = ?4, approved_at = NULL, \
-                 approved_estop_epoch = NULL, updated_at = ?5 \
-                 WHERE kind = 'plan' AND project_id = ?1 AND plan_id = ?2 AND consumed_at IS NULL",
-                params![project_id, plan_id, new_plan_sha, body_json, now],
-            )?;
-            if changed != 1 {
-                return Err(classify_plan_update_failure(
-                    conn,
-                    project_id,
-                    plan_id,
-                    &plan.plan_sha,
-                ));
-            }
-            let mut out = Vec::with_capacity(slices.len());
-            for mut input in slices {
-                input.authorized_estop_epoch = epoch;
-                let created = insert_slice_on_conn(conn, &input)?;
-                out.push(transition_slice_on_conn(
-                    conn,
-                    &created.slice_id,
-                    SliceState::Draft,
-                    SliceState::Scoped,
-                )?);
-            }
-            let updated = require_plan(conn, plan_id)?;
-            Ok((updated, out))
+            revise_plan_on_conn(
+                conn,
+                project_id,
+                plan_id,
+                expected_plan_sha,
+                new_plan_sha,
+                body_json,
+                slices,
+            )
         })
     }
 
@@ -1543,6 +1624,7 @@ impl DeskDb {
             for mut input in new_slices {
                 input.authorized_estop_epoch = epoch;
                 let created = insert_slice_on_conn(conn, &input)?;
+                work::copy_plan_columns_on_conn(conn, plan_id, &created)?;
                 let _ = transition_slice_on_conn(
                     conn,
                     &created.slice_id,
@@ -1574,22 +1656,8 @@ impl DeskDb {
         body_json: &str,
         slices: Vec<NewPmSwarmSlice>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
-        for slice in &slices {
-            validate_new_slice(slice)?;
-        }
         self.with_write_tx(|conn| {
-            insert_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json)?;
-            let mut out = Vec::with_capacity(slices.len());
-            for input in &slices {
-                let created = insert_slice_on_conn(conn, input)?;
-                out.push(transition_slice_on_conn(
-                    conn,
-                    &created.slice_id,
-                    SliceState::Draft,
-                    SliceState::Scoped,
-                )?);
-            }
-            Ok(out)
+            create_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json, &slices)
         })
     }
 
@@ -1609,7 +1677,10 @@ impl DeskDb {
     }
 
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
-        finish(self.with_write_tx(|conn| claim_slot_on_conn(conn, slice_id, None)))
+        finish(self.with_write_tx(|conn| {
+            work::refuse_plain_claim_on_conn(conn, slice_id)?;
+            claim_slot_on_conn(conn, slice_id, None)
+        }))
     }
 
     pub fn claim_pm_swarm_single_slice_slot(
@@ -1746,23 +1817,7 @@ impl DeskDb {
     }
 
     pub fn recover_pm_swarm_slices_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
-        self.with_write_tx(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT slice_id FROM pm_swarm_slices WHERE af_run_id IS NULL AND
-                 ((state = 'submitting' AND start_attempted = 1) OR
-                  (state = 'approved' AND mode = 'plan' AND start_attempted = 0 AND plan_id IN
-                   (SELECT plan_id FROM pm_swarm_notes WHERE kind = 'plan' AND consumed_at IS NOT NULL)))
-                 ORDER BY slice_id",
-            )?;
-            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                let slice = require_slice(conn, &id)?;
-                let next = if slice.start_attempted { SliceState::Unknown } else { SliceState::Withdrawn };
-                out.push(transition_slice_on_conn(conn, &id, slice.state, next)?);
-            }
-            Ok(out)
-        })
+        self.with_write_tx(|conn| recover_slices_on_conn(conn, false))
     }
 }
 

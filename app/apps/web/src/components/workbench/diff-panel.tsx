@@ -43,6 +43,7 @@ import {
   SESSION_DIFF_CACHE,
 } from "@/lib/decision-queries";
 import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
+import { drawablePatch } from "@/lib/diff-patch";
 import {
   type CommentAnchor,
   captureRange,
@@ -61,6 +62,7 @@ import { useResolvedTheme } from "@/stores/theme";
 import { CollapsedFile, MoreFiles } from "./diff-collapsed";
 import { CompareLegend, CompareMenuItems, sessionName } from "./diff-compare";
 import { DiffLinePicker } from "./diff-line-picker";
+import { PlainPatch } from "./diff-plain";
 import {
   LineComments,
   OutdatedComments,
@@ -419,7 +421,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 options={{ theme, split, wrap }}
                 commentable={!comparing}
                 removedByRestore={removedByRestore.has(f.path)}
-                onRestore={canRestore ? () => restore.mutate([f.path]) : undefined}
+                onRestore={canRestore && f.path ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
             {drawn.length < files.length && (
@@ -480,7 +482,8 @@ function FilePatch({
     },
     [sessionId, scopeKey, file.path, file.patch],
   );
-  const pickLines = commentable && !file.binary && open;
+  const patch = useMemo(() => (open ? drawablePatch(file) : null), [file, open]);
+  const pickLines = commentable && !file.binary && patch !== null;
   const actions =
     pickLines || onRestore ? (
       <div className="flex items-center gap-1">
@@ -544,9 +547,11 @@ function FilePatch({
         </div>
       ) : !open ? (
         <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
+      ) : patch === null ? (
+        <PlainPatch file={file} wrap={options.wrap} actions={actions} />
       ) : (
         <PatchDiff
-          patch={file.patch}
+          patch={patch}
           options={{
             theme: { dark: "pierre-dark", light: "pierre-light" },
             themeType: options.theme,
