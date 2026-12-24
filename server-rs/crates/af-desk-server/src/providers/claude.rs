@@ -1156,6 +1156,11 @@ impl ProviderAdapter for ClaudeAdapter {
                 turn_off: turn_off_claude_auto_memory,
             },
         },
+        unrecorded_worker: true,
+        skills: super::SkillSpec {
+            project_dir: Some(".claude/skills"),
+            override_store: Some(super::SkillOverrideStore::SettingsJson),
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,

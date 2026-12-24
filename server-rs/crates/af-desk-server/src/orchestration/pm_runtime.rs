@@ -2830,7 +2830,7 @@ pub async fn start_pm_turn_mcp(
         }
     }
     .ok()?;
-    if provider == SupportedProvider::Claude {
+    if provider.skill_transport() == crate::providers::SkillTransport::StdioConfig {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;
         handle.write_claude_mcp_config(&dir).ok()?;
     }
@@ -3046,6 +3046,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let transport = TurnTransport::OneShotCli {

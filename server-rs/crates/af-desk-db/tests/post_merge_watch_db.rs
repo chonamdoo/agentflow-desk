@@ -91,6 +91,7 @@ impl Fixture {
             retry_count: 0,
             spec_approval: None,
             post_merge: None,
+            provider: None,
             data: StageData::Ready {
                 run: "run-7".to_string(),
                 done_sha: MERGE_SHA.to_string(),
@@ -187,6 +188,7 @@ fn failed() -> WatchOutcome {
     WatchOutcome {
         result: WatchResult::Failed,
         failed_signals: vec![SignalSource::Ci],
+        no_deployment_record: false,
     }
 }
 
@@ -342,6 +344,7 @@ fn regression_watch_human_reason_updates_the_same_notice() {
             "since": "1970-01-01T00:16:40Z",
             "until": "1970-01-01T02:16:40Z",
             "humanReason": "repo_changed",
+            "deploymentRecord": null,
             "revert": null
         })
     );
@@ -466,6 +469,7 @@ fn regression_watch_record_reads_the_same_in_every_answer_and_keeps_the_stage_ti
         "since": "1970-01-01T00:16:40Z",
         "until": "1970-01-01T02:16:40Z",
         "humanReason": null,
+        "deploymentRecord": null,
         "revert": null
     });
     let single = fx.db.get_factory_item(&fx.project, ITEM).expect("item");

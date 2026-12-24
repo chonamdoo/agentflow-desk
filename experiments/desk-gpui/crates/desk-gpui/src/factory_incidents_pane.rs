@@ -4532,6 +4532,11 @@ impl FactoryIncidentsPane {
                     d.child(self.cost_readout("fi-start-throttle", label).w_full()
                         .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
                 })
+                .when_some(self.factory_state().and_then(|s| s.worker_refusal.as_ref()), |d, refusal| {
+                    let label = format!("새 작업을 시작하지 않아요. {}", refusal.message);
+                    d.child(self.cost_readout("fi-worker-refusal", label).w_full()
+                        .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
+                })
                 .when_some(self.render_factory_worker_status(palette), |d, line| {
                     d.child(line)
                 })

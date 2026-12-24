@@ -275,6 +275,11 @@ impl ProviderAdapter for CodexAdapter {
             skill_switches: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
+        unrecorded_worker: false,
+        skills: super::SkillSpec {
+            project_dir: Some(".agents/skills"),
+            override_store: Some(super::SkillOverrideStore::ConfigToml),
+        },
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
@@ -2201,6 +2206,7 @@ mod tests {
             cwd: root.clone(),
             sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
             clear_inherited_env: false,
+            project_ci_env: false,
             test_exec_env: None,
         };
         let env_spec = AccountRuntimeEnv::default();
