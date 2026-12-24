@@ -833,7 +833,7 @@ printf ']}\n'
 ```
 
 - 패턴은 **접두사와 정확히 같은 문자열 리터럴**만 잡아요. 표와 `starts_with("…")` 비교는 걸리고, 시험의 긴 샘플 값은 걸리지 않아요.
-- 쌍 픽스처는 실제 경로 구조를 흉내 내요: `positive/server-rs/crates/af-desk-db/src/sample.rs`(접두사 리터럴 없음, 위반 0)와 `negative/server-rs/crates/af-desk-db/src/sample.rs`(리터럴 1개, 같은 `rule_id` 위반 ≥ 1). 평가는 `fixtures.rs:158-227`이고 어긋나면 exit 2 `invalid_rule_fixture`예요.
+- 쌍 픽스처는 실제 경로 구조를 흉내 내요: `positive/server-rs/crates/af-desk-db/src/sample.rs`(접두사 리터럴 없음, 위반 0)와 `negative/server-rs/crates/af-desk-db/src/sample.rs`(리터럴 1개, 같은 `rule_id` 위반 ≥ 1). 평가는 `fixtures.rs:119-188`이고 어긋나면 exit 2 `invalid_rule_fixture`예요.
 - `.agent-flow/checks/` 변경은 `meta_guard.rs:130`이 감시해요.
 - `af-arch-lint` 실행 명령과 `tools/lint-diff.sh` 연결은 확인 안 했어요(`tools/`에 매치 0건). ADR-0014의 명령을 그대로 써요.
 
