@@ -1,13 +1,28 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.IntegrationAuthKind
+import com.agentflow.mobile.core.model.McpPreviewStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.dto.BotIntegrationDto
+import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
+import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
+import com.agentflow.mobile.core.network.dto.QaNodeDto
+import com.agentflow.mobile.core.network.dto.QaNodeSimulatorDto
+import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
+import com.agentflow.mobile.core.network.dto.UsageReportDto
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,6 +30,7 @@ import org.junit.Test
 import retrofit2.Response
 
 class WaveBParityRepositoriesTest {
+
     @Test
     fun sessionRecoveryLoadsAndResumesAndBlocksReadonly() = runTest {
         val hostRepo = FakeHostRepository()
@@ -71,5 +87,153 @@ class WaveBParityRepositoriesTest {
             isActive = true,
         )
         assertTrue(repo.resumeSession("sess-1").isFailure)
+    }
+
+    @Test
+    fun mcpPreviewLoadsPreSendConnectOnSendStatus() = runTest {
+        val hostRepo = FakeHostRepository()
+        var capturedProjectId: String? = null
+        var capturedBotId: String? = null
+        val api = object : StubApiService() {
+            override suspend fun getMcpPreview(
+                projectId: String?,
+                botId: String?,
+            ): Response<McpPreviewResponseDto> {
+                capturedProjectId = projectId
+                capturedBotId = botId
+                return Response.success(
+                    McpPreviewResponseDto(
+                        servers = listOf(
+                            McpPreviewServerDto(
+                                id = "mcp-github",
+                                name = "GitHub",
+                                transport = "streamable-http",
+                                status = "connect_on_send",
+                                scope = "bot",
+                            ),
+                            McpPreviewServerDto(
+                                id = "mcp-fs",
+                                name = "Filesystem",
+                                transport = "stdio",
+                                status = "ready",
+                                scope = "project",
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        val repo = BotChatRepositoryImpl(hostRepo, api)
+        val servers = repo.loadMcpPreview(projectId = "proj-1", botId = "bot-1").getOrThrow()
+        assertEquals("proj-1", capturedProjectId)
+        assertEquals("bot-1", capturedBotId)
+        assertEquals(2, servers.size)
+        assertEquals(McpPreviewStatus.CONNECT_ON_SEND, servers[0].status)
+        assertEquals("전송 시 연결", servers[0].status.labelKo)
+        assertEquals(McpPreviewStatus.READY, servers[1].status)
+    }
+
+    @Test
+    fun botIntegrationsIncludeHeaderKeyMcpAndAutomationsPassBotIdFilter() = runTest {
+        val hostRepo = FakeHostRepository()
+        var capturedAutomationsBotId: String? = null
+        val api = object : StubApiService() {
+            override suspend fun getBotIntegrations(botId: String): Response<BotIntegrationsResponseDto> =
+                Response.success(
+                    BotIntegrationsResponseDto(
+                        botId = botId,
+                        integrations = listOf(
+                            BotIntegrationDto(
+                                id = "conn-gmail",
+                                kind = "gmail",
+                                label = "Gmail",
+                                transportMode = "oauth_rest",
+                                authKind = "oauth",
+                                state = "connected",
+                            ),
+                            BotIntegrationDto(
+                                id = "mcp-linear",
+                                kind = "mcp",
+                                name = "Linear MCP",
+                                transport = "streamable-http",
+                                authKind = "header_or_key",
+                                state = "connected",
+                            ),
+                        ),
+                    ),
+                )
+
+            override suspend fun getAutomations(
+                projectId: String?,
+                botId: String?,
+                limit: Int?,
+            ): Response<JsonElement> {
+                capturedAutomationsBotId = botId
+                val raw = """
+                    [
+                      {"id":"auto-1","name":"일일 점검","enabled":true,"source":"database","trigger":{"cron":"0 9 * * *"},"target":{"botId":"bot-1"}},
+                      {"id":"auto-2","name":"다른 봇 작업","enabled":true,"source":"database","trigger":{"kind":"manual"},"target":{"botId":"bot-2"}}
+                    ]
+                """.trimIndent()
+                return Response.success(Json.parseToJsonElement(raw))
+            }
+        }
+        val repo = BotOperationsRepositoryImpl(hostRepo, api)
+        val integrations = repo.loadBotIntegrations("bot-1").getOrThrow()
+        assertEquals(2, integrations.size)
+        assertEquals(IntegrationAuthKind.OAUTH, integrations[0].authKind)
+        assertEquals(IntegrationAuthKind.HEADER_OR_KEY, integrations[1].authKind)
+        assertEquals("헤더 · API 키", integrations[1].authKind.labelKo)
+        assertTrue(integrations[1].isMcp)
+        assertEquals(ExternalConnectorState.CONNECTED, integrations[1].state)
+
+        val automations = repo.loadBotAutomations("bot-1").getOrThrow()
+        assertEquals("bot-1", capturedAutomationsBotId)
+        assertEquals(1, automations.size)
+        assertEquals("auto-1", automations[0].id)
+        assertEquals("0 9 * * *", automations[0].triggerSummary)
+    }
+
+    @Test
+    fun qaNodesDecodesSimulatorsAndMapsInvalidDatetimeErrors() = runTest {
+        val hostRepo = FakeHostRepository()
+        val api = object : StubApiService() {
+            override suspend fun getQaNodes(): Response<QaNodesResponseDto> =
+                Response.success(
+                    QaNodesResponseDto(
+                        anyOnline = true,
+                        nodes = listOf(
+                            QaNodeDto(
+                                nodeId = "node-mac-1",
+                                label = "M5 Studio",
+                                platforms = listOf("ios", "android"),
+                                online = true,
+                                state = "online",
+                                simulators = listOf(
+                                    QaNodeSimulatorDto("iPhone 16 Pro", "ios", "UDID-1", "Booted"),
+                                    QaNodeSimulatorDto("Medium_Phone", "android", "Medium_Phone_API_35", "online"),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+            override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> =
+                Response.error(
+                    400,
+                    """{"error":{"code":"invalid_datetime","message":"2026-02-30 is not a valid date"}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                )
+        }
+        val qaRepo = QaRepositoryImpl(hostRepo, api)
+        val nodes = qaRepo.listNodes().getOrThrow()
+        assertEquals(1, nodes.size)
+        assertEquals(2, nodes[0].simulators.size)
+        assertEquals("iPhone 16 Pro · Booted", nodes[0].simulators[0].displayLabel)
+
+        val usageRepo = UsageRepositoryImpl(hostRepo, api, com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry())
+        val err = usageRepo.load().exceptionOrNull()
+        assertTrue(err?.message?.contains("invalid_datetime") == true)
+        assertTrue(err?.message?.contains("날짜 또는 시각이 올바르지 않습니다") == true)
     }
 }

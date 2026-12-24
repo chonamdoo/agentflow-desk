@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -44,6 +45,7 @@ import com.agentflow.mobile.domain.mvi.BotStopState
 import com.agentflow.mobile.domain.mvi.BotStopTarget
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
@@ -113,6 +115,102 @@ class UnifiedChatComposerLayoutTest {
             assertEquals(AgentFlowComponentSize.iconMd, arrow.right - arrow.left)
         }
         arrows.assertCountEquals(labels.size)
+    }
+
+    @Test
+    fun composerRunningStopBoundsPassInDarkAndLightAt360dp() {
+        var darkTheme by mutableStateOf(true)
+        var stopClicks = 0
+        var sendClicks = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(modifier = Modifier.width(360.dp)) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지 보내기",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = { sendClicks += 1 },
+                        isRunning = true,
+                        onStop = { stopClicks += 1 },
+                        onOpenPlus = {},
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
+            composeRule.onAllNodesWithContentDescription("보내기").assertCountEquals(0)
+            val stopNode = composeRule.onNodeWithContentDescription("멈추기")
+            stopNode.assertIsDisplayed()
+            val stopBounds = stopNode.getUnclippedBoundsInRoot()
+            val stopWidthDp = (stopBounds.right - stopBounds.left).value
+            val stopHeightDp = (stopBounds.bottom - stopBounds.top).value
+            println("LAYOUT_MEASURE composer_stop dark=$isDark left=${stopBounds.left.value} right=${stopBounds.right.value} width=$stopWidthDp height=$stopHeightDp")
+            assertTrue("stop width >= 36dp (actual=$stopWidthDp)", stopWidthDp >= 36f)
+            assertTrue("stop height >= 36dp (actual=$stopHeightDp)", stopHeightDp >= 36f)
+            assertTrue("stop left >= 0dp (actual=${stopBounds.left.value})", stopBounds.left.value >= 0f)
+            assertTrue("stop right <= 360dp (actual=${stopBounds.right.value})", stopBounds.right.value <= 360.5f)
+            stopNode.performClick()
+        }
+        assertEquals(2, stopClicks)
+        assertEquals(0, sendClicks)
+    }
+
+    @Test
+    fun composerTypingOrAttachmentReplacesStopWithSendAt360dp() {
+        var draft by mutableStateOf("방향 수정")
+        var attachments by mutableStateOf(emptyList<ChatAttachmentDraft>())
+        var stopClicks = 0
+        var sendClicks = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp)) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지 보내기",
+                        canSend = draft.isNotBlank() || attachments.isNotEmpty(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sendClicks += 1 },
+                        isRunning = true,
+                        onStop = { stopClicks += 1 },
+                        onOpenPlus = {},
+                        attachments = attachments,
+                    )
+                }
+            }
+        }
+
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        val sendNode = composeRule.onNodeWithContentDescription("보내기")
+        sendNode.assertIsDisplayed()
+        val sendBounds = sendNode.getUnclippedBoundsInRoot()
+        println("LAYOUT_MEASURE composer_typed_send left=${sendBounds.left.value} right=${sendBounds.right.value} width=${(sendBounds.right - sendBounds.left).value} height=${(sendBounds.bottom - sendBounds.top).value}")
+        assertTrue(sendBounds.right.value <= 360.5f)
+        sendNode.performClick()
+        assertEquals(1, sendClicks)
+        assertEquals(0, stopClicks)
+
+        draft = ""
+        attachments = listOf(
+            ChatAttachmentDraft(
+                id = "att-1",
+                name = "spec.png",
+                mimeType = "image/png",
+                dataBase64 = "AA==",
+                sizeBytes = 1024L,
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("보내기").assertIsDisplayed().performClick()
+        assertEquals(2, sendClicks)
+        assertEquals(0, stopClicks)
     }
 
     @Test

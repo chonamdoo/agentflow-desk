@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.TriangulationIndependence
 import com.agentflow.mobile.core.model.TriangulationOutcome
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
+import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
@@ -456,6 +457,65 @@ class RoomOwnerCardsAndParityTest {
         assertEquals("all", sentRequests[1].replyTarget?.mode)
         assertNull(sentRequests[1].replyTarget?.botId)
         assertNull(sentRequests[2].replyTarget)
+    }
+
+    @Test
+    fun repositoryListsRoomMessagesPageWithBeforeSeqAndMapsCursor() = runTest {
+        val capturedQueries = mutableListOf<Pair<Int, String?>>()
+        val api = object : StubApiService() {
+            override suspend fun getRoomMessagesPage(
+                roomId: String,
+                limit: Int,
+                beforeSeq: String?,
+            ): Response<RoomMessagesPageResponseDto> {
+                capturedQueries += limit to beforeSeq
+                val payload = if (beforeSeq == null) {
+                    """
+                    {
+                      "roomId": "$roomId",
+                      "messages": [
+                        {"messageId":"m-41","roomId":"$roomId","senderRole":"user","content":"질문 41","seqOrder":41,"turnSeq":20,"createdAt":1796214041000},
+                        {"messageId":"m-42","roomId":"$roomId","senderRole":"assistant","senderBotId":"bot-a","content":"답변 42","seqOrder":42,"turnSeq":20,"durationMs":2100,"createdAt":1796214042000}
+                      ],
+                      "hasMore": true,
+                      "nextBeforeSeq": "41",
+                      "totalCount": 42
+                    }
+                    """.trimIndent()
+                } else {
+                    """
+                    {
+                      "roomId": "$roomId",
+                      "items": [
+                        {"messageId":"m-39","roomId":"$roomId","senderRole":"user","content":"질문 39","seqOrder":39,"turnSeq":19,"createdAt":1796214039000},
+                        {"messageId":"m-40","roomId":"$roomId","senderRole":"assistant","senderBotId":"bot-b","content":"답변 40","seqOrder":40,"turnSeq":19,"createdAt":1796214040000}
+                      ],
+                      "hasMore": false,
+                      "nextBeforeSeq": null,
+                      "totalCount": 42
+                    }
+                    """.trimIndent()
+                }
+                return Response.success(json.decodeFromString(RoomMessagesPageResponseDto.serializer(), payload))
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
+
+        val firstPage = repo.listRoomMessagesPage("room-paged", beforeSeq = null, limit = 40).getOrThrow()
+        assertEquals(listOf("m-41", "m-42"), firstPage.messages.map { it.messageId })
+        assertEquals(listOf(41, 42), firstPage.messages.map { it.seqOrder })
+        assertTrue(firstPage.hasMore)
+        assertEquals("41", firstPage.nextBeforeSeq)
+        assertEquals(42, firstPage.totalCount)
+
+        val olderPage = repo.listRoomMessagesPage("room-paged", beforeSeq = firstPage.nextBeforeSeq, limit = 40).getOrThrow()
+        assertEquals(listOf("m-39", "m-40"), olderPage.messages.map { it.messageId })
+        assertFalse(olderPage.hasMore)
+        assertNull(olderPage.nextBeforeSeq)
+        assertEquals(listOf(40 to null, 40 to "41"), capturedQueries)
     }
 
     @Test

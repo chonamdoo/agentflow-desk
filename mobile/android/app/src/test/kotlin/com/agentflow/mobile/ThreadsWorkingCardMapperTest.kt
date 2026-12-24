@@ -14,15 +14,20 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
+import com.agentflow.mobile.ui.screens.buildRoomWorkingItems
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ThreadsWorkingCardMapperTest {
+
     private fun sampleBot(
         cardState: CardState = CardState.WORKING,
         stateRaw: String = "active",
@@ -40,6 +45,17 @@ class ThreadsWorkingCardMapperTest {
         activeRunSummary = summary,
         stateRaw = stateRaw,
     )
+
+    @Test
+    fun returnsNullWhenIdleWithNoRunActivity() {
+        val model = buildBotWorkingCardModel(
+            bot = sampleBot(cardState = CardState.IDLE),
+            stream = AgUiStreamState(),
+            nowMs = 10_000L,
+            runStartedAtMs = 10_000L,
+        )
+        assertNull(model)
+    }
 
     @Test
     fun mapsThinkingToolWritingLateStoppedFailedAndDoneInPlace() {
@@ -140,5 +156,35 @@ class ThreadsWorkingCardMapperTest {
         assertEquals("완료 · 명령 1개 · 파일 1개", done.doneSummary)
         assertEquals("./gradlew test", done.details?.fullCommand)
         assertEquals(thinking.id, done.id)
+    }
+
+    @Test
+    fun roomMapperPreservesAskOrderAndMarksWaitingBotsAtDimmedState() {
+        val room = RoomSummary(
+            roomId = "room-1",
+            name = "11월 릴리스 룸",
+            mode = "roundtable",
+            memberCount = 3,
+            turnSeq = 2,
+            maxHops = 4,
+            chainStatus = "running",
+        )
+        val bots = listOf(
+            ThreadBot("b1", "Content Studio", "초안 쓰는 중", CardState.WORKING, BotCharacterState.WORKING, 0),
+            ThreadBot("b2", "Coder Bridge", "릴리스 검증 완료", CardState.READY_TO_MERGE, BotCharacterState.READY_TO_MERGE, 0),
+            ThreadBot("b3", "QA Runner", "대기 중", CardState.QUEUED, BotCharacterState.IDLE, 0),
+        )
+        val items = buildRoomWorkingItems(room, bots)
+        assertEquals(listOf("Content Studio", "Coder Bridge", "QA Runner"), items.map { it.bot?.displayName })
+        assertEquals(WorkingStatus.RUNNING, items[0].status)
+        assertFalse(items[0].isWaiting)
+        assertEquals(WorkingStatus.DONE, items[1].status)
+        assertFalse(items[1].isWaiting)
+        assertTrue(items[2].isWaiting)
+        assertEquals(WorkingStage.WAITING, items[2].stage)
+
+        val scopedRoom = room.copy(members = listOf("b2"))
+        val scopedItems = buildRoomWorkingItems(scopedRoom, bots)
+        assertEquals(listOf("Coder Bridge"), scopedItems.map { it.bot?.displayName })
     }
 }

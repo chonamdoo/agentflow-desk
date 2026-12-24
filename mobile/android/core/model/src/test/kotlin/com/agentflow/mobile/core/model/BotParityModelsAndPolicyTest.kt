@@ -1,10 +1,13 @@
 package com.agentflow.mobile.core.model
 
+import kotlinx.collections.immutable.persistentListOf
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BotParityModelsAndPolicyTest {
+
     @Test
     fun actionGatingEnforcesMobileReadonlyBootHoldAndGlobalHalt() {
         // mobile:standard on normal host without estop -> allowed
@@ -36,5 +39,51 @@ class BotParityModelsAndPolicyTest {
         assertTrue(BotControlPolicy.canToggleBotState("mobile:standard", estopActive = false, hostMode = HostMode.BOOT_HOLD, currentlyPaused = false))
         assertFalse(BotControlPolicy.canToggleRoutine("mobile:standard", estopActive = false, hostMode = HostMode.BOOT_HOLD, currentlyPaused = true))
         assertTrue(BotControlPolicy.canToggleRoutine("mobile:standard", estopActive = false, hostMode = HostMode.BOOT_HOLD, currentlyPaused = false))
+    }
+
+    @Test
+    fun browserCapabilityAndCaptchaWallUseCanonicalCopyWithZeroBypass() {
+        val readOnly = BotBrowserCapabilityState(readEnabled = true, interactEnabled = false)
+        assertEquals("내장 브라우저 · 읽기 전용", readOnly.capabilityPillKo)
+        assertEquals("로컬 · 클라우드 지원", readOnly.availabilityPillKo)
+
+        val interactive = BotBrowserCapabilityState(readEnabled = true, interactEnabled = true)
+        assertEquals("내장 브라우저 · 조작 포함 (매번 확인)", interactive.capabilityPillKo)
+
+        val wall = BotBrowserWallAlert(
+            botId = "bot-1",
+            wallKind = BotBrowserWallKind.CAPTCHA,
+            url = "https://example.com",
+            origin = "https://example.com",
+            siteEtld1 = "example.com",
+            signal = "recaptcha",
+            message = BotBrowserWallAlert.HEADLINE_KO,
+        )
+        assertEquals("보안 확인이 필요해 브라우저 작업을 멈췄습니다", wall.headlineKo)
+        assertEquals("작업 끝내기", BotBrowserWallAlert.FINISH_LABEL_KO)
+        assertEquals("그만두기", BotBrowserWallAlert.ABORT_LABEL_KO)
+        assertEquals("나중에", BotBrowserWallAlert.LATER_LABEL_KO)
+    }
+
+    @Test
+    fun workflowStatusAndOutboundSendPreviewExposeExpectedLabels() {
+        assertTrue(WorkflowRunStatus.WAITING_HANDOFF.requiresOwnerAction)
+        assertTrue(WorkflowRunStatus.NEEDS_YOU.requiresOwnerAction)
+        assertFalse(WorkflowRunStatus.RUNNING.requiresOwnerAction)
+
+        val preview = OutboundSendPreview(
+            connectorId = "conn-gmail-1",
+            kind = ExternalConnectorKind.GMAIL,
+            accountLabel = "ops@example.com",
+            recipientsOrTarget = persistentListOf("alice@example.com", "bob@example.com"),
+            subject = "주간 보고서",
+            bodyPreview = "이번 주 진행 내역입니다.",
+            attachmentCount = 1,
+            attachmentSha256s = persistentListOf("abcdef0123456789"),
+            payloadSha256 = "0".repeat(64),
+        )
+        assertEquals("Gmail", preview.kind.labelKo)
+        assertEquals(2, preview.recipientsOrTarget.size)
+        assertEquals(1, preview.attachmentCount)
     }
 }

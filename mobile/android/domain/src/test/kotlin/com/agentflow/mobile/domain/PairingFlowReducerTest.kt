@@ -6,6 +6,7 @@ import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
+import com.agentflow.mobile.domain.mvi.PairingExpiryLabel
 import com.agentflow.mobile.domain.mvi.PairingFailure
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
@@ -108,5 +109,21 @@ class PairingFlowReducerTest {
         val retried = ConnectionReducer.reduce(failed, ConnectionUiIntent.RetryPairing(nowMs = 0L))
         assertEquals(failed, retried.state)
         assertTrue(retried.effects.isEmpty())
+    }
+
+    @Test
+    fun manualPairingCodeStartsTheSameRegistrationFlowAsAQr() {
+        val manual = payload.copy(environmentId = null, expiresAtEpochMs = null)
+        val started = ConnectionReducer.reduce(ConnectionUiState(), ConnectionUiIntent.StartPairing(manual))
+        assertEquals(PairingStep.REGISTERING, started.state.pairingStep)
+        assertEquals(listOf(ConnectionUiEffect.ExecutePairing(manual)), started.effects)
+    }
+
+    @Test
+    fun expiryLabelCountsDownFromServerExpiresAtAndOmitsSecondsWithoutIt() {
+        assertEquals("1회용 QR", PairingExpiryLabel.of(null, 0L))
+        assertEquals("QR 유효 시간 42초 남음", PairingExpiryLabel.of(60_000L, 18_000L))
+        assertEquals("QR 유효 시간 1초 남음", PairingExpiryLabel.of(60_000L, 59_500L))
+        assertEquals("QR 유효 시간이 지났어요", PairingExpiryLabel.of(60_000L, 60_000L))
     }
 }

@@ -53,6 +53,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BotLivePhaseAndFilterViewModelTest {
+
     private val mainDispatcher = StandardTestDispatcher()
 
     @Before
@@ -713,6 +714,42 @@ class BotLivePhaseAndFilterViewModelTest {
         assertFalse(vm.composerState.value.isSending)
         assertEquals("실패 중 새로 적은 초안", vm.composerState.value.input)
         assertEquals("전송 오류", vm.composerState.value.errorMessage)
+    }
+
+    @Test
+    fun loadMcpInstallsFailureSurfacesMcpErrorInBotLiveState() = runTest(mainDispatcher) {
+        val bot = sampleBot()
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
+        val repo = object : TestBotChatRepository {
+            override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+                Result.success(BotChatThread(conversationId = "conv-1", messages = emptyList()))
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+            ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+            override suspend fun loadMcpInstalls() =
+                Result.failure<List<com.agentflow.mobile.core.model.McpInstallSummary>>(
+                    IllegalStateException("HTTP 503"),
+                )
+            override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
+                Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
+        }
+
+        val vm = createViewModel(repo, signals, events)
+        vm.attach(bot)
+        runCurrent()
+
+        assertEquals("MCP 연결 목록을 불러오지 못했습니다: HTTP 503", vm.state.value.mcpError)
+        assertEquals(
+            com.agentflow.mobile.domain.mvi.McpFailureSource.LOAD,
+            vm.state.value.mcpErrorSource,
+        )
     }
 
     @Test

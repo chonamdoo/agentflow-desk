@@ -250,4 +250,37 @@ class SessionQuestionFlowTest {
         composeRule.onNodeWithText("답변 없이 끝난 질문입니다.").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithTag("session-question-submit-r1").assertCountEquals(0)
     }
+
+    @Test
+    fun anEnglishServerErrorIsShownInKoreanAndStaysAfterTheQuestionEnds() {
+        reply(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"request_not_found","message":"No pending request"}}"""))
+        reply(MockResponse().setResponseCode(422).setBody("""{"error":{"code":"brand_new_code","message":"Brand new failure"}}"""))
+        show()
+        option("q0_o0").performScrollTo().performClick()
+        submit().performScrollTo().performClick()
+        val reason = "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요."
+        awaitText(reason)
+        questionStatus = "cancelled"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("답변 없이 끝난 질문입니다.").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(reason).performScrollTo().assertIsDisplayed()
+
+        questionStatus = "in_progress"
+        composeRule.waitForIdle()
+        option("q0_o0").performScrollTo().performClick()
+        submit().performScrollTo().performClick()
+        awaitText("처리하지 못했습니다 (brand_new_code)")
+        composeRule.onAllNodesWithText("Brand new failure", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("No pending request", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun theDisabledSubmitSaysWhatIsMissingUntilAnAnswerIsChosen() {
+        show(allowFreeText = true)
+        composeRule.onNodeWithTag("session-question-incomplete-r1").performScrollTo().assertIsDisplayed()
+        submit().assertIsNotEnabled()
+        option("q0_o0").performScrollTo().performClick()
+        composeRule.onAllNodesWithTag("session-question-incomplete-r1").assertCountEquals(0)
+        submit().assertIsEnabled()
+    }
 }

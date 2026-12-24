@@ -27,4 +27,9 @@ class SessionQuestionModelsTest {
         assertEquals(listOf("q0_o0"), multi.answerValues(listOf("q0_o0"), "q0_o0"))
         assertNull(multi.copy(allowFreeText = false).answerValues(listOf("없는 선택지"), "추가"))
     }
+
+    @Test
+    fun storedOptionIdsAreShownAsLabels() {
+        assertEquals("운영, 직접 쓴 답", single.displayAnswer(listOf("q0_o1", "직접 쓴 답")))
+    }
 }

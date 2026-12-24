@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
@@ -23,6 +24,7 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallCapabilities
+import com.agentflow.mobile.core.model.ConversationRecallCapabilityStatus
 import com.agentflow.mobile.core.model.ConversationRecallContract
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostPreview
@@ -43,6 +45,8 @@ import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.RecallMemoryListResponse
 import com.agentflow.mobile.core.model.RecallMemoryStatus
 import com.agentflow.mobile.core.model.RecallNextSessionPlan
+import com.agentflow.mobile.core.model.RecallSkippedMemory
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.RevokeRecallMemoryResult
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -978,5 +982,80 @@ class ProjectSessionRecallViewModelAndUiTest {
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("approved-memory-card-mem-1"))
         composeRule.onNodeWithTag("approved-memory-revoke-mem-1").assertIsNotEnabled()
         composeRule.onNodeWithTag("approved-memory-revoke-disabled-reason-mem-1").assertIsDisplayed()
+    }
+
+    @Test
+    fun approvedMemoriesScreenRendersMemoriesAuditAndRevokeDialog() {
+        val mem = sampleMemory("mem-1")
+        val audit = RecallAuditEntry(
+            auditId = "aud-1",
+            actor = "mobile:standard",
+            action = "memory_approve",
+            sourceSessionId = "sess-old",
+            sourceItemId = "item-1",
+            memoryId = "mem-1",
+            targetSessionId = null,
+            clientMessageId = null,
+            at = "2026-12-16T01:05:00Z",
+            decision = "allow",
+            reasonCode = null,
+        )
+        var confirmed = false
+        val uiState = ApprovedMemoriesUiState(
+            hostKey = "host-1",
+            selectedProjectId = "proj-1",
+            capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+            memories = persistentListOf(mem),
+            nextSessionPlan = RecallNextSessionPlan(
+                memoryIds = listOf("mem-1"),
+                skipped = listOf(RecallSkippedMemory("mem-2", "recall_budget_exceeded")),
+                totalBytes = 256,
+            ),
+            auditEntries = persistentListOf(audit),
+            pendingRevokeMemory = mem,
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                ApprovedMemoriesScreen(
+                    state = uiState,
+                    host = testHost(),
+                    projects = listOf(RegisteredProject(projectId = "proj-1", name = "AgentFlow")),
+                    writable = true,
+                    actions = ApprovedMemoriesActions(onConfirmRevoke = { confirmed = true }),
+                    onBack = {},
+                    onOpenPairing = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("approved-memories-revoke-dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("approved-memories-revoke-confirm").assertIsEnabled().performClick()
+        assertTrue(confirmed)
+    }
+
+    @Test
+    fun approvedMemoriesScreenShowsDisabledCapabilityReason() {
+        val disabledCaps = ConversationRecallCapabilities(
+            schema = 1,
+            conversationQuote = ConversationRecallCapabilityStatus.Available,
+            approvedRecall = ConversationRecallCapabilityStatus.Unavailable("disabled"),
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                ApprovedMemoriesScreen(
+                    state = ApprovedMemoriesUiState(
+                        hostKey = "host-1",
+                        capabilities = disabledCaps,
+                    ),
+                    host = testHost(),
+                    projects = emptyList(),
+                    writable = true,
+                    actions = ApprovedMemoriesActions(),
+                    onBack = {},
+                    onOpenPairing = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("approved-memories-gate-blocked").assertIsDisplayed()
+        composeRule.onNodeWithText("서버에서 이 기능이 꺼져 있습니다.", substring = true).assertIsDisplayed()
     }
 }

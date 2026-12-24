@@ -144,6 +144,15 @@ class BotFormReadOnlyTest {
         compose.runOnIdle { assertEquals(emptyList<String>(), submitted) }
     }
 
+    @Test
+    fun sheetSubmitWorksForOwner() {
+        show(fieldCount = 4, grantedScope = owner)
+        openSheet()
+        compose.onNodeWithText("제출").performScrollTo().assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertEquals(listOf("b1"), submitted) }
+    }
+
     private fun showAction(state: FormSubmitState, values: Map<String, String>) {
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {

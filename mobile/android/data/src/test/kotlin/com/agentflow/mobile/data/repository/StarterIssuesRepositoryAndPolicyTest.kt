@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.StarterIssueConflictKind
 import com.agentflow.mobile.core.model.StarterIssueForbiddenKind
 import com.agentflow.mobile.core.model.StarterIssueItem
+import com.agentflow.mobile.core.model.StarterIssueLinkSource
 import com.agentflow.mobile.core.model.StarterIssueReasonKind
 import com.agentflow.mobile.core.model.StarterIssueRef
 import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
@@ -50,6 +51,7 @@ import org.junit.Test
 import org.junit.rules.Timeout
 
 class StarterIssuesRepositoryAndPolicyTest {
+
     @get:Rule
     val testTimeout: Timeout = Timeout.seconds(30)
 
@@ -135,6 +137,77 @@ class StarterIssuesRepositoryAndPolicyTest {
         val retrofit = NetworkModule.provideRetrofit(okHttp, json)
         val api = StarterIssuesNetworkModule.provideStarterIssuesApiService(retrofit)
         return Triple(StarterIssuesRepositoryImpl(hostRepo, api, registry, expiry), registry, expiry)
+    }
+
+    @Test
+    fun listStarterIssuesParsesMinimalSchemaClampsLimitAndSanitizesTitles() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            val longTitle = "Fix\u001B[31m\n\tcrash " + "x".repeat(200)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "status": "ok",
+                      "repo": "org/app",
+                      "syncedAt": "2026-12-13T10:00:00Z",
+                      "staleAfterSec": 900,
+                      "items": [
+                        {
+                          "repo": "org/app",
+                          "number": 42,
+                          "title": ${NetworkModule.provideJson().encodeToString(kotlinx.serialization.serializer<String>(), longTitle)},
+                          "state": "open",
+                          "reasonKind": "needs_confirmation",
+                          "lastActivityAt": "2026-12-13T09:59:00Z",
+                          "latestSessionId": "s-1",
+                          "latestSessionTitle": "Review\nSession",
+                          "linkedSessionCount": 2,
+                          "linkSource": "session_and_work_item"
+                        },
+                        {
+                          "repo": "org/app",
+                          "number": 41,
+                          "title": "Closed item must be dropped",
+                          "state": "closed",
+                          "reasonKind": "failed_work",
+                          "lastActivityAt": "2026-12-13T09:50:00Z",
+                          "linkedSessionCount": 1,
+                          "linkSource": "session"
+                        },
+                        {
+                          "repo": "org/app",
+                          "number": 40,
+                          "title": "Worker failed",
+                          "state": "open",
+                          "reasonKind": "failed_work",
+                          "lastActivityAt": "2026-12-13T09:40:00Z",
+                          "linkedSessionCount": 1,
+                          "linkSource": "work_item"
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+            val result = repo.listStarterIssues("proj-1", limit = 99)
+
+            val recorded = server.takeRequest()
+            assertEquals("/api/projects/proj-1/starter-issues?limit=3", recorded.path)
+            assertEquals(StarterIssuesStatus.OK, result.status)
+            assertEquals("org/app", result.repo)
+            assertEquals(900L, result.staleAfterSec)
+            assertEquals(2, result.items.size)
+            assertEquals(42L, result.items[0].number)
+            assertEquals(StarterIssueReasonKind.NEEDS_CONFIRMATION, result.items[0].reasonKind)
+            assertEquals(StarterIssueLinkSource.SESSION_AND_WORK_ITEM, result.items[0].linkSource)
+            assertTrue(result.items[0].title.length == 140)
+            assertFalse(result.items[0].title.contains('\n'))
+            assertFalse(result.items[0].title.contains('\u001B'))
+            assertEquals("Review Session", result.items[0].latestSessionTitle)
+            assertEquals(40L, result.items[1].number)
+            assertEquals(StarterIssueLinkSource.WORK_ITEM, result.items[1].linkSource)
+        }
     }
 
     @Test

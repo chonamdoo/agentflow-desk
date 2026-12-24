@@ -54,4 +54,11 @@ class UnknownInboxValuesTest {
         assertEquals("위젯", snapshot.projects.single().name)
         assertEquals("위젯 대화", snapshot.projects.single().sessions.single().title)
     }
+
+    @Test
+    fun anUnknownRowWithoutATitleIsNamedANotice() {
+        val snapshot = load(inboxRow("blank", "a_kind_from_a_newer_server", "a_notify_from_a_newer_server", ""))
+
+        assertEquals("알림", snapshot.notifications.single().title)
+    }
 }

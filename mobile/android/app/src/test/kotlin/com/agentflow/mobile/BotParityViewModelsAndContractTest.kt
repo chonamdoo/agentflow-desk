@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
+import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
@@ -13,6 +14,8 @@ import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.ExternalConnectorKind
+import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
@@ -24,6 +27,7 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,6 +41,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -166,6 +171,58 @@ class BotParityViewModelsAndContractTest {
         runCurrent()
         assertEquals(listOf("브라우저 작업을 마무리했습니다", "브라우저 작업을 그만뒀어요"), said.takeLast(2))
         assertEquals(listOf("finish" to "run-1", "abort" to "run-2"), resolvedWalls)
+    }
+
+    @Test
+    fun connectorsViewModelLoadsReadOnlyHealthAndNewCopyHasZeroForbiddenJargon() = runTest(mainDispatcher) {
+        val ops = object : FakeBotOperationsRepo() {
+            override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> = Result.success(
+                listOf(
+                    ConnectorHealthSummary(
+                        id = "slack-1",
+                        kind = ExternalConnectorKind.SLACK,
+                        label = "팀 슬랙",
+                        transportMode = "socket",
+                        state = ExternalConnectorState.CONNECTED,
+                        hasCredentials = true,
+                    ),
+                ),
+            )
+        }
+        val vm = ConnectorsViewModel(ops)
+        vm.load()
+        runCurrent()
+        assertEquals(1, vm.state.value.connectors.size)
+        assertEquals("연결됨", vm.state.value.connectors[0].state.labelKo)
+
+        val copySamples = listOf(
+            BotBrowserWallAlert.HEADLINE_KO,
+            BotBrowserWallAlert.FINISH_LABEL_KO,
+            BotBrowserWallAlert.ABORT_LABEL_KO,
+            BotBrowserWallAlert.LATER_LABEL_KO,
+            "데스크톱에서 설치할 수 있습니다",
+            "스케줄 추가·수정은 데스크톱에서만",
+            "연결 추가·수정은 데스크톱에서만",
+            "이 봇 멈추기",
+            "다시 켜기",
+            "전체 봇 멈춤",
+            "승인",
+            "거절",
+            "확인 필요",
+        )
+        val forbidden = listOf(
+            Regex("\\bL[0-3]\\b"),
+            Regex("\\baf\\b", RegexOption.IGNORE_CASE),
+            Regex("\\bSSRF\\b", RegexOption.IGNORE_CASE),
+            Regex("\\btaint\\b", RegexOption.IGNORE_CASE),
+            Regex("E-Stop", RegexOption.IGNORE_CASE),
+            Regex("비상\\s*정지"),
+        )
+        copySamples.forEach { sample ->
+            forbidden.forEach { rx ->
+                assertFalse("Forbidden token ${rx.pattern} found in '$sample'", rx.containsMatchIn(sample))
+            }
+        }
     }
 
     private open class FakeBotOperationsRepo : TestBotOperationsRepository {

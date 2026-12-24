@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.McpFailureSource
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
@@ -37,6 +38,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h900dp-xhdpi")
 class McpReadOnlyScreenTest {
+
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -133,6 +135,146 @@ class McpReadOnlyScreenTest {
         composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasText("MCP 연결은 데스크톱에서 바꿀 수 있습니다."))
         composeRule.onNodeWithText("MCP 연결은 데스크톱에서 바꿀 수 있습니다.").assertIsDisplayed()
+    }
+
+    @Test
+    fun botThreadDisplaysMcpLoadFailureBanner() {
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            mcpError = "MCP 연결 목록을 불러오지 못했습니다: HTTP 503",
+            mcpErrorSource = McpFailureSource.LOAD,
+        )
+        val composerFlow = MutableStateFlow(BotChatComposerState())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = composerFlow,
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodes(isToggleable()).assertCountEquals(0)
+        composeRule.onNodeWithText("MCP 연결 목록 불러오기 실패").assertIsDisplayed()
+        composeRule.onNodeWithText("MCP 연결 목록을 불러오지 못했습니다: HTTP 503").assertIsDisplayed()
+    }
+
+    @Test
+    fun botThreadDisplaysLoadTitleWhenRefreshFailsWithNonEmptyInstalls() {
+        val attached = McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf("bot-1"),
+            lastTestOk = true,
+            lastToolCount = 4,
+        )
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            mcpInstalls = persistentListOf(attached),
+            mcpError = "MCP 연결 목록을 불러오지 못했습니다: HTTP 503",
+            mcpErrorSource = McpFailureSource.LOAD,
+        )
+        val composerFlow = MutableStateFlow(BotChatComposerState())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = composerFlow,
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("MCP 연결 목록 불러오기 실패").assertIsDisplayed()
+        composeRule.onAllNodesWithText("MCP 연결 변경 실패").assertCountEquals(0)
+        composeRule.onNodeWithText("MCP 연결 목록을 불러오지 못했습니다: HTTP 503").assertIsDisplayed()
+        composeRule.onNodeWithText("GitHub").assertIsDisplayed()
+    }
+
+    @Test
+    fun botThreadDisplaysToggleTitleWhenMcpToggleFails() {
+        val attached = McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf("bot-1"),
+            lastTestOk = true,
+            lastToolCount = 4,
+        )
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            mcpInstalls = persistentListOf(attached),
+            mcpError = "읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다",
+            mcpErrorSource = McpFailureSource.TOGGLE,
+        )
+        val composerFlow = MutableStateFlow(BotChatComposerState())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = composerFlow,
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        mcpToggleAvailable = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("MCP 연결 변경 실패").assertIsDisplayed()
+        composeRule.onAllNodesWithText("MCP 연결 목록 불러오기 실패").assertCountEquals(0)
+        composeRule.onNodeWithText("읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다").assertIsDisplayed()
     }
 
     @Test

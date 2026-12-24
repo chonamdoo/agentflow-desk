@@ -105,6 +105,72 @@ class DecisionCardRenderTest {
     }
 
     @Test
+    fun roomCardRendersMissingEnvelopeLegacyNullSplitAndAbstainWithoutInventingAgreement() {
+        var darkTheme by mutableStateOf(true)
+        val baseOption = RoomOwnerCardOption("opt-1", RoomCardActionKind.START_CODING_NEW_BRANCH, "새 브랜치")
+        val altOption = RoomOwnerCardOption("opt-2", RoomCardActionKind.SAVE_RESEARCH_ARTIFACT, "문서 저장")
+        var currentCard by mutableStateOf(
+            RoomOwnerCard("c-missing", RoomOwnerCardKind.ACTION_PROPOSAL, status = RoomOwnerCardStatus.PENDING, options = persistentListOf(baseOption), evidenceJson = "{}", hasEmptyEvidenceEnvelope = true),
+        )
+        var committedId: String? = null
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    RoomOwnerCardView(currentCard, "설계 봇", currentCard.effectiveStatus(1_000L), true, true, false, false, false, {}, { committedId = it.optionId }, {})
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("근거 미제시").performScrollTo().assertIsDisplayed()
+            assertNoForbiddenWording()
+        }
+
+        currentCard = RoomOwnerCard("c-legacy", RoomOwnerCardKind.ACTION_PROPOSAL, options = persistentListOf(baseOption), evidenceJson = null)
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("근거 미제시").assertCountEquals(0)
+        composeRule.onAllNodesWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).assertCountEquals(0)
+
+        currentCard = RoomOwnerCard(
+            cardId = "c-split", kind = RoomOwnerCardKind.ACTION_PROPOSAL,
+            options = persistentListOf(
+                baseOption.copy(claims = DecisionOptionClaims(impact = persistentListOf(DecisionEvidenceClaim("브랜치 생성", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.rs", line = 1)))))),
+                altOption,
+            ),
+            evidence = DecisionCardEvidence(
+                triangulation = DecisionTriangulation(
+                    mode = "manual", independence = "same_provider", outcome = "split",
+                    votes = persistentListOf(
+                        TriangulationVote("proposer", "opt-1", "구현 우선", persistentListOf("file:a.rs:1")),
+                        TriangulationVote("paraphrase", "opt-2", "문서 먼저", persistentListOf("file:b.rs:2")),
+                    ),
+                ),
+            ),
+        )
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            listOf("갈림", "같은 프로바이더 확인", "file:b.rs:2").forEach { composeRule.onNodeWithText(it).performScrollTo().assertIsDisplayed() }
+            assertNoForbiddenWording()
+        }
+        composeRule.onNode(hasText("새 브랜치로 코딩 시작") and hasClickAction()).performScrollTo().performClick()
+        assertEquals("opt-1", committedId)
+
+        currentCard = currentCard.copy(
+            cardId = "c-abstain",
+            evidence = DecisionCardEvidence(triangulation = DecisionTriangulation(mode = "auto", independence = "same_provider", outcome = "abstain")),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("교차 확인 실패").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("같은 프로바이더 확인").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("합의", substring = true).assertCountEquals(0)
+        assertNoForbiddenWording()
+    }
+
+    @Test
     fun unsafeLinksNeverOpenAndUnknownFieldsDegradeToPlainCard() {
         val openedUrls = mutableListOf<String>()
         val unknownResult = GenUiGateResult.Allowed(
@@ -168,6 +234,42 @@ class DecisionCardRenderTest {
         assertTrue(openedUrls.isEmpty())
         composeRule.onNodeWithText("공개 IPv6").performClick()
         assertEquals(listOf(cleanPublicIpv6Url), openedUrls)
+    }
+
+    @Test
+    fun conversationRefChipsRenderQuoteNoteTombstoneAndNotFoundSuffix() {
+        val longQuote = "가".repeat(81)
+        val result = GenUiGateResult.Allowed(
+            id = "gen-conv", botDisplayName = "설계 봇", kind = GenUiAllowedKind.SELECT_LIST, title = "대화 근거",
+            payload = GenUiPayload(
+                options = persistentListOf(
+                    GenUiSelectOption(
+                        id = "opt-a", title = "안 A",
+                        impact = persistentListOf(
+                            DecisionEvidenceClaim("제약 준수", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "무중단으로 해 주세요", messageId = "u2", note = "소유자 제약"))),
+                            DecisionEvidenceClaim("삭제된 대화", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = "[삭제된 인용]"))),
+                            DecisionEvidenceClaim("긴 인용", persistentListOf(DecisionEvidenceItem(kind = "conversation_ref", quote = longQuote))),
+                        ),
+                    ),
+                ),
+                unverified = persistentListOf(DecisionUnverifiedItem("사용자 제약을 지킨다", optionId = "opt-a", field = "impact", origin = "host", code = "quote_not_found")),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) { GenUiFrame(result) }
+            }
+        }
+
+        composeRule.onAllNodesWithText("대화", useUnmergedTree = true).assertCountEquals(3)
+        composeRule.onNodeWithText("“무중단으로 해 주세요”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("소유자 제약").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("“[삭제된 인용]”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("“" + "가".repeat(79) + "…”").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("사용자 제약을 지킨다 (대화에 없음)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(DecisionCardCopy.EVIDENCE_HEADER_NOTICE).performScrollTo().assertIsDisplayed()
+        assertNoForbiddenWording()
     }
 }
 

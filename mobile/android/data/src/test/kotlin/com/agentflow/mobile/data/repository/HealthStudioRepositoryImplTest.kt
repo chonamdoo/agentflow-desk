@@ -1,11 +1,14 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotHealthStatus
 import com.agentflow.mobile.core.model.CreateOncallReproPlanDraft
 import com.agentflow.mobile.core.model.HillClimbVerdict
 import com.agentflow.mobile.core.model.IncidentSeverity
 import com.agentflow.mobile.core.model.ReproApprovalStatus
 import com.agentflow.mobile.core.model.ReproSurface
+import com.agentflow.mobile.core.network.dto.BotHealthEntryDto
 import com.agentflow.mobile.core.network.dto.BotSkillHealthSummaryDto
+import com.agentflow.mobile.core.network.dto.BotSkillHealthTotalsDto
 import com.agentflow.mobile.core.network.dto.CreateOncallReproPlanRequestDto
 import com.agentflow.mobile.core.network.dto.HillClimbRoundSummaryDto
 import com.agentflow.mobile.core.network.dto.HillClimbRunSummaryDto
@@ -14,8 +17,10 @@ import com.agentflow.mobile.core.network.dto.OncallReproPlanDto
 import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
 import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
 import com.agentflow.mobile.core.network.dto.ReproEvidenceReceiptDto
+import com.agentflow.mobile.core.network.dto.SkillHealthEntryDto
 import com.agentflow.mobile.domain.repository.HealthStudioException
 import com.agentflow.mobile.domain.repository.HealthStudioFailureKind
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
 import kotlinx.coroutines.test.runTest
@@ -23,11 +28,73 @@ import kotlinx.serialization.SerializationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
 
 class HealthStudioRepositoryImplTest {
+    @Test
+    fun fetchBotSkillHealthSummaryClampsDaysAndSanitizesNumbers() = runTest {
+        var requestedDays = -1
+        val api = object : StubApiService() {
+            override suspend fun getBotSkillHealthSummary(days: Int): Response<BotSkillHealthSummaryDto> {
+                requestedDays = days
+                return Response.success(
+                    BotSkillHealthSummaryDto(
+                        windowDays = days,
+                        bundledSkillCount = 8,
+                        summary = BotSkillHealthTotalsDto(
+                            windowDays = days,
+                            totalBots = 2,
+                            healthyBots = 1,
+                            failingBots = 1,
+                            overallCacheHitRatio = Double.NaN,
+                        ),
+                        bots = listOf(
+                            BotHealthEntryDto(
+                                botId = "b-1",
+                                slug = "coder",
+                                displayName = "",
+                                state = "active",
+                                successRate = 1.5,
+                                cacheHitRatio = -0.2,
+                                estimatedCostUsd = Double.POSITIVE_INFINITY,
+                                healthStatus = "failing",
+                            ),
+                        ),
+                        skills = listOf(
+                            SkillHealthEntryDto(
+                                skillId = "sk-1",
+                                pinnedBotCount = 1,
+                                bundledPresent = false,
+                                activeBots = listOf("b-1"),
+                                healthyBots = 0,
+                                failingBots = 1,
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        val repo = HealthStudioRepositoryImpl(FakeHostRepository(), api)
+
+        val result = repo.fetchBotSkillHealthSummary(days = 365)
+
+        assertTrue(result.isSuccess)
+        assertEquals(90, requestedDays)
+        val summary = result.getOrThrow()
+        assertEquals(90, summary.windowDays)
+        assertNull(summary.summary.overallCacheHitRatio)
+        val bot = summary.bots.single()
+        assertEquals("coder", bot.displayName)
+        assertEquals(BotHealthStatus.FAILING, bot.healthStatus)
+        assertEquals(1.0, bot.successRate ?: -1.0, 0.0001)
+        assertEquals(0.0, bot.cacheHitRatio ?: -1.0, 0.0001)
+        assertEquals(0.0, bot.estimatedCostUsd, 0.0001)
+        assertEquals(1, summary.failingSkills.size)
+    }
+
     @Test
     fun fetchOncallReproRunsMapsCapabilityUnavailable503Cleanly() = runTest {
         val api = object : StubApiService() {
@@ -235,6 +302,17 @@ class HealthStudioRepositoryImplTest {
         assertEquals(3, run.roundsExecuted)
         assertEquals(3, run.rounds.size)
         assertEquals("후보안 우세", run.blindAbWinnerLabelKo)
+    }
+
+    @Test
+    fun failsWithHostNotConnectedWhenNoHostIsPaired() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = null
+        val repo = HealthStudioRepositoryImpl(hostRepo, StubApiService())
+
+        val result = repo.fetchBotSkillHealthSummary()
+
+        assertTrue(result.exceptionOrNull() is HostNotConnectedException)
     }
 
     @Test

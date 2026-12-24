@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -111,5 +112,17 @@ class BotComposerReadOnlyNoticeTest {
         compose.onNodeWithText(readOnlyNotice).assertIsDisplayed()
         press("멈추기")
         compose.runOnIdle { assertEquals(emptyList<String>(), calls) }
+    }
+
+    @Test
+    fun ownerScopeKeepsWorkingComposerWithoutNotice() {
+        composer.value = BotChatComposerState(input = "보낼 글")
+        show(MobileScope.MOBILE_STANDARD)
+        compose.onNodeWithText(readOnlyNotice).assertDoesNotExist()
+        compose.onNodeWithTag("composer-input").assertIsEnabled()
+        compose.onNodeWithContentDescription("딥 드릴").assertIsEnabled().performClick()
+        compose.onNodeWithContentDescription("모델 선택, 기본 모델").assertIsEnabled()
+        compose.onNodeWithContentDescription("보내기").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf("drill", "send"), calls) }
     }
 }

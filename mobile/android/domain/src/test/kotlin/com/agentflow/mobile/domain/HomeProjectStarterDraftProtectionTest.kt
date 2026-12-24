@@ -1,12 +1,22 @@
 package com.agentflow.mobile.domain
 
 import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiPayload
+import com.agentflow.mobile.core.model.GenUiSelectOption
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.ComposerDraftProtection
+import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeDraftTargetKey
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,6 +25,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomeProjectStarterDraftProtectionTest {
+
     private fun sampleAttachment(id: String = "att-1", name: String = "memo.txt") = ChatAttachmentDraft(
         id = id,
         name = name,
@@ -202,6 +213,48 @@ class HomeProjectStarterDraftProtectionTest {
         assertFalse(appended.isSending)
         assertNull(appended.pendingPrompt)
         assertNull(appended.sessionId)
+    }
+
+    @Test
+    fun messagesLoadedMapsGenUiBlocksAndDisplayContentOntoHomeChatMessage() {
+        val block = GenUiGateResult.Allowed(
+            id = "blk-1",
+            botDisplayName = "홈 에이전트",
+            kind = GenUiAllowedKind.SELECT_LIST,
+            title = "다음 단계 선택",
+            payload = GenUiPayload(
+                options = persistentListOf(
+                    GenUiSelectOption(id = "opt-1", title = "요약하기"),
+                    GenUiSelectOption(id = "opt-2", title = "할 일 나누기"),
+                ),
+            ),
+        )
+        val detail = ProjectSessionDetail(
+            session = ProjectSessionSummary(
+                sessionId = "sess-home",
+                projectId = "",
+                title = "홈",
+                status = "idle",
+            ),
+            messages = persistentListOf(
+                ProjectSessionMessage(
+                    messageId = "m1",
+                    role = BotChatRole.ASSISTANT,
+                    content = "원하시는 방향을 골라 주세요.\n```a2ui\n{}\n```",
+                    genuiBlocks = persistentListOf(block),
+                    renderedFenceIndices = persistentListOf(0),
+                ),
+            ),
+        )
+
+        val loaded = BriefingReducer.messagesLoaded(BriefingUiState(sessionId = "sess-home"), detail)
+        assertEquals(1, loaded.messages.size)
+        val message = loaded.messages.single()
+        assertEquals(HomeChatRole.ASSISTANT, message.role)
+        assertEquals("원하시는 방향을 골라 주세요.", message.displayText.trim())
+        assertEquals(1, message.genuiBlocks.size)
+        assertEquals(block, message.genuiBlocks.single())
+        assertTrue(loaded.canSubmitChoice)
     }
 
     @Test

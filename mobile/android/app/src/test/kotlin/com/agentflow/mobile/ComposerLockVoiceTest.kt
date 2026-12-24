@@ -28,6 +28,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.VoiceInputController
 import com.agentflow.mobile.ui.components.VoiceInputState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -309,6 +310,16 @@ class ComposerLockVoiceTest {
     }
 
     @Test
+    fun firstLockedCompositionLeavesVoiceIdle() {
+        enabled = false
+        show()
+        compose.runOnIdle {
+            assertEquals(VoiceInputState.Idle(), voice.state)
+            assertEquals(emptyList<String>(), emitted)
+        }
+    }
+
+    @Test
     fun disabledVoiceTriggerTapCannotStartRecording() {
         enabled = false
         draft = "잠긴 초안"
@@ -360,11 +371,28 @@ class ComposerLockVoiceTest {
     }
 
     @Test
+    fun permissionGrantedWhileEnabledOpensSpeechActivityOnce() {
+        grantPermissionAfter(lock = false)
+        assertEquals(1, speechLaunches)
+        assertTrue(voice.state is VoiceInputState.Listening)
+    }
+
+    @Test
     fun permissionGrantedAfterLockNeverStartsRecognizer() {
         backend = AndroidSpeechBackend.NETWORK_SERVICE
         grantPermissionAfter(lock = true)
         assertNull(ShadowSpeechRecognizer.getLatestSpeechRecognizer())
         assertEquals(VoiceInputState.Idle(), voice.state)
+    }
+
+    @Test
+    fun permissionGrantedWhileEnabledStartsRecognizer() {
+        backend = AndroidSpeechBackend.NETWORK_SERVICE
+        grantPermissionAfter(lock = false)
+        shadowOf(Looper.getMainLooper()).idle()
+        val recognizer = ShadowSpeechRecognizer.getLatestSpeechRecognizer()
+        assertNotNull(shadowOf(recognizer).lastRecognizerIntent)
+        assertTrue(voice.state is VoiceInputState.Listening)
     }
 
     @Test
@@ -378,6 +406,21 @@ class ComposerLockVoiceTest {
         assertEquals(0, speechLaunches)
         assertEquals(0, permissionRequests)
         assertEquals(0L, pending.longValue)
+    }
+
+    @Test
+    fun unlockingAllowsVoiceAgain() {
+        enabled = false
+        show()
+        compose.runOnIdle {
+            voice.toggleListening()
+            assertEquals(0, speechLaunches)
+            enabled = true
+        }
+        compose.runOnIdle {
+            voice.toggleListening()
+            assertEquals(1, speechLaunches)
+        }
     }
 
     @Test

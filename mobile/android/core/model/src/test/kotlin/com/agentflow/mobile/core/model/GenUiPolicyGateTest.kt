@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.model
 import java.io.File
 import java.util.Locale
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -15,6 +16,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GenUiPolicyGateTest {
+
+    @Test
+    fun allowsAllSixPermittedComponentKinds() {
+        val expected = listOf(
+            "form" to GenUiAllowedKind.FORM,
+            "select_list" to GenUiAllowedKind.SELECT_LIST,
+            "progress_group" to GenUiAllowedKind.PROGRESS_GROUP,
+            "data_table" to GenUiAllowedKind.DATA_TABLE,
+            "preview_card" to GenUiAllowedKind.PREVIEW_CARD,
+            "toggle_group" to GenUiAllowedKind.TOGGLE_GROUP,
+        )
+        for ((wire, kind) in expected) {
+            val result = GenUiPolicyGate.evaluate(
+                GenUiRequest(
+                    id = "req-$wire",
+                    botDisplayName = "Research & Watch",
+                    componentType = wire,
+                    title = "샘플 영역",
+                    payload = GenUiPayload(fields = persistentListOf(GenUiFormField("topic", "안건"))),
+                ),
+            )
+            assertTrue(result is GenUiGateResult.Allowed)
+            assertEquals(kind, (result as GenUiGateResult.Allowed).kind)
+        }
+    }
+
     @Test
     fun degradesAllFiveForbiddenComponentKindsToPlainProse() {
         val forbidden = listOf(
@@ -144,6 +171,57 @@ class GenUiPolicyGateTest {
             val path = obj["path"]!!.jsonPrimitive.content
             val expected = obj["valid"]!!.jsonPrimitive.boolean
             assertEquals("path vector mismatch: $path", expected, DecisionEvidenceSanitizer.validateFileLinePath(path) != null)
+        }
+    }
+
+    @Test
+    fun decisionCardGateNormalizesClaimsPreservesUnknownKindAndEnforcesWordingInvariants() {
+        val req = GenUiRequest(
+            id = "dc-1",
+            botDisplayName = "설계 봇",
+            componentType = "choice_list",
+            title = "아키텍처 선택",
+            payload = GenUiPayload(
+                options = persistentListOf(
+                    GenUiSelectOption(
+                        id = "opt-1",
+                        title = "안 A",
+                        subtitle = "단일 경로",
+                        impact = persistentListOf(DecisionEvidenceClaim("근거 없는 영향")),
+                        pros = persistentListOf(
+                            DecisionEvidenceClaim("실측 통과", persistentListOf(DecisionEvidenceItem(kind = "measured_value", metric = "p95", value = "12ms"))),
+                            DecisionEvidenceClaim("미래 근거", persistentListOf(DecisionEvidenceItem(kind = "future_kind", note = "참고"))),
+                        ),
+                        cons = persistentListOf(DecisionEvidenceClaim("위험 링크", persistentListOf(DecisionEvidenceItem(kind = "link", url = "javascript:alert(1)")))),
+                    ),
+                ),
+                recommendation = DecisionRecommendation("missing-opt", "없는 옵션 추천", persistentListOf(DecisionEvidenceItem(kind = "file_line", path = "a.kt", line = 1))),
+                unverified = (1..25).map { DecisionUnverifiedItem("에이전트 미확인 $it") }.toImmutableList(),
+                triangulation = DecisionTriangulation(mode = "auto", independence = "same_provider", outcome = "unknown_v2"),
+            ),
+        )
+        val allowed = GenUiPolicyGate.evaluate(req) as GenUiGateResult.Allowed
+        val opt = allowed.payload.options.single()
+        assertTrue(opt.impact.isEmpty())
+        assertEquals(2, opt.pros.size)
+        assertTrue(opt.cons.isEmpty())
+        assertNull(allowed.payload.recommendation)
+        assertNull(allowed.payload.triangulation)
+        assertEquals(DecisionEvidenceSanitizer.MAX_UNVERIFIED_ITEMS, allowed.payload.unverified.size)
+        assertEquals(4, allowed.payload.unverifiedOverflow)
+
+        assertEquals("합의", TriangulationOutcome.fromWire("agree")?.labelKo)
+        assertEquals("갈림", TriangulationOutcome.fromWire("split")?.labelKo)
+        assertEquals("교차 확인 실패", TriangulationOutcome.fromWire("abstain")?.labelKo)
+        assertFalse(TriangulationOutcome.ABSTAIN.isAgreement)
+        assertNull(TriangulationOutcome.fromWire("consensus_v2"))
+        assertEquals("같은 프로바이더 확인", TriangulationIndependence.fromWire("same_provider")?.labelKo)
+        assertNull(TriangulationIndependence.fromWire("unknown_ind"))
+
+        for (label in DecisionCardCopy.allStaticLabels()) {
+            for (forbidden in DecisionCardCopy.FORBIDDEN_WORDS) {
+                assertFalse("Forbidden word '$forbidden' in '$label'", label.contains(forbidden))
+            }
         }
     }
 

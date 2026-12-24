@@ -1,13 +1,23 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotExecutionMode
 import com.agentflow.mobile.core.model.BotMessagePhase
+import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
+import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
+import com.agentflow.mobile.core.network.dto.RoomMessageDto
+import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
@@ -23,6 +33,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -35,6 +46,96 @@ class MobileParityRepositoriesAndMappersTest {
     @get:Rule val directory = TemporaryFolder()
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun decodesVerbatimR1RoomDtoWithCanonicalAndLegacyKeysAndPreservesUnknownMode() {
+        val rawRoomsJson = """
+            {
+              "rooms": [
+                {
+                  "roomId": "room-r1",
+                  "name": "아키텍처 리뷰",
+                  "mode": "custom_panel_v2",
+                  "coordinatorBotId": "bot-lead",
+                  "state": "COMPLETED",
+                  "turnOwner": null,
+                  "turnSeq": 4,
+                  "hopCount": 3,
+                  "hops": 3,
+                  "maxHops": 6,
+                  "standupNextIndex": 1,
+                  "policyEpoch": 2,
+                  "taint": 0,
+                  "starterPrompt": "신규 모바일 계약을 점검해줘",
+                  "haltReason": null,
+                  "haltedReason": null,
+                  "activeChainId": "chain-9",
+                  "interruptRequested": false,
+                  "inRoomHandoff": true,
+                  "members": ["bot-lead", "bot-ui"],
+                  "memberDetails": [
+                    { "botId": "bot-lead", "ordinal": 0, "displayName": "설계 봇", "provider": "claude", "model": "claude-sonnet-4" },
+                    { "botId": "bot-ui", "ordinal": 1, "displayName": "UI 봇", "provider": "codex", "model": "gpt-5.1" }
+                  ],
+                  "messages": [
+                    {
+                      "messageId": "m-u1",
+                      "msgId": "m-u1",
+                      "roomId": "room-r1",
+                      "senderRole": "user",
+                      "originClass": "owner",
+                      "senderBotId": null,
+                      "authorRef": "owner",
+                      "content": "@bot-ui 레이아웃을 검토해줘",
+                      "bodyText": "@bot-ui 레이아웃을 검토해줘",
+                      "hop": 0,
+                      "turnSeq": 1,
+                      "seqOrder": 1,
+                      "status": "done",
+                      "createdAt": 1732900001000
+                    },
+                    {
+                      "messageId": "m-b1",
+                      "msgId": "m-b1",
+                      "roomId": "room-r1",
+                      "senderRole": "assistant",
+                      "originClass": "bot",
+                      "senderBotId": "bot-ui",
+                      "authorRef": "bot-ui",
+                      "content": "모바일 카드 여백을 점검했습니다.",
+                      "bodyText": "모바일 카드 여백을 점검했습니다.",
+                      "hop": 1,
+                      "turnSeq": 2,
+                      "seqOrder": 2,
+                      "provider": "codex",
+                      "model": "gpt-5.1",
+                      "status": "done",
+                      "createdAt": 1732900005000
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString(RoomsResponseDto.serializer(), rawRoomsJson)
+        val room = DeskMappers.mapRoom(decoded.rooms.single())
+
+        assertEquals("room-r1", room.roomId)
+        assertEquals("custom_panel_v2", room.mode)
+        assertEquals("custom_panel_v2", room.modeLabelKo)
+        assertTrue(room.isCompleted)
+        assertTrue(room.canSendMessage)
+        assertEquals(3, room.hopCount)
+        assertEquals("신규 모바일 계약을 점검해줘", room.starterPrompt)
+        assertEquals(listOf("bot-lead", "bot-ui"), room.members)
+        assertEquals("claude · claude-sonnet-4", room.memberDetails[0].providerModelBadge)
+        assertEquals(2, room.messages.size)
+        assertTrue(room.messages[0].isUser)
+        assertNull(room.messages[0].senderBotId)
+        assertEquals("bot-ui", room.messages[1].senderBotId)
+        assertEquals("codex · gpt-5.1", room.messages[1].providerModelBadge)
+    }
 
     @Test
     fun roomRepositorySupportsCreateGetUpdateSendFollowUpAndStop() = runTest {
@@ -211,6 +312,177 @@ class MobileParityRepositoriesAndMappersTest {
         val notFound = BotOperationsRepositoryImpl(FakeHostRepository(), errorApi).deleteBot("missing")
         assertTrue(notFound.isFailure)
         assertTrue(notFound.exceptionOrNull()?.message.orEmpty().contains("찾을 수 없습니다"))
+    }
+
+    @Test
+    fun mapsBotAndTemplateExecutionModeToTwoStageDeepExecutionBadge() = runTest {
+        val deepDto = json.decodeFromString(
+            BotDto.serializer(),
+            """{"botId":"b-deep","slug":"deep-drill","displayName":"딥 드릴","executionMode":"rewrite_and_execute"}""",
+        )
+        val deepBot = DeskMappers.mapBot(deepDto)
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, deepBot.executionMode)
+        assertTrue(deepBot.isTwoStageDeepExecution)
+        assertEquals("2단계 심화 자동 실행", deepBot.executionMode.labelKo)
+
+        val singleDto = json.decodeFromString(
+            BotDto.serializer(),
+            """{"botId":"b-std","slug":"helper","displayName":"일반 봇"}""",
+        )
+        val singleBot = DeskMappers.mapBot(singleDto)
+        assertEquals(BotExecutionMode.SINGLE_PASS, singleBot.executionMode)
+        assertFalse(singleBot.isTwoStageDeepExecution)
+
+        val tplDto = json.decodeFromString(
+            BotTemplateListingDto.serializer(),
+            """{"templateId":"ui-design","titleKo":"UI 디자인","executionMode":"rewrite_and_execute"}""",
+        )
+        val mappedTpl = DeskMappers.mapBotTemplate(tplDto)
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, mappedTpl.executionMode)
+        assertTrue(mappedTpl.isTwoStageDeepExecution)
+
+        val api = object : StubApiService() {
+            override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> =
+                Response.success(
+                    BotDetailResponseDto(
+                        bot = BotDto(botId = botId, displayName = "UI 디자인", executionMode = null),
+                        executionMode = "rewrite_and_execute",
+                    ),
+                )
+        }
+        val detail = BotOperationsRepositoryImpl(FakeHostRepository(), api).loadBotDetail("b-ui").getOrThrow()
+        assertEquals(BotExecutionMode.REWRITE_AND_EXECUTE, detail.bot.executionMode)
+        assertTrue(detail.bot.isTwoStageDeepExecution)
+    }
+
+    @Test
+    fun decodesAndNormalizesToolEventsAndLegacyToolCallsAcrossOneToOneAndRoomMessages() = runTest {
+        val chatDto = json.decodeFromString(
+            BotChatMessageDto.serializer(),
+            """
+            {
+              "messageId": "chat-1",
+              "conversationId": "conv-1",
+              "botId": "bot-1",
+              "seq": 2,
+              "role": "assistant",
+              "content": "처리했습니다.",
+              "toolEvents": [
+                null,
+                { "kind": "skill", "name": "qa-summary", "detail": "req-42" },
+                { "kind": "skill", "name": "qa-summary", "detail": "req-42" },
+                { "kind": "bot", "name": "@review-bot", "detail": "코드 검토" },
+                { "kind": "collaboration", "name": "review-bot", "detail": "코드 검토" },
+                { "tool": "bot_call", "name": "bot_call", "summary": "{\"kind\":\"outgoing\",\"mode\":\"ask\",\"peerBotName\":\"review-bot\"}" },
+                { "tool": "bot_handoff_internal", "type": "bot_handoff" },
+                { "kind": "tool", "name": "read_file", "detail": { "unexpected": true } }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val mappedChat = DeskMappers.mapBotChatMessage(chatDto)
+        assertEquals(3, mappedChat.toolEvents.size)
+        assertEquals(BotToolActivityKind.SKILL, mappedChat.toolEvents[0].kind)
+        assertEquals("스킬 · qa-summary", mappedChat.toolEvents[0].badgeLabelKo)
+        assertEquals(BotToolActivityKind.BOT, mappedChat.toolEvents[1].kind)
+        assertEquals("협업 · @review-bot", mappedChat.toolEvents[1].badgeLabelKo)
+        assertEquals(BotToolActivityKind.TOOL, mappedChat.toolEvents[2].kind)
+        assertEquals("도구 · read_file", mappedChat.toolEvents[2].badgeLabelKo)
+
+        val legacyRoomDto = json.decodeFromString(
+            RoomMessageDto.serializer(),
+            """
+            {
+              "messageId": "rmsg-legacy",
+              "roomId": "room-1",
+              "senderRole": "assistant",
+              "senderBotId": "bot-2",
+              "content": "명령 확인 완료",
+              "toolEvents": null,
+              "toolCalls": [
+                { "tool": "command_execution", "actionClass": "exec", "summary": "git diff", "status": "done" },
+                { "tool": "command_execution", "actionClass": "exec", "summary": "git diff", "status": "done" },
+                { "tool": "bot_handoff", "summary": "{\"kind\":\"reply\",\"peerBotName\":\"bot-1\",\"replyPreview\":\"완료\"}" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val mappedRoomMsg = DeskMappers.mapRoomMessage(legacyRoomDto)
+        assertEquals(1, mappedRoomMsg.toolEvents.size)
+        assertEquals(BotToolActivityKind.TOOL, mappedRoomMsg.toolEvents[0].kind)
+        assertEquals("도구 · command_execution", mappedRoomMsg.toolEvents[0].badgeLabelKo)
+        assertEquals("git diff", mappedRoomMsg.toolEvents[0].detail)
+
+        val roomPayloadWithNullHop = json.parseToJsonElement(
+            """
+            {
+              "room": {
+                "roomId": "room-null-hop",
+                "name": "딥 드릴",
+                "mode": "pipeline",
+                "state": "AWAITING_OWNER",
+                "turnSeq": 2,
+                "maxHops": 6,
+                "members": ["b1", "b2"],
+                "messages": [
+                  {
+                    "msgId": "rmsg-u1",
+                    "roomId": "room-null-hop",
+                    "originClass": "owner",
+                    "bodyText": "새 아이템 고민중",
+                    "hop": null,
+                    "seqOrder": 0,
+                    "status": null,
+                    "turnSeq": 1,
+                    "toolEvents": []
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val decodedRoom = DeskMappers.decodeRoomPayload(roomPayloadWithNullHop)
+        assertEquals("awaiting_owner", decodedRoom.chainStatus)
+        assertEquals(false, decodedRoom.isRunning)
+        assertEquals(true, decodedRoom.isAwaitingOwner)
+        assertEquals("확인 대기", decodedRoom.stateLabelKo)
+        assertEquals(2, decodedRoom.effectiveHopCount)
+        assertEquals(1, decodedRoom.messages.size)
+        assertEquals(0, decodedRoom.messages[0].hop)
+        assertEquals("done", decodedRoom.messages[0].status)
+        assertEquals("새 아이템 고민중", decodedRoom.messages[0].content)
+
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(
+                botId: String,
+                conversationId: String?,
+                afterSeq: Int?,
+                limit: Int?,
+            ): Response<BotChatMessagesResponseDto> = Response.success(
+                BotChatMessagesResponseDto(
+                    ok = true,
+                    conversationId = "conv-1",
+                    botId = botId,
+                    messages = listOf(chatDto),
+                ),
+            )
+
+            override suspend fun sendBotMessage(
+                botId: String,
+                request: BotChatSendRequestDto,
+            ): Response<BotChatSendResponseDto> = Response.success(
+                BotChatSendResponseDto(
+                    ok = true,
+                    conversationId = "conv-1",
+                    assistantMessage = chatDto,
+                ),
+            )
+        }
+        val chatRepo = BotChatRepositoryImpl(FakeHostRepository(), api)
+        val thread = chatRepo.loadMessages("bot-1", "conv-1").getOrThrow()
+        assertEquals(3, thread.messages.single().toolEvents.size)
+        val sent = chatRepo.sendMessage("bot-1", "요약해줘", "conv-1").getOrThrow()
+        assertEquals(3, sent.assistantMessage?.toolEvents?.size)
     }
 
     @Test

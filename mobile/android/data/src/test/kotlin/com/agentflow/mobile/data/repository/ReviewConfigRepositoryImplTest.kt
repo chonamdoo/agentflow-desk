@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ReviewAttemptSignal
 import com.agentflow.mobile.core.model.ReviewCandidate
 import com.agentflow.mobile.core.model.ReviewPolicyDraft
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
@@ -122,6 +123,15 @@ class ReviewConfigRepositoryImplTest {
     }
 
     @Test
+    fun accountListsDropBlankNonStringAndDuplicateEntries() {
+        val status = ReviewConfigMapper.parseStatus(
+            json.parseToJsonElement(statusBody.replace("\"accountIds\":[\"acc-c1\",\"acc-c2\"]", "\"accountIds\":[\"acc-c1\",\" \",7,null,\"acc-c1\",\"acc-c2\"]")).jsonObject,
+            "p1",
+        )
+        assertEquals(listOf("acc-c1", "acc-c2"), status.units[0].accountIds)
+    }
+
+    @Test
     fun updateRequestCarriesRevisionAndSnakeCasePolicyOnly() {
         val draft = ReviewPolicyDraft(
             revision = "rev-2",
@@ -144,6 +154,21 @@ class ReviewConfigRepositoryImplTest {
         val noRevision = ReviewConfigMapper.buildUpdateRequest("p1", draft.copy(revision = null))
         assertFalse(noRevision.containsKey("revision"))
         assertFalse(noRevision["policy"]!!.jsonObject.containsKey("revision"))
+    }
+
+    @Test
+    fun attemptsAreGroupedByProjectFromBoardReviewSlots() {
+        val snapshot = json.decodeFromString(
+            com.agentflow.mobile.core.network.dto.SnapshotResponseDto.serializer(),
+            """{"af":{"projects":[{"id":"p1","runs":[{"run":"r1","review":{"slots":[{"reviewer":"claude","status":"failover"},{"reviewer":"x","provider":"codex","verdict":"hold"}]}}]}],
+                "runs":[{"run":"r2","project":"p2","review":{"slots":[{"reviewer":"agy","status":"cancelled"}]}}]}}""",
+        )
+        val attempts = ReviewConfigMapper.attemptsByProject(snapshot)
+        assertEquals(
+            listOf(ReviewAttemptSignal("claude", "failover", null), ReviewAttemptSignal("codex", null, "hold")),
+            attempts["p1"],
+        )
+        assertEquals(listOf(ReviewAttemptSignal("agy", "cancelled", null)), attempts["p2"])
     }
 
     @Test
@@ -175,6 +200,35 @@ class ReviewConfigRepositoryImplTest {
             assertTrue(failed, failed.contains("snapshot_failed"))
             assertFalse(failed, failed.contains("저장"))
             assertEquals("/api/snapshot", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun loadFetchesStatusAccountsAndLimitsAndToleratesOptionalFailures() = runTest {
+        MockWebServer().use { server ->
+            val h = Harness(server)
+            server.enqueue(MockResponse().setBody(statusBody))
+            server.enqueue(MockResponse().setBody("""{"accounts":[{"id":"acc-c1","account":{"id":"acc-c1","providerKind":"claude","enabled":true,"archivedAt":null},
+                "status":{"authState":"expiring","quotaSnapshot":{"windows":[{"provider":"claude","windowId":"weekly","status":"limited","usedPercent":100,"resetsAt":"2026-12-20T00:00:00Z"}]}}}]}"""))
+            server.enqueue(MockResponse().setBody("""{"windows":[{"provider":"codex","windowId":"five_hour","status":"warning","usedPercent":90}]}"""))
+            val context = h.repo.load(h.host, "p1", refresh = true).getOrThrow()
+            assertEquals("rev-2", context.status.revision)
+            assertEquals("expiring", context.accounts.single().authState)
+            assertEquals(listOf("five_hour", "weekly"), context.windows.map { it.windowId })
+            assertEquals("/api/af/review/status?projectId=p1&refresh=1", server.takeRequest().path)
+            assertEquals("/api/provider-accounts", server.takeRequest().path)
+            assertEquals("/api/usage/limits", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setBody(statusBody))
+            server.enqueue(MockResponse().setResponseCode(500))
+            server.enqueue(MockResponse().setBody("not json"))
+            val degraded = h.repo.load(h.host, "p1", refresh = false).getOrThrow()
+            assertTrue(degraded.accounts.isEmpty())
+            assertTrue(degraded.windows.isEmpty())
+            assertEquals("/api/af/review/status?projectId=p1", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setBody(statusBody))
+            assertTrue(h.repo.load(h.host, "other", refresh = false).isFailure)
         }
     }
 

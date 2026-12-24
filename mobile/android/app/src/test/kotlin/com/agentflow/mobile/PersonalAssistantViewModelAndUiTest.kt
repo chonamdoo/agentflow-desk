@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -821,6 +822,47 @@ class PersonalAssistantViewModelAndUiTest {
         composeRule.onNodeWithTag("personal_execute_action_act-1").assertIsEnabled()
         vm.onScreenHidden()
         settle()
+    }
+
+    @Test
+    fun eachOutcomeHasItsOwnTitleAndNoInternalValue() {
+        val titles = mapOf(
+            PersonalActionState.SUCCEEDED to "처리 완료",
+            PersonalActionState.APPROVED_AWAITING_EXECUTE to "승인됨 · 실행 전",
+            PersonalActionState.CLAIMED to "실행 중",
+            PersonalActionState.OUTCOME_UNCERTAIN to "결과 확인 필요",
+            PersonalActionState.FAILED_CONFIRMED to "실행 실패",
+            PersonalActionState.REVOKED to "철회됨",
+            PersonalActionState.REJECTED to "거절됨",
+            PersonalActionState.EXPIRED to "시간 만료",
+        )
+        val outcome = approvedAction().copy(
+            approvedDevice = "mobile:7f3c2a10-5b1e-4f0e-9c55-1de0a7a3b111",
+            outcomeCode = "response_lost",
+            accountId = "",
+        )
+        val repo = FakePersonalAssistRepository().apply { actions = listOf(outcome) }
+        val vm = showActions(repo)
+        titles.forEach { (state, title) ->
+            repo.actions = listOf(outcome.copy(effectiveState = state))
+            vm.refreshAll()
+            settle()
+            scrollToTag("personal_action_resolved_act-1")
+            val notice = hasAnyAncestor(hasTestTag("personal_action_resolved_act-1"))
+            composeRule.onNode(hasText(title) and notice).assertExists()
+            composeRule.onNode(hasText("승인한 기기: 휴대폰", substring = true) and notice).assertExists()
+            composeRule.onNode(hasText("응답을 받지 못했습니다", substring = true) and notice).assertExists()
+            val completed = composeRule.onAllNodes(hasText("처리 완료") and notice).fetchSemanticsNodes().size
+            assertEquals(state.name, if (state == PersonalActionState.SUCCEEDED) 1 else 0, completed)
+        }
+        listOf("7f3c2a10", "response_lost", "bot-pa", "conn-1", "PA13", "mobile:").forEach { raw ->
+            composeRule.onAllNodesWithText(raw, substring = true).assertCountEquals(0)
+        }
+        composeRule.onAllNodesWithText("업무 메일").onFirst().assertExists()
+        scrollToTag("personal_web_handoff_card")
+        composeRule.onAllNodesWithText("PA12", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithTag("personal_assistant_screen").performScrollToIndex(0)
+        composeRule.onAllNodesWithText(MobileScope.MOBILE_STANDARD.wire, substring = true).assertCountEquals(0)
     }
 
     @Test

@@ -40,4 +40,33 @@ class SessionUserQuestionMapperTest {
         assertEquals("운영", settled.questions.single().displayAnswer(settled.answers.getValue("q0")))
         assertFalse(requireNotNull(mapped[2].userQuestion).isPending)
     }
+
+    @Test
+    fun toleratedShapesFollowTheServerRulesAndUnanswerableItemsAreSkipped() {
+        val mapped = messages(
+            """{"id":"i1","kind":"user_question","status":"in_progress","requestId":"r1","questions":[
+                {"key":"memo","question":"메모를 남겨 주세요"},{"id":"pick","question":"고르기","options":["하나","둘"],"multiSelect":true,"allowOther":true}]}""",
+            """{"id":"i2","kind":"user_question","status":"in_progress","questions":[{"id":"q0","question":"답할 곳 없음"}]}""",
+        )
+        val questions = requireNotNull(mapped.single().userQuestion).questions
+        assertEquals(listOf("memo", "pick"), questions.map { it.id })
+        assertTrue(questions[0].allowFreeText)
+        assertEquals(listOf("하나", "둘"), questions[1].options.map { it.id })
+        assertTrue(questions[1].multiSelect)
+        assertTrue(questions[1].allowFreeText)
+    }
+
+    @Test
+    fun aNullFreeTextFlagFallsThroughToTheNextNameAndThenToTheServerRule() {
+        val question = """"question":"고르기","options":["하나"]"""
+        val questions = requireNotNull(
+            messages(
+                """{"id":"i1","kind":"user_question","status":"in_progress","requestId":"r1","questions":[
+                    {"id":"next",$question,"allowFreeText":null,"allowCustom":null,"allowOther":true},
+                    {"id":"none",$question,"allowFreeText":null},
+                    {"id":"first",$question,"allowFreeText":false,"allowOther":true}]}""",
+            ).single().userQuestion,
+        ).questions
+        assertEquals(mapOf("next" to true, "none" to false, "first" to false), questions.associate { it.id to it.allowFreeText })
+    }
 }

@@ -32,6 +32,12 @@ class UnlistedTokensTest {
     }
 
     @Test
+    fun nothingIsWrittenWhenEveryTokenIsListed() {
+        assertNull(json.withoutUnlistedTokens(saved("kept"), """{"kept":"a"}"""))
+        assertNull(json.withoutUnlistedTokens(saved("kept"), null))
+    }
+
+    @Test
     fun anUnreadableListOrTokenMapDeletesNothing() {
         assertNull(json.withoutUnlistedTokens("not a list", """{"kept":"a"}"""))
         assertNull(json.withoutUnlistedTokens(saved("kept"), "not a map"))

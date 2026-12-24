@@ -25,6 +25,12 @@ import com.agentflow.mobile.domain.repository.HealthStudioException
 import com.agentflow.mobile.domain.repository.HealthStudioFailureKind
 import com.agentflow.mobile.domain.repository.HealthStudioRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.ui.screens.formatLiftPoints
+import com.agentflow.mobile.ui.screens.formatPercent
+import com.agentflow.mobile.ui.screens.formatScorePercent
+import com.agentflow.mobile.ui.screens.formatSkillVersion
+import com.agentflow.mobile.ui.screens.formatTokenCount
+import com.agentflow.mobile.ui.screens.formatUsd
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -398,5 +404,25 @@ class HealthStudioViewModelTest {
         assertFalse(vm.state.value.reproReadOnlyBlocked)
         assertNull(vm.state.value.form.submitError)
         assertTrue(vm.state.value.canCreateReproPlan)
+    }
+
+    @Test
+    fun formatsMetricsConsistently() {
+        assertEquals("—", formatPercent(null))
+        assertEquals("75%", formatPercent(0.75))
+        assertEquals("62.5%", formatPercent(0.625))
+        assertEquals("86.0%", formatScorePercent(0.86))
+        assertEquals("+14.0%p", formatLiftPoints(0.14))
+        assertEquals("-3.5%p", formatLiftPoints(-0.035))
+        assertEquals("$0.00", formatUsd(0.0))
+        assertEquals("$0.0042", formatUsd(0.0042))
+        assertEquals("$1.25", formatUsd(1.25))
+        assertEquals("0", formatTokenCount(0L))
+        assertEquals("4.5K", formatTokenCount(4_500L))
+        assertEquals("1.2M", formatTokenCount(1_200_000L))
+        assertEquals("고정 버전", formatSkillVersion("pinned"))
+        assertEquals("고정 버전", formatSkillVersion("  "))
+        assertEquals("v1.2.0", formatSkillVersion("1.2.0"))
+        assertEquals("v2.0", formatSkillVersion("v2.0"))
     }
 }

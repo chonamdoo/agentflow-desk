@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -85,6 +86,12 @@ class A2UiRawBoundaryTest {
         assertEquals("genui:first", closed.id)
         assertEquals("a2ui_rejected:malformed_json", closed.requestedType)
         assertEquals("second", (merged[1] as GenUiGateResult.Allowed).blockId)
+    }
+
+    @Test
+    fun validResponseIsReturnedWithoutACopy() {
+        val raw = """{"meta":{"seq":1,"seq":2},"blocks":[${choice("saved")}]}"""
+        assertSame(raw, A2UiRawJson.guardStoredBlocks(raw))
     }
 
     @Test

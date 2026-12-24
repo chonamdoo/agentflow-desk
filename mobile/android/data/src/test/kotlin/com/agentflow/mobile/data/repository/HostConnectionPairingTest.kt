@@ -17,9 +17,11 @@ import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +43,7 @@ import retrofit2.Response
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HostConnectionPairingTest {
+
     private class MemoryStore : HostProfileStore {
         private val profiles = MutableStateFlow<List<HostProfile>>(emptyList())
         val tokens = LinkedHashMap<String, String>()
@@ -184,6 +187,23 @@ class HostConnectionPairingTest {
     }
 
     @Test
+    fun probeTransportFailuresAreClassifiedByType() = runTest {
+        val cases = listOf(
+            SSLHandshakeException("cert") to PairingFailureReason.TLS_FAILED,
+            SocketTimeoutException("timeout") to PairingFailureReason.TIMED_OUT,
+            ConnectException("refused") to PairingFailureReason.NOT_ON_TAILNET,
+            IOException("wrapped", UnknownHostException("nope")) to PairingFailureReason.HOST_NOT_FOUND,
+        )
+        cases.forEach { (error, expected) ->
+            val api = ScriptedApi(environment = { throw error })
+            val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+            assertEquals(error.toString(), expected, failure.reason)
+            assertFalse(failure.exchangeRequestSent)
+            assertTrue(api.exchangeRequests.isEmpty())
+        }
+    }
+
+    @Test
     fun invalidPairCode401IsCodeRejected() = runTest {
         val api = ScriptedApi(
             exchange = {
@@ -205,6 +225,18 @@ class HostConnectionPairingTest {
         val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
         assertEquals(PairingFailureReason.RESPONSE_LOST, failure.reason)
         assertTrue(failure.exchangeRequestSent)
+    }
+
+    @Test
+    fun otherServerRefusalsKeepTheirCode() = runTest {
+        val api = ScriptedApi(
+            exchange = {
+                Response.error(409, """{"error":{"code":"tailscale_not_enabled","message":"Enable Serve"}}""".toResponseBody())
+            },
+        )
+        val failure = repository(api).pairFromPayload(payload, "Pixel").pairingFailure()
+        assertEquals(PairingFailureReason.SERVER_REJECTED, failure.reason)
+        assertTrue(failure.message.orEmpty().contains("tailscale_not_enabled"))
     }
 
     @Test
@@ -336,6 +368,75 @@ class HostConnectionPairingTest {
             assertEquals(PairingFailureReason.RESPONSE_LOST, failure.reason)
             assertTrue(failure.exchangeRequestSent)
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun previewHostUsesRealServerVersionOverCratePlaceholderZeroOneZero() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"version":"0.7.14","serverVersion":"0.1.0","environmentId":"env-real"}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"name":"agentflow-desk-server","version":"0.7.14"}""",
+                ),
+            )
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("env-real", preview.environmentId)
+            assertEquals("0.7.14", preview.serverVersion)
+        }
+    }
+
+    @Test
+    fun previewHostFallsBackToEnvironmentVersionWhenHealthUnavailable() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"version":"0.7.14","serverVersion":"0.1.0","environmentId":"env-real"}""",
+                ),
+            )
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("0.7.14", preview.serverVersion)
+        }
+    }
+
+    @Test
+    fun previewHostReturnsNullInsteadOfFakeZeroOneZeroWhenRealVersionMissing() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"schema":1,"serverVersion":"0.1.0","environmentId":"env-only-placeholder"}""",
+                ),
+            )
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val okHttp = NetworkModule.provideUnauthenticatedOkHttpClient()
+            val api = NetworkModule.provideUnauthenticatedApiService(okHttp, NetworkModule.provideJson())
+            val repo = repository(api)
+
+            val preview = repo.previewHost(baseUrl)
+
+            assertEquals("env-only-placeholder", preview.environmentId)
+            assertNull(preview.serverVersion)
         }
     }
 }

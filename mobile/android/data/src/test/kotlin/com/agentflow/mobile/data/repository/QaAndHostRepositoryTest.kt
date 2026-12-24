@@ -4,7 +4,9 @@ import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.DesktopConnectionState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.RemoteAlivePolicy
 import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaBlockedReason
 import com.agentflow.mobile.core.model.QaJobState
 import com.agentflow.mobile.core.model.QaOverallStatus
 import com.agentflow.mobile.core.model.QaPlatform
@@ -25,6 +27,7 @@ import com.agentflow.mobile.core.network.dto.QaTestResultDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
@@ -36,6 +39,7 @@ import org.junit.Test
 import retrofit2.Response
 
 class QaAndHostRepositoryTest {
+
     private fun hostRepoWithScope(scope: String): FakeHostRepository = FakeHostRepository().apply {
         val updated = HostProfile(
             id = "pair-desk",
@@ -119,6 +123,52 @@ class QaAndHostRepositoryTest {
         val quarantineResult = HostModeRepositoryImpl(hostRepoWithScope("mobile:standard"), forbiddenApi).resume()
         assertTrue(quarantineResult.isFailure)
         assertTrue(quarantineResult.exceptionOrNull()!!.message!!.contains("host_resume_forbidden"))
+    }
+
+    @Test
+    fun hostStatusMapperDistinguishesTrueFalseNullAndOmittedDesktopConnected() {
+        val json = Json { ignoreUnknownKeys = true }
+        val omitted = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-omitted"}""",
+            ),
+        )
+        assertFalse(omitted.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, omitted.desktopConnectionState)
+        assertEquals(HostMode.NORMAL, omitted.mode)
+        assertTrue(omitted.headlessHost)
+        assertFalse(omitted.canResume)
+        assertEquals("inst-omitted", omitted.instanceId)
+        assertFalse(RemoteAlivePolicy.shouldShow(omitted))
+
+        val explicitNull = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":false,"canResume":false,"instanceId":"inst-null","desktopConnected":null}""",
+            ),
+        )
+        assertFalse(explicitNull.desktopConnected)
+        assertEquals(DesktopConnectionState.UNKNOWN, explicitNull.desktopConnectionState)
+        assertFalse(explicitNull.headlessHost)
+        assertEquals("inst-null", explicitNull.instanceId)
+        assertFalse(RemoteAlivePolicy.shouldShow(explicitNull))
+
+        val explicitFalse = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-false","desktopConnected":false}""",
+            ),
+        )
+        assertFalse(explicitFalse.desktopConnected)
+        assertEquals(DesktopConnectionState.DISCONNECTED, explicitFalse.desktopConnectionState)
+        assertTrue(RemoteAlivePolicy.shouldShow(explicitFalse))
+
+        val explicitTrue = DeskMappers.mapHostStatus(
+            json.decodeFromString<HostStatusDto>(
+                """{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-true","desktopConnected":true}""",
+            ),
+        )
+        assertTrue(explicitTrue.desktopConnected)
+        assertEquals(DesktopConnectionState.CONNECTED, explicitTrue.desktopConnectionState)
+        assertFalse(RemoteAlivePolicy.shouldShow(explicitTrue))
     }
 
     @Test
@@ -327,6 +377,166 @@ class QaAndHostRepositoryTest {
         assertFalse(outcome.awaitingSnapshot)
         assertEquals(AfExitCode.REMOTE_UNREACHABLE, outcome.exitCode)
         assertTrue(outcome.detail.contains("접수 여부 미확인"))
+    }
+
+    @Test
+    fun decodesServerQaRequestWireJsonWithTestIdKeyAndNullableFields() {
+        val rawServerJson = """
+            {
+              "requestId": "req-wire-1",
+              "projectId": "proj-1",
+              "afRun": "run_91c4",
+              "cardKey": "card:#142",
+              "afRequestId": null,
+              "commitSha": "7c1e4d9",
+              "suiteId": "af-mobile-smoke",
+              "suiteVersion": "v4",
+              "requiredPlatforms": ["android", "ios"],
+              "payloadSha256": "c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b",
+              "state": "approved",
+              "approvedBy": "mobile-human",
+              "approvedAt": "2026-11-27T01:00:00Z",
+              "isAfRunDone": false,
+              "attempts": [
+                {
+                  "requestId": "req-wire-1",
+                  "platform": "android",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "cancelRequestedAt": null,
+                  "isAfRunDone": false,
+                  "result": {
+                    "status": "PASS",
+                    "code": null,
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": "aaaa",
+                    "installedSha256": "aaaa",
+                    "appQaRunId": "dq-req-wire-1-android-1",
+                    "deviceId": "pixel7",
+                    "deviceName": "Pixel 7 AVD",
+                    "osVersion": "Android 14",
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [
+                      { "id": "smoke.launch", "status": "PASS", "durationMs": 420 }
+                    ],
+                    "failedStep": null,
+                    "resultSha256": "bbbb",
+                    "isAfRunDone": false
+                  },
+                  "artifacts": []
+                },
+                {
+                  "requestId": "req-wire-1",
+                  "platform": "ios",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "cancelRequestedAt": null,
+                  "isAfRunDone": false,
+                  "result": {
+                    "status": "BLOCKED",
+                    "code": "device_unavailable",
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": null,
+                    "installedSha256": null,
+                    "appQaRunId": null,
+                    "deviceId": null,
+                    "deviceName": null,
+                    "osVersion": null,
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [],
+                    "failedStep": null,
+                    "resultSha256": "cccc",
+                    "isAfRunDone": false
+                  },
+                  "artifacts": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val json = Json { ignoreUnknownKeys = true }
+        val dto = json.decodeFromString(QaRequestDto.serializer(), rawServerJson)
+        val mapped = DeskMappers.mapQaRequest(dto)
+        assertEquals(QaOverallStatus.BLOCKED, mapped.overallVerdict)
+        val androidRes = mapped.attemptFor(QaPlatform.ANDROID, 1)!!.result!!
+        assertEquals(1, androidRes.passedRequiredCount)
+        assertEquals("smoke.launch", androidRes.tests.single().testId)
+        val iosRes = mapped.attemptFor(QaPlatform.IOS, 1)!!.result!!
+        assertEquals(QaVerdict.BLOCKED, iosRes.status)
+        assertEquals("", iosRes.artifactSha256)
+        assertFalse(mapped.isAfRunDone)
+    }
+
+    @Test
+    fun decodesAdditiveQaFieldsAndBindingChainFromWireJson() {
+        val rawWire = """
+            {
+              "requestId": "req-wire-2",
+              "projectId": "proj-1",
+              "afRun": "run_91c4",
+              "cardKey": "card:#142",
+              "commitSha": "7c1e4d9",
+              "suiteId": "af-mobile-smoke",
+              "suiteVersion": "v4",
+              "requiredPlatforms": ["android"],
+              "payloadSha256": "c81b7f20ae44",
+              "state": "approved",
+              "participants": ["bot-coder", "bot-qa"],
+              "requestedByBotId": "bot-coder",
+              "botNote": "두 플랫폼 확인 부탁합니다.",
+              "discardedAt": null,
+              "nodeOnline": false,
+              "attempts": [
+                {
+                  "requestId": "req-wire-2",
+                  "platform": "android",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "reasonCode": "binding_mismatch",
+                  "bindingChain": {
+                    "approvedSha": "7c1e4d9",
+                    "checkoutSha": "7c1e4d9",
+                    "builtSha": "7c1e4d9",
+                    "installedSha": "4b17ce0920aa",
+                    "runId": "dq-req-wire-2-android-1",
+                    "matched": false
+                  },
+                  "result": {
+                    "status": "BLOCKED",
+                    "code": "binding_mismatch",
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": "90fe12a8c013",
+                    "installedSha256": "4b17ce0920aa",
+                    "appQaRunId": "dq-req-wire-2-android-1",
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [],
+                    "resultSha256": "res-wire-2"
+                  },
+                  "artifacts": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val json = Json { ignoreUnknownKeys = true }
+        val dto = json.decodeFromString(QaRequestDto.serializer(), rawWire)
+        val mapped = DeskMappers.mapQaRequest(dto)
+
+        assertEquals(listOf("bot-coder", "bot-qa"), mapped.participants)
+        assertEquals("bot-coder", mapped.requestedByBotId)
+        assertEquals("두 플랫폼 확인 부탁합니다.", mapped.effectiveBotNote)
+        assertEquals(false, mapped.nodeOnline)
+        assertFalse(mapped.isDiscarded)
+        assertTrue(mapped.involvesBot("bot-qa"))
+
+        val attempt = mapped.attemptFor(QaPlatform.ANDROID, 1)!!
+        assertEquals("binding_mismatch", attempt.reasonCode)
+        assertEquals(QaBlockedReason.BINDING_MISMATCH, attempt.blockedReason())
+        val chain = attempt.bindingChain!!
+        assertEquals("7c1e4d9", chain.approvedSha)
+        assertEquals("4b17ce0920aa", chain.installedSha)
+        assertFalse(chain.matched)
     }
 
     @Test

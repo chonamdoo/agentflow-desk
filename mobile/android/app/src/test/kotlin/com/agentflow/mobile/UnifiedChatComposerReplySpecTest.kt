@@ -16,6 +16,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -23,11 +24,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.SubscriptionLimit
@@ -86,6 +89,37 @@ import org.robolectric.annotation.Config
 class UnifiedChatComposerReplySpecTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun compactModelMenuChangesEffortAndPlusLongPressShowsAddHint() {
+        val model = ChatModelOption("test", "local", "m", "모델", efforts = listOf("low", "high"))
+        var selected by mutableStateOf<ChatModelOption?>(model)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(239.dp)) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        onOpenPlus = {},
+                        modelTargetId = "session",
+                        selectedModel = selected,
+                        onLoadModels = { Result.success(listOf(model)) },
+                        onSelectModel = { selected = it },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("composer-plus-button").performTouchInput { longClick() }
+        composeRule.onNodeWithText("추가").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("모델 및 추론 강도 선택", substring = true).performClick()
+        composeRule.onNodeWithText("추론 강도").assertIsDisplayed()
+        composeRule.onNodeWithText("높음").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.runOnIdle { assertEquals("high", selected?.effort) }
+    }
 
     @Test
     fun drawerShowsZeroAndDistinguishesMissingEmptyErrorAndExpiredLimits() {
@@ -222,6 +256,69 @@ class UnifiedChatComposerReplySpecTest {
         composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
         source = first.copy(baseUrl = "second-endpoint", read = { Result.failure(IllegalStateException("offline")) })
         composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+    }
+
+    @Test
+    fun compactContextUsageMarksUnknownAndShowsObservedZeroWithoutTheMark() {
+        var session by mutableStateOf("room:42")
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            Result.success(
+                if (id == "room:42") ComposerUsage(null, null, 200000, null)
+                else ComposerUsage(0, 200000, 200000, 0.0),
+            )
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, session, busy = true)
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").performClick()
+        composeRule.onNodeWithText("사용한 토큰  —").assertIsDisplayed()
+        composeRule.onNodeWithText("남은 토큰  —").assertIsDisplayed()
+        session = "bot:42"
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun contextSheetShowsModelAndCompactionOwnerAndMarksMissingValuesUnknown() {
+        var session by mutableStateOf("bot:provider")
+        val owners = mapOf(
+            "bot:provider" to "provider",
+            "bot:session" to "session",
+            "bot:user" to "user",
+            "bot:desk" to "desk",
+        )
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            val usage = ComposerUsage(50000, 150000, 200000, 25.0)
+            Result.success(owners[id]?.let { usage.copy(model = "model-a", compactionOwner = it) } ?: usage)
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, session, busy = true)
+            }
+        }
+        val labels = mapOf(
+            "bot:provider" to "제공자 기본 정책",
+            "bot:session" to "이 세션",
+            "bot:user" to "전역 사용자 설정",
+            "bot:desk" to "Desk 직접 관리",
+        )
+        for ((id, label) in labels) {
+            session = id
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("composer-usage").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.onNodeWithText("모델  model-a").assertIsDisplayed()
+            composeRule.onNodeWithText("조기 압축 주체  $label").assertIsDisplayed()
+        }
+        session = "bot:unknown"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-usage").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithText("모델  미확인").assertIsDisplayed()
+        composeRule.onNodeWithText("조기 압축 주체  미확인").assertIsDisplayed()
+        composeRule.onNodeWithText("사용한 토큰  50,000").assertIsDisplayed()
     }
 
     @Test

@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -20,6 +21,8 @@ import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.RoomOwnerCard
+import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
@@ -218,6 +221,17 @@ class RoomBotStopTest {
     }
 
     @Test
+    fun theOpenConfirmationSurvivesAThemeChange() {
+        val restoration = StateRestorationTester(composeRule)
+        show { restoration.setContent(it) }
+        stopAction().performClick()
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.onNodeWithText("이 봇 멈추기").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf<String?>("bot-b"), stops)
+    }
+
+    @Test
     fun aReadonlyDeviceSeesWhyItCannotSendAndHasNoSendControls() {
         show()
         composeRule.onNodeWithText(RoomSendMode.STOP_AND_SEND.labelKo).assertExists()
@@ -229,5 +243,27 @@ class RoomBotStopTest {
         RoomSendMode.entries.forEach { composeRule.onAllNodesWithText(it.labelKo).assertCountEquals(0) }
         composeRule.onAllNodesWithText("딥 드릴").assertCountEquals(0)
         composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+    }
+
+    @Test
+    fun aManualStopIsNamedAsOne() {
+        stopResult = Result.success(
+            room.copy(
+                state = "HALTED_LOOP",
+                chainStatus = "halted",
+                haltReason = "manual_halt",
+                ownerCards = persistentListOf(
+                    RoomOwnerCard("card-1", RoomOwnerCardKind.HALTED_LOOP, roomId = "room-1", reason = "manual_halt"),
+                ),
+            ),
+        )
+        show()
+        stopAction().performClick()
+        composeRule.onNodeWithText("이 봇 멈추기").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("사용자가 직접 멈췄습니다."))
+        composeRule.onAllNodesWithText("사용자가 직접 멈췄습니다.").assertCountEquals(1)
+        composeRule.onAllNodesWithText("manual_halt", substring = true).assertCountEquals(0)
+        composeRule.onAllNodesWithText("반복 중단", substring = true).assertCountEquals(0)
     }
 }

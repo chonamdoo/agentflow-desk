@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,12 +19,15 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
+import com.agentflow.mobile.update.AppInstallerVerification
 import com.agentflow.mobile.update.AppReleaseAvailability
 import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseCheckOutcome
@@ -31,9 +35,20 @@ import com.agentflow.mobile.update.AppReleaseInstalledBuild
 import com.agentflow.mobile.update.AppReleaseLastKnownStatus
 import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateReducer
+import com.agentflow.mobile.update.AppReleaseUpdateSource
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
+import com.agentflow.mobile.update.AppReleaseUpdateViewModel
+import com.agentflow.mobile.update.GooglePlayAppReleaseUpdateSource
+import com.google.android.play.core.appupdate.testing.FakeAppUpdateManager
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -72,6 +87,27 @@ class AppReleaseUpdateStateAndUiTest {
         ),
         checkedAtEpochMs = 1_765_000_000_000L,
     )
+
+    @Test
+    fun googlePlaySourceDistinguishesSdkLimitAndNeverFakesCurrent() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val playManager = FakeAppUpdateManager(context)
+        val source = GooglePlayAppReleaseUpdateSource(context, playManager)
+        val installed = source.installedBuild()
+        playManager.setUpdateAvailable(installed.versionCode.toInt() + 1)
+        assertEquals(BuildConfig.VERSION_NAME, installed.versionName)
+        assertEquals(BuildConfig.VERSION_CODE.toLong(), installed.versionCode)
+        assertEquals(
+            AppInstallerVerification.UnsupportedSdk,
+            GooglePlayAppReleaseUpdateSource.verifyInstaller(context, installed.packageName, Build.VERSION_CODES.Q),
+        )
+        assertEquals(
+            AppInstallerVerification.NotFromGooglePlay,
+            GooglePlayAppReleaseUpdateSource.verifyInstaller(context, installed.packageName, Build.VERSION_CODES.R),
+        )
+        val outcome = source.checkForAppUpdate(installed)
+        assertTrue(outcome is AppReleaseCheckOutcome.Unavailable)
+    }
 
     @Test
     fun reducerGuardsNonCheckingStateDropsStaleOutcomesAndRejectsDowngradesOrBlankVersions() {
@@ -139,6 +175,70 @@ class AppReleaseUpdateStateAndUiTest {
                 outcome = AppReleaseCheckOutcome.Available(bad),
             )
             assertTrue("Expected Error for $bad", rejected.phase is AppReleasePhase.Error)
+        }
+    }
+
+    @Test
+    fun deferReShowsOnNewerVersionAndInjectConstructorSyncsWithDevicePrefs() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val prefs = DevicePrefs(context)
+            prefs.setAppUpdateAlerts(true)
+
+            var callCount = 0
+            val gate1 = CompletableDeferred<AppReleaseCheckOutcome>()
+            val gate2 = CompletableDeferred<AppReleaseCheckOutcome>()
+            val source = object : AppReleaseUpdateSource {
+                override fun installedBuild() = testBuild
+                override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome {
+                    callCount += 1
+                    return if (callCount == 1) gate1.await() else gate2.await()
+                }
+            }
+            val vm = AppReleaseUpdateViewModel(
+                updateSource = source,
+                devicePrefs = prefs,
+            )
+
+            vm.checkForUpdates()
+            vm.checkForUpdates()
+            assertTrue(vm.state.value.isChecking)
+
+            gate1.complete(AppReleaseCheckOutcome.Available(sampleRelease("0.7.13", 26L)))
+            advanceUntilIdle()
+            assertEquals(1, callCount)
+            assertTrue(vm.state.value.shouldShowHomeNotice)
+
+            assertTrue(vm.toggleDeferCurrentVersion())
+            assertFalse(vm.state.value.shouldShowHomeNotice)
+            assertTrue(vm.state.value.isDeferredForAvailable)
+
+            vm.checkForUpdates()
+            gate2.complete(AppReleaseCheckOutcome.Available(sampleRelease("0.7.14", 27L)))
+            advanceUntilIdle()
+            assertEquals(2, callCount)
+            assertEquals("0.7.14", vm.state.value.availableRelease?.versionName)
+            assertNull(vm.state.value.deferredVersion)
+            assertTrue(vm.state.value.shouldShowHomeNotice)
+
+            assertTrue(vm.toggleDeferCurrentVersion())
+            assertFalse(vm.state.value.shouldShowHomeNotice)
+            assertFalse(vm.toggleDeferCurrentVersion())
+            assertTrue(vm.state.value.shouldShowHomeNotice)
+
+            prefs.setAppUpdateAlerts(false)
+            advanceUntilIdle()
+            assertFalse(vm.state.value.alertsEnabled)
+            assertFalse(vm.state.value.shouldShowHomeNotice)
+
+            vm.toggleAlertsEnabled()
+            advanceUntilIdle()
+            assertTrue(vm.state.value.alertsEnabled)
+            assertTrue(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
+        } finally {
+            Dispatchers.resetMain()
         }
     }
 

@@ -4,19 +4,31 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParallelReviewProgress
 import com.agentflow.mobile.core.model.ParallelReviewSlot
 import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import java.io.File
@@ -40,6 +52,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h844dp-xhdpi")
 class ParallelReviewEntryFlowTest {
+
     @get:Rule
     val composeRule = createComposeRule()
 
@@ -81,6 +94,73 @@ class ParallelReviewEntryFlowTest {
     )
 
     @Test
+    fun boardCardShowsThreeProviderReviewProgressAndOpensDetailWhileHidingWhenDisabled() {
+        val review = threeProviderReview()
+        val visibleCard = BoardCard(
+            id = "run:agentflow-desk:run-c24",
+            title = "병렬 리뷰 대상 PR",
+            meta = "agentflow-desk · review #1",
+            cardState = CardState.NEEDS_YOU,
+            waitingKind = WaitingKind.HUMAN,
+            projectId = "agentflow-desk",
+            runId = "run-c24",
+            parallelReview = review,
+        )
+        val opened = mutableListOf<String>()
+
+        val snapshot = DeskSnapshot(
+            serverVersion = "0.7.14",
+            generatedAt = "2026-12-13T10:00:00Z",
+            estop = EstopState(active = false, containmentGrade = "D · seatbelt", updatedAtEpochMs = 1_765_500_000_000L),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = listOf(visibleCard),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            parallelReviewAvailable = true,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(844.dp)) {
+                    BoardScreen(
+                        state = HomeUiState(
+                            snapshot = snapshot,
+                            activeHost = HostProfile(
+                                id = "h1",
+                                displayName = "desk",
+                                baseUrl = "https://desk.tail.ts.net",
+                                transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+                                isActive = true,
+                            ),
+                            filter = BoardFilter.ALL,
+                        ),
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_500_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = { opened += it.runId.orEmpty() },
+                        onRetry = {},
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("커밋 변경 무효 · 재검토 필요 (0/2)").assertIsDisplayed()
+        composeRule.onNodeWithText("claude opus-5.5: 커밋 변경 무효").assertIsDisplayed()
+        composeRule.onNodeWithText("codex gpt-5.4: 사용량 소진").assertIsDisplayed()
+        composeRule.onNodeWithText("agy gemini-4-neon: 진행 중").assertIsDisplayed()
+        composeRule.onNodeWithText("병렬 리뷰 대상 PR").performClick()
+        assertEquals(listOf("run-c24"), opened)
+    }
+
+    @Test
     fun evidenceDetailShowsQuorumStaleShaAndQuotaNoticesAndHidesWhenParallelReviewNull() {
         val target = EvidenceTarget(
             runId = "run-c24",
@@ -117,6 +197,39 @@ class ParallelReviewEntryFlowTest {
         composeRule.onNodeWithText("사용량 소진 슬롯 보류").assertIsDisplayed()
         composeRule.onNodeWithText("claude opus-5.5: 커밋 변경 무효").assertExists()
         composeRule.onNodeWithText("커밋 변경 무효").assertDoesNotExist()
+    }
+
+    @Test
+    fun evidenceDetailHidesParallelReviewCardWhenCapabilityUnavailable() {
+        val target = EvidenceTarget(
+            runId = "run-hidden",
+            projectId = "agentflow-desk",
+            title = "숨김 대상 작업",
+            cardState = CardState.WORKING,
+            sessionId = null,
+            headSha = "aaa1111",
+            actions = emptyList(),
+            parallelReview = null,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(844.dp)) {
+                    EvidenceDetailScreen(
+                        target = target,
+                        unlocked = false,
+                        state = EvidenceViewModel.State(),
+                        onUnlock = {},
+                        onSetMode = {},
+                        onAct = { _, _ -> },
+                        onLoadImage = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("병렬 리뷰 · 정족수").assertCountEquals(0)
     }
 
     @Test
