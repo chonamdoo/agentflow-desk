@@ -5,6 +5,7 @@ import { openFactoryProject, startFactoryServer } from "./support/factory-server
 import type { E2eServer } from "./support/server";
 
 const unseen = "provider-from-the-future";
+const requestId = "0190a1b2-c3d4-7e5f-8a9b-000000000007";
 
 let server: E2eServer;
 
@@ -56,8 +57,8 @@ test("shows why the factory starts nothing with a provider it cannot use, and cl
     },
     work_type: "bug",
     trust: "trusted",
-    last_request_id: "req-refused",
-    data: { stage: "queued", request_id: "req-refused" },
+    last_request_id: requestId,
+    data: { stage: "queued", request_id: requestId },
   };
   const db = new DatabaseSync(join(server.home, "agentflow.db"));
   db.prepare(
@@ -94,6 +95,7 @@ test("shows why the factory starts nothing with a provider it cannot use, and cl
   await send("PATCH", api, { defaultProvider: null });
   await send("POST", `${api}/factory/tick`, {});
   await expect.poll(async () => (await factory()).workerRefusal).toBeNull();
+  await expect.poll(async () => (await factory()).items[0].stage).toBe("building");
   await expect.poll(openNotices).toHaveLength(0);
   await page.goto(`${server.url}/projects/${id}?tab=work`);
   await expect(page.getByTestId("factory-panel")).toBeVisible();
