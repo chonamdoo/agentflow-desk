@@ -330,6 +330,11 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               side={wide ? "right" : "bottom"}
               showCloseButton={false}
               className="gap-0 p-0 data-[side=bottom]:h-[85dvh] data-[side=bottom]:rounded-t-2xl data-[side=right]:w-[min(26rem,90vw)] data-[side=right]:sm:max-w-none"
+              onInteractOutside={(event) => {
+                const target = event.target;
+                if (target instanceof Element && target.closest("[data-sonner-toaster]"))
+                  event.preventDefault();
+              }}
             >
               <SheetTitle className="sr-only">Project manager chat</SheetTitle>
               <SheetDescription className="sr-only">

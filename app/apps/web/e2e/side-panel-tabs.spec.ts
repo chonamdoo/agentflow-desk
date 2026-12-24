@@ -145,6 +145,7 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
       });
       await page.getByRole("button", { name: "다시 열기", exact: true }).click();
       await expect(side).toBeVisible();
+      await expect(page.locator('[role="dialog"]')).toHaveCount(2);
     }
   } finally {
     await server.stop();

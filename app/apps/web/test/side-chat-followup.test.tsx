@@ -626,6 +626,31 @@ it("shows the tab picked between the side chat and a subagent", async () => {
   expect(panel()).toBeNull();
 });
 
+it("opens a closed side chat again from its note and keeps the factory PM chat open", async () => {
+  const real = await vi.importActual<typeof import("sonner")>("sonner");
+  toast.mockImplementation(real.toast);
+  render(<real.Toaster />);
+  const { client, startSideChat, answer } = await started();
+  renderApp(client, `/projects/${PROJECT}/factory/view`, 390);
+  fireEvent.click(await screen.findByTestId("factory-view-chat-open"));
+  await askBtw();
+  await waitFor(() => expect(startSideChat).toHaveBeenCalled());
+  act(() => answer());
+  await screen.findByTestId("side-chat-panel");
+  fireEvent.click(screen.getByRole("button", { name: "잠깐 물어보기 닫기" }));
+  const reopen = await screen.findByRole("button", { name: "다시 열기" });
+  expect(reopen.closest("[data-sonner-toast]")?.className).toContain("pointer-events-auto");
+
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  reopen.setPointerCapture = () => {};
+  fireEvent.pointerDown(reopen);
+  fireEvent.click(reopen);
+
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.getByText("Project manager chat")).toBeTruthy();
+  act(() => void real.toast.dismiss());
+});
+
 const SCREENS: [string, string][] = [
   ["the project chat", `/projects/${PROJECT}`],
   ["the factory view", `/projects/${PROJECT}/factory/view`],
